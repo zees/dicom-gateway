@@ -1,6 +1,7 @@
 //! DICOM SCP TCP listener.
 //!
-//! Accepts incoming TCP connections and spawns a blocking task for each one.
+//! Accepts incoming TCP connections and spawns an async task for each one.
+//! Blocking dicom-ul I/O inside each task is wrapped in `block_in_place`.
 
 use anyhow::{Context, Result};
 use std::sync::Arc;
@@ -36,7 +37,7 @@ pub async fn run(
                     Ok((stream, peer_addr)) => {
                         info!(peer = %peer_addr, "New connection");
 
-                        // Convert to a synchronous TcpStream required by dicom-ul
+                        // dicom-ul requires a blocking std::net::TcpStream
                         let std_stream = match stream.into_std() {
                             Ok(s) => s,
                             Err(e) => {
@@ -52,20 +53,13 @@ pub async fn run(
                         let config = Arc::clone(&config);
                         let qido = Arc::clone(&qido);
 
-                        // Each connection runs in its own blocking thread
+                        // Each connection is an async task; blocking dicom-ul calls
+                        // inside handle_connection use block_in_place.
                         tokio::spawn(async move {
-                            match tokio::task::spawn_blocking(move || {
-                                handle_connection(std_stream, &config, &qido)
-                            })
-                            .await
+                            if let Err(e) =
+                                handle_connection(std_stream, &config, &qido).await
                             {
-                                Ok(Ok(())) => {}
-                                Ok(Err(e)) => {
-                                    error!(peer = %peer_addr, error = %e, "Connection handler error")
-                                }
-                                Err(e) => {
-                                    error!(peer = %peer_addr, error = %e, "Connection handler panicked")
-                                }
+                                error!(peer = %peer_addr, error = %e, "Connection handler error");
                             }
                         });
                     }

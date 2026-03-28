@@ -3,7 +3,6 @@
 use anyhow::Result;
 use dicom_core::{DataElement, PrimitiveValue, Tag, VR};
 use dicom_object::InMemDicomObject;
-use std::collections::HashMap;
 
 // ── DICOM tag constants ───────────────────────────────────────────────────────
 
@@ -45,33 +44,6 @@ pub const TAG_ROWS: Tag = Tag(0x0028, 0x0010);
 #[allow(dead_code)]
 pub const TAG_COLUMNS: Tag = Tag(0x0028, 0x0011);
 
-// ── Tag → QIDO keyword name ───────────────────────────────────────────────────
-
-/// Return the QIDO-RS keyword name for a tag, if it is a filterable attribute.
-fn qido_keyword(tag: Tag) -> Option<&'static str> {
-    match tag {
-        TAG_PATIENT_NAME => Some("PatientName"),
-        TAG_PATIENT_ID => Some("PatientID"),
-        TAG_PATIENT_BIRTH_DATE => Some("PatientBirthDate"),
-        TAG_PATIENT_SEX => Some("PatientSex"),
-        TAG_STUDY_DATE => Some("StudyDate"),
-        TAG_STUDY_TIME => Some("StudyTime"),
-        TAG_ACCESSION_NUMBER => Some("AccessionNumber"),
-        TAG_MODALITIES_IN_STUDY => Some("ModalitiesInStudy"),
-        TAG_STUDY_DESCRIPTION => Some("StudyDescription"),
-        TAG_STUDY_INSTANCE_UID => Some("StudyInstanceUID"),
-        TAG_STUDY_ID => Some("StudyID"),
-        TAG_MODALITY => Some("Modality"),
-        TAG_SERIES_DESCRIPTION => Some("SeriesDescription"),
-        TAG_SERIES_INSTANCE_UID => Some("SeriesInstanceUID"),
-        TAG_SERIES_NUMBER => Some("SeriesNumber"),
-        TAG_SOP_INSTANCE_UID => Some("SOPInstanceUID"),
-        TAG_SOP_CLASS_UID => Some("SOPClassUID"),
-        TAG_INSTANCE_NUMBER => Some("InstanceNumber"),
-        _ => None,
-    }
-}
-
 /// Return `true` if a C-FIND attribute value should be used as a QIDO filter.
 /// Empty strings and bare wildcards are "requesting the attribute" without filtering.
 fn is_filter_value(value: &str) -> bool {
@@ -81,12 +53,11 @@ fn is_filter_value(value: &str) -> bool {
 
 // ── C-FIND identifier → QIDO query parameters ─────────────────────────────────
 
-/// Extract QIDO-RS query parameters from a C-FIND identifier dataset.
+/// Extract QIDO-RS filter parameters from a C-FIND identifier dataset.
 ///
-/// Returns a [`HashMap<String, String>`] suitable for use as URL query params.
-pub fn cfind_to_qido_params(identifier: &InMemDicomObject) -> HashMap<String, String> {
-    let mut params = HashMap::new();
-
+/// Returns `(Tag, value)` pairs for use with [`dicom_web::QidoRequest::with_filter`].
+/// Tags whose value is empty or `"*"` are omitted (they request the attribute without filtering).
+pub fn cfind_to_qido_params(identifier: &InMemDicomObject) -> Vec<(Tag, String)> {
     let tags_to_check = [
         TAG_PATIENT_NAME,
         TAG_PATIENT_ID,
@@ -108,22 +79,18 @@ pub fn cfind_to_qido_params(identifier: &InMemDicomObject) -> HashMap<String, St
         TAG_INSTANCE_NUMBER,
     ];
 
-    for tag in &tags_to_check {
-        let Some(keyword) = qido_keyword(*tag) else {
-            continue;
-        };
-        let Ok(elem) = identifier.element(*tag) else {
-            continue;
-        };
-        let Ok(value) = elem.value().to_str() else {
-            continue;
-        };
-        if is_filter_value(&value) {
-            params.insert(keyword.to_string(), value.trim().to_string());
-        }
-    }
-
-    params
+    tags_to_check
+        .iter()
+        .filter_map(|tag| {
+            let elem = identifier.element(*tag).ok()?;
+            let value = elem.value().to_str().ok()?;
+            if is_filter_value(&value) {
+                Some((*tag, value.trim().to_string()))
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 // ── QIDO match → C-FIND response dataset ─────────────────────────────────────

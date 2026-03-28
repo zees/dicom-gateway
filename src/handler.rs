@@ -1,7 +1,9 @@
 //! Per-connection DICOM association handler.
 //!
-//! Each accepted TCP connection is handed to [`handle_connection`], which runs
-//! inside a `tokio::task::spawn_blocking` closure (synchronous context).
+//! [`handle_connection`] is an `async` function.  Blocking dicom-ul calls
+//! (PDU receive/send, association negotiation) run inside
+//! `tokio::task::block_in_place`; QIDO-RS queries are `.await`ed normally.
+//! This requires the multi-threaded tokio runtime (the default).
 
 use anyhow::{anyhow, Result};
 use dicom_encoding::transfer_syntax::TransferSyntaxIndex; // needed for TransferSyntaxRegistry.get()
@@ -31,8 +33,15 @@ use crate::{
 
 // ── Entry point ───────────────────────────────────────────────────────────────
 
-/// Handle a single DICOM TCP connection.  Designed to run in `spawn_blocking`.
-pub fn handle_connection(socket: TcpStream, config: &Config, qido: &QidoClient) -> Result<()> {
+/// Handle a single DICOM TCP connection.
+///
+/// Blocking dicom-ul operations run inside `block_in_place`; async QIDO-RS
+/// queries are awaited.  Must be called from a task on the multi-thread runtime.
+pub async fn handle_connection(
+    socket: TcpStream,
+    config: &Config,
+    qido: &QidoClient,
+) -> Result<()> {
     let peer = socket
         .peer_addr()
         .map(|a| a.to_string())
@@ -48,9 +57,10 @@ pub fn handle_connection(socket: TcpStream, config: &Config, qido: &QidoClient) 
         .with_transfer_syntax(IMPLICIT_VR_LE)
         .max_pdu_length(config.scp.max_pdu_length);
 
-    let mut assoc = opts
-        .establish(socket)
-        .map_err(|e| anyhow!("Association negotiation failed: {}", e))?;
+    let mut assoc = tokio::task::block_in_place(|| {
+        opts.establish(socket)
+            .map_err(|e| anyhow!("Association negotiation failed: {}", e))
+    })?;
 
     info!(
         peer = %peer,
@@ -58,7 +68,6 @@ pub fn handle_connection(socket: TcpStream, config: &Config, qido: &QidoClient) 
         "Association established"
     );
 
-    // Log accepted presentation contexts
     for pc in assoc.presentation_contexts() {
         debug!(
             ctx_id = pc.id,
@@ -70,7 +79,9 @@ pub fn handle_connection(socket: TcpStream, config: &Config, qido: &QidoClient) 
 
     // ── Main receive loop ─────────────────────────────────────────────────────
     loop {
-        match receive_message(&mut assoc)? {
+        let msg = tokio::task::block_in_place(|| receive_message(&mut assoc))?;
+
+        match msg {
             AssocMessage::CFind {
                 cmd,
                 id_bytes,
@@ -87,7 +98,7 @@ pub fn handle_connection(socket: TcpStream, config: &Config, qido: &QidoClient) 
                 );
 
                 if let Err(e) =
-                    handle_cfind(&mut assoc, &cmd, &id_bytes, ctx_id, &ts_uid, qido)
+                    handle_cfind(&mut assoc, &cmd, &id_bytes, ctx_id, &ts_uid, qido).await
                 {
                     error!(error = %e, "C-FIND processing error; sending failure response");
                     let cmd_bytes = build_cfind_rsp_command(
@@ -96,14 +107,19 @@ pub fn handle_connection(socket: TcpStream, config: &Config, qido: &QidoClient) 
                         STATUS_FAILURE_CANNOT_UNDERSTAND,
                         false,
                     );
-                    send_command(&mut assoc, ctx_id, cmd_bytes).ok();
+                    tokio::task::block_in_place(|| {
+                        send_command(&mut assoc, ctx_id, cmd_bytes)
+                    })
+                    .ok();
                 }
             }
             AssocMessage::Release => {
                 info!(peer = %peer, "Association released");
-                assoc
-                    .release()
-                    .map_err(|e| anyhow!("Release failed: {}", e))?;
+                tokio::task::block_in_place(|| {
+                    assoc
+                        .release()
+                        .map_err(|e| anyhow!("Release failed: {}", e))
+                })?;
                 break;
             }
             AssocMessage::Abort => {
@@ -135,6 +151,7 @@ enum AssocMessage {
 
 /// Accumulate P-DATA PDVs until we have a complete DIMSE message (command +
 /// optional dataset), then dispatch on the command field.
+/// Runs synchronously — call inside `block_in_place`.
 fn receive_message(assoc: &mut ServerAssociation<TcpStream>) -> Result<AssocMessage> {
     let mut cmd_bytes: Vec<u8> = Vec::new();
     let mut data_bytes: Vec<u8> = Vec::new();
@@ -143,7 +160,6 @@ fn receive_message(assoc: &mut ServerAssociation<TcpStream>) -> Result<AssocMess
     let mut data_complete = false;
 
     loop {
-        // If command is done and (no dataset expected or dataset done) → dispatch
         if cmd_complete {
             let cmd = DimseCommand::parse(&cmd_bytes)?;
             if !cmd.has_dataset() || data_complete {
@@ -152,8 +168,6 @@ fn receive_message(assoc: &mut ServerAssociation<TcpStream>) -> Result<AssocMess
             }
         }
 
-        // Fully qualified call disambiguates SyncAssociation vs sealed private trait.
-        // The explicit TcpStream type argument is required by rust-analyzer.
         let pdu = SyncAssociation::<TcpStream>::receive(assoc)
             .map_err(|e| anyhow!("PDU receive error: {}", e))?;
 
@@ -199,7 +213,6 @@ fn dispatch(cmd: DimseCommand, data_bytes: Vec<u8>, ctx_id: u8, ts_uid: String) 
     }
 }
 
-/// Look up the negotiated transfer syntax UID for a presentation context ID.
 fn resolve_ts(assoc: &ServerAssociation<TcpStream>, ctx_id: u8) -> String {
     assoc
         .presentation_contexts()
@@ -221,7 +234,7 @@ fn log_pdv(pdv: &PDataValue) {
 
 // ── C-FIND handler ────────────────────────────────────────────────────────────
 
-fn handle_cfind(
+async fn handle_cfind(
     assoc: &mut ServerAssociation<TcpStream>,
     cmd: &DimseCommand,
     id_bytes: &[u8],
@@ -230,18 +243,13 @@ fn handle_cfind(
     qido: &QidoClient,
 ) -> Result<()> {
     // ── 1. Parse the identifier dataset ───────────────────────────────────────
-    let identifier = decode_dataset(id_bytes, ts_uid)?;
+    let identifier = tokio::task::block_in_place(|| decode_dataset(id_bytes, ts_uid))?;
 
     let level = query_level(&identifier).unwrap_or_else(|| "STUDY".to_string());
-    info!(
-        msg_id = cmd.message_id,
-        level = %level,
-        "Processing C-FIND-RQ"
-    );
+    info!(msg_id = cmd.message_id, level = %level, "Processing C-FIND-RQ");
 
-    // Log all requested attributes at debug level
     for elem in identifier.iter() {
-        let tag = elem.header().tag; // .tag is a field on DataElementHeader, not a method
+        let tag = elem.header().tag;
         if let Ok(val) = elem.value().to_str() {
             if !val.trim().is_empty() {
                 debug!(tag = %tag, value = %val, "C-FIND identifier attribute (with value)");
@@ -251,21 +259,20 @@ fn handle_cfind(
         }
     }
 
-    // ── 2. Map to QIDO-RS query parameters ────────────────────────────────────
-    let params = cfind_to_qido_params(&identifier);
+    // ── 2. Map to QIDO-RS filter parameters ───────────────────────────────────
+    let filters = cfind_to_qido_params(&identifier);
 
-    // ── 3. Execute QIDO-RS query ──────────────────────────────────────────────
+    // ── 3. Execute QIDO-RS query (async) ──────────────────────────────────────
     let matches = match level.as_str() {
-        "STUDY" | "PATIENT" => qido.query_studies(&params)?,
-        "SERIES" => qido.query_series(&params)?,
-        "IMAGE" => qido.query_instances(&params)?,
+        "STUDY" | "PATIENT" => qido.query_studies(&filters).await?,
+        "SERIES" => qido.query_series(&filters).await?,
+        "IMAGE" => qido.query_instances(&filters).await?,
         other => {
             warn!(level = other, "Unknown QueryRetrieveLevel; defaulting to STUDY");
-            qido.query_studies(&params)?
+            qido.query_studies(&filters).await?
         }
     };
 
-    // Normalise level string used in the response dataset
     let resp_level = match level.as_str() {
         "PATIENT" => "STUDY",
         "IMAGE" => "IMAGE",
@@ -276,7 +283,17 @@ fn handle_cfind(
     let total = matches.len();
     for (i, m) in matches.iter().enumerate() {
         let dataset = qido_match_to_cfind_dataset(m, resp_level)?;
-        let data_bytes = encode_dataset(&dataset, ts_uid)?;
+
+        let (cmd_bytes, data_bytes) = tokio::task::block_in_place(|| {
+            let data_bytes = encode_dataset(&dataset, ts_uid)?;
+            let cmd_bytes = build_cfind_rsp_command(
+                &cmd.affected_sop_class,
+                cmd.message_id,
+                STATUS_PENDING,
+                true,
+            );
+            Ok::<_, anyhow::Error>((cmd_bytes, data_bytes))
+        })?;
 
         debug!(
             msg_id = cmd.message_id,
@@ -286,22 +303,12 @@ fn handle_cfind(
             "Sending C-FIND-RSP pending"
         );
 
-        let cmd_bytes = build_cfind_rsp_command(
-            &cmd.affected_sop_class,
-            cmd.message_id,
-            STATUS_PENDING,
-            true,
-        );
-        send_command(assoc, ctx_id, cmd_bytes)?;
-        send_data(assoc, ctx_id, data_bytes)?;
+        tokio::task::block_in_place(|| send_command(assoc, ctx_id, cmd_bytes))?;
+        tokio::task::block_in_place(|| send_data(assoc, ctx_id, data_bytes))?;
     }
 
-    // ── 5. Send C-FIND-RSP success (final) ───────────────────────────────────
-    info!(
-        msg_id = cmd.message_id,
-        matches = total,
-        "Sending C-FIND-RSP success (final)"
-    );
+    // ── 5. Send C-FIND-RSP success (final) ────────────────────────────────────
+    info!(msg_id = cmd.message_id, matches = total, "Sending C-FIND-RSP success (final)");
 
     let cmd_bytes = build_cfind_rsp_command(
         &cmd.affected_sop_class,
@@ -309,7 +316,7 @@ fn handle_cfind(
         STATUS_SUCCESS,
         false,
     );
-    send_command(assoc, ctx_id, cmd_bytes)?;
+    tokio::task::block_in_place(|| send_command(assoc, ctx_id, cmd_bytes))?;
 
     Ok(())
 }

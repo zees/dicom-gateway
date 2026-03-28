@@ -85,14 +85,9 @@ fn main() -> Result<()> {
     match cli.command.unwrap_or(Command::Run) {
         Command::Run => {
             info!(version = env!("CARGO_PKG_VERSION"), "Starting DICOM broker");
-            // Create the blocking HTTP client here, in synchronous context, BEFORE
-            // entering the tokio runtime.  reqwest::blocking::Client creates its own
-            // internal runtime; building it inside block_on would nest runtimes and
-            // cause a "Cannot drop a runtime in a context where blocking is not
-            // allowed" panic.
-            let qido = qido::QidoClient::new(&config.dicomweb)?;
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(async {
+                let qido = qido::QidoClient::new(&config.dicomweb);
                 let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
                 tokio::spawn(async move {
                     tokio::signal::ctrl_c()

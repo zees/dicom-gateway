@@ -59,14 +59,13 @@ fn run_service(_arguments: Vec<OsString>) -> Result<()> {
         })
         .map_err(|e| anyhow!("Failed to set service status Running: {}", e))?;
 
-    // Load config and build the HTTP client synchronously, BEFORE entering the
-    // tokio runtime.  reqwest::blocking::Client must not be created inside an
-    // async context (it would nest runtimes and panic on drop).
     let config = crate::config::load(std::path::Path::new("config.toml"))?;
-    let qido = crate::qido::QidoClient::new(&config.dicomweb)?;
 
     let rt = tokio::runtime::Runtime::new()?;
-    let result = rt.block_on(async move { crate::scp::run(config, qido, stop_rx).await });
+    let result = rt.block_on(async move {
+        let qido = crate::qido::QidoClient::new(&config.dicomweb);
+        crate::scp::run(config, qido, stop_rx).await
+    });
 
     let exit_code = match result {
         Ok(()) => ServiceExitCode::Win32(0),
