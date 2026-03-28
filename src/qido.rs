@@ -1,10 +1,12 @@
 //! QIDO-RS HTTP client.
 //!
 //! Designed to run inside a `tokio::task::spawn_blocking` closure, so it uses
-//! the `reqwest` blocking API.
+//! the `reqwest` blocking API.  DICOMweb JSON responses are parsed into
+//! `InMemDicomObject` values using the `dicom-json` crate.
 
 use anyhow::{Context, Result};
-use serde_json::Value;
+use dicom_json::DicomJson;
+use dicom_object::InMemDicomObject;
 use std::collections::HashMap;
 use tracing::{debug, info};
 
@@ -30,29 +32,41 @@ impl QidoClient {
 
     // ── Study-level query ─────────────────────────────────────────────────────
 
-    pub fn query_studies(&self, params: &HashMap<String, String>) -> Result<Vec<Value>> {
+    pub fn query_studies(
+        &self,
+        params: &HashMap<String, String>,
+    ) -> Result<Vec<InMemDicomObject>> {
         let url = format!("{}/studies", self.base_url);
         self.get(&url, params)
     }
 
     // ── Series-level query ────────────────────────────────────────────────────
 
-    pub fn query_series(&self, params: &HashMap<String, String>) -> Result<Vec<Value>> {
+    pub fn query_series(
+        &self,
+        params: &HashMap<String, String>,
+    ) -> Result<Vec<InMemDicomObject>> {
         let url = format!("{}/series", self.base_url);
         self.get(&url, params)
     }
 
     // ── Instance-level query ──────────────────────────────────────────────────
 
-    pub fn query_instances(&self, params: &HashMap<String, String>) -> Result<Vec<Value>> {
+    pub fn query_instances(
+        &self,
+        params: &HashMap<String, String>,
+    ) -> Result<Vec<InMemDicomObject>> {
         let url = format!("{}/instances", self.base_url);
         self.get(&url, params)
     }
 
     // ── Internal ──────────────────────────────────────────────────────────────
 
-    fn get(&self, url: &str, params: &HashMap<String, String>) -> Result<Vec<Value>> {
-        // Build display string for logging
+    fn get(
+        &self,
+        url: &str,
+        params: &HashMap<String, String>,
+    ) -> Result<Vec<InMemDicomObject>> {
         let param_str: Vec<String> = params
             .iter()
             .map(|(k, v)| format!("{}={}", k, v))
@@ -77,14 +91,9 @@ impl QidoClient {
         let status = response.status();
         let status_code = status.as_u16();
 
-        debug!(
-            url = url,
-            status = status_code,
-            "QIDO-RS response received"
-        );
+        debug!(url = url, status = status_code, "QIDO-RS response received");
 
         if status == reqwest::StatusCode::NO_CONTENT {
-            // 204 – no matches
             info!(url = url, matches = 0, "QIDO-RS response: no matches");
             return Ok(vec![]);
         }
@@ -108,17 +117,20 @@ impl QidoClient {
             "QIDO-RS raw response body"
         );
 
-        // The response is a JSON array of dataset objects
-        let results: Vec<Value> = serde_json::from_str(&body_text)
+        // The response is a JSON array of DICOM datasets; dicom-json handles the
+        // DICOMweb JSON → InMemDicomObject conversion.
+        let wrapped: Vec<DicomJson<InMemDicomObject>> = serde_json::from_str(&body_text)
             .with_context(|| "Failed to parse QIDO-RS JSON response")?;
+        let objects: Vec<InMemDicomObject> =
+            wrapped.into_iter().map(|dj| dj.into_inner()).collect();
 
         info!(
             url = url,
-            matches = results.len(),
+            matches = objects.len(),
             "QIDO-RS response: {} match(es)",
-            results.len()
+            objects.len()
         );
 
-        Ok(results)
+        Ok(objects)
     }
 }
