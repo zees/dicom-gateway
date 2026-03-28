@@ -1,0 +1,19 @@
+[scp]
+# AE title this broker advertises
+ae_title = "DICOM-BROKER"
+# Listen address
+host = "0.0.0.0"
+# DICOM listen port
+port = 11112
+# Maximum PDU size in bytes (0 = use default)
+max_pdu_length = 65535
+
+[dicomweb]
+# Base URL of the DICOMWeb server (no trailing slash)
+base_url = "http://localhost:8080/dicomweb"
+
+[log]
+# Minimum log level: trace, debug, info, warn, error
+level = "debug"
+# Log file path. Omit or leave empty to log to stdout only.
+file = "dicom-broker.log"

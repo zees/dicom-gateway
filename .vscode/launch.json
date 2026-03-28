@@ -1,0 +1,29 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "Run (foreground)",
+            "type": "lldb",
+            "request": "launch",
+            "preLaunchTask": "cargo build (debug)",
+            "program": "${workspaceFolder}/target/debug/dicom-broker",
+            "args": ["--config", "${workspaceFolder}/config.toml", "run"],
+            "cwd": "${workspaceFolder}",
+            "env": {
+                "RUST_LOG": "debug"
+            }
+        },
+        {
+            "name": "Run (trace)",
+            "type": "lldb",
+            "request": "launch",
+            "preLaunchTask": "cargo build (debug)",
+            "program": "${workspaceFolder}/target/debug/dicom-broker",
+            "args": ["--config", "${workspaceFolder}/config.toml", "run"],
+            "cwd": "${workspaceFolder}",
+            "env": {
+                "RUST_LOG": "trace"
+            }
+        }
+    ]
+}
