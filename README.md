@@ -115,6 +115,8 @@ journalctl -u dicom-broker -f
 
 All service management subcommands require an **elevated (Administrator) command prompt**.
 
+Use the install-service.ps1 script or perform the manual steps:
+
 **1. Install the service**
 
 ```cmd
