@@ -11,6 +11,28 @@
                 "kind": "build",
                 "isDefault": true
             }
+        },
+        {
+            "label": "cargo build (release)",
+            "type": "cargo",
+            "command": "build",
+            "args": ["--bin=dicom-broker", "--release"],
+            "problemMatcher": ["$rustc"],
+            "group": "build"
+        },
+        {
+            "label": "cargo build (release, Windows)",
+            "type": "shell",
+            "command": "cargo",
+            "args": ["build", "--bin=dicom-broker", "--release"],
+            "options": {
+                "shell": {
+                    "executable": "cmd.exe",
+                    "args": ["/C"]
+                }
+            },
+            "problemMatcher": ["$rustc"],
+            "group": "build"
         }
     ]
 }
