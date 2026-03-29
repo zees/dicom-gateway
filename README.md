@@ -11,10 +11,12 @@ Base assumptions:
 
 - C-FIND <-> QIDO-RS — query at Study, Series and Instance level
 
-## Missing
+## Currently Missing
 
 - C-GET <-> WADO-RS
 - C-STORE <-> STOW-RS
+
+Also see the Issues list.
 
 ## Configuration
 
@@ -43,6 +45,8 @@ All `[scp]` and `[log]` fields are optional and fall back to the defaults shown 
 The application handles 10 parallel associations at the same time. This number can be configured in the settings.
 
 Any additional associations will be rejected.
+
+## DICOMWeb
 
 ### TLS
 
