@@ -18,7 +18,7 @@ use tracing_subscriber::{fmt, EnvFilter};
 #[derive(Parser)]
 #[command(
     name = "dicom-broker",
-    about = "DICOM-to-DICOMWeb broker – translates C-FIND to QIDO-RS",
+    about = "DICOM-DIMSE-to-DICOMWeb broker",
     version
 )]
 struct Cli {

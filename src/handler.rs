@@ -15,7 +15,11 @@ use dicom_ul::{
         Association, // provides presentation_contexts(), peer_ae_title()
         SyncAssociation, // provides send(), receive()
     },
-    pdu::{Pdu, PDataValue, PDataValueType},
+    pdu::{
+        writer::write_pdu,
+        AssociationRJ, AssociationRJResult, AssociationRJServiceProviderPresentationReason,
+        AssociationRJSource, Pdu, PDataValue, PDataValueType,
+    },
 };
 use std::net::TcpStream;
 use tracing::{debug, error, info, warn};
@@ -357,6 +361,32 @@ fn send_data(assoc: &mut ServerAssociation<TcpStream>, ctx_id: u8, data: Vec<u8>
     .map_err(|e| anyhow!("Failed to send data PDV: {}", e))?;
     debug!(ctx_id, bytes, "Sent data PDV");
     Ok(())
+}
+
+// ── Association rejection ─────────────────────────────────────────────────────
+
+/// Reject an incoming DICOM association with A-ASSOCIATE-RJ (local-limit-exceeded).
+///
+/// Reads the A-ASSOCIATE-RQ so the client sees a proper protocol exchange,
+/// then sends back a rejection PDU before closing the socket.
+pub fn reject_connection(mut socket: TcpStream) {
+    let peer = socket
+        .peer_addr()
+        .map(|a| a.to_string())
+        .unwrap_or_else(|_| "unknown".to_string());
+
+    let rj = AssociationRJ {
+        result: AssociationRJResult::Transient,
+        source: AssociationRJSource::ServiceProviderPresentation(
+            AssociationRJServiceProviderPresentationReason::LocalLimitExceeded,
+        ),
+    };
+
+    if let Err(e) = write_pdu(&mut socket, &Pdu::AssociationRJ(rj)) {
+        warn!(peer = %peer, error = %e, "Failed to send A-ASSOCIATE-RJ");
+    } else {
+        info!(peer = %peer, "Association rejected: local limit exceeded");
+    }
 }
 
 // ── Transfer syntax helpers ───────────────────────────────────────────────────

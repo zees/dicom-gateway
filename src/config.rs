@@ -24,6 +24,9 @@ pub struct ScpConfig {
     /// Maximum PDU length in bytes
     #[serde(default = "default_max_pdu")]
     pub max_pdu_length: u32,
+    /// Maximum number of concurrent DICOM associations
+    #[serde(default = "default_max_associations")]
+    pub max_associations: usize,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -52,6 +55,9 @@ fn default_port() -> u16 {
 }
 fn default_max_pdu() -> u32 {
     65535
+}
+fn default_max_associations() -> usize {
+    10
 }
 fn default_log_level() -> String {
     "info".to_string()

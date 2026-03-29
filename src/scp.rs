@@ -6,9 +6,10 @@
 use anyhow::{Context, Result};
 use std::sync::Arc;
 use tokio::net::TcpListener;
-use tracing::{error, info};
+use tokio::sync::Semaphore;
+use tracing::{error, info, warn};
 
-use crate::{config::Config, handler::handle_connection, qido::QidoClient};
+use crate::{config::Config, handler::{handle_connection, reject_connection}, qido::QidoClient};
 
 /// Run the DICOM SCP.  Returns when the listener fails or a shutdown is requested.
 pub async fn run(
@@ -24,11 +25,13 @@ pub async fn run(
     info!(
         address = %bind_addr,
         ae_title = %config.scp.ae_title,
+        max_associations = config.scp.max_associations,
         "DICOM SCP listening"
     );
 
     let config = Arc::new(config);
     let qido = Arc::new(qido);
+    let semaphore = Arc::new(Semaphore::new(config.scp.max_associations));
 
     loop {
         tokio::select! {
@@ -50,12 +53,27 @@ pub async fn run(
                             continue;
                         }
 
+                        let permit = match Arc::clone(&semaphore).try_acquire_owned() {
+                            Ok(p) => p,
+                            Err(_) => {
+                                warn!(
+                                    peer = %peer_addr,
+                                    max = config.scp.max_associations,
+                                    "Max associations reached, sending A-ASSOCIATE-RJ"
+                                );
+                                tokio::task::spawn_blocking(move || reject_connection(std_stream));
+                                continue;
+                            }
+                        };
+
                         let config = Arc::clone(&config);
                         let qido = Arc::clone(&qido);
 
                         // Each connection is an async task; blocking dicom-ul calls
                         // inside handle_connection use block_in_place.
+                        // The permit is held for the lifetime of the task and released on drop.
                         tokio::spawn(async move {
+                            let _permit = permit;
                             if let Err(e) =
                                 handle_connection(std_stream, &config, &qido).await
                             {

@@ -7,6 +7,7 @@ host = "0.0.0.0"
 port = 11112
 # Maximum PDU size in bytes (0 = use default)
 max_pdu_length = 65535
+max_associations = 10
 
 [dicomweb]
 # Base URL of the DICOMWeb server (no trailing slash)
