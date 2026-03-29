@@ -38,6 +38,12 @@ level = "info"               # trace | debug | info | warn | error
 All `[scp]` and `[log]` fields are optional and fall back to the defaults shown above.
 `[dicomweb].base_url` is required.
 
+## DICOM DIMSE
+
+The application handles 10 parallel associations at the same time. This number can be configured in the settings.
+
+Any additional associations will be rejected.
+
 ### TLS
 
 For self-signed certificates the certificate must be installed in the system trust store
