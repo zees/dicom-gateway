@@ -1,9 +1,13 @@
-//! DIMSE protocol helpers.
+//! DIMSE protocol helpers (constants, command parsing and building) and sub-modules.
 //!
 //! DIMSE command sets (group 0000) are always encoded with Implicit VR Little
 //! Endian, regardless of the negotiated transfer syntax.  This module handles
 //! parsing and building those command sets purely through raw byte manipulation
 //! so we do not depend on dicom-object for the command layer.
+
+pub mod handler;
+pub mod mapping;
+pub mod scp;
 
 use anyhow::{anyhow, Result};
 
@@ -11,6 +15,11 @@ use anyhow::{anyhow, Result};
 
 pub const C_FIND_RQ: u16 = 0x0020;
 pub const C_FIND_RSP: u16 = 0x8020;
+pub const C_GET_RQ: u16 = 0x0010;
+pub const C_GET_RSP: u16 = 0x8010;
+pub const C_STORE_RQ: u16 = 0x0001;
+#[allow(dead_code)]
+pub const C_STORE_RSP: u16 = 0x8001;
 
 // ── Status codes ──────────────────────────────────────────────────────────────
 
@@ -26,6 +35,8 @@ pub const STATUS_REFUSED_OOR: u16 = 0xA700;
 pub const STATUS_ID_NO_MATCH: u16 = 0xA900;
 /// Failure – unable to process (generic).
 pub const STATUS_FAILURE_CANNOT_UNDERSTAND: u16 = 0xC000;
+/// Warning – sub-operations complete, one or more failures or warnings.
+pub const STATUS_WARNING_SUBOP_INCOMPLETE: u16 = 0xB000;
 
 // ── Dataset type flags ────────────────────────────────────────────────────────
 
@@ -38,6 +49,43 @@ pub const DATASET_PRESENT: u16 = 0x0000;
 
 pub const STUDY_ROOT_FIND: &str = "1.2.840.10008.5.1.4.1.2.2.1";
 pub const PATIENT_ROOT_FIND: &str = "1.2.840.10008.5.1.4.1.2.1.1";
+pub const STUDY_ROOT_GET: &str = "1.2.840.10008.5.1.4.1.2.2.3";
+pub const PATIENT_ROOT_GET: &str = "1.2.840.10008.5.1.4.1.2.1.3";
+
+/// Common DICOM storage SOP class UIDs, registered to accept C-STORE sub-ops in C-GET.
+pub const STORAGE_SOP_CLASSES: &[&str] = &[
+    "1.2.840.10008.5.1.4.1.1.1",       // Computed Radiography Image Storage
+    "1.2.840.10008.5.1.4.1.1.1.1",     // Digital X-Ray Image Storage – For Presentation
+    "1.2.840.10008.5.1.4.1.1.1.2",     // Digital Mammography X-Ray Image Storage – For Presentation
+    "1.2.840.10008.5.1.4.1.1.2",       // CT Image Storage
+    "1.2.840.10008.5.1.4.1.1.2.1",     // Enhanced CT Image Storage
+    "1.2.840.10008.5.1.4.1.1.3.1",     // Ultrasound Multi-frame Image Storage
+    "1.2.840.10008.5.1.4.1.1.4",       // MR Image Storage
+    "1.2.840.10008.5.1.4.1.1.4.1",     // Enhanced MR Image Storage
+    "1.2.840.10008.5.1.4.1.1.4.2",     // MR Spectroscopy Storage
+    "1.2.840.10008.5.1.4.1.1.6.1",     // Ultrasound Image Storage
+    "1.2.840.10008.5.1.4.1.1.7",       // Secondary Capture Image Storage
+    "1.2.840.10008.5.1.4.1.1.7.2",     // Multi-frame Grayscale Byte SC Image Storage
+    "1.2.840.10008.5.1.4.1.1.7.3",     // Multi-frame True Color SC Image Storage
+    "1.2.840.10008.5.1.4.1.1.11.1",    // Grayscale Softcopy Presentation State Storage
+    "1.2.840.10008.5.1.4.1.1.12.1",    // X-Ray Angiographic Image Storage
+    "1.2.840.10008.5.1.4.1.1.12.1.1",  // Enhanced XA Image Storage
+    "1.2.840.10008.5.1.4.1.1.12.2",    // X-Ray RF Image Storage
+    "1.2.840.10008.5.1.4.1.1.20",      // Nuclear Medicine Image Storage
+    "1.2.840.10008.5.1.4.1.1.66.4",    // Segmentation Storage
+    "1.2.840.10008.5.1.4.1.1.77.1.1",  // VL Endoscopic Image Storage
+    "1.2.840.10008.5.1.4.1.1.77.1.4",  // VL Photographic Image Storage
+    "1.2.840.10008.5.1.4.1.1.88.11",   // Basic Text SR Storage
+    "1.2.840.10008.5.1.4.1.1.88.33",   // Comprehensive SR Storage
+    "1.2.840.10008.5.1.4.1.1.88.67",   // X-Ray Radiation Dose SR Storage
+    "1.2.840.10008.5.1.4.1.1.104.1",   // Encapsulated PDF Storage
+    "1.2.840.10008.5.1.4.1.1.128",     // Positron Emission Tomography Image Storage
+    "1.2.840.10008.5.1.4.1.1.130",     // Enhanced PET Image Storage
+    "1.2.840.10008.5.1.4.1.1.481.1",   // RT Image Storage
+    "1.2.840.10008.5.1.4.1.1.481.2",   // RT Dose Storage
+    "1.2.840.10008.5.1.4.1.1.481.3",   // RT Structure Set Storage
+    "1.2.840.10008.5.1.4.1.1.481.5",   // RT Plan Storage
+];
 
 // ── Transfer syntax UIDs ──────────────────────────────────────────────────────
 
@@ -154,6 +202,47 @@ pub fn build_cfind_rsp_command(
     tail.extend(encode_us_elem(0x0000, 0x0900, status)); // Status
 
     let mut buf = encode_ul_elem(0x0000, 0x0000, tail.len() as u32); // CommandGroupLength
+    buf.extend(tail);
+    buf
+}
+
+/// Build a C-GET-RSP command set.
+pub fn build_cget_rsp_command(
+    sop_class: &str,
+    msg_id: u16,
+    status: u16,
+    remaining: u16,
+    completed: u16,
+    failed: u16,
+    warning: u16,
+) -> Vec<u8> {
+    let mut tail: Vec<u8> = Vec::new();
+    tail.extend(encode_ui_elem(0x0000, 0x0002, sop_class));     // AffectedSOPClassUID
+    tail.extend(encode_us_elem(0x0000, 0x0100, C_GET_RSP));     // CommandField
+    tail.extend(encode_us_elem(0x0000, 0x0120, msg_id));        // MessageIDBeingRespondedTo
+    tail.extend(encode_us_elem(0x0000, 0x0800, DATASET_NONE));  // CommandDataSetType
+    tail.extend(encode_us_elem(0x0000, 0x0900, status));        // Status
+    tail.extend(encode_us_elem(0x0000, 0x1020, remaining));     // NumberOfRemainingSuboperations
+    tail.extend(encode_us_elem(0x0000, 0x1021, completed));     // NumberOfCompletedSuboperations
+    tail.extend(encode_us_elem(0x0000, 0x1022, failed));        // NumberOfFailedSuboperations
+    tail.extend(encode_us_elem(0x0000, 0x1023, warning));       // NumberOfWarningSuboperations
+
+    let mut buf = encode_ul_elem(0x0000, 0x0000, tail.len() as u32);
+    buf.extend(tail);
+    buf
+}
+
+/// Build a C-STORE-RQ command set.
+pub fn build_cstore_rq_command(sop_class: &str, msg_id: u16, sop_instance: &str) -> Vec<u8> {
+    let mut tail: Vec<u8> = Vec::new();
+    tail.extend(encode_ui_elem(0x0000, 0x0002, sop_class));       // AffectedSOPClassUID
+    tail.extend(encode_us_elem(0x0000, 0x0100, C_STORE_RQ));      // CommandField
+    tail.extend(encode_us_elem(0x0000, 0x0110, msg_id));          // MessageID
+    tail.extend(encode_us_elem(0x0000, 0x0600, 0x0000));          // Priority (medium)
+    tail.extend(encode_us_elem(0x0000, 0x0800, DATASET_PRESENT)); // CommandDataSetType
+    tail.extend(encode_ui_elem(0x0000, 0x1000, sop_instance));    // AffectedSOPInstanceUID
+
+    let mut buf = encode_ul_elem(0x0000, 0x0000, tail.len() as u32);
     buf.extend(tail);
     buf
 }

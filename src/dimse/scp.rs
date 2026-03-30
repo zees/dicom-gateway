@@ -9,7 +9,11 @@ use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tracing::{error, info, warn};
 
-use crate::{config::Config, handler::{handle_connection, reject_connection}, qido::QidoClient};
+use crate::{
+    config::Config,
+    dicomweb::{qido::QidoClient, wado::WadoClient},
+};
+use super::handler::{handle_connection, reject_connection};
 
 /// Run the DICOM SCP.  Returns when the listener fails or a shutdown is requested.
 pub async fn run(
@@ -31,6 +35,7 @@ pub async fn run(
 
     let config = Arc::new(config);
     let qido = Arc::new(qido);
+    let wado = Arc::new(WadoClient::new(&config.dicomweb));
     let semaphore = Arc::new(Semaphore::new(config.scp.max_associations));
 
     loop {
@@ -68,6 +73,7 @@ pub async fn run(
 
                         let config = Arc::clone(&config);
                         let qido = Arc::clone(&qido);
+                        let wado = Arc::clone(&wado);
 
                         // Each connection is an async task; blocking dicom-ul calls
                         // inside handle_connection use block_in_place.
@@ -75,7 +81,7 @@ pub async fn run(
                         tokio::spawn(async move {
                             let _permit = permit;
                             if let Err(e) =
-                                handle_connection(std_stream, &config, &qido).await
+                                handle_connection(std_stream, &config, &qido, &wado).await
                             {
                                 error!(peer = %peer_addr, error = %e, "Connection handler error");
                             }

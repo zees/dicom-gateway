@@ -125,3 +125,27 @@ pub fn query_level(identifier: &InMemDicomObject) -> Option<String> {
         .ok()
         .map(|s| s.trim().to_string())
 }
+
+// ── C-GET identifier UID extraction ──────────────────────────────────────────
+
+/// Extract `(StudyInstanceUID, SeriesInstanceUID, SOPInstanceUID)` from a
+/// C-GET identifier dataset.  Returns `None` for any UID that is absent or empty.
+pub fn cget_uids(
+    identifier: &InMemDicomObject,
+) -> (Option<String>, Option<String>, Option<String>) {
+    (
+        uid_value(identifier, TAG_STUDY_INSTANCE_UID),
+        uid_value(identifier, TAG_SERIES_INSTANCE_UID),
+        uid_value(identifier, TAG_SOP_INSTANCE_UID),
+    )
+}
+
+fn uid_value(obj: &InMemDicomObject, tag: Tag) -> Option<String> {
+    obj.element(tag)
+        .ok()?
+        .value()
+        .to_str()
+        .ok()
+        .map(|s| s.trim().trim_end_matches('\0').to_string())
+        .filter(|s| !s.is_empty())
+}

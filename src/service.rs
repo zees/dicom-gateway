@@ -63,8 +63,8 @@ fn run_service(_arguments: Vec<OsString>) -> Result<()> {
 
     let rt = tokio::runtime::Runtime::new()?;
     let result = rt.block_on(async move {
-        let qido = crate::qido::QidoClient::new(&config.dicomweb);
-        crate::scp::run(config, qido, stop_rx).await
+        let qido = crate::dicomweb::qido::QidoClient::new(&config.dicomweb);
+        crate::dimse::scp::run(config, qido, stop_rx).await
     });
 
     let exit_code = match result {

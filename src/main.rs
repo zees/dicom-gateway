@@ -1,9 +1,6 @@
 mod config;
 mod dimse;
-mod handler;
-mod mapping;
-mod qido;
-mod scp;
+mod dicomweb;
 #[cfg(windows)]
 mod service;
 
@@ -87,7 +84,7 @@ fn main() -> Result<()> {
             info!(version = env!("CARGO_PKG_VERSION"), "Starting DICOM broker");
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(async {
-                let qido = qido::QidoClient::new(&config.dicomweb);
+                let qido = dicomweb::qido::QidoClient::new(&config.dicomweb);
                 let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
                 tokio::spawn(async move {
                     tokio::signal::ctrl_c()
@@ -96,7 +93,7 @@ fn main() -> Result<()> {
                     info!("Shutdown signal received");
                     stop_tx.send(true).ok();
                 });
-                scp::run(config, qido, stop_rx).await
+                dimse::scp::run(config, qido, stop_rx).await
             })
         }
 
