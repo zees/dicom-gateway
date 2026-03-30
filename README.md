@@ -9,12 +9,12 @@ Base assumptions:
 
 ## Current implementation
 
-- C-FIND <-> QIDO-RS — query at Study, Series and Instance level
+- C-FIND <-> QIDO-RS - query at Study, Series and Instance level
+- C-GET <-> WADO-RS - get at Study, Series and Instance level
 
 ## Currently Missing
 
-- C-GET <-> WADO-RS
-- C-STORE <-> STOW-RS
+- C-STORE <-> STOW-RS - store instances
 
 Also see the Issues list.
 
