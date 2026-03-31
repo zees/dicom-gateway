@@ -26,11 +26,11 @@ use tracing::{debug, error, info, warn};
 
 use crate::{
     config::Config,
-    dicomweb::{qido::QidoClient, wado::{WadoClient, WadoInstance}},
+    dicomweb::{qido::QidoClient, wado::{WadoClient, WadoInstance}, stow::StowClient},
 };
 use super::{
     build_cfind_rsp_command, build_cget_rsp_command, build_cstore_rq_command,
-    C_FIND_RQ, C_GET_RQ,
+    C_FIND_RQ, C_GET_RQ, C_STORE_RQ,
     DimseCommand, EXPLICIT_VR_LE, IMPLICIT_VR_LE, PATIENT_ROOT_FIND, PATIENT_ROOT_GET,
     STATUS_FAILURE_CANNOT_UNDERSTAND, STATUS_PENDING, STATUS_SUCCESS,
     STATUS_WARNING_SUBOP_INCOMPLETE, STORAGE_SOP_CLASSES, STUDY_ROOT_FIND, STUDY_ROOT_GET,
@@ -48,6 +48,7 @@ pub async fn handle_connection(
     config: &Config,
     qido: &QidoClient,
     wado: &WadoClient,
+    stow: &StowClient,
 ) -> Result<()> {
     let peer = socket
         .peer_addr()
@@ -160,6 +161,19 @@ pub async fn handle_connection(
                 warn!(peer = %peer, "Association aborted by peer");
                 break;
             }
+            AssocMessage::CStore { cmd, data_bytes, ctx_id, ts_uid } => {
+                debug!(
+                    msg_id = cmd.message_id,
+                    sop_class = %cmd.affected_sop_class,
+                    ctx_id,
+                    ts = %ts_uid,
+                    has_dataset = cmd.has_dataset(),
+                    "C-STORE-RQ received"
+                );
+                if let Err(e) = handle_cstore(&cmd, &data_bytes, &ts_uid, stow).await {
+                    error!(error = %e, "C-STORE processing error");
+                }
+            }
             AssocMessage::Unknown(field) => {
                 warn!(command_field = field, "Unsupported DIMSE command; ignoring");
             }
@@ -174,6 +188,7 @@ pub async fn handle_connection(
 enum AssocMessage {
     CFind { cmd: DimseCommand, id_bytes: Vec<u8>, ctx_id: u8, ts_uid: String },
     CGet  { cmd: DimseCommand, id_bytes: Vec<u8>, ctx_id: u8, ts_uid: String },
+    CStore { cmd: DimseCommand, data_bytes: Vec<u8>, ctx_id: u8, ts_uid: String },
     Release,
     Abort,
     Unknown(u16),
@@ -235,8 +250,23 @@ fn dispatch(cmd: DimseCommand, data_bytes: Vec<u8>, ctx_id: u8, ts_uid: String) 
     match cmd.command_field {
         C_FIND_RQ => AssocMessage::CFind { cmd, id_bytes: data_bytes, ctx_id, ts_uid },
         C_GET_RQ  => AssocMessage::CGet  { cmd, id_bytes: data_bytes, ctx_id, ts_uid },
+        C_STORE_RQ => AssocMessage::CStore { cmd, data_bytes, ctx_id, ts_uid },
         other     => AssocMessage::Unknown(other),
     }
+}
+
+// ── C-STORE handler ─────────────────────────────────────────────────────────
+
+async fn handle_cstore(
+    cmd: &DimseCommand,
+    data_bytes: &[u8],
+    _ts_uid: &str,
+    stow: &StowClient,
+) -> Result<()> {
+    // Forward the dataset to STOW-RS
+    stow.store_instance(data_bytes).await?;
+    info!(msg_id = cmd.message_id, "C-STORE dataset forwarded to STOW-RS");
+    Ok(())
 }
 
 fn resolve_ts(assoc: &ServerAssociation<TcpStream>, ctx_id: u8) -> String {

@@ -1,0 +1,44 @@
+//! STOW-RS async client for storing DICOM instances via DICOMweb.
+
+use anyhow::{anyhow, Result};
+use reqwest::Client;
+use tracing::info;
+
+use crate::config::DicomWebConfig;
+
+#[derive(Clone)]
+pub struct StowClient {
+    base_url: String,
+    client: Client,
+}
+
+impl StowClient {
+    pub fn new(cfg: &DicomWebConfig) -> Self {
+        let client = Client::builder()
+            .use_rustls_tls()
+            .build()
+            .expect("Failed to build STOW-RS HTTP client");
+        Self {
+            base_url: cfg.base_url.trim_end_matches('/').to_string(),
+            client,
+        }
+    }
+
+    /// Store a DICOM instance via STOW-RS.
+    pub async fn store_instance(&self, dicom_bytes: &[u8]) -> Result<()> {
+        let url = format!("{}/studies", self.base_url);
+        info!(method = "POST", url = %url, bytes = dicom_bytes.len(), "STOW-RS request");
+        let resp = self
+            .client
+            .post(&url)
+            .header("Content-Type", "application/dicom")
+            .body(dicom_bytes.to_vec())
+            .send()
+            .await
+            .map_err(|e| anyhow!("STOW-RS request failed: {}", e))?;
+        if !resp.status().is_success() {
+            return Err(anyhow!("STOW-RS failed: HTTP {}", resp.status()));
+        }
+        Ok(())
+    }
+}
