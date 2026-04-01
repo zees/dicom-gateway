@@ -75,10 +75,8 @@ fn main() -> Result<()> {
         }
     }
 
-    info!("DICOM Broker - DICOM-DIMSE-to-DICOMWeb bridge");
-    info!("Version: {}", env!("CARGO_PKG_VERSION"));
-    info!("=============================================");
-    info!("\n");
+    println!("DICOM Broker - DICOM-DIMSE-to-DICOMWeb bridge");
+    println!("=============================================");
 
     let cli = Cli::parse();
     info!("Loading configuration from: {}", cli.config.display());
@@ -88,10 +86,9 @@ fn main() -> Result<()> {
 
     match cli.command.unwrap_or(Command::Run) {
         Command::Run => {
-            info!(version = env!("CARGO_PKG_VERSION"), "Starting DICOM broker");
+            info!(version = env!("CARGO_PKG_VERSION"), "Starting DICOM Broker");
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(async {
-                let qido = dicomweb::qido::QidoClient::new(&config.dicomweb);
                 let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
                 tokio::spawn(async move {
                     tokio::signal::ctrl_c()
@@ -100,7 +97,7 @@ fn main() -> Result<()> {
                     info!("Shutdown signal received");
                     stop_tx.send(true).ok();
                 });
-                dimse::scp::run(config, qido, stop_rx).await
+                dimse::scp::run(config, stop_rx).await
             })
         }
 

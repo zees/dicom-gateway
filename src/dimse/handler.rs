@@ -184,10 +184,10 @@ pub async fn handle_connection(
                 info!(peer = %peer, "Association released");
                 if let Err(e) = tokio::task::block_in_place(|| {
                     assoc
-                        .release()
-                        .map_err(|e| anyhow!("Release failed: {}", e))
+                        .send(&Pdu::ReleaseRP)
+                        .map_err(|e| anyhow!("Release response failed: {}", e))
                 }) {
-                    error!(error = %e, "Error during association release");
+                    error!(error = %e, "Error sending association release response");
                 }
                 break;
             }

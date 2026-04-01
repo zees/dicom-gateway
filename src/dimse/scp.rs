@@ -18,7 +18,6 @@ use super::handler::{handle_connection, reject_connection};
 /// Run the DICOM SCP.  Returns when the listener fails or a shutdown is requested.
 pub async fn run(
     config: Config,
-    qido: QidoClient,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
     let bind_addr = format!("{}:{}", config.scp.host, config.scp.port);
@@ -32,9 +31,12 @@ pub async fn run(
         max_associations = config.scp.max_associations,
         "DICOM SCP listening"
     );
+    info!("DICOM SCP listening on: {}@{}:{}", config.scp.ae_title, config.scp.host, config.scp.port);
+
+    info!("DICOMWeb base URL: {}", config.dicomweb.base_url);
 
     let config = Arc::new(config);
-    let qido = Arc::new(qido);
+    let qido = Arc::new(QidoClient::new(&config.dicomweb));
     let wado = Arc::new(WadoClient::new(&config.dicomweb));
     let stow = Arc::new(StowClient::new(&config.dicomweb));
     let semaphore = Arc::new(Semaphore::new(config.scp.max_associations));
