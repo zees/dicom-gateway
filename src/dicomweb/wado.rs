@@ -2,9 +2,14 @@
 //!
 //! Used by the C-GET handler to fetch instances from the DICOMWeb server and
 //! send them back to the SCU as C-STORE sub-operations.
+//!
+//! Instances are streamed over a channel: each one is parsed and sent as soon
+//! as its multipart boundary arrives, without waiting for the full response.
 
 use anyhow::{anyhow, Result};
 use dicom_object::{FileDicomObject, InMemDicomObject};
+use futures_util::StreamExt;
+use tokio::sync::mpsc;
 use tracing::info;
 
 use crate::config::DicomWebConfig;
@@ -40,45 +45,50 @@ impl WadoClient {
         }
     }
 
-    /// Retrieve all instances in a study.
-    pub async fn retrieve_study(&self, study_uid: &str) -> Result<Vec<WadoInstance>> {
+    /// Retrieve all instances in a study, streamed as they arrive.
+    pub async fn retrieve_study(
+        &self,
+        study_uid: &str,
+    ) -> Result<mpsc::Receiver<Result<WadoInstance>>> {
         let url = format!("{}/studies/{}", self.base_url, study_uid);
-        self.retrieve(&url).await
+        self.retrieve_stream(url).await
     }
 
-    /// Retrieve all instances in a series.
+    /// Retrieve all instances in a series, streamed as they arrive.
     pub async fn retrieve_series(
         &self,
         study_uid: &str,
         series_uid: &str,
-    ) -> Result<Vec<WadoInstance>> {
+    ) -> Result<mpsc::Receiver<Result<WadoInstance>>> {
         let url = format!(
             "{}/studies/{}/series/{}",
             self.base_url, study_uid, series_uid
         );
-        self.retrieve(&url).await
+        self.retrieve_stream(url).await
     }
 
-    /// Retrieve a single instance.
+    /// Retrieve a single instance, streamed as it arrives.
     pub async fn retrieve_instance(
         &self,
         study_uid: &str,
         series_uid: &str,
         sop_uid: &str,
-    ) -> Result<Vec<WadoInstance>> {
+    ) -> Result<mpsc::Receiver<Result<WadoInstance>>> {
         let url = format!(
             "{}/studies/{}/series/{}/instances/{}",
             self.base_url, study_uid, series_uid, sop_uid
         );
-        self.retrieve(&url).await
+        self.retrieve_stream(url).await
     }
 
-    async fn retrieve(&self, url: &str) -> Result<Vec<WadoInstance>> {
-        info!(method = "GET", url = url, "WADO-RS request");
+    /// Start a WADO-RS request and spawn a background task that feeds parsed
+    /// instances into the returned channel as multipart boundaries arrive.
+    async fn retrieve_stream(&self, url: String) -> Result<mpsc::Receiver<Result<WadoInstance>>> {
+        info!(method = "GET", url = %url, "WADO-RS request");
 
         let resp = self
             .client
-            .get(url)
+            .get(&url)
             .header(
                 reqwest::header::ACCEPT,
                 "multipart/related; type=\"application/dicom\"",
@@ -104,24 +114,157 @@ impl WadoClient {
             })?
             .to_string();
 
-        let body = resp
-            .bytes()
-            .await
-            .map_err(|e| anyhow!("Failed to read WADO-RS body: {}", e))?;
+        // Channel depth of 4: the downloader can stay up to 4 instances ahead
+        // of the C-STORE sender, hiding download latency behind DIMSE round-trips.
+        let (tx, rx) = mpsc::channel(4);
 
-        let parts = split_multipart(&boundary, &body);
-        info!(
-            url = url,
-            instances = parts.len(),
-            "WADO-RS response: {} instance(s)",
-            parts.len()
-        );
+        tokio::spawn(async move {
+            let mut stream = resp.bytes_stream();
+            let mut parser = IncrementalMultipartParser::new(&boundary);
+            let mut count = 0usize;
 
-        parts.into_iter().map(|p| parse_dicom_part(&p)).collect()
+            while let Some(chunk_result) = stream.next().await {
+                match chunk_result {
+                    Err(e) => {
+                        let _ = tx
+                            .send(Err(anyhow!("WADO-RS stream error: {}", e)))
+                            .await;
+                        return;
+                    }
+                    Ok(chunk) => {
+                        parser.feed(&chunk);
+                        loop {
+                            match parser.try_extract() {
+                                PartResult::Part(data) => {
+                                    count += 1;
+                                    if tx.send(parse_dicom_part(&data)).await.is_err() {
+                                        return; // C-GET handler dropped the receiver
+                                    }
+                                }
+                                PartResult::End => {
+                                    info!(url = %url, instances = count, "WADO-RS stream complete");
+                                    return;
+                                }
+                                PartResult::Incomplete => break,
+                            }
+                        }
+                    }
+                }
+            }
+            // HTTP stream ended without a closing delimiter — treat as complete.
+            info!(url = %url, instances = count, "WADO-RS stream complete");
+        });
+
+        Ok(rx)
     }
 }
 
-// ── Multipart parsing ─────────────────────────────────────────────────────────
+// ── Incremental multipart parser ──────────────────────────────────────────────
+
+enum PartResult {
+    /// A complete part body was extracted from the buffer.
+    Part(Vec<u8>),
+    /// The closing `--boundary--` delimiter was found; no more parts.
+    End,
+    /// Not enough data yet; call `feed` with the next chunk and retry.
+    Incomplete,
+}
+
+struct IncrementalMultipartParser {
+    /// `--<boundary>` as bytes.
+    delim: Vec<u8>,
+    buf: Vec<u8>,
+    /// Whether the first boundary has been located in `buf`.
+    past_first_boundary: bool,
+}
+
+impl IncrementalMultipartParser {
+    fn new(boundary: &str) -> Self {
+        Self {
+            delim: format!("--{}", boundary).into_bytes(),
+            buf: Vec::new(),
+            past_first_boundary: false,
+        }
+    }
+
+    fn feed(&mut self, chunk: &[u8]) {
+        self.buf.extend_from_slice(chunk);
+    }
+
+    fn try_extract(&mut self) -> PartResult {
+        // ── Step 1: locate the first boundary (discard any preamble) ─────────
+        if !self.past_first_boundary {
+            let Some(d_off) = find_bytes(&self.buf, &self.delim) else {
+                // Boundary may be split across chunks; keep the last
+                // (delim.len()-1) bytes so we don't discard a partial match.
+                let keep = self.delim.len().saturating_sub(1);
+                let len = self.buf.len();
+                if len > keep {
+                    self.buf.drain(..len - keep);
+                }
+                return PartResult::Incomplete;
+            };
+            self.buf.drain(..d_off);
+            self.past_first_boundary = true;
+        }
+
+        // Invariant: buf starts with `--boundary` from here on.
+        let after_delim = self.delim.len();
+
+        if self.buf.len() < after_delim + 2 {
+            return PartResult::Incomplete;
+        }
+
+        // ── Step 2: detect closing delimiter (`--boundary--`) ─────────────────
+        if self.buf.get(after_delim..after_delim + 2) == Some(b"--") {
+            return PartResult::End;
+        }
+
+        // ── Step 3: skip CRLF after boundary line ─────────────────────────────
+        let header_start = if self.buf.get(after_delim..after_delim + 2) == Some(b"\r\n") {
+            after_delim + 2
+        } else if self.buf.get(after_delim) == Some(&b'\n') {
+            after_delim + 1
+        } else {
+            after_delim
+        };
+
+        // ── Step 4: find end of part headers ─────────────────────────────────
+        let rest = &self.buf[header_start..];
+        let body_start = if let Some(off) = find_bytes(rest, b"\r\n\r\n") {
+            header_start + off + 4
+        } else if let Some(off) = find_bytes(rest, b"\n\n") {
+            header_start + off + 2
+        } else {
+            return PartResult::Incomplete;
+        };
+
+        // ── Step 5: find next boundary (marks end of this part's body) ────────
+        let body_search = &self.buf[body_start..];
+        let Some(next_d) = find_bytes(body_search, &self.delim) else {
+            return PartResult::Incomplete;
+        };
+
+        let raw_end = body_start + next_d;
+
+        // Strip the trailing CRLF that precedes the boundary (per RFC 2046).
+        let body_end = if raw_end >= 2 && &self.buf[raw_end - 2..raw_end] == b"\r\n" {
+            raw_end - 2
+        } else if raw_end >= 1 && self.buf[raw_end - 1] == b'\n' {
+            raw_end - 1
+        } else {
+            raw_end
+        };
+
+        let part_data = self.buf[body_start..body_end].to_vec();
+        // Drain everything up to the next boundary so the next call starts there.
+        self.buf.drain(..raw_end);
+
+        PartResult::Part(part_data)
+    }
+}
+
+// ── Shared helpers ────────────────────────────────────────────────────────────
 
 fn extract_boundary(content_type: &str) -> Option<&str> {
     content_type.split(';').find_map(|part| {
@@ -129,69 +272,6 @@ fn extract_boundary(content_type: &str) -> Option<&str> {
             .strip_prefix("boundary=")
             .map(|b| b.trim_matches('"'))
     })
-}
-
-/// Split a `multipart/related` body into raw part bodies (headers stripped).
-fn split_multipart(boundary: &str, body: &[u8]) -> Vec<Vec<u8>> {
-    let delim = format!("--{}", boundary);
-    let delim = delim.as_bytes();
-    let mut parts = Vec::new();
-    let mut pos = 0usize;
-
-    while pos < body.len() {
-        // Find the next boundary delimiter
-        let Some(d_off) = find_bytes(&body[pos..], delim) else {
-            break;
-        };
-        let after_delim = pos + d_off + delim.len();
-
-        // Closing delimiter (--boundary--)?
-        if body.get(after_delim..after_delim + 2) == Some(b"--") {
-            break;
-        }
-
-        // Skip CRLF (or bare LF) after the delimiter line
-        let header_start = if body.get(after_delim..after_delim + 2) == Some(b"\r\n") {
-            after_delim + 2
-        } else if body.get(after_delim) == Some(&b'\n') {
-            after_delim + 1
-        } else {
-            after_delim
-        };
-
-        // Find header/body separator (\r\n\r\n or \n\n)
-        let rest = &body[header_start..];
-        let body_start = if let Some(off) = find_bytes(rest, b"\r\n\r\n") {
-            header_start + off + 4
-        } else if let Some(off) = find_bytes(rest, b"\n\n") {
-            header_start + off + 2
-        } else {
-            break;
-        };
-
-        // Locate the next delimiter to determine where this part's body ends
-        let body_search = &body[body_start..];
-        let Some(next_d) = find_bytes(body_search, delim) else {
-            // No further delimiter — consume everything as the final part
-            parts.push(body_search.to_vec());
-            break;
-        };
-
-        let raw_end = body_start + next_d;
-        // Strip trailing CRLF (or LF) that precedes the next delimiter
-        let body_end = if raw_end >= 2 && &body[raw_end - 2..raw_end] == b"\r\n" {
-            raw_end - 2
-        } else if raw_end >= 1 && body[raw_end - 1] == b'\n' {
-            raw_end - 1
-        } else {
-            raw_end
-        };
-
-        parts.push(body[body_start..body_end].to_vec());
-        pos = raw_end;
-    }
-
-    parts
 }
 
 fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
