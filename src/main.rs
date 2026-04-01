@@ -8,7 +8,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use tracing::info;
-use tracing_subscriber::{fmt, EnvFilter};
+use tracing_subscriber::{fmt, EnvFilter, Layer, layer::SubscriberExt, util::SubscriberInitExt};
 
 // ── CLI definition ────────────────────────────────────────────────────────────
 
@@ -75,8 +75,15 @@ fn main() -> Result<()> {
         }
     }
 
+    info!("DICOM Broker - DICOM-DIMSE-to-DICOMWeb bridge");
+    info!("Version: {}", env!("CARGO_PKG_VERSION"));
+    info!("=============================================");
+    info!("\n");
+
     let cli = Cli::parse();
+    info!("Loading configuration from: {}", cli.config.display());
     let config = config::load(&cli.config)?;
+    info!("Starting logging");
     init_logging(&config.log)?;
 
     match cli.command.unwrap_or(Command::Run) {
@@ -128,11 +135,24 @@ fn init_logging(log: &config::LogConfig) -> Result<()> {
             let (non_blocking, guard) = tracing_appender::non_blocking(appender);
             // Leak the guard so the background flusher lives for the whole program.
             std::mem::forget(guard);
-            fmt()
-                .with_env_filter(filter)
+
+            // File layer: respects the configured log level.
+            let file_layer = fmt::layer()
                 .with_thread_ids(true)
                 .with_target(true)
+                .with_ansi(false)
                 .with_writer(non_blocking)
+                .with_filter(filter);
+
+            // Stdout layer: always shows INFO and above so operators see activity.
+            let stdout_layer = fmt::layer()
+                .with_thread_ids(true)
+                .with_target(true)
+                .with_filter(EnvFilter::new("info"));
+
+            tracing_subscriber::registry()
+                .with(file_layer)
+                .with(stdout_layer)
                 .init();
         }
         None => {

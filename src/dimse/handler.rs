@@ -29,11 +29,12 @@ use crate::{
     dicomweb::{qido::QidoClient, wado::{WadoClient, WadoInstance}, stow::StowClient},
 };
 use super::{
-    build_cfind_rsp_command, build_cget_rsp_command, build_cstore_rq_command,
-    C_FIND_RQ, C_GET_RQ, C_STORE_RQ,
+    build_cfind_rsp_command, build_cget_rsp_command, build_cstore_rq_command, build_cecho_rsp_command,
+    C_FIND_RQ, C_GET_RQ, C_STORE_RQ, C_ECHO_RQ,
     DimseCommand, EXPLICIT_VR_LE, IMPLICIT_VR_LE, PATIENT_ROOT_FIND, PATIENT_ROOT_GET,
     STATUS_FAILURE_CANNOT_UNDERSTAND, STATUS_PENDING, STATUS_SUCCESS,
     STATUS_WARNING_SUBOP_INCOMPLETE, STORAGE_SOP_CLASSES, STUDY_ROOT_FIND, STUDY_ROOT_GET,
+    VERIFICATION_SOP_CLASS,
 };
 use super::mapping::{cget_uids, cfind_to_qido_params, qido_match_to_cfind_dataset, query_level};
 
@@ -63,6 +64,7 @@ pub async fn handle_connection(
         .with_abstract_syntax(PATIENT_ROOT_FIND)
         .with_abstract_syntax(STUDY_ROOT_GET)
         .with_abstract_syntax(PATIENT_ROOT_GET)
+        .with_abstract_syntax(VERIFICATION_SOP_CLASS) // Accept Verification SOP Class for C-ECHO
         .with_transfer_syntax(EXPLICIT_VR_LE)
         .with_transfer_syntax(IMPLICIT_VR_LE)
         .max_pdu_length(config.scp.max_pdu_length);
@@ -83,20 +85,42 @@ pub async fn handle_connection(
         "Association established"
     );
 
-    for pc in assoc.presentation_contexts() {
-        debug!(
-            ctx_id = pc.id,
-            abstract_syntax = %pc.abstract_syntax,
-            transfer_syntax = %pc.transfer_syntax,
-            "Presentation context accepted"
-        );
-    }
+    debug!(
+        acceptor_max_pdu = assoc.acceptor_max_pdu_length(),
+        requestor_max_pdu = assoc.requestor_max_pdu_length(),
+        "PDU length negotiation"
+    );
 
-    let max_pdu = config.scp.max_pdu_length;
+    for pc in assoc.presentation_contexts() {
+        use dicom_ul::pdu::PresentationContextResultReason;
+        if pc.reason == PresentationContextResultReason::Acceptance {
+            debug!(
+                ctx_id = pc.id,
+                abstract_syntax = %pc.abstract_syntax,
+                transfer_syntax = %pc.transfer_syntax,
+                "Presentation context accepted"
+            );
+        } else {
+            debug!(
+                ctx_id = pc.id,
+                abstract_syntax = %pc.abstract_syntax,
+                reason = ?pc.reason,
+                "Presentation context rejected"
+            );
+        }
+    }
 
     // ── Main receive loop ─────────────────────────────────────────────────────
     loop {
-        let msg = tokio::task::block_in_place(|| receive_message(&mut assoc))?;
+        let msg = match tokio::task::block_in_place(|| receive_message(&mut assoc)) {
+            Ok(m) => m,
+            Err(e) => {
+                error!(error = %e, "Error receiving DIMSE message; aborting association");
+                // Try to abort association gracefully
+                let _ = tokio::task::block_in_place(|| assoc.abort());
+                break;
+            }
+        };
 
         match msg {
             AssocMessage::CFind { cmd, id_bytes, ctx_id, ts_uid } => {
@@ -118,10 +142,11 @@ pub async fn handle_connection(
                         STATUS_FAILURE_CANNOT_UNDERSTAND,
                         false,
                     );
-                    tokio::task::block_in_place(|| {
+                    if let Err(e2) = tokio::task::block_in_place(|| {
                         send_command(&mut assoc, ctx_id, cmd_bytes)
-                    })
-                    .ok();
+                    }) {
+                        error!(error = %e2, "Failed to send C-FIND failure response");
+                    }
                 }
             }
             AssocMessage::CGet { cmd, id_bytes, ctx_id, ts_uid } => {
@@ -133,7 +158,7 @@ pub async fn handle_connection(
                     "C-GET-RQ received"
                 );
                 if let Err(e) =
-                    handle_cget(&mut assoc, &cmd, &id_bytes, ctx_id, &ts_uid, wado, max_pdu).await
+                    handle_cget(&mut assoc, &cmd, &id_bytes, ctx_id, &ts_uid, wado).await
                 {
                     error!(error = %e, "C-GET processing error; sending failure response");
                     let cmd_bytes = build_cget_rsp_command(
@@ -142,19 +167,28 @@ pub async fn handle_connection(
                         STATUS_FAILURE_CANNOT_UNDERSTAND,
                         0, 0, 0, 0,
                     );
-                    tokio::task::block_in_place(|| {
+                    if let Err(e2) = tokio::task::block_in_place(|| {
                         send_command(&mut assoc, ctx_id, cmd_bytes)
-                    })
-                    .ok();
+                    }) {
+                        error!(error = %e2, "Failed to send C-GET failure response");
+                    }
+                }
+            }
+            AssocMessage::CEcho { cmd, ctx_id } => {
+                debug!(msg_id = cmd.message_id, "C-ECHO-RQ received");
+                if let Err(e) = handle_cecho(&mut assoc, &cmd, ctx_id).await {
+                    error!(error = %e, "C-ECHO processing error; sending failure response");
                 }
             }
             AssocMessage::Release => {
                 info!(peer = %peer, "Association released");
-                tokio::task::block_in_place(|| {
+                if let Err(e) = tokio::task::block_in_place(|| {
                     assoc
                         .release()
                         .map_err(|e| anyhow!("Release failed: {}", e))
-                })?;
+                }) {
+                    error!(error = %e, "Error during association release");
+                }
                 break;
             }
             AssocMessage::Abort => {
@@ -189,6 +223,7 @@ enum AssocMessage {
     CFind { cmd: DimseCommand, id_bytes: Vec<u8>, ctx_id: u8, ts_uid: String },
     CGet  { cmd: DimseCommand, id_bytes: Vec<u8>, ctx_id: u8, ts_uid: String },
     CStore { cmd: DimseCommand, data_bytes: Vec<u8>, ctx_id: u8, ts_uid: String },
+    CEcho { cmd: DimseCommand, ctx_id: u8 },
     Release,
     Abort,
     Unknown(u16),
@@ -208,6 +243,10 @@ fn receive_message(assoc: &mut ServerAssociation<TcpStream>) -> Result<AssocMess
         if cmd_complete {
             let cmd = DimseCommand::parse(&cmd_bytes)?;
             if !cmd.has_dataset() || data_complete {
+                // Special handling for C-ECHO (Verification SOP Class)
+                if cmd.command_field == C_ECHO_RQ {
+                    return Ok(AssocMessage::CEcho { cmd, ctx_id });
+                }
                 let ts_uid = resolve_ts(assoc, ctx_id);
                 return Ok(dispatch(cmd, data_bytes, ctx_id, ts_uid));
             }
@@ -251,8 +290,22 @@ fn dispatch(cmd: DimseCommand, data_bytes: Vec<u8>, ctx_id: u8, ts_uid: String) 
         C_FIND_RQ => AssocMessage::CFind { cmd, id_bytes: data_bytes, ctx_id, ts_uid },
         C_GET_RQ  => AssocMessage::CGet  { cmd, id_bytes: data_bytes, ctx_id, ts_uid },
         C_STORE_RQ => AssocMessage::CStore { cmd, data_bytes, ctx_id, ts_uid },
+        // C-ECHO is handled in receive_message for proper context
         other     => AssocMessage::Unknown(other),
     }
+}
+
+// ── C-ECHO handler ──────────────────────────────────────────────────────────
+
+async fn handle_cecho(
+    assoc: &mut ServerAssociation<TcpStream>,
+    cmd: &DimseCommand,
+    ctx_id: u8,
+) -> Result<()> {
+    let rsp = build_cecho_rsp_command(&cmd.affected_sop_class, cmd.message_id);
+    send_command(assoc, ctx_id, rsp)?;
+    info!(msg_id = cmd.message_id, "C-ECHO-RSP sent (Verification Success)");
+    Ok(())
 }
 
 // ── C-STORE handler ─────────────────────────────────────────────────────────
@@ -386,7 +439,6 @@ async fn handle_cget(
     ctx_id: u8,
     ts_uid: &str,
     wado: &WadoClient,
-    max_pdu_length: u32,
 ) -> Result<()> {
     // ── 1. Parse the identifier dataset ───────────────────────────────────────
     let identifier = tokio::task::block_in_place(|| decode_dataset(id_bytes, ts_uid))?;
@@ -469,16 +521,20 @@ async fn handle_cget(
         );
         next_msg_id = next_msg_id.wrapping_add(1);
 
+        // Respect the SCU's advertised receive limit, not our own.
+        let send_max_pdu = assoc.requestor_max_pdu_length();
+
         debug!(
             sop_instance = %instance.sop_instance_uid,
             ctx_id = store_ctx_id,
             ts = %store_ts,
             bytes = dataset_bytes.len(),
+            send_max_pdu,
             "Sending C-STORE-RQ"
         );
         tokio::task::block_in_place(|| send_command(assoc, store_ctx_id, store_cmd))?;
         tokio::task::block_in_place(|| {
-            send_data_chunked(assoc, store_ctx_id, dataset_bytes, max_pdu_length as usize)
+            send_data_chunked(assoc, store_ctx_id, dataset_bytes, send_max_pdu as usize)
         })?;
 
         // 4d. Receive C-STORE-RSP and update counters
@@ -539,16 +595,20 @@ async fn handle_cget(
     Ok(())
 }
 
-/// Find the first accepted presentation context for `sop_class_uid`.
+/// Find the first **accepted** presentation context for `sop_class_uid`.
 /// Returns `(ctx_id, transfer_syntax)` or `None`.
 fn find_presentation_context(
     assoc: &ServerAssociation<TcpStream>,
     sop_class_uid: &str,
 ) -> Option<(u8, String)> {
+    use dicom_ul::pdu::PresentationContextResultReason;
     assoc
         .presentation_contexts()
         .iter()
-        .find(|pc| pc.abstract_syntax == sop_class_uid)
+        .find(|pc| {
+            pc.abstract_syntax == sop_class_uid
+                && pc.reason == PresentationContextResultReason::Acceptance
+        })
         .map(|pc| (pc.id, pc.transfer_syntax.clone()))
 }
 

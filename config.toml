@@ -11,7 +11,7 @@ max_associations = 10
 
 [dicomweb]
 # Base URL of the DICOMWeb server (no trailing slash)
-base_url = "http://localhost:8080/dicomweb"
+base_url = "http://localhost:58301/dicomweb/v1"
 
 [log]
 # Minimum log level: trace, debug, info, warn, error

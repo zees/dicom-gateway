@@ -44,3 +44,6 @@ anyhow = "1"
 
 [target.'cfg(windows)'.dependencies]
 windows-service = "0.7"
+
+[patch.crates-io]
+dicom-ul = { path = "dicom-ul-patched" }

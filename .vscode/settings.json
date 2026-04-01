@@ -1,0 +1,7 @@
+{
+    "chat.tools.terminal.autoApprove": {
+        "cargo doc": true,
+        "cargo build": true,
+        "ForEach-Object": true
+    }
+}
