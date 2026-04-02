@@ -450,8 +450,11 @@ async fn handle_cget(
     let study_uid =
         study_uid.ok_or_else(|| anyhow!("C-GET-RQ missing StudyInstanceUID"))?;
 
-    // ── 3. Fetch instances from WADO-RS (async) ────────────────────────────────
-    let instances: Vec<WadoInstance> = match level.as_str() {
+    // ── 3. Start streaming instances from WADO-RS (async) ─────────────────────
+    // The WADO-RS response is parsed incrementally: each instance is sent over
+    // the channel as soon as its multipart boundary arrives, so C-STORE sub-ops
+    // can begin before the full response has been downloaded.
+    let mut rx = match level.as_str() {
         "STUDY" | "PATIENT" => wado.retrieve_study(&study_uid).await?,
         "SERIES" => {
             let series = series_uid
@@ -471,16 +474,32 @@ async fn handle_cget(
         }
     };
 
-    let total = instances.len() as u16;
-    info!(msg_id = cmd.message_id, total, "C-GET-RQ: {} instance(s) to retrieve", total);
-
     let mut completed: u16 = 0;
     let mut failed: u16 = 0;
     let mut warnings: u16 = 0;
     let mut next_msg_id: u16 = cmd.message_id.wrapping_add(1);
 
     // ── 4. For each instance: C-STORE sub-op + C-GET-RSP pending ──────────────
-    for instance in &instances {
+    while let Some(instance_result) = rx.recv().await {
+        let instance = match instance_result {
+            Ok(i) => i,
+            Err(e) => {
+                error!(error = %e, "WADO-RS instance error; failing sub-op");
+                failed += 1;
+                let rsp = build_cget_rsp_command(
+                    &cmd.affected_sop_class,
+                    cmd.message_id,
+                    STATUS_PENDING,
+                    0,
+                    completed,
+                    failed,
+                    warnings,
+                );
+                tokio::task::block_in_place(|| send_command(assoc, ctx_id, rsp))?;
+                continue;
+            }
+        };
+
         // 4a. Find a presentation context accepted for this SOP class
         let pc_opt = tokio::task::block_in_place(|| {
             find_presentation_context(assoc, &instance.sop_class_uid)
@@ -494,12 +513,11 @@ async fn handle_cget(
                     "No presentation context for SOP class; failing sub-op"
                 );
                 failed += 1;
-                let remaining = total - completed - failed - warnings;
                 let rsp = build_cget_rsp_command(
                     &cmd.affected_sop_class,
                     cmd.message_id,
                     STATUS_PENDING,
-                    remaining,
+                    0,
                     completed,
                     failed,
                     warnings,
@@ -551,13 +569,13 @@ async fn handle_cget(
             failed += 1;
         }
 
-        // 4e. Send C-GET-RSP pending with updated counts
-        let remaining = total - completed - failed - warnings;
+        // 4e. Send C-GET-RSP pending with updated counts.
+        // The remaining count is 0 because total is not known upfront when streaming.
         let rsp = build_cget_rsp_command(
             &cmd.affected_sop_class,
             cmd.message_id,
             STATUS_PENDING,
-            remaining,
+            0,
             completed,
             failed,
             warnings,
@@ -579,6 +597,7 @@ async fn handle_cget(
         completed,
         failed,
         warnings,
+        total = completed + failed + warnings,
         "Sending C-GET-RSP final"
     );
     let rsp = build_cget_rsp_command(
