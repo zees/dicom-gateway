@@ -42,6 +42,7 @@ clap = { version = "4", features = ["derive"] }
 
 # Utilities
 anyhow = "1"
+rusqlite = { version = "0.31", features = ["bundled"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-service = "0.7"

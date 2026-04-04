@@ -1,6 +1,8 @@
 mod config;
 mod dimse;
 mod dicomweb;
+mod archive;
+mod backend;
 #[cfg(windows)]
 mod service;
 

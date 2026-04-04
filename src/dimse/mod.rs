@@ -18,7 +18,6 @@ pub const C_FIND_RSP: u16 = 0x8020;
 pub const C_GET_RQ: u16 = 0x0010;
 pub const C_GET_RSP: u16 = 0x8010;
 pub const C_STORE_RQ: u16 = 0x0001;
-#[allow(dead_code)]
 pub const C_STORE_RSP: u16 = 0x8001;
 pub const C_ECHO_RQ: u16 = 0x0030;
 pub const C_ECHO_RSP: u16 = 0x8030;
@@ -141,6 +140,7 @@ pub struct DimseCommand {
     pub priority: u16,
     pub dataset_type: u16,
     pub status: u16,
+    pub affected_sop_instance: String,
 }
 
 impl DimseCommand {
@@ -199,6 +199,9 @@ impl DimseCommand {
                 // Status
                 (0x0000, 0x0900) if len >= 2 => {
                     cmd.status = u16::from_le_bytes([value[0], value[1]]);
+                }
+                (0x0000, 0x1000) => {
+                    cmd.affected_sop_instance = decode_ui(value);
                 }
                 _ => {}
             }
@@ -277,6 +280,26 @@ pub fn build_cecho_rsp_command(sop_class: &str, msg_id: u16) -> Vec<u8> {
     tail.extend(encode_us_elem(0x0000, 0x0120, msg_id));     // MessageIDBeingRespondedTo
     tail.extend(encode_us_elem(0x0000, 0x0800, DATASET_NONE)); // CommandDataSetType
     tail.extend(encode_us_elem(0x0000, 0x0900, STATUS_SUCCESS)); // Status
+
+    let mut buf = encode_ul_elem(0x0000, 0x0000, tail.len() as u32);
+    buf.extend(tail);
+    buf
+}
+
+/// Build a C-STORE-RSP command set.
+pub fn build_cstore_rsp_command(
+    sop_class: &str,
+    msg_id: u16,
+    status: u16,
+    sop_instance: &str,
+) -> Vec<u8> {
+    let mut tail: Vec<u8> = Vec::new();
+    tail.extend(encode_ui_elem(0x0000, 0x0002, sop_class));
+    tail.extend(encode_us_elem(0x0000, 0x0100, C_STORE_RSP));
+    tail.extend(encode_us_elem(0x0000, 0x0120, msg_id));
+    tail.extend(encode_us_elem(0x0000, 0x0800, DATASET_NONE));
+    tail.extend(encode_us_elem(0x0000, 0x0900, status));
+    tail.extend(encode_ui_elem(0x0000, 0x1000, sop_instance));
 
     let mut buf = encode_ul_elem(0x0000, 0x0000, tail.len() as u32);
     buf.extend(tail);

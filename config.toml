@@ -9,9 +9,20 @@ port = 11112
 max_pdu_length = 65535
 max_associations = 10
 
+[backend]
+mode = "archive"
+
 [dicomweb]
 # Base URL of the DICOMWeb server (no trailing slash)
 base_url = "http://localhost:58301/dicomweb/v1"
+
+[archive]
+dir = "./dicom-archive"
+accept_any_aet = false
+
+[[archive.allowed_callers]]
+#aet = "MODALITY1"
+ip  = "127.0.0.1"
 
 [log]
 # Minimum log level: trace, debug, info, warn, error

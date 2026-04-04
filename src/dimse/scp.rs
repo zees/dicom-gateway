@@ -1,21 +1,18 @@
 //! DICOM SCP TCP listener.
-//!
-//! Accepts incoming TCP connections and spawns an async task for each one.
-//! Blocking dicom-ul I/O inside each task is wrapped in `block_in_place`.
 
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tracing::{error, info, warn};
 
 use crate::{
-    config::Config,
-    dicomweb::{qido::QidoClient, wado::WadoClient, stow::StowClient},
+    backend::Backend,
+    config::{BackendMode, Config},
+    dicomweb::{qido::QidoClient, stow::StowClient, wado::WadoClient},
 };
 use super::handler::{handle_connection, reject_connection};
 
-/// Run the DICOM SCP.  Returns when the listener fails or a shutdown is requested.
 pub async fn run(
     config: Config,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
@@ -33,12 +30,30 @@ pub async fn run(
     );
     info!("DICOM SCP listening on: {}@{}:{}", config.scp.ae_title, config.scp.host, config.scp.port);
 
-    info!("DICOMWeb base URL: {}", config.dicomweb.base_url);
+    let backend: Arc<Backend> = match config.backend.mode {
+        BackendMode::DicomWeb => {
+            let dw = config.dicomweb.as_ref()
+                .ok_or_else(|| anyhow!("[dicomweb] section missing"))?;
+            info!("Backend: DICOMWeb — {}", dw.base_url);
+            Arc::new(Backend::DicomWeb {
+                qido: Arc::new(QidoClient::new(dw)),
+                wado: Arc::new(WadoClient::new(dw)),
+                stow: Arc::new(StowClient::new(dw)),
+            })
+        }
+        BackendMode::Archive => {
+            let arc_cfg = config.archive.as_ref()
+                .ok_or_else(|| anyhow!("[archive] section missing"))?;
+            info!(dir = %arc_cfg.dir.display(), "Backend: local archive");
+            let dir = arc_cfg.dir.clone();
+            let store = tokio::task::block_in_place(|| {
+                crate::archive::store::ArchiveStore::open(dir)
+            })?;
+            Arc::new(Backend::LocalArchive(Arc::new(store)))
+        }
+    };
 
     let config = Arc::new(config);
-    let qido = Arc::new(QidoClient::new(&config.dicomweb));
-    let wado = Arc::new(WadoClient::new(&config.dicomweb));
-    let stow = Arc::new(StowClient::new(&config.dicomweb));
     let semaphore = Arc::new(Semaphore::new(config.scp.max_associations));
 
     loop {
@@ -48,7 +63,6 @@ pub async fn run(
                     Ok((stream, peer_addr)) => {
                         info!(peer = %peer_addr, "New connection");
 
-                        // dicom-ul requires a blocking std::net::TcpStream
                         let std_stream = match stream.into_std() {
                             Ok(s) => s,
                             Err(e) => {
@@ -75,18 +89,11 @@ pub async fn run(
                         };
 
                         let config = Arc::clone(&config);
-                        let qido = Arc::clone(&qido);
-                        let wado = Arc::clone(&wado);
-                        let stow = Arc::clone(&stow);
+                        let backend = Arc::clone(&backend);
 
-                        // Each connection is an async task; blocking dicom-ul calls
-                        // inside handle_connection use block_in_place.
-                        // The permit is held for the lifetime of the task and released on drop.
                         tokio::spawn(async move {
                             let _permit = permit;
-                            if let Err(e) =
-                                handle_connection(std_stream, &config, &qido, &wado, &stow).await
-                            {
+                            if let Err(e) = handle_connection(std_stream, &config, &backend).await {
                                 error!(peer = %peer_addr, error = %e, "Connection handler error");
                             }
                         });
@@ -96,7 +103,6 @@ pub async fn run(
                     }
                 }
             }
-
             _ = shutdown.changed() => {
                 if *shutdown.borrow() {
                     info!("SCP received shutdown signal");

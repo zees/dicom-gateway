@@ -1,19 +1,14 @@
 //! Per-connection DICOM association handler.
-//!
-//! [`handle_connection`] is an `async` function.  Blocking dicom-ul calls
-//! (PDU receive/send, association negotiation) run inside
-//! `tokio::task::block_in_place`; QIDO-RS/WADO-RS queries are `.await`ed normally.
-//! This requires the multi-threaded tokio runtime (the default).
 
-use anyhow::{anyhow, Result};
-use dicom_encoding::transfer_syntax::TransferSyntaxIndex; // needed for TransferSyntaxRegistry.get()
+use anyhow::{anyhow, Context, Result};
+use dicom_encoding::transfer_syntax::TransferSyntaxIndex;
 use dicom_object::InMemDicomObject;
 use dicom_transfer_syntax_registry::TransferSyntaxRegistry;
 use dicom_ul::{
     association::{
         server::{ServerAssociation, ServerAssociationOptions},
-        Association, // provides presentation_contexts(), peer_ae_title()
-        SyncAssociation, // provides send(), receive()
+        Association,
+        SyncAssociation,
     },
     pdu::{
         writer::write_pdu,
@@ -25,11 +20,17 @@ use std::net::TcpStream;
 use tracing::{debug, error, info, warn};
 
 use crate::{
+    archive::store::{
+        cfind_to_archive_filters, extract_instance_metadata, instance_row_to_cfind_dataset,
+        series_row_to_cfind_dataset, study_row_to_cfind_dataset,
+    },
+    backend::Backend,
     config::Config,
-    dicomweb::{qido::QidoClient, wado::{WadoClient, WadoInstance}, stow::StowClient},
+    dicomweb::qido::QidoClient,
 };
 use super::{
-    build_cfind_rsp_command, build_cget_rsp_command, build_cstore_rq_command, build_cecho_rsp_command,
+    build_cfind_rsp_command, build_cget_rsp_command, build_cstore_rq_command,
+    build_cstore_rsp_command, build_cecho_rsp_command,
     C_FIND_RQ, C_GET_RQ, C_STORE_RQ, C_ECHO_RQ,
     DimseCommand, EXPLICIT_VR_LE, IMPLICIT_VR_LE, PATIENT_ROOT_FIND, PATIENT_ROOT_GET,
     STATUS_FAILURE_CANNOT_UNDERSTAND, STATUS_PENDING, STATUS_SUCCESS,
@@ -38,22 +39,28 @@ use super::{
 };
 use super::mapping::{cget_uids, cfind_to_qido_params, qido_match_to_cfind_dataset, query_level};
 
+// ── Sub-op instance ───────────────────────────────────────────────────────────
+
+struct SubopInstance {
+    sop_class_uid: String,
+    sop_instance_uid: String,
+    object: InMemDicomObject,
+}
+
 // ── Entry point ───────────────────────────────────────────────────────────────
 
-/// Handle a single DICOM TCP connection.
-///
-/// Blocking dicom-ul operations run inside `block_in_place`; async QIDO-RS /
-/// WADO-RS calls are awaited.  Must be called from a task on the multi-thread runtime.
 pub async fn handle_connection(
     socket: TcpStream,
     config: &Config,
-    qido: &QidoClient,
-    wado: &WadoClient,
-    stow: &StowClient,
+    backend: &Backend,
 ) -> Result<()> {
     let peer = socket
         .peer_addr()
         .map(|a| a.to_string())
+        .unwrap_or_else(|_| "unknown".to_string());
+    let peer_ip = socket
+        .peer_addr()
+        .map(|a| a.ip().to_string())
         .unwrap_or_else(|_| "unknown".to_string());
 
     info!(peer = %peer, "Accepted DICOM connection");
@@ -64,12 +71,11 @@ pub async fn handle_connection(
         .with_abstract_syntax(PATIENT_ROOT_FIND)
         .with_abstract_syntax(STUDY_ROOT_GET)
         .with_abstract_syntax(PATIENT_ROOT_GET)
-        .with_abstract_syntax(VERIFICATION_SOP_CLASS) // Accept Verification SOP Class for C-ECHO
+        .with_abstract_syntax(VERIFICATION_SOP_CLASS)
         .with_transfer_syntax(EXPLICIT_VR_LE)
         .with_transfer_syntax(IMPLICIT_VR_LE)
         .max_pdu_length(config.scp.max_pdu_length);
 
-    // Accept storage SOP classes so the SCU can propose them for C-STORE sub-ops
     for sop in STORAGE_SOP_CLASSES {
         opts = opts.with_abstract_syntax(*sop);
     }
@@ -79,12 +85,7 @@ pub async fn handle_connection(
             .map_err(|e| anyhow!("Association negotiation failed: {}", e))
     })?;
 
-    info!(
-        peer = %peer,
-        peer_ae = assoc.peer_ae_title(),
-        "Association established"
-    );
-
+    info!(peer = %peer, peer_ae = assoc.peer_ae_title(), "Association established");
     debug!(
         acceptor_max_pdu = assoc.acceptor_max_pdu_length(),
         requestor_max_pdu = assoc.requestor_max_pdu_length(),
@@ -94,19 +95,31 @@ pub async fn handle_connection(
     for pc in assoc.presentation_contexts() {
         use dicom_ul::pdu::PresentationContextResultReason;
         if pc.reason == PresentationContextResultReason::Acceptance {
-            debug!(
-                ctx_id = pc.id,
-                abstract_syntax = %pc.abstract_syntax,
-                transfer_syntax = %pc.transfer_syntax,
-                "Presentation context accepted"
-            );
+            debug!(ctx_id = pc.id, abstract_syntax = %pc.abstract_syntax,
+                   transfer_syntax = %pc.transfer_syntax, "Presentation context accepted");
         } else {
-            debug!(
-                ctx_id = pc.id,
-                abstract_syntax = %pc.abstract_syntax,
-                reason = ?pc.reason,
-                "Presentation context rejected"
-            );
+            debug!(ctx_id = pc.id, abstract_syntax = %pc.abstract_syntax,
+                   reason = ?pc.reason, "Presentation context rejected");
+        }
+    }
+
+    // ── AET / IP filtering (archive mode only) ────────────────────────────────
+    if let Backend::LocalArchive(_) = backend {
+        if let Some(arc_cfg) = &config.archive {
+            if !arc_cfg.accept_any_aet {
+                let peer_aet = assoc.peer_ae_title().trim().to_string();
+                let allowed = arc_cfg.allowed_callers.iter().any(|c| {
+                    let aet_ok = c.aet.as_deref().map_or(true, |a| a.trim() == peer_aet.as_str());
+                    let ip_ok  = c.ip.as_deref().map_or(true, |i| i.trim() == peer_ip.as_str());
+                    aet_ok && ip_ok
+                });
+                if !allowed {
+                    warn!(peer_aet = %peer_aet, peer_ip = %peer_ip,
+                          "Caller not in allowed list; aborting association");
+                    let _ = tokio::task::block_in_place(|| assoc.abort());
+                    return Ok(());
+                }
+            }
         }
     }
 
@@ -116,7 +129,6 @@ pub async fn handle_connection(
             Ok(m) => m,
             Err(e) => {
                 error!(error = %e, "Error receiving DIMSE message; aborting association");
-                // Try to abort association gracefully
                 let _ = tokio::task::block_in_place(|| assoc.abort());
                 break;
             }
@@ -124,89 +136,64 @@ pub async fn handle_connection(
 
         match msg {
             AssocMessage::CFind { cmd, id_bytes, ctx_id, ts_uid } => {
-                debug!(
-                    msg_id = cmd.message_id,
-                    sop_class = %cmd.affected_sop_class,
-                    ctx_id,
-                    ts = %ts_uid,
-                    has_dataset = cmd.has_dataset(),
-                    "C-FIND-RQ received"
-                );
-                if let Err(e) =
-                    handle_cfind(&mut assoc, &cmd, &id_bytes, ctx_id, &ts_uid, qido).await
-                {
-                    error!(error = %e, "C-FIND processing error; sending failure response");
-                    let cmd_bytes = build_cfind_rsp_command(
-                        &cmd.affected_sop_class,
-                        cmd.message_id,
-                        STATUS_FAILURE_CANNOT_UNDERSTAND,
-                        false,
+                debug!(msg_id = cmd.message_id, sop_class = %cmd.affected_sop_class,
+                       ctx_id, ts = %ts_uid, "C-FIND-RQ received");
+                if let Err(e) = handle_cfind(&mut assoc, &cmd, &id_bytes, ctx_id, &ts_uid, backend).await {
+                    error!(error = %e, "C-FIND processing error");
+                    let rsp = build_cfind_rsp_command(
+                        &cmd.affected_sop_class, cmd.message_id,
+                        STATUS_FAILURE_CANNOT_UNDERSTAND, false,
                     );
-                    if let Err(e2) = tokio::task::block_in_place(|| {
-                        send_command(&mut assoc, ctx_id, cmd_bytes)
-                    }) {
-                        error!(error = %e2, "Failed to send C-FIND failure response");
-                    }
+                    let _ = tokio::task::block_in_place(|| send_command(&mut assoc, ctx_id, rsp));
                 }
             }
             AssocMessage::CGet { cmd, id_bytes, ctx_id, ts_uid } => {
-                debug!(
-                    msg_id = cmd.message_id,
-                    sop_class = %cmd.affected_sop_class,
-                    ctx_id,
-                    ts = %ts_uid,
-                    "C-GET-RQ received"
-                );
-                if let Err(e) =
-                    handle_cget(&mut assoc, &cmd, &id_bytes, ctx_id, &ts_uid, wado).await
-                {
-                    error!(error = %e, "C-GET processing error; sending failure response");
-                    let cmd_bytes = build_cget_rsp_command(
-                        &cmd.affected_sop_class,
-                        cmd.message_id,
-                        STATUS_FAILURE_CANNOT_UNDERSTAND,
-                        0, 0, 0, 0,
+                debug!(msg_id = cmd.message_id, sop_class = %cmd.affected_sop_class,
+                       ctx_id, ts = %ts_uid, "C-GET-RQ received");
+                if let Err(e) = handle_cget(&mut assoc, &cmd, &id_bytes, ctx_id, &ts_uid, backend).await {
+                    error!(error = %e, "C-GET processing error");
+                    let rsp = build_cget_rsp_command(
+                        &cmd.affected_sop_class, cmd.message_id,
+                        STATUS_FAILURE_CANNOT_UNDERSTAND, 0, 0, 0, 0,
                     );
-                    if let Err(e2) = tokio::task::block_in_place(|| {
-                        send_command(&mut assoc, ctx_id, cmd_bytes)
-                    }) {
-                        error!(error = %e2, "Failed to send C-GET failure response");
-                    }
+                    let _ = tokio::task::block_in_place(|| send_command(&mut assoc, ctx_id, rsp));
                 }
             }
             AssocMessage::CEcho { cmd, ctx_id } => {
                 debug!(msg_id = cmd.message_id, "C-ECHO-RQ received");
-                if let Err(e) = handle_cecho(&mut assoc, &cmd, ctx_id).await {
-                    error!(error = %e, "C-ECHO processing error; sending failure response");
+                if let Err(e) = handle_cecho(&mut assoc, &cmd, ctx_id) {
+                    error!(error = %e, "C-ECHO processing error");
+                }
+            }
+            AssocMessage::CStore { cmd, data_bytes, ctx_id, ts_uid } => {
+                debug!(msg_id = cmd.message_id, sop_class = %cmd.affected_sop_class,
+                       ctx_id, ts = %ts_uid, "C-STORE-RQ received");
+                let status = match handle_cstore(&cmd, &data_bytes, &ts_uid, backend).await {
+                    Ok(()) => STATUS_SUCCESS,
+                    Err(e) => {
+                        error!(error = %e, "C-STORE processing error");
+                        STATUS_FAILURE_CANNOT_UNDERSTAND
+                    }
+                };
+                let rsp = build_cstore_rsp_command(
+                    &cmd.affected_sop_class, cmd.message_id, status, &cmd.affected_sop_instance,
+                );
+                if let Err(e) = tokio::task::block_in_place(|| send_command(&mut assoc, ctx_id, rsp)) {
+                    error!(error = %e, "Failed to send C-STORE-RSP");
                 }
             }
             AssocMessage::Release => {
                 info!(peer = %peer, "Association released");
                 if let Err(e) = tokio::task::block_in_place(|| {
-                    assoc
-                        .send(&Pdu::ReleaseRP)
-                        .map_err(|e| anyhow!("Release response failed: {}", e))
+                    assoc.send(&Pdu::ReleaseRP).map_err(|e| anyhow!("Release response failed: {}", e))
                 }) {
-                    error!(error = %e, "Error sending association release response");
+                    error!(error = %e, "Error sending release response");
                 }
                 break;
             }
             AssocMessage::Abort => {
                 warn!(peer = %peer, "Association aborted by peer");
                 break;
-            }
-            AssocMessage::CStore { cmd, data_bytes, ctx_id, ts_uid } => {
-                debug!(
-                    msg_id = cmd.message_id,
-                    sop_class = %cmd.affected_sop_class,
-                    ctx_id,
-                    ts = %ts_uid,
-                    has_dataset = cmd.has_dataset(),
-                    "C-STORE-RQ received"
-                );
-                if let Err(e) = handle_cstore(&cmd, &data_bytes, &ts_uid, stow).await {
-                    error!(error = %e, "C-STORE processing error");
-                }
             }
             AssocMessage::Unknown(field) => {
                 warn!(command_field = field, "Unsupported DIMSE command; ignoring");
@@ -220,18 +207,15 @@ pub async fn handle_connection(
 // ── Message receiving ─────────────────────────────────────────────────────────
 
 enum AssocMessage {
-    CFind { cmd: DimseCommand, id_bytes: Vec<u8>, ctx_id: u8, ts_uid: String },
-    CGet  { cmd: DimseCommand, id_bytes: Vec<u8>, ctx_id: u8, ts_uid: String },
+    CFind  { cmd: DimseCommand, id_bytes: Vec<u8>, ctx_id: u8, ts_uid: String },
+    CGet   { cmd: DimseCommand, id_bytes: Vec<u8>, ctx_id: u8, ts_uid: String },
     CStore { cmd: DimseCommand, data_bytes: Vec<u8>, ctx_id: u8, ts_uid: String },
-    CEcho { cmd: DimseCommand, ctx_id: u8 },
+    CEcho  { cmd: DimseCommand, ctx_id: u8 },
     Release,
     Abort,
     Unknown(u16),
 }
 
-/// Accumulate P-DATA PDVs until we have a complete DIMSE message (command +
-/// optional dataset), then dispatch on the command field.
-/// Runs synchronously — call inside `block_in_place`.
 fn receive_message(assoc: &mut ServerAssociation<TcpStream>) -> Result<AssocMessage> {
     let mut cmd_bytes: Vec<u8> = Vec::new();
     let mut data_bytes: Vec<u8> = Vec::new();
@@ -243,7 +227,6 @@ fn receive_message(assoc: &mut ServerAssociation<TcpStream>) -> Result<AssocMess
         if cmd_complete {
             let cmd = DimseCommand::parse(&cmd_bytes)?;
             if !cmd.has_dataset() || data_complete {
-                // Special handling for C-ECHO (Verification SOP Class)
                 if cmd.command_field == C_ECHO_RQ {
                     return Ok(AssocMessage::CEcho { cmd, ctx_id });
                 }
@@ -263,15 +246,11 @@ fn receive_message(assoc: &mut ServerAssociation<TcpStream>) -> Result<AssocMess
                         PDataValueType::Command => {
                             ctx_id = pdv.presentation_context_id;
                             cmd_bytes.extend_from_slice(&pdv.data);
-                            if pdv.is_last {
-                                cmd_complete = true;
-                            }
+                            if pdv.is_last { cmd_complete = true; }
                         }
                         PDataValueType::Data => {
                             data_bytes.extend_from_slice(&pdv.data);
-                            if pdv.is_last {
-                                data_complete = true;
-                            }
+                            if pdv.is_last { data_complete = true; }
                         }
                     }
                 }
@@ -279,7 +258,7 @@ fn receive_message(assoc: &mut ServerAssociation<TcpStream>) -> Result<AssocMess
             Pdu::ReleaseRQ => return Ok(AssocMessage::Release),
             Pdu::AbortRQ { .. } => return Ok(AssocMessage::Abort),
             other => {
-                debug!("Ignoring unexpected PDU type during message receive: {:?}", other);
+                debug!("Ignoring unexpected PDU during message receive: {:?}", other);
             }
         }
     }
@@ -287,61 +266,46 @@ fn receive_message(assoc: &mut ServerAssociation<TcpStream>) -> Result<AssocMess
 
 fn dispatch(cmd: DimseCommand, data_bytes: Vec<u8>, ctx_id: u8, ts_uid: String) -> AssocMessage {
     match cmd.command_field {
-        C_FIND_RQ => AssocMessage::CFind { cmd, id_bytes: data_bytes, ctx_id, ts_uid },
-        C_GET_RQ  => AssocMessage::CGet  { cmd, id_bytes: data_bytes, ctx_id, ts_uid },
+        C_FIND_RQ  => AssocMessage::CFind  { cmd, id_bytes: data_bytes, ctx_id, ts_uid },
+        C_GET_RQ   => AssocMessage::CGet   { cmd, id_bytes: data_bytes, ctx_id, ts_uid },
         C_STORE_RQ => AssocMessage::CStore { cmd, data_bytes, ctx_id, ts_uid },
-        // C-ECHO is handled in receive_message for proper context
-        other     => AssocMessage::Unknown(other),
+        other      => AssocMessage::Unknown(other),
     }
 }
 
-// ── C-ECHO handler ──────────────────────────────────────────────────────────
+// ── C-ECHO ────────────────────────────────────────────────────────────────────
 
-async fn handle_cecho(
-    assoc: &mut ServerAssociation<TcpStream>,
-    cmd: &DimseCommand,
-    ctx_id: u8,
-) -> Result<()> {
+fn handle_cecho(assoc: &mut ServerAssociation<TcpStream>, cmd: &DimseCommand, ctx_id: u8) -> Result<()> {
     let rsp = build_cecho_rsp_command(&cmd.affected_sop_class, cmd.message_id);
     send_command(assoc, ctx_id, rsp)?;
-    info!(msg_id = cmd.message_id, "C-ECHO-RSP sent (Verification Success)");
+    info!(msg_id = cmd.message_id, "C-ECHO-RSP sent");
     Ok(())
 }
 
-// ── C-STORE handler ─────────────────────────────────────────────────────────
+// ── C-STORE ───────────────────────────────────────────────────────────────────
 
 async fn handle_cstore(
     cmd: &DimseCommand,
     data_bytes: &[u8],
-    _ts_uid: &str,
-    stow: &StowClient,
+    ts_uid: &str,
+    backend: &Backend,
 ) -> Result<()> {
-    // Forward the dataset to STOW-RS
-    stow.store_instance(data_bytes).await?;
-    info!(msg_id = cmd.message_id, "C-STORE dataset forwarded to STOW-RS");
+    match backend {
+        Backend::DicomWeb { stow, .. } => {
+            stow.store_instance(data_bytes).await?;
+            info!(msg_id = cmd.message_id, "C-STORE forwarded to STOW-RS");
+        }
+        Backend::LocalArchive(store) => {
+            let obj = tokio::task::block_in_place(|| decode_dataset(data_bytes, ts_uid))?;
+            let meta = extract_instance_metadata(&obj)?;
+            tokio::task::block_in_place(|| store.store_instance(data_bytes, ts_uid, &meta))?;
+            info!(msg_id = cmd.message_id, sop = %meta.sop_instance_uid, "C-STORE archived");
+        }
+    }
     Ok(())
 }
 
-fn resolve_ts(assoc: &ServerAssociation<TcpStream>, ctx_id: u8) -> String {
-    assoc
-        .presentation_contexts()
-        .iter()
-        .find(|pc| pc.id == ctx_id)
-        .map(|pc| pc.transfer_syntax.clone())
-        .unwrap_or_else(|| EXPLICIT_VR_LE.to_string())
-}
-
-fn log_pdv(pdv: &PDataValue) {
-    debug!(
-        ctx_id = pdv.presentation_context_id,
-        value_type = ?pdv.value_type,
-        is_last = pdv.is_last,
-        bytes = pdv.data.len(),
-        "P-DATA PDV"
-    );
-}
-
-// ── C-FIND handler ────────────────────────────────────────────────────────────
+// ── C-FIND ────────────────────────────────────────────────────────────────────
 
 async fn handle_cfind(
     assoc: &mut ServerAssociation<TcpStream>,
@@ -349,11 +313,9 @@ async fn handle_cfind(
     id_bytes: &[u8],
     ctx_id: u8,
     ts_uid: &str,
-    qido: &QidoClient,
+    backend: &Backend,
 ) -> Result<()> {
-    // ── 1. Parse the identifier dataset ───────────────────────────────────────
     let identifier = tokio::task::block_in_place(|| decode_dataset(id_bytes, ts_uid))?;
-
     let level = query_level(&identifier).unwrap_or_else(|| "STUDY".to_string());
     info!(msg_id = cmd.message_id, level = %level, "Processing C-FIND-RQ");
 
@@ -363,74 +325,81 @@ async fn handle_cfind(
             if !val.trim().is_empty() {
                 debug!(tag = %tag, value = %val, "C-FIND identifier attribute (with value)");
             } else {
-                debug!(tag = %tag, "C-FIND identifier attribute (empty – requested)");
+                debug!(tag = %tag, "C-FIND identifier attribute (empty)");
             }
         }
     }
 
-    // ── 2. Map to QIDO-RS filter parameters ───────────────────────────────────
-    let filters = cfind_to_qido_params(&identifier);
-
-    // ── 3. Execute QIDO-RS query (async) ──────────────────────────────────────
-    let matches = match level.as_str() {
-        "STUDY" | "PATIENT" => qido.query_studies(&filters).await?,
-        "SERIES" => qido.query_series(&filters).await?,
-        "IMAGE" => qido.query_instances(&filters).await?,
-        other => {
-            warn!(level = other, "Unknown QueryRetrieveLevel; defaulting to STUDY");
-            qido.query_studies(&filters).await?
+    let matches: Vec<InMemDicomObject> = match backend {
+        Backend::DicomWeb { qido, .. } => cfind_dicomweb(&identifier, &level, qido).await?,
+        Backend::LocalArchive(store) => {
+            let filters = cfind_to_archive_filters(&identifier);
+            tokio::task::block_in_place(|| {
+                match level.as_str() {
+                    "STUDY" | "PATIENT" => store
+                        .find_studies(&filters)
+                        .and_then(|rows| rows.iter().map(study_row_to_cfind_dataset).collect()),
+                    "SERIES" => store
+                        .find_series(&filters)
+                        .and_then(|rows| rows.iter().map(series_row_to_cfind_dataset).collect()),
+                    "IMAGE" => store
+                        .find_instances(&filters)
+                        .and_then(|rows| rows.iter().map(instance_row_to_cfind_dataset).collect()),
+                    other => {
+                        warn!(level = other, "Unknown QR level; defaulting to STUDY");
+                        store
+                            .find_studies(&filters)
+                            .and_then(|rows| rows.iter().map(study_row_to_cfind_dataset).collect())
+                    }
+                }
+            })?
         }
     };
 
-    let resp_level = match level.as_str() {
-        "PATIENT" => "STUDY",
-        "IMAGE" => "IMAGE",
-        other => other,
-    };
-
-    // ── 4. Send C-FIND-RSP pending for each match ─────────────────────────────
     let total = matches.len();
-    for (i, m) in matches.iter().enumerate() {
-        let dataset = qido_match_to_cfind_dataset(m, resp_level)?;
-
+    for (i, dataset) in matches.iter().enumerate() {
         let (cmd_bytes, data_bytes) = tokio::task::block_in_place(|| {
-            let data_bytes = encode_dataset(&dataset, ts_uid)?;
+            let data_bytes = encode_dataset(dataset, ts_uid)?;
             let cmd_bytes = build_cfind_rsp_command(
-                &cmd.affected_sop_class,
-                cmd.message_id,
-                STATUS_PENDING,
-                true,
+                &cmd.affected_sop_class, cmd.message_id, STATUS_PENDING, true,
             );
             Ok::<_, anyhow::Error>((cmd_bytes, data_bytes))
         })?;
 
-        debug!(
-            msg_id = cmd.message_id,
-            match_index = i,
-            of_total = total,
-            bytes = data_bytes.len(),
-            "Sending C-FIND-RSP pending"
-        );
-
+        debug!(msg_id = cmd.message_id, match_index = i, of_total = total,
+               bytes = data_bytes.len(), "Sending C-FIND-RSP pending");
         tokio::task::block_in_place(|| send_command(assoc, ctx_id, cmd_bytes))?;
         tokio::task::block_in_place(|| send_data(assoc, ctx_id, data_bytes))?;
     }
 
-    // ── 5. Send C-FIND-RSP success (final) ────────────────────────────────────
-    info!(msg_id = cmd.message_id, matches = total, "Sending C-FIND-RSP success (final)");
-
+    info!(msg_id = cmd.message_id, matches = total, "Sending C-FIND-RSP success");
     let cmd_bytes = build_cfind_rsp_command(
-        &cmd.affected_sop_class,
-        cmd.message_id,
-        STATUS_SUCCESS,
-        false,
+        &cmd.affected_sop_class, cmd.message_id, STATUS_SUCCESS, false,
     );
     tokio::task::block_in_place(|| send_command(assoc, ctx_id, cmd_bytes))?;
-
     Ok(())
 }
 
-// ── C-GET handler ─────────────────────────────────────────────────────────────
+async fn cfind_dicomweb(
+    identifier: &InMemDicomObject,
+    level: &str,
+    qido: &QidoClient,
+) -> Result<Vec<InMemDicomObject>> {
+    let filters = cfind_to_qido_params(identifier);
+    let resp_level = match level { "PATIENT" => "STUDY", "IMAGE" => "IMAGE", other => other };
+    let qido_matches = match level {
+        "STUDY" | "PATIENT" => qido.query_studies(&filters).await?,
+        "SERIES"            => qido.query_series(&filters).await?,
+        "IMAGE"             => qido.query_instances(&filters).await?,
+        other => {
+            warn!(level = other, "Unknown QR level; defaulting to STUDY");
+            qido.query_studies(&filters).await?
+        }
+    };
+    qido_matches.iter().map(|m| qido_match_to_cfind_dataset(m, resp_level)).collect()
+}
+
+// ── C-GET ─────────────────────────────────────────────────────────────────────
 
 async fn handle_cget(
     assoc: &mut ServerAssociation<TcpStream>,
@@ -438,152 +407,112 @@ async fn handle_cget(
     id_bytes: &[u8],
     ctx_id: u8,
     ts_uid: &str,
-    wado: &WadoClient,
+    backend: &Backend,
 ) -> Result<()> {
-    // ── 1. Parse the identifier dataset ───────────────────────────────────────
     let identifier = tokio::task::block_in_place(|| decode_dataset(id_bytes, ts_uid))?;
     let level = query_level(&identifier).unwrap_or_else(|| "STUDY".to_string());
     info!(msg_id = cmd.message_id, level = %level, "Processing C-GET-RQ");
 
-    // ── 2. Extract UIDs ────────────────────────────────────────────────────────
     let (study_uid, series_uid, sop_uid) = cget_uids(&identifier);
-    let study_uid =
-        study_uid.ok_or_else(|| anyhow!("C-GET-RQ missing StudyInstanceUID"))?;
-
-    // ── 3. Start streaming instances from WADO-RS (async) ─────────────────────
-    // The WADO-RS response is parsed incrementally: each instance is sent over
-    // the channel as soon as its multipart boundary arrives, so C-STORE sub-ops
-    // can begin before the full response has been downloaded.
-    let mut rx = match level.as_str() {
-        "STUDY" | "PATIENT" => wado.retrieve_study(&study_uid).await?,
-        "SERIES" => {
-            let series = series_uid
-                .ok_or_else(|| anyhow!("C-GET-RQ SERIES level missing SeriesInstanceUID"))?;
-            wado.retrieve_series(&study_uid, &series).await?
-        }
-        "IMAGE" => {
-            let series = series_uid
-                .ok_or_else(|| anyhow!("C-GET-RQ IMAGE level missing SeriesInstanceUID"))?;
-            let sop = sop_uid
-                .ok_or_else(|| anyhow!("C-GET-RQ IMAGE level missing SOPInstanceUID"))?;
-            wado.retrieve_instance(&study_uid, &series, &sop).await?
-        }
-        other => {
-            warn!(level = other, "Unknown QueryRetrieveLevel for C-GET; defaulting to STUDY");
-            wado.retrieve_study(&study_uid).await?
-        }
-    };
+    let study_uid = study_uid.ok_or_else(|| anyhow!("C-GET-RQ missing StudyInstanceUID"))?;
 
     let mut completed: u16 = 0;
     let mut failed: u16 = 0;
     let mut warnings: u16 = 0;
     let mut next_msg_id: u16 = cmd.message_id.wrapping_add(1);
 
-    // ── 4. For each instance: C-STORE sub-op + C-GET-RSP pending ──────────────
-    while let Some(instance_result) = rx.recv().await {
-        let instance = match instance_result {
-            Ok(i) => i,
-            Err(e) => {
-                error!(error = %e, "WADO-RS instance error; failing sub-op");
-                failed += 1;
+    match backend {
+        Backend::DicomWeb { wado, .. } => {
+            let mut rx = match level.as_str() {
+                "STUDY" | "PATIENT" => wado.retrieve_study(&study_uid).await?,
+                "SERIES" => {
+                    let s = series_uid.ok_or_else(|| anyhow!("C-GET SERIES missing SeriesInstanceUID"))?;
+                    wado.retrieve_series(&study_uid, &s).await?
+                }
+                "IMAGE" => {
+                    let s = series_uid.ok_or_else(|| anyhow!("C-GET IMAGE missing SeriesInstanceUID"))?;
+                    let i = sop_uid.ok_or_else(|| anyhow!("C-GET IMAGE missing SOPInstanceUID"))?;
+                    wado.retrieve_instance(&study_uid, &s, &i).await?
+                }
+                other => {
+                    warn!(level = other, "Unknown QR level for C-GET; defaulting to STUDY");
+                    wado.retrieve_study(&study_uid).await?
+                }
+            };
+
+            while let Some(result) = rx.recv().await {
+                let subop_opt = match result {
+                    Err(e) => { error!(error = %e, "WADO-RS instance error"); failed += 1; None }
+                    Ok(wi) => Some(SubopInstance {
+                        sop_class_uid: wi.sop_class_uid,
+                        sop_instance_uid: wi.sop_instance_uid,
+                        object: wi.object,
+                    }),
+                };
+                if let Some(subop) = subop_opt {
+                    match tokio::task::block_in_place(|| do_cstore_subop(assoc, &subop, &mut next_msg_id)) {
+                        Ok(status) => update_counters(status, &mut completed, &mut failed, &mut warnings),
+                        Err(e) => { error!(error = %e, "C-STORE sub-op failed"); failed += 1; }
+                    }
+                }
                 let rsp = build_cget_rsp_command(
-                    &cmd.affected_sop_class,
-                    cmd.message_id,
-                    STATUS_PENDING,
-                    0,
-                    completed,
-                    failed,
-                    warnings,
+                    &cmd.affected_sop_class, cmd.message_id, STATUS_PENDING,
+                    0, completed, failed, warnings,
                 );
                 tokio::task::block_in_place(|| send_command(assoc, ctx_id, rsp))?;
-                continue;
             }
-        };
-
-        // 4a. Find a presentation context accepted for this SOP class
-        let pc_opt = tokio::task::block_in_place(|| {
-            find_presentation_context(assoc, &instance.sop_class_uid)
-        });
-
-        let (store_ctx_id, store_ts) = match pc_opt {
-            Some(pair) => pair,
-            None => {
-                warn!(
-                    sop_class = %instance.sop_class_uid,
-                    "No presentation context for SOP class; failing sub-op"
-                );
-                failed += 1;
-                let rsp = build_cget_rsp_command(
-                    &cmd.affected_sop_class,
-                    cmd.message_id,
-                    STATUS_PENDING,
-                    0,
-                    completed,
-                    failed,
-                    warnings,
-                );
-                tokio::task::block_in_place(|| send_command(assoc, ctx_id, rsp))?;
-                continue;
-            }
-        };
-
-        // 4b. Encode dataset in the negotiated transfer syntax
-        let dataset_bytes =
-            tokio::task::block_in_place(|| encode_dataset(&instance.object, &store_ts))?;
-
-        // 4c. Send C-STORE-RQ command + dataset (fragmented to respect max PDU size)
-        let store_cmd = build_cstore_rq_command(
-            &instance.sop_class_uid,
-            next_msg_id,
-            &instance.sop_instance_uid,
-        );
-        next_msg_id = next_msg_id.wrapping_add(1);
-
-        // Respect the SCU's advertised receive limit, not our own.
-        let send_max_pdu = assoc.requestor_max_pdu_length();
-
-        debug!(
-            sop_instance = %instance.sop_instance_uid,
-            ctx_id = store_ctx_id,
-            ts = %store_ts,
-            bytes = dataset_bytes.len(),
-            send_max_pdu,
-            "Sending C-STORE-RQ"
-        );
-        tokio::task::block_in_place(|| send_command(assoc, store_ctx_id, store_cmd))?;
-        tokio::task::block_in_place(|| {
-            send_data_chunked(assoc, store_ctx_id, dataset_bytes, send_max_pdu as usize)
-        })?;
-
-        // 4d. Receive C-STORE-RSP and update counters
-        let store_status = tokio::task::block_in_place(|| receive_cstore_rsp(assoc))?;
-        debug!(store_status, "C-STORE-RSP received");
-
-        if store_status == 0x0000 {
-            completed += 1;
-        } else if store_status & 0xF000 == 0xB000 {
-            // Warning range 0xB000–0xBFFF: counts as completed with a warning
-            completed += 1;
-            warnings += 1;
-        } else {
-            failed += 1;
         }
 
-        // 4e. Send C-GET-RSP pending with updated counts.
-        // The remaining count is 0 because total is not known upfront when streaming.
-        let rsp = build_cget_rsp_command(
-            &cmd.affected_sop_class,
-            cmd.message_id,
-            STATUS_PENDING,
-            0,
-            completed,
-            failed,
-            warnings,
-        );
-        tokio::task::block_in_place(|| send_command(assoc, ctx_id, rsp))?;
+        Backend::LocalArchive(store) => {
+            let stored = tokio::task::block_in_place(|| {
+                match level.as_str() {
+                    "STUDY" | "PATIENT" => store.get_instances_for_study(&study_uid),
+                    "SERIES" => {
+                        let s = series_uid.ok_or_else(|| anyhow!("C-GET SERIES missing SeriesInstanceUID"))?;
+                        store.get_instances_for_series(&s)
+                    }
+                    "IMAGE" => {
+                        let s = sop_uid.ok_or_else(|| anyhow!("C-GET IMAGE missing SOPInstanceUID"))?;
+                        store.get_instance(&s)
+                    }
+                    other => {
+                        warn!(level = other, "Unknown QR level for archive C-GET; defaulting to STUDY");
+                        store.get_instances_for_study(&study_uid)
+                    }
+                }
+            })?;
+
+            for si in &stored {
+                let subop_result = tokio::task::block_in_place(|| {
+                    let raw = std::fs::read(&si.file_path)
+                        .with_context(|| format!("Cannot read {}", si.file_path.display()))?;
+                    let object = decode_dataset(&raw, &si.transfer_syntax)?;
+                    Ok::<SubopInstance, anyhow::Error>(SubopInstance {
+                        sop_class_uid: si.sop_class_uid.clone(),
+                        sop_instance_uid: si.sop_instance_uid.clone(),
+                        object,
+                    })
+                });
+
+                match subop_result {
+                    Err(e) => { error!(error = %e, "Failed to load archived instance"); failed += 1; }
+                    Ok(subop) => {
+                        match tokio::task::block_in_place(|| do_cstore_subop(assoc, &subop, &mut next_msg_id)) {
+                            Ok(status) => update_counters(status, &mut completed, &mut failed, &mut warnings),
+                            Err(e) => { error!(error = %e, "C-STORE sub-op failed"); failed += 1; }
+                        }
+                    }
+                }
+
+                let rsp = build_cget_rsp_command(
+                    &cmd.affected_sop_class, cmd.message_id, STATUS_PENDING,
+                    0, completed, failed, warnings,
+                );
+                tokio::task::block_in_place(|| send_command(assoc, ctx_id, rsp))?;
+            }
+        }
     }
 
-    // ── 5. Send final C-GET-RSP ────────────────────────────────────────────────
     let final_status = if failed == 0 && warnings == 0 {
         STATUS_SUCCESS
     } else if completed == 0 {
@@ -592,124 +521,133 @@ async fn handle_cget(
         STATUS_WARNING_SUBOP_INCOMPLETE
     };
 
-    info!(
-        msg_id = cmd.message_id,
-        completed,
-        failed,
-        warnings,
-        total = completed + failed + warnings,
-        "Sending C-GET-RSP final"
-    );
+    info!(msg_id = cmd.message_id, completed, failed, warnings, "Sending C-GET-RSP final");
     let rsp = build_cget_rsp_command(
-        &cmd.affected_sop_class,
-        cmd.message_id,
-        final_status,
-        0,
-        completed,
-        failed,
-        warnings,
+        &cmd.affected_sop_class, cmd.message_id, final_status,
+        0, completed, failed, warnings,
     );
     tokio::task::block_in_place(|| send_command(assoc, ctx_id, rsp))?;
-
     Ok(())
 }
 
-/// Find the first **accepted** presentation context for `sop_class_uid`.
-/// Returns `(ctx_id, transfer_syntax)` or `None`.
-fn find_presentation_context(
-    assoc: &ServerAssociation<TcpStream>,
-    sop_class_uid: &str,
-) -> Option<(u8, String)> {
+/// Send one C-STORE sub-op command+data, receive C-STORE-RSP.
+/// Must be called inside block_in_place.
+fn do_cstore_subop(
+    assoc: &mut ServerAssociation<TcpStream>,
+    subop: &SubopInstance,
+    next_msg_id: &mut u16,
+) -> Result<u16> {
+    let (store_ctx_id, store_ts) = find_presentation_context(assoc, &subop.sop_class_uid)
+        .ok_or_else(|| anyhow!("No presentation context for SOP class {}", subop.sop_class_uid))?;
+
+    let dataset_bytes = encode_dataset(&subop.object, &store_ts)?;
+    let msg_id = *next_msg_id;
+    *next_msg_id = next_msg_id.wrapping_add(1);
+
+    let store_cmd = build_cstore_rq_command(&subop.sop_class_uid, msg_id, &subop.sop_instance_uid);
+    let send_max_pdu = assoc.requestor_max_pdu_length();
+
+    debug!(sop_instance = %subop.sop_instance_uid, ctx_id = store_ctx_id,
+           ts = %store_ts, bytes = dataset_bytes.len(), "Sending C-STORE-RQ");
+
+    send_command(assoc, store_ctx_id, store_cmd)?;
+    send_data_chunked(assoc, store_ctx_id, dataset_bytes, send_max_pdu as usize)?;
+
+    let status = receive_cstore_rsp(assoc)?;
+    debug!(status, "C-STORE-RSP received");
+    Ok(status)
+}
+
+fn update_counters(status: u16, completed: &mut u16, failed: &mut u16, warnings: &mut u16) {
+    if status == 0x0000 {
+        *completed += 1;
+    } else if status & 0xF000 == 0xB000 {
+        *completed += 1;
+        *warnings += 1;
+    } else {
+        *failed += 1;
+    }
+}
+
+// ── Helpers ───────────────────────────────────────────────────────────────────
+
+fn resolve_ts(assoc: &ServerAssociation<TcpStream>, ctx_id: u8) -> String {
+    assoc.presentation_contexts().iter()
+        .find(|pc| pc.id == ctx_id)
+        .map(|pc| pc.transfer_syntax.clone())
+        .unwrap_or_else(|| EXPLICIT_VR_LE.to_string())
+}
+
+fn log_pdv(pdv: &PDataValue) {
+    debug!(ctx_id = pdv.presentation_context_id, value_type = ?pdv.value_type,
+           is_last = pdv.is_last, bytes = pdv.data.len(), "P-DATA PDV");
+}
+
+fn find_presentation_context(assoc: &ServerAssociation<TcpStream>, sop_class_uid: &str) -> Option<(u8, String)> {
     use dicom_ul::pdu::PresentationContextResultReason;
-    assoc
-        .presentation_contexts()
-        .iter()
-        .find(|pc| {
-            pc.abstract_syntax == sop_class_uid
-                && pc.reason == PresentationContextResultReason::Acceptance
-        })
+    assoc.presentation_contexts().iter()
+        .find(|pc| pc.abstract_syntax == sop_class_uid && pc.reason == PresentationContextResultReason::Acceptance)
         .map(|pc| (pc.id, pc.transfer_syntax.clone()))
 }
 
-/// Receive a C-STORE-RSP and return its status code.
-/// Runs synchronously — call inside `block_in_place`.
 fn receive_cstore_rsp(assoc: &mut ServerAssociation<TcpStream>) -> Result<u16> {
     let mut cmd_bytes: Vec<u8> = Vec::new();
     let mut cmd_complete = false;
-
     loop {
         if cmd_complete {
-            let cmd = DimseCommand::parse(&cmd_bytes)?;
-            return Ok(cmd.status);
+            return Ok(DimseCommand::parse(&cmd_bytes)?.status);
         }
-
         let pdu = SyncAssociation::<TcpStream>::receive(assoc)
             .map_err(|e| anyhow!("PDU receive error waiting for C-STORE-RSP: {}", e))?;
-
         match pdu {
             Pdu::PData { data } => {
                 for pdv in data {
                     if pdv.value_type == PDataValueType::Command {
                         cmd_bytes.extend_from_slice(&pdv.data);
-                        if pdv.is_last {
-                            cmd_complete = true;
-                        }
+                        if pdv.is_last { cmd_complete = true; }
                     }
-                    // C-STORE-RSP carries no dataset; ignore any stray data PDVs
                 }
             }
-            other => {
-                return Err(anyhow!(
-                    "Unexpected PDU while waiting for C-STORE-RSP: {:?}",
-                    other
-                ));
-            }
+            other => return Err(anyhow!("Unexpected PDU waiting for C-STORE-RSP: {:?}", other)),
         }
     }
 }
 
-// ── PDU sending helpers ───────────────────────────────────────────────────────
+pub fn reject_connection(mut socket: TcpStream) {
+    let peer = socket.peer_addr().map(|a| a.to_string()).unwrap_or_else(|_| "unknown".to_string());
+    let rj = AssociationRJ {
+        result: AssociationRJResult::Transient,
+        source: AssociationRJSource::ServiceProviderPresentation(
+            AssociationRJServiceProviderPresentationReason::LocalLimitExceeded,
+        ),
+    };
+    if let Err(e) = write_pdu(&mut socket, &Pdu::AssociationRJ(rj)) {
+        warn!(peer = %peer, error = %e, "Failed to send A-ASSOCIATE-RJ");
+    } else {
+        info!(peer = %peer, "Association rejected: local limit exceeded");
+    }
+}
 
 fn send_command(assoc: &mut ServerAssociation<TcpStream>, ctx_id: u8, data: Vec<u8>) -> Result<()> {
     let bytes = data.len();
-    SyncAssociation::<TcpStream>::send(
-        assoc,
-        &Pdu::PData {
-            data: vec![PDataValue {
-                presentation_context_id: ctx_id,
-                value_type: PDataValueType::Command,
-                is_last: true,
-                data,
-            }],
-        },
-    )
-    .map_err(|e| anyhow!("Failed to send command PDV: {}", e))?;
+    SyncAssociation::<TcpStream>::send(assoc, &Pdu::PData { data: vec![PDataValue {
+        presentation_context_id: ctx_id, value_type: PDataValueType::Command,
+        is_last: true, data,
+    }] }).map_err(|e| anyhow!("Failed to send command PDV: {}", e))?;
     debug!(ctx_id, bytes, "Sent command PDV");
     Ok(())
 }
 
 fn send_data(assoc: &mut ServerAssociation<TcpStream>, ctx_id: u8, data: Vec<u8>) -> Result<()> {
     let bytes = data.len();
-    SyncAssociation::<TcpStream>::send(
-        assoc,
-        &Pdu::PData {
-            data: vec![PDataValue {
-                presentation_context_id: ctx_id,
-                value_type: PDataValueType::Data,
-                is_last: true,
-                data,
-            }],
-        },
-    )
-    .map_err(|e| anyhow!("Failed to send data PDV: {}", e))?;
+    SyncAssociation::<TcpStream>::send(assoc, &Pdu::PData { data: vec![PDataValue {
+        presentation_context_id: ctx_id, value_type: PDataValueType::Data,
+        is_last: true, data,
+    }] }).map_err(|e| anyhow!("Failed to send data PDV: {}", e))?;
     debug!(ctx_id, bytes, "Sent data PDV");
     Ok(())
 }
 
-/// Send a dataset as multiple P-DATA PDUs, each within `max_pdu_length` bytes.
-///
-/// A P-DATA-TF PDU has a 6-byte header and each PDV item a 6-byte header,
-/// so the usable payload per PDU is `max_pdu_length − 12`.
 fn send_data_chunked(
     assoc: &mut ServerAssociation<TcpStream>,
     ctx_id: u8,
@@ -718,60 +656,23 @@ fn send_data_chunked(
 ) -> Result<()> {
     let chunk_size = max_pdu_length.saturating_sub(12).max(512);
     let total = data.len();
-
     if total == 0 {
         return send_data(assoc, ctx_id, vec![]);
     }
-
     let mut offset = 0usize;
     while offset < total {
         let end = (offset + chunk_size).min(total);
         let is_last = end == total;
         let chunk = data[offset..end].to_vec();
         offset = end;
-
-        SyncAssociation::<TcpStream>::send(
-            assoc,
-            &Pdu::PData {
-                data: vec![PDataValue {
-                    presentation_context_id: ctx_id,
-                    value_type: PDataValueType::Data,
-                    is_last,
-                    data: chunk,
-                }],
-            },
-        )
-        .map_err(|e| anyhow!("Failed to send data PDV chunk: {}", e))?;
+        SyncAssociation::<TcpStream>::send(assoc, &Pdu::PData { data: vec![PDataValue {
+            presentation_context_id: ctx_id, value_type: PDataValueType::Data,
+            is_last, data: chunk,
+        }] }).map_err(|e| anyhow!("Failed to send data PDV chunk: {}", e))?;
     }
-
     debug!(ctx_id, total_bytes = total, "Sent chunked data PDVs");
     Ok(())
 }
-
-// ── Association rejection ─────────────────────────────────────────────────────
-
-/// Reject an incoming DICOM association with A-ASSOCIATE-RJ (local-limit-exceeded).
-pub fn reject_connection(mut socket: TcpStream) {
-    let peer = socket
-        .peer_addr()
-        .map(|a| a.to_string())
-        .unwrap_or_else(|_| "unknown".to_string());
-
-    let rj = AssociationRJ {
-        result: AssociationRJResult::Transient,
-        source: AssociationRJSource::ServiceProviderPresentation(
-            AssociationRJServiceProviderPresentationReason::LocalLimitExceeded,
-        ),
-    };
-
-    if let Err(e) = write_pdu(&mut socket, &Pdu::AssociationRJ(rj)) {
-        warn!(peer = %peer, error = %e, "Failed to send A-ASSOCIATE-RJ");
-    } else {
-        info!(peer = %peer, "Association rejected: local limit exceeded");
-    }
-}
-
-// ── Transfer syntax helpers ───────────────────────────────────────────────────
 
 fn decode_dataset(data: &[u8], ts_uid: &str) -> Result<InMemDicomObject> {
     let cursor = std::io::Cursor::new(data);
@@ -779,9 +680,8 @@ fn decode_dataset(data: &[u8], ts_uid: &str) -> Result<InMemDicomObject> {
         Some(ts) => InMemDicomObject::read_dataset_with_ts(cursor, ts)
             .map_err(|e| anyhow!("Failed to decode dataset (TS={}): {}", ts_uid, e)),
         None => {
-            warn!(ts_uid, "Unknown transfer syntax; falling back to Explicit VR LE");
-            let fallback = TransferSyntaxRegistry
-                .get(EXPLICIT_VR_LE)
+            warn!(ts_uid, "Unknown TS; falling back to Explicit VR LE");
+            let fallback = TransferSyntaxRegistry.get(EXPLICIT_VR_LE)
                 .ok_or_else(|| anyhow!("Explicit VR LE TS not in registry"))?;
             InMemDicomObject::read_dataset_with_ts(cursor, fallback)
                 .map_err(|e| anyhow!("Failed to decode dataset (fallback TS): {}", e))
@@ -792,13 +692,11 @@ fn decode_dataset(data: &[u8], ts_uid: &str) -> Result<InMemDicomObject> {
 fn encode_dataset(obj: &InMemDicomObject, ts_uid: &str) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
     match TransferSyntaxRegistry.get(ts_uid) {
-        Some(ts) => obj
-            .write_dataset_with_ts(&mut buf, ts)
+        Some(ts) => obj.write_dataset_with_ts(&mut buf, ts)
             .map_err(|e| anyhow!("Failed to encode dataset (TS={}): {}", ts_uid, e))?,
         None => {
-            warn!(ts_uid, "Unknown transfer syntax; encoding with Explicit VR LE");
-            let fallback = TransferSyntaxRegistry
-                .get(EXPLICIT_VR_LE)
+            warn!(ts_uid, "Unknown TS; encoding with Explicit VR LE");
+            let fallback = TransferSyntaxRegistry.get(EXPLICIT_VR_LE)
                 .ok_or_else(|| anyhow!("Explicit VR LE TS not in registry"))?;
             obj.write_dataset_with_ts(&mut buf, fallback)
                 .map_err(|e| anyhow!("Failed to encode dataset (fallback TS): {}", e))?;
