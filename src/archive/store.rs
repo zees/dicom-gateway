@@ -7,46 +7,95 @@ use anyhow::{anyhow, Context, Result};
 use dicom_core::{DataElement, PrimitiveValue, Tag, VR};
 use dicom_object::InMemDicomObject;
 use rusqlite::Connection;
-use std::{path::PathBuf, sync::Mutex};
+use std::{collections::HashSet, path::PathBuf, sync::Mutex};
 use tracing::{debug, info};
 
 use crate::dimse::mapping::{
-    TAG_ACCESSION_NUMBER, TAG_INSTANCE_NUMBER, TAG_MODALITIES_IN_STUDY, TAG_MODALITY,
+    TAG_ACCESSION_NUMBER, TAG_COLUMNS, TAG_CONTENT_DATE, TAG_CONTENT_TIME,
+    TAG_DOSE_GRID_SCALING, TAG_DOSE_SUMMATION_TYPE, TAG_DOSE_TYPE,
+    TAG_IMAGE_POSITION_PATIENT, TAG_INSTANCE_NUMBER, TAG_MODALITIES_IN_STUDY, TAG_MODALITY,
     TAG_PATIENT_BIRTH_DATE, TAG_PATIENT_ID, TAG_PATIENT_NAME, TAG_PATIENT_SEX,
-    TAG_QUERY_RETRIEVE_LEVEL, TAG_SERIES_DESCRIPTION, TAG_SERIES_INSTANCE_UID,
-    TAG_SERIES_NUMBER, TAG_SOP_CLASS_UID, TAG_SOP_INSTANCE_UID, TAG_STUDY_DATE,
-    TAG_STUDY_DESCRIPTION, TAG_STUDY_ID, TAG_STUDY_INSTANCE_UID, TAG_STUDY_TIME,
+    TAG_PLAN_INTENT, TAG_QUERY_RETRIEVE_LEVEL, TAG_ROWS,
+    TAG_RT_PLAN_DATE, TAG_RT_PLAN_GEOMETRY, TAG_RT_PLAN_LABEL, TAG_RT_PLAN_NAME, TAG_RT_PLAN_TIME,
+    TAG_SERIES_DESCRIPTION, TAG_SERIES_INSTANCE_UID, TAG_SERIES_NUMBER,
+    TAG_SOP_CLASS_UID, TAG_SOP_INSTANCE_UID,
+    TAG_STRUCTURE_SET_DATE, TAG_STRUCTURE_SET_LABEL, TAG_STRUCTURE_SET_NAME, TAG_STRUCTURE_SET_TIME,
+    TAG_STUDY_DATE, TAG_STUDY_DESCRIPTION, TAG_STUDY_ID, TAG_STUDY_INSTANCE_UID, TAG_STUDY_TIME,
+    TAG_TREATMENT_SITE,
 };
 
 // ── Schema ─────────────────────────────────────────────────────────────────────
 
 const CREATE_SCHEMA_SQL: &str = "
 CREATE TABLE IF NOT EXISTS instances (
-    sop_instance_uid     TEXT NOT NULL PRIMARY KEY,
-    sop_class_uid        TEXT NOT NULL,
-    transfer_syntax      TEXT NOT NULL,
-    file_path            TEXT NOT NULL,
-    study_instance_uid   TEXT NOT NULL,
-    study_date           TEXT,
-    study_time           TEXT,
-    accession_number     TEXT,
-    study_description    TEXT,
-    study_id             TEXT,
-    patient_name         TEXT,
-    patient_id           TEXT,
-    patient_birth_date   TEXT,
-    patient_sex          TEXT,
-    series_instance_uid  TEXT NOT NULL,
-    series_number        TEXT,
-    series_description   TEXT,
-    modality             TEXT,
-    instance_number      TEXT
+    sop_instance_uid        TEXT NOT NULL PRIMARY KEY,
+    sop_class_uid           TEXT NOT NULL,
+    transfer_syntax         TEXT NOT NULL,
+    file_path               TEXT NOT NULL,
+    study_instance_uid      TEXT NOT NULL,
+    study_date              TEXT,
+    study_time              TEXT,
+    accession_number        TEXT,
+    study_description       TEXT,
+    study_id                TEXT,
+    patient_name            TEXT,
+    patient_id              TEXT,
+    patient_birth_date      TEXT,
+    patient_sex             TEXT,
+    series_instance_uid     TEXT NOT NULL,
+    series_number           TEXT,
+    series_description      TEXT,
+    modality                TEXT,
+    instance_number         TEXT,
+    content_date            TEXT,
+    content_time            TEXT,
+    image_position_patient  TEXT,
+    rows                    TEXT,
+    cols                    TEXT,
+    dose_type               TEXT,
+    dose_summation_type     TEXT,
+    dose_grid_scaling       TEXT,
+    structure_set_label     TEXT,
+    structure_set_name      TEXT,
+    structure_set_date      TEXT,
+    structure_set_time      TEXT,
+    rt_plan_label           TEXT,
+    rt_plan_name            TEXT,
+    rt_plan_date            TEXT,
+    rt_plan_time            TEXT,
+    rt_plan_geometry        TEXT,
+    plan_intent             TEXT,
+    treatment_site          TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_study_uid   ON instances(study_instance_uid);
 CREATE INDEX IF NOT EXISTS idx_series_uid  ON instances(series_instance_uid);
 CREATE INDEX IF NOT EXISTS idx_patient_id  ON instances(patient_id);
 CREATE INDEX IF NOT EXISTS idx_study_date  ON instances(study_date);
 ";
+
+/// Run for existing databases to add new columns. Each statement is executed
+/// individually; errors (e.g. "duplicate column name") are silently ignored.
+const MIGRATE_ADD_COLUMNS: &[&str] = &[
+    "ALTER TABLE instances ADD COLUMN content_date TEXT",
+    "ALTER TABLE instances ADD COLUMN content_time TEXT",
+    "ALTER TABLE instances ADD COLUMN image_position_patient TEXT",
+    "ALTER TABLE instances ADD COLUMN rows TEXT",
+    "ALTER TABLE instances ADD COLUMN cols TEXT",
+    "ALTER TABLE instances ADD COLUMN dose_type TEXT",
+    "ALTER TABLE instances ADD COLUMN dose_summation_type TEXT",
+    "ALTER TABLE instances ADD COLUMN dose_grid_scaling TEXT",
+    "ALTER TABLE instances ADD COLUMN structure_set_label TEXT",
+    "ALTER TABLE instances ADD COLUMN structure_set_name TEXT",
+    "ALTER TABLE instances ADD COLUMN structure_set_date TEXT",
+    "ALTER TABLE instances ADD COLUMN structure_set_time TEXT",
+    "ALTER TABLE instances ADD COLUMN rt_plan_label TEXT",
+    "ALTER TABLE instances ADD COLUMN rt_plan_name TEXT",
+    "ALTER TABLE instances ADD COLUMN rt_plan_date TEXT",
+    "ALTER TABLE instances ADD COLUMN rt_plan_time TEXT",
+    "ALTER TABLE instances ADD COLUMN rt_plan_geometry TEXT",
+    "ALTER TABLE instances ADD COLUMN plan_intent TEXT",
+    "ALTER TABLE instances ADD COLUMN treatment_site TEXT",
+];
 
 // ── Public row types ──────────────────────────────────────────────────────────
 
@@ -78,6 +127,28 @@ pub struct InstanceRow {
     pub series_instance_uid: String,
     pub study_instance_uid: String,
     pub instance_number: Option<String>,
+    pub content_date: Option<String>,
+    pub content_time: Option<String>,
+    pub image_position_patient: Option<String>,
+    pub rows: Option<String>,
+    pub cols: Option<String>,
+    // RT Dose
+    pub dose_type: Option<String>,
+    pub dose_summation_type: Option<String>,
+    pub dose_grid_scaling: Option<String>,
+    // RT Structure Set
+    pub structure_set_label: Option<String>,
+    pub structure_set_name: Option<String>,
+    pub structure_set_date: Option<String>,
+    pub structure_set_time: Option<String>,
+    // RT Plan
+    pub rt_plan_label: Option<String>,
+    pub rt_plan_name: Option<String>,
+    pub rt_plan_date: Option<String>,
+    pub rt_plan_time: Option<String>,
+    pub rt_plan_geometry: Option<String>,
+    pub plan_intent: Option<String>,
+    pub treatment_site: Option<String>,
 }
 
 pub struct StoredInstance {
@@ -105,6 +176,28 @@ pub struct InstanceMetadata {
     pub series_description: Option<String>,
     pub modality: Option<String>,
     pub instance_number: Option<String>,
+    pub content_date: Option<String>,
+    pub content_time: Option<String>,
+    pub image_position_patient: Option<String>,
+    pub rows: Option<String>,
+    pub cols: Option<String>,
+    // RT Dose
+    pub dose_type: Option<String>,
+    pub dose_summation_type: Option<String>,
+    pub dose_grid_scaling: Option<String>,
+    // RT Structure Set
+    pub structure_set_label: Option<String>,
+    pub structure_set_name: Option<String>,
+    pub structure_set_date: Option<String>,
+    pub structure_set_time: Option<String>,
+    // RT Plan
+    pub rt_plan_label: Option<String>,
+    pub rt_plan_name: Option<String>,
+    pub rt_plan_date: Option<String>,
+    pub rt_plan_time: Option<String>,
+    pub rt_plan_geometry: Option<String>,
+    pub plan_intent: Option<String>,
+    pub treatment_site: Option<String>,
 }
 
 pub struct CfindFilters {
@@ -152,6 +245,9 @@ impl ArchiveStore {
             .context("Failed to configure SQLite pragmas")?;
         conn.execute_batch(CREATE_SCHEMA_SQL)
             .context("Failed to create archive schema")?;
+        for stmt in MIGRATE_ADD_COLUMNS {
+            let _ = conn.execute_batch(stmt); // ignore "duplicate column" errors on existing DBs
+        }
 
         info!(db = %db_path.display(), "Archive database opened");
         Ok(Self { db: Mutex::new(conn), dir })
@@ -182,8 +278,16 @@ impl ArchiveStore {
                 study_instance_uid, study_date, study_time, accession_number,
                 study_description, study_id, patient_name, patient_id,
                 patient_birth_date, patient_sex, series_instance_uid,
-                series_number, series_description, modality, instance_number
-            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
+                series_number, series_description, modality, instance_number,
+                content_date, content_time, image_position_patient, rows, cols,
+                dose_type, dose_summation_type, dose_grid_scaling,
+                structure_set_label, structure_set_name, structure_set_date, structure_set_time,
+                rt_plan_label, rt_plan_name, rt_plan_date, rt_plan_time,
+                rt_plan_geometry, plan_intent, treatment_site
+            ) VALUES (
+                ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,
+                ?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,?38
+            )",
             rusqlite::params![
                 meta.sop_instance_uid, meta.sop_class_uid, transfer_syntax, file_path_str,
                 meta.study_instance_uid, meta.study_date, meta.study_time,
@@ -191,6 +295,13 @@ impl ArchiveStore {
                 meta.patient_name, meta.patient_id, meta.patient_birth_date, meta.patient_sex,
                 meta.series_instance_uid, meta.series_number, meta.series_description,
                 meta.modality, meta.instance_number,
+                meta.content_date, meta.content_time, meta.image_position_patient,
+                meta.rows, meta.cols,
+                meta.dose_type, meta.dose_summation_type, meta.dose_grid_scaling,
+                meta.structure_set_label, meta.structure_set_name,
+                meta.structure_set_date, meta.structure_set_time,
+                meta.rt_plan_label, meta.rt_plan_name, meta.rt_plan_date, meta.rt_plan_time,
+                meta.rt_plan_geometry, meta.plan_intent, meta.treatment_site,
             ],
         ).context("Failed to insert instance into archive DB")?;
 
@@ -289,8 +400,13 @@ impl ArchiveStore {
 
         let where_str = if wheres.is_empty() { "1".to_string() } else { wheres.join(" AND ") };
         let sql = format!(
-            "SELECT sop_instance_uid, sop_class_uid, series_instance_uid,
-             study_instance_uid, instance_number FROM instances WHERE {}",
+            "SELECT sop_instance_uid, sop_class_uid, series_instance_uid, study_instance_uid,
+             instance_number, content_date, content_time, image_position_patient, rows, cols,
+             dose_type, dose_summation_type, dose_grid_scaling,
+             structure_set_label, structure_set_name, structure_set_date, structure_set_time,
+             rt_plan_label, rt_plan_name, rt_plan_date, rt_plan_time,
+             rt_plan_geometry, plan_intent, treatment_site
+             FROM instances WHERE {}",
             where_str
         );
 
@@ -303,6 +419,25 @@ impl ArchiveStore {
                 series_instance_uid: row.get(2)?,
                 study_instance_uid: row.get(3)?,
                 instance_number: row.get(4)?,
+                content_date: row.get(5)?,
+                content_time: row.get(6)?,
+                image_position_patient: row.get(7)?,
+                rows: row.get(8)?,
+                cols: row.get(9)?,
+                dose_type: row.get(10)?,
+                dose_summation_type: row.get(11)?,
+                dose_grid_scaling: row.get(12)?,
+                structure_set_label: row.get(13)?,
+                structure_set_name: row.get(14)?,
+                structure_set_date: row.get(15)?,
+                structure_set_time: row.get(16)?,
+                rt_plan_label: row.get(17)?,
+                rt_plan_name: row.get(18)?,
+                rt_plan_date: row.get(19)?,
+                rt_plan_time: row.get(20)?,
+                rt_plan_geometry: row.get(21)?,
+                plan_intent: row.get(22)?,
+                treatment_site: row.get(23)?,
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
@@ -379,52 +514,82 @@ fn tag_filter_value(obj: &InMemDicomObject, tag: Tag) -> Option<String> {
     if v.is_empty() || v == "*" { None } else { Some(v.to_string()) }
 }
 
+/// Collect all tags present in a C-FIND identifier dataset.
+/// These are the attributes the SCU wants returned.
+pub fn requested_tags(identifier: &InMemDicomObject) -> HashSet<Tag> {
+    identifier.iter().map(|e| e.header().tag).collect()
+}
+
 // ── C-FIND response dataset builders ─────────────────────────────────────────
 
-pub fn study_row_to_cfind_dataset(row: &StudyRow) -> Result<InMemDicomObject> {
+pub fn study_row_to_cfind_dataset(row: &StudyRow, req: &HashSet<Tag>) -> Result<InMemDicomObject> {
     let mut obj = InMemDicomObject::new_empty();
+    // Always include QR level and the primary UID
     obj.put(elem_str(TAG_QUERY_RETRIEVE_LEVEL, VR::CS, "STUDY"));
-    obj.put(elem_opt(TAG_STUDY_INSTANCE_UID, VR::UI, Some(&row.study_instance_uid)));
-    obj.put(elem_opt(TAG_PATIENT_NAME,        VR::PN, row.patient_name.as_deref()));
-    obj.put(elem_opt(TAG_PATIENT_ID,          VR::LO, row.patient_id.as_deref()));
-    obj.put(elem_opt(TAG_PATIENT_BIRTH_DATE,  VR::DA, row.patient_birth_date.as_deref()));
-    obj.put(elem_opt(TAG_PATIENT_SEX,         VR::CS, row.patient_sex.as_deref()));
-    obj.put(elem_opt(TAG_STUDY_DATE,          VR::DA, row.study_date.as_deref()));
-    obj.put(elem_opt(TAG_STUDY_TIME,          VR::TM, row.study_time.as_deref()));
-    obj.put(elem_opt(TAG_ACCESSION_NUMBER,    VR::SH, row.accession_number.as_deref()));
-    obj.put(elem_opt(TAG_STUDY_DESCRIPTION,   VR::LO, row.study_description.as_deref()));
-    obj.put(elem_opt(TAG_STUDY_ID,            VR::SH, row.study_id.as_deref()));
+    obj.put(elem_opt(TAG_STUDY_INSTANCE_UID,   VR::UI, Some(&row.study_instance_uid)));
 
-    let mods: Vec<String> = row.modalities_in_study
-        .as_deref()
-        .unwrap_or("")
-        .split(',')
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .collect();
-    obj.put(DataElement::new(TAG_MODALITIES_IN_STUDY, VR::CS, PrimitiveValue::Strs(mods.into())));
+    if req.contains(&TAG_PATIENT_NAME)       { obj.put(elem_opt(TAG_PATIENT_NAME,       VR::PN, row.patient_name.as_deref())); }
+    if req.contains(&TAG_PATIENT_ID)         { obj.put(elem_opt(TAG_PATIENT_ID,         VR::LO, row.patient_id.as_deref())); }
+    if req.contains(&TAG_PATIENT_BIRTH_DATE) { obj.put(elem_opt(TAG_PATIENT_BIRTH_DATE, VR::DA, row.patient_birth_date.as_deref())); }
+    if req.contains(&TAG_PATIENT_SEX)        { obj.put(elem_opt(TAG_PATIENT_SEX,        VR::CS, row.patient_sex.as_deref())); }
+    if req.contains(&TAG_STUDY_DATE)         { obj.put(elem_opt(TAG_STUDY_DATE,         VR::DA, row.study_date.as_deref())); }
+    if req.contains(&TAG_STUDY_TIME)         { obj.put(elem_opt(TAG_STUDY_TIME,         VR::TM, row.study_time.as_deref())); }
+    if req.contains(&TAG_ACCESSION_NUMBER)   { obj.put(elem_opt(TAG_ACCESSION_NUMBER,   VR::SH, row.accession_number.as_deref())); }
+    if req.contains(&TAG_STUDY_DESCRIPTION)  { obj.put(elem_opt(TAG_STUDY_DESCRIPTION,  VR::LO, row.study_description.as_deref())); }
+    if req.contains(&TAG_STUDY_ID)           { obj.put(elem_opt(TAG_STUDY_ID,           VR::SH, row.study_id.as_deref())); }
+    if req.contains(&TAG_MODALITIES_IN_STUDY) {
+        let mods: Vec<String> = row.modalities_in_study
+            .as_deref()
+            .unwrap_or("")
+            .split(',')
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        obj.put(DataElement::new(TAG_MODALITIES_IN_STUDY, VR::CS, PrimitiveValue::Strs(mods.into())));
+    }
     Ok(obj)
 }
 
-pub fn series_row_to_cfind_dataset(row: &SeriesRow) -> Result<InMemDicomObject> {
+pub fn series_row_to_cfind_dataset(row: &SeriesRow, req: &HashSet<Tag>) -> Result<InMemDicomObject> {
     let mut obj = InMemDicomObject::new_empty();
-    obj.put(elem_str(TAG_QUERY_RETRIEVE_LEVEL,  VR::CS, "SERIES"));
-    obj.put(elem_opt(TAG_SERIES_INSTANCE_UID,   VR::UI, Some(&row.series_instance_uid)));
-    obj.put(elem_opt(TAG_STUDY_INSTANCE_UID,    VR::UI, Some(&row.study_instance_uid)));
-    obj.put(elem_opt(TAG_MODALITY,              VR::CS, row.modality.as_deref()));
-    obj.put(elem_opt(TAG_SERIES_DESCRIPTION,    VR::LO, row.series_description.as_deref()));
-    obj.put(elem_opt(TAG_SERIES_NUMBER,         VR::IS, row.series_number.as_deref()));
+    obj.put(elem_str(TAG_QUERY_RETRIEVE_LEVEL, VR::CS, "SERIES"));
+    obj.put(elem_opt(TAG_SERIES_INSTANCE_UID,  VR::UI, Some(&row.series_instance_uid)));
+    obj.put(elem_opt(TAG_STUDY_INSTANCE_UID,   VR::UI, Some(&row.study_instance_uid)));
+
+    if req.contains(&TAG_MODALITY)           { obj.put(elem_opt(TAG_MODALITY,           VR::CS, row.modality.as_deref())); }
+    if req.contains(&TAG_SERIES_DESCRIPTION) { obj.put(elem_opt(TAG_SERIES_DESCRIPTION, VR::LO, row.series_description.as_deref())); }
+    if req.contains(&TAG_SERIES_NUMBER)      { obj.put(elem_opt(TAG_SERIES_NUMBER,      VR::IS, row.series_number.as_deref())); }
     Ok(obj)
 }
 
-pub fn instance_row_to_cfind_dataset(row: &InstanceRow) -> Result<InMemDicomObject> {
+pub fn instance_row_to_cfind_dataset(row: &InstanceRow, req: &HashSet<Tag>) -> Result<InMemDicomObject> {
     let mut obj = InMemDicomObject::new_empty();
-    obj.put(elem_str(TAG_QUERY_RETRIEVE_LEVEL,  VR::CS, "IMAGE"));
-    obj.put(elem_opt(TAG_SOP_INSTANCE_UID,      VR::UI, Some(&row.sop_instance_uid)));
-    obj.put(elem_opt(TAG_SOP_CLASS_UID,         VR::UI, Some(&row.sop_class_uid)));
-    obj.put(elem_opt(TAG_SERIES_INSTANCE_UID,   VR::UI, Some(&row.series_instance_uid)));
-    obj.put(elem_opt(TAG_STUDY_INSTANCE_UID,    VR::UI, Some(&row.study_instance_uid)));
-    obj.put(elem_opt(TAG_INSTANCE_NUMBER,       VR::IS, row.instance_number.as_deref()));
+    obj.put(elem_str(TAG_QUERY_RETRIEVE_LEVEL, VR::CS, "IMAGE"));
+    obj.put(elem_opt(TAG_SOP_INSTANCE_UID,     VR::UI, Some(&row.sop_instance_uid)));
+    obj.put(elem_opt(TAG_SOP_CLASS_UID,        VR::UI, Some(&row.sop_class_uid)));
+    obj.put(elem_opt(TAG_SERIES_INSTANCE_UID,  VR::UI, Some(&row.series_instance_uid)));
+    obj.put(elem_opt(TAG_STUDY_INSTANCE_UID,   VR::UI, Some(&row.study_instance_uid)));
+
+    if req.contains(&TAG_INSTANCE_NUMBER)        { obj.put(elem_opt(TAG_INSTANCE_NUMBER,        VR::IS, row.instance_number.as_deref())); }
+    if req.contains(&TAG_CONTENT_DATE)           { obj.put(elem_opt(TAG_CONTENT_DATE,           VR::DA, row.content_date.as_deref())); }
+    if req.contains(&TAG_CONTENT_TIME)           { obj.put(elem_opt(TAG_CONTENT_TIME,           VR::TM, row.content_time.as_deref())); }
+    if req.contains(&TAG_IMAGE_POSITION_PATIENT) { obj.put(elem_opt(TAG_IMAGE_POSITION_PATIENT, VR::DS, row.image_position_patient.as_deref())); }
+    if req.contains(&TAG_ROWS)                   { obj.put(elem_us_opt(TAG_ROWS,    row.rows.as_deref())); }
+    if req.contains(&TAG_COLUMNS)                { obj.put(elem_us_opt(TAG_COLUMNS, row.cols.as_deref())); }
+    if req.contains(&TAG_DOSE_TYPE)              { obj.put(elem_opt(TAG_DOSE_TYPE,              VR::CS, row.dose_type.as_deref())); }
+    if req.contains(&TAG_DOSE_SUMMATION_TYPE)    { obj.put(elem_opt(TAG_DOSE_SUMMATION_TYPE,    VR::CS, row.dose_summation_type.as_deref())); }
+    if req.contains(&TAG_DOSE_GRID_SCALING)      { obj.put(elem_opt(TAG_DOSE_GRID_SCALING,      VR::DS, row.dose_grid_scaling.as_deref())); }
+    if req.contains(&TAG_STRUCTURE_SET_LABEL)    { obj.put(elem_opt(TAG_STRUCTURE_SET_LABEL,    VR::SH, row.structure_set_label.as_deref())); }
+    if req.contains(&TAG_STRUCTURE_SET_NAME)     { obj.put(elem_opt(TAG_STRUCTURE_SET_NAME,     VR::LO, row.structure_set_name.as_deref())); }
+    if req.contains(&TAG_STRUCTURE_SET_DATE)     { obj.put(elem_opt(TAG_STRUCTURE_SET_DATE,     VR::DA, row.structure_set_date.as_deref())); }
+    if req.contains(&TAG_STRUCTURE_SET_TIME)     { obj.put(elem_opt(TAG_STRUCTURE_SET_TIME,     VR::TM, row.structure_set_time.as_deref())); }
+    if req.contains(&TAG_RT_PLAN_LABEL)          { obj.put(elem_opt(TAG_RT_PLAN_LABEL,          VR::SH, row.rt_plan_label.as_deref())); }
+    if req.contains(&TAG_RT_PLAN_NAME)           { obj.put(elem_opt(TAG_RT_PLAN_NAME,           VR::LO, row.rt_plan_name.as_deref())); }
+    if req.contains(&TAG_RT_PLAN_DATE)           { obj.put(elem_opt(TAG_RT_PLAN_DATE,           VR::DA, row.rt_plan_date.as_deref())); }
+    if req.contains(&TAG_RT_PLAN_TIME)           { obj.put(elem_opt(TAG_RT_PLAN_TIME,           VR::TM, row.rt_plan_time.as_deref())); }
+    if req.contains(&TAG_RT_PLAN_GEOMETRY)       { obj.put(elem_opt(TAG_RT_PLAN_GEOMETRY,       VR::CS, row.rt_plan_geometry.as_deref())); }
+    if req.contains(&TAG_PLAN_INTENT)            { obj.put(elem_opt(TAG_PLAN_INTENT,            VR::CS, row.plan_intent.as_deref())); }
+    if req.contains(&TAG_TREATMENT_SITE)         { obj.put(elem_opt(TAG_TREATMENT_SITE,         VR::LO, row.treatment_site.as_deref())); }
     Ok(obj)
 }
 
@@ -432,23 +597,42 @@ pub fn instance_row_to_cfind_dataset(row: &InstanceRow) -> Result<InMemDicomObje
 
 pub fn extract_instance_metadata(obj: &InMemDicomObject) -> Result<InstanceMetadata> {
     Ok(InstanceMetadata {
-        sop_class_uid:      required_str(obj, TAG_SOP_CLASS_UID,      "SOPClassUID")?,
-        sop_instance_uid:   required_str(obj, TAG_SOP_INSTANCE_UID,   "SOPInstanceUID")?,
-        study_instance_uid: required_str(obj, TAG_STUDY_INSTANCE_UID, "StudyInstanceUID")?,
-        series_instance_uid:required_str(obj, TAG_SERIES_INSTANCE_UID,"SeriesInstanceUID")?,
-        patient_name:       optional_str(obj, TAG_PATIENT_NAME),
-        patient_id:         optional_str(obj, TAG_PATIENT_ID),
-        patient_birth_date: optional_str(obj, TAG_PATIENT_BIRTH_DATE),
-        patient_sex:        optional_str(obj, TAG_PATIENT_SEX),
-        study_date:         optional_str(obj, TAG_STUDY_DATE),
-        study_time:         optional_str(obj, TAG_STUDY_TIME),
-        accession_number:   optional_str(obj, TAG_ACCESSION_NUMBER),
-        study_description:  optional_str(obj, TAG_STUDY_DESCRIPTION),
-        study_id:           optional_str(obj, TAG_STUDY_ID),
-        series_number:      optional_str(obj, TAG_SERIES_NUMBER),
-        series_description: optional_str(obj, TAG_SERIES_DESCRIPTION),
-        modality:           optional_str(obj, TAG_MODALITY),
-        instance_number:    optional_str(obj, TAG_INSTANCE_NUMBER),
+        sop_class_uid:           required_str(obj, TAG_SOP_CLASS_UID,       "SOPClassUID")?,
+        sop_instance_uid:        required_str(obj, TAG_SOP_INSTANCE_UID,    "SOPInstanceUID")?,
+        study_instance_uid:      required_str(obj, TAG_STUDY_INSTANCE_UID,  "StudyInstanceUID")?,
+        series_instance_uid:     required_str(obj, TAG_SERIES_INSTANCE_UID, "SeriesInstanceUID")?,
+        patient_name:            optional_str(obj, TAG_PATIENT_NAME),
+        patient_id:              optional_str(obj, TAG_PATIENT_ID),
+        patient_birth_date:      optional_str(obj, TAG_PATIENT_BIRTH_DATE),
+        patient_sex:             optional_str(obj, TAG_PATIENT_SEX),
+        study_date:              optional_str(obj, TAG_STUDY_DATE),
+        study_time:              optional_str(obj, TAG_STUDY_TIME),
+        accession_number:        optional_str(obj, TAG_ACCESSION_NUMBER),
+        study_description:       optional_str(obj, TAG_STUDY_DESCRIPTION),
+        study_id:                optional_str(obj, TAG_STUDY_ID),
+        series_number:           optional_str(obj, TAG_SERIES_NUMBER),
+        series_description:      optional_str(obj, TAG_SERIES_DESCRIPTION),
+        modality:                optional_str(obj, TAG_MODALITY),
+        instance_number:         optional_str(obj, TAG_INSTANCE_NUMBER),
+        content_date:            optional_str(obj, TAG_CONTENT_DATE),
+        content_time:            optional_str(obj, TAG_CONTENT_TIME),
+        image_position_patient:  optional_str(obj, TAG_IMAGE_POSITION_PATIENT),
+        rows:                    optional_str(obj, TAG_ROWS),
+        cols:                    optional_str(obj, TAG_COLUMNS),
+        dose_type:               optional_str(obj, TAG_DOSE_TYPE),
+        dose_summation_type:     optional_str(obj, TAG_DOSE_SUMMATION_TYPE),
+        dose_grid_scaling:       optional_str(obj, TAG_DOSE_GRID_SCALING),
+        structure_set_label:     optional_str(obj, TAG_STRUCTURE_SET_LABEL),
+        structure_set_name:      optional_str(obj, TAG_STRUCTURE_SET_NAME),
+        structure_set_date:      optional_str(obj, TAG_STRUCTURE_SET_DATE),
+        structure_set_time:      optional_str(obj, TAG_STRUCTURE_SET_TIME),
+        rt_plan_label:           optional_str(obj, TAG_RT_PLAN_LABEL),
+        rt_plan_name:            optional_str(obj, TAG_RT_PLAN_NAME),
+        rt_plan_date:            optional_str(obj, TAG_RT_PLAN_DATE),
+        rt_plan_time:            optional_str(obj, TAG_RT_PLAN_TIME),
+        rt_plan_geometry:        optional_str(obj, TAG_RT_PLAN_GEOMETRY),
+        plan_intent:             optional_str(obj, TAG_PLAN_INTENT),
+        treatment_site:          optional_str(obj, TAG_TREATMENT_SITE),
     })
 }
 
@@ -474,6 +658,15 @@ fn elem_str(tag: Tag, vr: VR, value: &str) -> DataElement<InMemDicomObject> {
 
 fn elem_opt(tag: Tag, vr: VR, value: Option<&str>) -> DataElement<InMemDicomObject> {
     DataElement::new(tag, vr, PrimitiveValue::Str(value.unwrap_or("").to_string()))
+}
+
+/// Build a US element from an optional stored string (e.g. "512").
+/// Uses PrimitiveValue::U16 so the encoder writes exactly 2 bytes.
+fn elem_us_opt(tag: Tag, value: Option<&str>) -> DataElement<InMemDicomObject> {
+    match value.and_then(|s| s.trim().parse::<u16>().ok()) {
+        Some(v) => DataElement::new(tag, VR::US, PrimitiveValue::from(v)),
+        None    => DataElement::new(tag, VR::US, PrimitiveValue::Empty),
+    }
 }
 
 // ── SQL filter helpers ────────────────────────────────────────────────────────

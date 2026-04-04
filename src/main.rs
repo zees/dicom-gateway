@@ -93,6 +93,17 @@ fn main() -> Result<()> {
             rt.block_on(async {
                 let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
                 tokio::spawn(async move {
+                    #[cfg(unix)]
+                    {
+                        use tokio::signal::unix::{signal, SignalKind};
+                        let mut sigterm = signal(SignalKind::terminate())
+                            .expect("Failed to register SIGTERM handler");
+                        tokio::select! {
+                            _ = tokio::signal::ctrl_c() => {}
+                            _ = sigterm.recv() => {}
+                        }
+                    }
+                    #[cfg(windows)]
                     tokio::signal::ctrl_c()
                         .await
                         .expect("Failed to register Ctrl-C handler");

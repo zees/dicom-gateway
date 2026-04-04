@@ -38,11 +38,32 @@ pub const TAG_SERIES_NUMBER: Tag = Tag(0x0020, 0x0011);
 // Instance
 pub const TAG_SOP_CLASS_UID: Tag = Tag(0x0008, 0x0016);
 pub const TAG_SOP_INSTANCE_UID: Tag = Tag(0x0008, 0x0018);
+pub const TAG_CONTENT_DATE: Tag = Tag(0x0008, 0x0023);
+pub const TAG_CONTENT_TIME: Tag = Tag(0x0008, 0x0033);
 pub const TAG_INSTANCE_NUMBER: Tag = Tag(0x0020, 0x0013);
-#[allow(dead_code)]
+pub const TAG_IMAGE_POSITION_PATIENT: Tag = Tag(0x0020, 0x0032);
 pub const TAG_ROWS: Tag = Tag(0x0028, 0x0010);
-#[allow(dead_code)]
 pub const TAG_COLUMNS: Tag = Tag(0x0028, 0x0011);
+
+// RT Dose
+pub const TAG_DOSE_TYPE: Tag = Tag(0x3004, 0x0004);
+pub const TAG_DOSE_SUMMATION_TYPE: Tag = Tag(0x3004, 0x0006);
+pub const TAG_DOSE_GRID_SCALING: Tag = Tag(0x3004, 0x000A);
+
+// RT Structure Set
+pub const TAG_STRUCTURE_SET_LABEL: Tag = Tag(0x3006, 0x0002);
+pub const TAG_STRUCTURE_SET_NAME: Tag = Tag(0x3006, 0x0004);
+pub const TAG_STRUCTURE_SET_DATE: Tag = Tag(0x3006, 0x0008);
+pub const TAG_STRUCTURE_SET_TIME: Tag = Tag(0x3006, 0x0009);
+
+// RT Plan
+pub const TAG_RT_PLAN_LABEL: Tag = Tag(0x300A, 0x0002);
+pub const TAG_RT_PLAN_NAME: Tag = Tag(0x300A, 0x0003);
+pub const TAG_RT_PLAN_DATE: Tag = Tag(0x300A, 0x0004);
+pub const TAG_RT_PLAN_TIME: Tag = Tag(0x300A, 0x0006);
+pub const TAG_RT_PLAN_GEOMETRY: Tag = Tag(0x300A, 0x0007);
+pub const TAG_PLAN_INTENT: Tag = Tag(0x300A, 0x000A);
+pub const TAG_TREATMENT_SITE: Tag = Tag(0x3010, 0x0077);
 
 /// Return `true` if a C-FIND attribute value should be used as a QIDO filter.
 /// Empty strings and bare wildcards are "requesting the attribute" without filtering.

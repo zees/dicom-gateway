@@ -22,7 +22,7 @@ use tracing::{debug, error, info, warn};
 use crate::{
     archive::store::{
         cfind_to_archive_filters, extract_instance_metadata, instance_row_to_cfind_dataset,
-        series_row_to_cfind_dataset, study_row_to_cfind_dataset,
+        requested_tags, series_row_to_cfind_dataset, study_row_to_cfind_dataset,
     },
     backend::Backend,
     config::Config,
@@ -334,22 +334,23 @@ async fn handle_cfind(
         Backend::DicomWeb { qido, .. } => cfind_dicomweb(&identifier, &level, qido).await?,
         Backend::LocalArchive(store) => {
             let filters = cfind_to_archive_filters(&identifier);
+            let req = requested_tags(&identifier);
             tokio::task::block_in_place(|| {
                 match level.as_str() {
                     "STUDY" | "PATIENT" => store
                         .find_studies(&filters)
-                        .and_then(|rows| rows.iter().map(study_row_to_cfind_dataset).collect()),
+                        .and_then(|rows| rows.iter().map(|r| study_row_to_cfind_dataset(r, &req)).collect()),
                     "SERIES" => store
                         .find_series(&filters)
-                        .and_then(|rows| rows.iter().map(series_row_to_cfind_dataset).collect()),
+                        .and_then(|rows| rows.iter().map(|r| series_row_to_cfind_dataset(r, &req)).collect()),
                     "IMAGE" => store
                         .find_instances(&filters)
-                        .and_then(|rows| rows.iter().map(instance_row_to_cfind_dataset).collect()),
+                        .and_then(|rows| rows.iter().map(|r| instance_row_to_cfind_dataset(r, &req)).collect()),
                     other => {
                         warn!(level = other, "Unknown QR level; defaulting to STUDY");
                         store
                             .find_studies(&filters)
-                            .and_then(|rows| rows.iter().map(study_row_to_cfind_dataset).collect())
+                            .and_then(|rows| rows.iter().map(|r| study_row_to_cfind_dataset(r, &req)).collect())
                     }
                 }
             })?

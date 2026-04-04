@@ -24,3 +24,4 @@ Cargo.lock
 dicom-broker.log
 
 dicom-archive/
+tmp/
