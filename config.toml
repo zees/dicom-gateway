@@ -6,8 +6,8 @@ host = "0.0.0.0"
 # DICOM listen port
 port = 11112
 # Maximum PDU size in bytes (0 = use default)
-max_pdu_length = 65535
-max_associations = 10
+max_pdu_length = 4194304
+max_associations = 200
 
 [backend]
 mode = "archive"

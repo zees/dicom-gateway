@@ -187,7 +187,7 @@ pub async fn handle_connection(
                 if let Err(e) = tokio::task::block_in_place(|| {
                     assoc.send(&Pdu::ReleaseRP).map_err(|e| anyhow!("Release response failed: {}", e))
                 }) {
-                    error!(error = %e, "Error sending release response");
+                    warn!(error = %e, "Could not send A-RELEASE-RP (peer likely closed connection first)");
                 }
                 break;
             }
@@ -486,18 +486,15 @@ async fn handle_cget(
                 let subop_result = tokio::task::block_in_place(|| {
                     let raw = std::fs::read(&si.file_path)
                         .with_context(|| format!("Cannot read {}", si.file_path.display()))?;
-                    let object = decode_dataset(&raw, &si.transfer_syntax)?;
-                    Ok::<SubopInstance, anyhow::Error>(SubopInstance {
-                        sop_class_uid: si.sop_class_uid.clone(),
-                        sop_instance_uid: si.sop_instance_uid.clone(),
-                        object,
-                    })
+                    Ok::<(Vec<u8>, String), anyhow::Error>((raw, si.transfer_syntax.clone()))
                 });
 
                 match subop_result {
                     Err(e) => { error!(error = %e, "Failed to load archived instance"); failed += 1; }
-                    Ok(subop) => {
-                        match tokio::task::block_in_place(|| do_cstore_subop(assoc, &subop, &mut next_msg_id)) {
+                    Ok((raw, stored_ts)) => {
+                        match tokio::task::block_in_place(|| {
+                            do_cstore_subop_raw(assoc, &si.sop_class_uid, &si.sop_instance_uid, raw, &stored_ts, &mut next_msg_id)
+                        }) {
                             Ok(status) => update_counters(status, &mut completed, &mut failed, &mut warnings),
                             Err(e) => { error!(error = %e, "C-STORE sub-op failed"); failed += 1; }
                         }
@@ -549,6 +546,44 @@ fn do_cstore_subop(
 
     debug!(sop_instance = %subop.sop_instance_uid, ctx_id = store_ctx_id,
            ts = %store_ts, bytes = dataset_bytes.len(), "Sending C-STORE-RQ");
+
+    send_command(assoc, store_ctx_id, store_cmd)?;
+    send_data_chunked(assoc, store_ctx_id, dataset_bytes, send_max_pdu as usize)?;
+
+    let status = receive_cstore_rsp(assoc)?;
+    debug!(status, "C-STORE-RSP received");
+    Ok(status)
+}
+
+/// Send one C-STORE sub-op using raw bytes, transcoding only if the stored
+/// transfer syntax differs from the negotiated one.
+/// Must be called inside block_in_place.
+fn do_cstore_subop_raw(
+    assoc: &mut ServerAssociation<TcpStream>,
+    sop_class_uid: &str,
+    sop_instance_uid: &str,
+    raw: Vec<u8>,
+    stored_ts: &str,
+    next_msg_id: &mut u16,
+) -> Result<u16> {
+    let (store_ctx_id, negotiated_ts) = find_presentation_context(assoc, sop_class_uid)
+        .ok_or_else(|| anyhow!("No presentation context for SOP class {}", sop_class_uid))?;
+
+    let dataset_bytes = if stored_ts == negotiated_ts {
+        raw
+    } else {
+        let object = decode_dataset(&raw, stored_ts)?;
+        encode_dataset(&object, &negotiated_ts)?
+    };
+
+    let msg_id = *next_msg_id;
+    *next_msg_id = next_msg_id.wrapping_add(1);
+
+    let store_cmd = build_cstore_rq_command(sop_class_uid, msg_id, sop_instance_uid);
+    let send_max_pdu = assoc.requestor_max_pdu_length();
+
+    debug!(sop_instance = %sop_instance_uid, ctx_id = store_ctx_id,
+           ts = %negotiated_ts, bytes = dataset_bytes.len(), "Sending C-STORE-RQ");
 
     send_command(assoc, store_ctx_id, store_cmd)?;
     send_data_chunked(assoc, store_ctx_id, dataset_bytes, send_max_pdu as usize)?;
