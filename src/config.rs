@@ -167,7 +167,14 @@ pub fn validate(config: &Config) -> Result<()> {
                     "frontend.mode = \"dicomweb\" requires a [frontend.dicomweb] section"
                 ));
             }
-            if config.dimse_client.is_none() {
+            if config.backend.mode == BackendMode::Archive {
+                if config.archive.is_none() {
+                    return Err(anyhow!(
+                    "backend.mode = \"archive\" requires an [archive] section"
+                    ));
+                }
+            }
+            else if config.dimse_client.is_none() {
                 return Err(anyhow!(
                     "frontend.mode = \"dicomweb\" requires a [dimse_client] section"
                 ));

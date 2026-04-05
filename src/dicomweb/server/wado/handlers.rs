@@ -1,16 +1,11 @@
 //! Axum route handlers for WADO-RS retrieve (PS3.18 §6.5).
 
-use std::io::Cursor;
 use std::sync::Arc;
 
 use axum::{
     extract::{Path, State},
     http::{header, StatusCode},
     response::{IntoResponse, Response},
-};
-use dicom_object::{meta::FileMetaTableBuilder, InMemDicomObject};
-use dicom_transfer_syntax_registry::{
-    entries::IMPLICIT_VR_LITTLE_ENDIAN, TransferSyntaxIndex, TransferSyntaxRegistry,
 };
 use tracing::{debug, error, info};
 
@@ -135,54 +130,30 @@ async fn run_cget(
 
 // ─── Multipart response builder ───────────────────────────────────────────────
 
-fn build_multipart_response(results: Vec<CGetResult>) -> Result<Response, BrokerError> {
+fn build_multipart_response(results: Vec<CGetResult>) -> Response {
     let mut body: Vec<u8> = Vec::new();
 
     for result in results {
-        let fallback = IMPLICIT_VR_LITTLE_ENDIAN.erased();
-        let ts = TransferSyntaxRegistry
-            .get(&result.transfer_syntax_uid)
-            .unwrap_or(&fallback);
-
-        let obj = InMemDicomObject::read_dataset_with_ts(
-            Cursor::new(&result.dataset_bytes),
-            ts,
-        )
-        .map_err(|e| BrokerError::DicomParse(e.to_string()))?;
-
-        let file_obj = obj
-            .with_meta(
-                FileMetaTableBuilder::new()
-                    .transfer_syntax(result.transfer_syntax_uid.clone()),
-            )
-            .map_err(|e| BrokerError::DicomParse(e.to_string()))?;
-
-        let mut part_bytes: Vec<u8> = Vec::new();
-        file_obj
-            .write_all(&mut part_bytes)
-            .map_err(|e| BrokerError::DicomParse(e.to_string()))?;
-
-        let header = format!(
+        let part_header = format!(
             "--{BOUNDARY}\r\nContent-Type: application/dicom\r\nContent-Length: {}\r\n\r\n",
-            part_bytes.len()
+            result.dataset_bytes.len()
         );
-        body.extend_from_slice(header.as_bytes());
-        body.extend_from_slice(&part_bytes);
+        body.extend_from_slice(part_header.as_bytes());
+        body.extend_from_slice(&result.dataset_bytes);
         body.extend_from_slice(b"\r\n");
     }
 
-    let closing = format!("--{BOUNDARY}--\r\n");
-    body.extend_from_slice(closing.as_bytes());
+    body.extend_from_slice(format!("--{BOUNDARY}--\r\n").as_bytes());
 
     let content_type = format!(
         "multipart/related; type=\"application/dicom\"; boundary=\"{BOUNDARY}\""
     );
-    Ok((
+    (
         StatusCode::OK,
         [(header::CONTENT_TYPE, content_type)],
         body,
     )
-        .into_response())
+        .into_response()
 }
 
 // ─── Route handlers ───────────────────────────────────────────────────────────
@@ -196,10 +167,7 @@ pub async fn retrieve_study(
         Ok(results) if results.is_empty() => StatusCode::NO_CONTENT.into_response(),
         Ok(results) => {
             info!(count = results.len(), "WADO-RS study retrieve: {} instances", results.len());
-            match build_multipart_response(results) {
-                Ok(r) => r,
-                Err(e) => { error!(error = %e, "Failed to serialise WADO-RS response"); e.into_response() }
-            }
+            build_multipart_response(results)
         }
         Err(e) => { error!(error = %e, "WADO-RS study retrieve failed"); e.into_response() }
     }
@@ -214,10 +182,7 @@ pub async fn retrieve_series(
         Ok(results) if results.is_empty() => StatusCode::NO_CONTENT.into_response(),
         Ok(results) => {
             info!(count = results.len(), "WADO-RS series retrieve: {} instances", results.len());
-            match build_multipart_response(results) {
-                Ok(r) => r,
-                Err(e) => { error!(error = %e, "Failed to serialise WADO-RS response"); e.into_response() }
-            }
+            build_multipart_response(results)
         }
         Err(e) => { error!(error = %e, "WADO-RS series retrieve failed"); e.into_response() }
     }
@@ -232,10 +197,7 @@ pub async fn retrieve_instance(
         Ok(results) if results.is_empty() => StatusCode::NO_CONTENT.into_response(),
         Ok(results) => {
             info!(count = results.len(), "WADO-RS instance retrieve: {} instances", results.len());
-            match build_multipart_response(results) {
-                Ok(r) => r,
-                Err(e) => { error!(error = %e, "Failed to serialise WADO-RS response"); e.into_response() }
-            }
+            build_multipart_response(results)
         }
         Err(e) => { error!(error = %e, "WADO-RS instance retrieve failed"); e.into_response() }
     }
