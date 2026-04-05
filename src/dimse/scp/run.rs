@@ -9,7 +9,7 @@ use tracing::{error, info, warn};
 use crate::{
     backend::Backend,
     config::{BackendMode, Config},
-    dicomweb::{qido::QidoClient, stow::StowClient, wado::WadoClient},
+    dicomweb::client::{qido::QidoClient, stow::StowClient, wado::WadoClient},
 };
 use super::handler::{handle_connection, reject_connection};
 

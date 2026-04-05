@@ -26,9 +26,9 @@ use crate::{
     },
     backend::Backend,
     config::Config,
-    dicomweb::qido::QidoClient,
+    dicomweb::client::qido::QidoClient,
 };
-use super::{
+use crate::dimse::{
     build_cfind_rsp_command, build_cget_rsp_command, build_cstore_rq_command,
     build_cstore_rsp_command, build_cecho_rsp_command,
     C_FIND_RQ, C_GET_RQ, C_STORE_RQ, C_ECHO_RQ,

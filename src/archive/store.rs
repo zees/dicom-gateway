@@ -10,7 +10,7 @@ use rusqlite::Connection;
 use std::{collections::HashSet, path::PathBuf, sync::Mutex};
 use tracing::{debug, info};
 
-use crate::dimse::mapping::{
+use crate::dimse::scp::mapping::{
     TAG_ACCESSION_NUMBER, TAG_COLUMNS, TAG_CONTENT_DATE, TAG_CONTENT_TIME,
     TAG_DOSE_GRID_SCALING, TAG_DOSE_SUMMATION_TYPE, TAG_DOSE_TYPE,
     TAG_IMAGE_POSITION_PATIENT, TAG_INSTANCE_NUMBER, TAG_MODALITIES_IN_STUDY, TAG_MODALITY,

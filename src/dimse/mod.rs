@@ -5,9 +5,8 @@
 //! parsing and building those command sets purely through raw byte manipulation
 //! so we do not depend on dicom-object for the command layer.
 
-pub mod handler;
-pub mod mapping;
 pub mod scp;
+pub mod scu;
 
 use anyhow::{anyhow, Result};
 

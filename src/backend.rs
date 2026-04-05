@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use crate::{
     archive::store::ArchiveStore,
-    dicomweb::{qido::QidoClient, stow::StowClient, wado::WadoClient},
+    dicomweb::client::{qido::QidoClient, stow::StowClient, wado::WadoClient},
 };
 
 pub enum Backend {
