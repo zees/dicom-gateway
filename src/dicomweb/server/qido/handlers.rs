@@ -1,9 +1,10 @@
 //! Axum route handlers for QIDO-RS (PS3.18 §6.7).
 //!
-//! Every handler acquires a semaphore permit (limiting total concurrent DIMSE
-//! connections) and then offloads the blocking DIMSE work to tokio's blocking
-//! thread pool via `spawn_blocking`.
+//! Every handler acquires a semaphore permit (when backend is DIMSE, limiting
+//! total concurrent DIMSE connections) and then offloads the blocking work to
+//! tokio's blocking thread pool via `spawn_blocking`.
 
+use std::io::Cursor;
 use std::sync::Arc;
 
 use axum::{
@@ -14,20 +15,26 @@ use axum::{
 };
 use dicom_json::DicomJson;
 use dicom_object::InMemDicomObject;
+use dicom_transfer_syntax_registry::entries::IMPLICIT_VR_LITTLE_ENDIAN;
 use tracing::{debug, error, info};
 
 use crate::{
+    archive::store::{
+        cfind_to_archive_filters, instance_row_to_cfind_dataset, requested_tags,
+        series_row_to_cfind_dataset, study_row_to_cfind_dataset,
+    },
+    backend::Backend,
     dimse::scu::{
         cfind::{execute_cfind, find_study_root_pc},
         client::establish_association,
     },
     error::{BrokerError, Result},
+    AppState,
 };
 use super::params::{
     build_instance_identifier, build_series_identifier, build_study_identifier,
     InstanceQueryParams, SeriesQueryParams, StudyQueryParams,
 };
-use crate::AppState;
 
 // ─── Response helpers ─────────────────────────────────────────────────────────
 
@@ -51,35 +58,76 @@ async fn run_cfind(
     state: Arc<AppState>,
     identifier_bytes: Vec<u8>,
 ) -> Result<Vec<InMemDicomObject>> {
-    debug!("Acquiring DIMSE semaphore");
-    let permit = Arc::clone(&state.dimse_semaphore)
-        .acquire_owned()
-        .await
-        .map_err(|_| BrokerError::Config("DIMSE semaphore closed".into()))?;
-    debug!("Semaphore acquired, spawning blocking task");
+    match state.backend.as_ref() {
+        Backend::Dimse { config, semaphore } => {
+            let config = Arc::clone(config);
+            let permit = Arc::clone(semaphore)
+                .acquire_owned()
+                .await
+                .map_err(|_| BrokerError::Config("DIMSE semaphore closed".into()))?;
+            debug!("Semaphore acquired, spawning blocking task");
 
-    tokio::task::spawn_blocking(move || {
-        let _permit = permit;
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                debug!("Establishing DIMSE association");
+                let mut assoc = establish_association(&config)?;
+                let pc_id = find_study_root_pc(&assoc)?;
+                let results = execute_cfind(&mut assoc, pc_id, 1, identifier_bytes)?;
+                assoc.release().map_err(|e| BrokerError::Dimse(e.to_string()))?;
+                Ok(results)
+            })
+            .await
+            .map_err(|e| BrokerError::Config(format!("spawn_blocking join error: {e}")))?
+        }
 
-        debug!("Establishing DIMSE association");
-        let mut assoc = establish_association(&state.config.dimse)?;
-        debug!("Association established");
+        Backend::LocalArchive(store) => {
+            let store = Arc::clone(store);
+            tokio::task::spawn_blocking(move || {
+                let ts = IMPLICIT_VR_LITTLE_ENDIAN.erased();
+                let identifier =
+                    InMemDicomObject::read_dataset_with_ts(Cursor::new(&identifier_bytes), &ts)
+                        .map_err(|e| BrokerError::DicomParse(e.to_string()))?;
 
-        let pc_id = find_study_root_pc(&assoc)?;
-        debug!(pc_id, "Presentation context found");
+                let filters = cfind_to_archive_filters(&identifier);
+                let req = requested_tags(&identifier);
 
-        debug!("Executing C-FIND");
-        let results = execute_cfind(&mut assoc, pc_id, 1, identifier_bytes)?;
-        debug!(count = results.len(), "C-FIND returned results");
+                let level = identifier
+                    .element(dicom_core::Tag(0x0008, 0x0052))
+                    .ok()
+                    .and_then(|e| e.value().to_str().ok().map(|s| s.trim().to_uppercase()))
+                    .unwrap_or_else(|| "STUDY".to_string());
 
-        assoc
-            .release()
-            .map_err(|e| BrokerError::Dimse(e.to_string()))?;
+                let objects: Vec<InMemDicomObject> = match level.as_str() {
+                    "SERIES" => store
+                        .find_series(&filters)
+                        .map_err(|e| BrokerError::DicomParse(e.to_string()))?
+                        .iter()
+                        .filter_map(|r| series_row_to_cfind_dataset(r, &req).ok())
+                        .collect(),
+                    "IMAGE" | "INSTANCE" => store
+                        .find_instances(&filters)
+                        .map_err(|e| BrokerError::DicomParse(e.to_string()))?
+                        .iter()
+                        .filter_map(|r| instance_row_to_cfind_dataset(r, &req).ok())
+                        .collect(),
+                    _ => store
+                        .find_studies(&filters)
+                        .map_err(|e| BrokerError::DicomParse(e.to_string()))?
+                        .iter()
+                        .filter_map(|r| study_row_to_cfind_dataset(r, &req).ok())
+                        .collect(),
+                };
 
-        Ok(results)
-    })
-    .await
-    .map_err(|e| BrokerError::Config(format!("spawn_blocking join error: {e}")))?
+                Ok(objects)
+            })
+            .await
+            .map_err(|e| BrokerError::Config(format!("spawn_blocking join error: {e}")))?
+        }
+
+        Backend::DicomWeb { .. } => Err(BrokerError::Config(
+            "DICOMWeb client backend is not supported for QIDO queries".into(),
+        )),
+    }
 }
 
 // ─── Route handlers ───────────────────────────────────────────────────────────

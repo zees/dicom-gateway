@@ -17,8 +17,10 @@ dicom-core = "0.9"
 dicom-encoding = "0.9"
 dicom-transfer-syntax-registry = "0.9"
 
-# DICOMweb client (QIDO-RS); brings dicom-json, reqwest 0.13 (rustls), serde_json
+# DICOMweb client (QIDO-RS); brings reqwest 0.13 (rustls), serde_json
 dicom-web = "0.5"
+# DICOMweb JSON serialisation (shared between client and server paths)
+dicom-json = "0.9"
 
 # HTTP client for WADO-RS (reqwest already transitive via dicom-web, but we need it directly)
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }

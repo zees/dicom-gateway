@@ -295,6 +295,9 @@ async fn handle_cstore(
             stow.store_instance(data_bytes).await?;
             info!(msg_id = cmd.message_id, "C-STORE forwarded to STOW-RS");
         }
+        Backend::Dimse { .. } => {
+            return Err(anyhow!("DIMSE SCU backend is not supported for DIMSE SCP frontend"));
+        }
         Backend::LocalArchive(store) => {
             let obj = tokio::task::block_in_place(|| decode_dataset(data_bytes, ts_uid))?;
             let meta = extract_instance_metadata(&obj)?;
@@ -332,6 +335,9 @@ async fn handle_cfind(
 
     let matches: Vec<InMemDicomObject> = match backend {
         Backend::DicomWeb { qido, .. } => cfind_dicomweb(&identifier, &level, qido).await?,
+        Backend::Dimse { .. } => {
+            return Err(anyhow!("DIMSE SCU backend is not supported for DIMSE SCP frontend"));
+        }
         Backend::LocalArchive(store) => {
             let filters = cfind_to_archive_filters(&identifier);
             let req = requested_tags(&identifier);
@@ -423,6 +429,9 @@ async fn handle_cget(
     let mut next_msg_id: u16 = cmd.message_id.wrapping_add(1);
 
     match backend {
+        Backend::Dimse { .. } => {
+            return Err(anyhow!("DIMSE SCU backend is not supported for DIMSE SCP frontend"));
+        }
         Backend::DicomWeb { wado, .. } => {
             let mut rx = match level.as_str() {
                 "STUDY" | "PATIENT" => wado.retrieve_study(&study_uid).await?,

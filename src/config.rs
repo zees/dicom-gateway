@@ -2,29 +2,74 @@ use anyhow::{anyhow, Result};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
+// ── Frontend ──────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum FrontendMode {
+    Dimse,
+    DicomWeb,
+}
+
+impl Default for FrontendMode {
+    fn default() -> Self { FrontendMode::Dimse }
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct FrontendConfig {
+    #[serde(default)]
+    pub mode: FrontendMode,
+    pub dicomweb: Option<DicomWebFrontendConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DicomWebFrontendConfig {
+    #[serde(default = "default_bind_addr")]
+    pub bind_addr: String,
+}
+
+// ── Backend ───────────────────────────────────────────────────────────────────
+
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum BackendMode {
     DicomWeb,
     Archive,
+    Dimse,
 }
 
 impl Default for BackendMode {
-    fn default() -> Self {
-        BackendMode::Archive
-    }
+    fn default() -> Self { BackendMode::Archive }
 }
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct BackendConfig {
+    #[serde(default)]
+    pub mode: BackendMode,
+}
+
+// ── Top-level config ──────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Config {
+    /// DIMSE SCP configuration — required when frontend.mode = "dimse".
+    #[serde(default)]
     pub scp: ScpConfig,
     #[serde(default)]
+    pub frontend: FrontendConfig,
+    #[serde(default)]
     pub backend: BackendConfig,
+    /// DICOMWeb client backend (QIDO/WADO/STOW).
     pub dicomweb: Option<DicomWebConfig>,
+    /// Local archive backend.
     pub archive: Option<ArchiveConfig>,
+    /// DIMSE SCU backend / DICOMWeb-frontend outbound DIMSE config.
+    pub dimse_client: Option<DimseClientConfig>,
     #[serde(default)]
     pub log: LogConfig,
 }
+
+// ── Section structs ───────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ScpConfig {
@@ -40,10 +85,16 @@ pub struct ScpConfig {
     pub max_associations: usize,
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
-pub struct BackendConfig {
-    #[serde(default)]
-    pub mode: BackendMode,
+impl Default for ScpConfig {
+    fn default() -> Self {
+        Self {
+            ae_title: default_ae_title(),
+            host: default_host(),
+            port: default_port(),
+            max_pdu_length: default_max_pdu(),
+            max_associations: default_max_associations(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -66,14 +117,9 @@ pub struct AllowedCaller {
     pub aet: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
-pub struct LogConfig {
-    #[serde(default = "default_log_level")]
-    pub level: String,
-    pub file: Option<String>,
-}
-
-/// Configuration for the DIMSE SCU backend (outbound connections to a PACS).
+/// Configuration for the DIMSE SCU (outbound connections to a PACS).
+/// Used both as the backend when frontend.mode = "dicomweb",
+/// and as the backend when backend.mode = "dimse".
 #[derive(Debug, Clone, Deserialize)]
 pub struct DimseClientConfig {
     pub host: String,
@@ -84,6 +130,15 @@ pub struct DimseClientConfig {
     pub max_connections: usize,
 }
 
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct LogConfig {
+    #[serde(default = "default_log_level")]
+    pub level: String,
+    pub file: Option<String>,
+}
+
+// ── Defaults ──────────────────────────────────────────────────────────────────
+
 fn default_ae_title() -> String { "DICOM-BROKER".to_string() }
 fn default_host() -> String { "0.0.0.0".to_string() }
 fn default_port() -> u16 { 11112 }
@@ -91,12 +146,13 @@ fn default_max_pdu() -> u32 { 65535 }
 fn default_max_associations() -> usize { 10 }
 fn default_log_level() -> String { "info".to_string() }
 fn default_true() -> bool { true }
+fn default_bind_addr() -> String { "0.0.0.0:8080".to_string() }
+
+// ── Load & validate ───────────────────────────────────────────────────────────
 
 pub fn load(path: &Path) -> Result<Config> {
-    println!("Path {:?}", &path);
     let text = std::fs::read_to_string(path)
         .map_err(|e| anyhow!("Cannot read config file {}: {}", path.display(), e))?;
-    println!("conifg {}", text);
     let config: Config = toml::from_str(&text)
         .map_err(|e| anyhow!("Cannot parse config file {}: {}", path.display(), e))?;
     validate(&config)?;
@@ -104,21 +160,47 @@ pub fn load(path: &Path) -> Result<Config> {
 }
 
 pub fn validate(config: &Config) -> Result<()> {
+    match config.frontend.mode {
+        FrontendMode::DicomWeb => {
+            if config.frontend.dicomweb.is_none() {
+                return Err(anyhow!(
+                    "frontend.mode = \"dicomweb\" requires a [frontend.dicomweb] section"
+                ));
+            }
+            if config.dimse_client.is_none() {
+                return Err(anyhow!(
+                    "frontend.mode = \"dicomweb\" requires a [dimse_client] section"
+                ));
+            }
+        }
+        FrontendMode::Dimse => {
+            // [scp] has defaults so it is always present; validate backend below.
+        }
+    }
+
     match config.backend.mode {
         BackendMode::DicomWeb => {
             if config.dicomweb.is_none() {
                 return Err(anyhow!(
-                    "mode = \"dicomweb\" requires a [dicomweb] section in the config file"
+                    "backend.mode = \"dicomweb\" requires a [dicomweb] section"
                 ));
             }
         }
         BackendMode::Archive => {
             if config.archive.is_none() {
                 return Err(anyhow!(
-                    "mode = \"archive\" requires an [archive] section in the config file"
+                    "backend.mode = \"archive\" requires an [archive] section"
+                ));
+            }
+        }
+        BackendMode::Dimse => {
+            if config.dimse_client.is_none() {
+                return Err(anyhow!(
+                    "backend.mode = \"dimse\" requires a [dimse_client] section"
                 ));
             }
         }
     }
+
     Ok(())
 }

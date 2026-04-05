@@ -41,6 +41,9 @@ pub async fn run(
                 stow: Arc::new(StowClient::new(dw)),
             })
         }
+        BackendMode::Dimse => {
+            return Err(anyhow!("backend.mode = \"dimse\" is not supported with the DIMSE SCP frontend"));
+        }
         BackendMode::Archive => {
             let arc_cfg = config.archive.as_ref()
                 .ok_or_else(|| anyhow!("[archive] section missing"))?;

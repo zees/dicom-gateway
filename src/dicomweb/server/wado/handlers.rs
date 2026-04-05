@@ -15,6 +15,7 @@ use dicom_transfer_syntax_registry::{
 use tracing::{debug, error, info};
 
 use crate::{
+    backend::Backend,
     dimse::scu::{
         cget::{execute_cget, find_study_root_get_pc, CGetResult},
         client::establish_association_cget,
@@ -26,7 +27,15 @@ use crate::{
 
 const BOUNDARY: &str = "DICOMwebBrokerBoundary";
 
-// ─── C-GET identifier builders ────────────────────────────────────────────────
+// ─── Retrieve scope (replaces raw identifier bytes) ───────────────────────────
+
+enum WadoQuery {
+    Study(String),
+    Series(String, String),
+    Instance(String, String, String),
+}
+
+// ─── DIMSE identifier builders ────────────────────────────────────────────────
 
 fn study_identifier(study_uid: &str) -> Vec<u8> {
     encode_identifier_dataset(&[
@@ -56,24 +65,72 @@ fn instance_identifier(study_uid: &str, series_uid: &str, sop_uid: &str) -> Vec<
 
 async fn run_cget(
     state: Arc<AppState>,
-    identifier_bytes: Vec<u8>,
+    query: WadoQuery,
 ) -> crate::error::Result<Vec<CGetResult>> {
-    let permit = Arc::clone(&state.dimse_semaphore)
-        .acquire_owned()
-        .await
-        .map_err(|_| BrokerError::Config("DIMSE semaphore closed".into()))?;
+    match state.backend.as_ref() {
+        Backend::Dimse { config, semaphore } => {
+            let config = Arc::clone(config);
+            let permit = Arc::clone(semaphore)
+                .acquire_owned()
+                .await
+                .map_err(|_| BrokerError::Config("DIMSE semaphore closed".into()))?;
 
-    tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        debug!("Establishing C-GET association");
-        let mut assoc = establish_association_cget(&state.config.dimse)?;
-        let pc_id = find_study_root_get_pc(&assoc)?;
-        let results = execute_cget(&mut assoc, pc_id, 1, identifier_bytes)?;
-        assoc.release().map_err(|e| BrokerError::Dimse(e.to_string()))?;
-        Ok(results)
-    })
-    .await
-    .map_err(|e| BrokerError::Config(format!("spawn_blocking join error: {e}")))?
+            let identifier_bytes = match &query {
+                WadoQuery::Study(s) => study_identifier(s),
+                WadoQuery::Series(st, se) => series_identifier(st, se),
+                WadoQuery::Instance(st, se, so) => instance_identifier(st, se, so),
+            };
+
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                debug!("Establishing C-GET association");
+                let mut assoc = establish_association_cget(&config)?;
+                let pc_id = find_study_root_get_pc(&assoc)?;
+                let results = execute_cget(&mut assoc, pc_id, 1, identifier_bytes)?;
+                assoc.release().map_err(|e| BrokerError::Dimse(e.to_string()))?;
+                Ok(results)
+            })
+            .await
+            .map_err(|e| BrokerError::Config(format!("spawn_blocking join error: {e}")))?
+        }
+
+        Backend::LocalArchive(store) => {
+            let store = Arc::clone(store);
+            tokio::task::spawn_blocking(move || {
+                let stored = match &query {
+                    WadoQuery::Study(uid) => store
+                        .get_instances_for_study(uid)
+                        .map_err(|e| BrokerError::DicomParse(e.to_string()))?,
+                    WadoQuery::Series(_, uid) => store
+                        .get_instances_for_series(uid)
+                        .map_err(|e| BrokerError::DicomParse(e.to_string()))?,
+                    WadoQuery::Instance(_, _, uid) => store
+                        .get_instance(uid)
+                        .map_err(|e| BrokerError::DicomParse(e.to_string()))?,
+                };
+
+                stored
+                    .into_iter()
+                    .map(|si| {
+                        let dataset_bytes = std::fs::read(&si.file_path)
+                            .map_err(|e| BrokerError::Io(e))?;
+                        Ok(CGetResult {
+                            sop_class_uid: si.sop_class_uid,
+                            sop_instance_uid: si.sop_instance_uid,
+                            transfer_syntax_uid: si.transfer_syntax,
+                            dataset_bytes,
+                        })
+                    })
+                    .collect()
+            })
+            .await
+            .map_err(|e| BrokerError::Config(format!("spawn_blocking join error: {e}")))?
+        }
+
+        Backend::DicomWeb { .. } => Err(BrokerError::Config(
+            "DICOMWeb client backend is not supported for WADO retrieve".into(),
+        )),
+    }
 }
 
 // ─── Multipart response builder ───────────────────────────────────────────────
@@ -135,7 +192,7 @@ pub async fn retrieve_study(
     Path(study_uid): Path<String>,
 ) -> Response {
     info!(study_uid = %study_uid, "WADO-RS: retrieve study");
-    match run_cget(state, study_identifier(&study_uid)).await {
+    match run_cget(state, WadoQuery::Study(study_uid)).await {
         Ok(results) if results.is_empty() => StatusCode::NO_CONTENT.into_response(),
         Ok(results) => {
             info!(count = results.len(), "WADO-RS study retrieve: {} instances", results.len());
@@ -153,7 +210,7 @@ pub async fn retrieve_series(
     Path((study_uid, series_uid)): Path<(String, String)>,
 ) -> Response {
     info!(study_uid = %study_uid, series_uid = %series_uid, "WADO-RS: retrieve series");
-    match run_cget(state, series_identifier(&study_uid, &series_uid)).await {
+    match run_cget(state, WadoQuery::Series(study_uid, series_uid)).await {
         Ok(results) if results.is_empty() => StatusCode::NO_CONTENT.into_response(),
         Ok(results) => {
             info!(count = results.len(), "WADO-RS series retrieve: {} instances", results.len());
@@ -171,7 +228,7 @@ pub async fn retrieve_instance(
     Path((study_uid, series_uid, sop_uid)): Path<(String, String, String)>,
 ) -> Response {
     info!(study_uid = %study_uid, series_uid = %series_uid, sop_uid = %sop_uid, "WADO-RS: retrieve instance");
-    match run_cget(state, instance_identifier(&study_uid, &series_uid, &sop_uid)).await {
+    match run_cget(state, WadoQuery::Instance(study_uid, series_uid, sop_uid)).await {
         Ok(results) if results.is_empty() => StatusCode::NO_CONTENT.into_response(),
         Ok(results) => {
             info!(count = results.len(), "WADO-RS instance retrieve: {} instances", results.len());
