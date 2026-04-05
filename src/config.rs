@@ -73,6 +73,17 @@ pub struct LogConfig {
     pub file: Option<String>,
 }
 
+/// Configuration for the DIMSE SCU backend (outbound connections to a PACS).
+#[derive(Debug, Clone, Deserialize)]
+pub struct DimseClientConfig {
+    pub host: String,
+    pub port: u16,
+    pub calling_ae_title: String,
+    pub called_ae_title: String,
+    #[serde(default = "default_max_associations")]
+    pub max_connections: usize,
+}
+
 fn default_ae_title() -> String { "DICOM-BROKER".to_string() }
 fn default_host() -> String { "0.0.0.0".to_string() }
 fn default_port() -> u16 { 11112 }

@@ -40,6 +40,14 @@ tracing-appender = "0.2"
 # CLI
 clap = { version = "4", features = ["derive"] }
 
+# HTTP server (DICOMWeb frontend)
+axum = "0.7"
+tower-http = { version = "0.5", features = ["cors", "trace"] }
+multer = "3"
+
+# Error handling
+thiserror = "1"
+
 # Utilities
 anyhow = "1"
 rusqlite = { version = "0.31", features = ["bundled"] }

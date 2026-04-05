@@ -1,0 +1,191 @@
+//! C-GET SCU implementation (DIMSE PS3.4 §C.4.3).
+//!
+//! The PACS responds to a C-GET-RQ by sending C-STORE-RQ sub-operations back
+//! on the **same** association.  This module handles that loop: for each
+//! incoming C-STORE-RQ we collect the dataset, acknowledge it with a
+//! C-STORE-RSP, and accumulate the result.  The loop ends when the PACS
+//! sends a final C-GET-RSP with status 0x0000.
+//!
+//! **This module is fully synchronous** — callers must run it inside
+//! `tokio::task::spawn_blocking`.
+
+use std::net::TcpStream;
+
+use dicom_ul::{
+    pdu::{PDataValue, PDataValueType, Pdu},
+    ClientAssociation,
+};
+use tracing::{debug, warn};
+
+use super::{
+    client::STUDY_ROOT_GET,
+    encode::{
+        build_c_get_rq, build_c_store_rsp, parse_c_store_rq_command, parse_command_field,
+        parse_command_response,
+    },
+};
+use crate::error::{BrokerError, Result};
+
+// ─── Result type ─────────────────────────────────────────────────────────────
+
+/// A single DICOM instance received as a C-STORE sub-operation during C-GET.
+pub struct CGetResult {
+    pub sop_class_uid: String,
+    pub sop_instance_uid: String,
+    /// UID of the transfer syntax the PACS used for this instance.
+    pub transfer_syntax_uid: String,
+    /// Raw dataset bytes in `transfer_syntax_uid` encoding (no Part 10 preamble).
+    pub dataset_bytes: Vec<u8>,
+}
+
+// ─── PC lookup ───────────────────────────────────────────────────────────────
+
+/// Find the negotiated presentation-context ID for Study Root C-GET.
+pub fn find_study_root_get_pc(assoc: &ClientAssociation<TcpStream>) -> Result<u8> {
+    assoc
+        .presentation_contexts()
+        .iter()
+        .find(|pc| pc.abstract_syntax == STUDY_ROOT_GET)
+        .map(|pc| pc.id)
+        .ok_or(BrokerError::NoPresentationContext(STUDY_ROOT_GET))
+}
+
+// ─── PDU helpers ─────────────────────────────────────────────────────────────
+
+fn collect_pdata(
+    assoc: &mut ClientAssociation<TcpStream>,
+    want: PDataValueType,
+) -> Result<(u8, Vec<u8>)> {
+    let mut buf = Vec::new();
+    let mut pc_id = 0u8;
+    loop {
+        match assoc.receive().map_err(|e| BrokerError::Dimse(e.to_string()))? {
+            Pdu::PData { data } => {
+                for item in data {
+                    if item.value_type == want {
+                        pc_id = item.presentation_context_id;
+                        buf.extend_from_slice(&item.data);
+                        if item.is_last {
+                            return Ok((pc_id, buf));
+                        }
+                    }
+                }
+            }
+            other => {
+                warn!(pdu = ?other, "Unexpected PDU while collecting P-DATA");
+                return Err(BrokerError::UnexpectedPdu);
+            }
+        }
+    }
+}
+
+fn send(assoc: &mut ClientAssociation<TcpStream>, pdu: Pdu) -> Result<()> {
+    assoc.send(&pdu).map_err(|e| BrokerError::Dimse(e.to_string()))
+}
+
+// ─── Public API ───────────────────────────────────────────────────────────────
+
+/// Execute a Study Root C-GET and return all received DICOM instances.
+///
+/// `identifier_bytes` must be a pre-encoded Implicit VR LE dataset containing
+/// QueryRetrieveLevel and the relevant UID(s).
+pub fn execute_cget(
+    assoc: &mut ClientAssociation<TcpStream>,
+    pc_id: u8,
+    message_id: u16,
+    identifier_bytes: Vec<u8>,
+) -> Result<Vec<CGetResult>> {
+    let cmd = build_c_get_rq(STUDY_ROOT_GET, message_id);
+    debug!(pc_id, message_id, len = cmd.len(), "Sending C-GET-RQ command");
+
+    send(assoc, Pdu::PData {
+        data: vec![PDataValue {
+            presentation_context_id: pc_id,
+            value_type: PDataValueType::Command,
+            is_last: true,
+            data: cmd,
+        }],
+    })?;
+
+    debug!(len = identifier_bytes.len(), "Sending C-GET-RQ identifier");
+    send(assoc, Pdu::PData {
+        data: vec![PDataValue {
+            presentation_context_id: pc_id,
+            value_type: PDataValueType::Data,
+            is_last: true,
+            data: identifier_bytes,
+        }],
+    })?;
+
+    let mut results: Vec<CGetResult> = Vec::new();
+
+    loop {
+        let (recv_pc_id, cmd_bytes) = collect_pdata(assoc, PDataValueType::Command)?;
+        let cmd_field = parse_command_field(&cmd_bytes)
+            .map_err(|e| BrokerError::DicomParse(e.to_string()))?;
+        debug!(cmd_field = format!("0x{cmd_field:04X}"), recv_pc_id, "Received command in C-GET loop");
+
+        match cmd_field {
+            // C-STORE-RQ — PACS is pushing an instance back to us
+            0x0001 => {
+                let (sop_class, sop_instance, store_msg_id) =
+                    parse_c_store_rq_command(&cmd_bytes)
+                        .map_err(|e| BrokerError::DicomParse(e.to_string()))?;
+                debug!(sop_instance = %sop_instance, "Receiving C-STORE-RQ sub-operation");
+
+                let (data_pc_id, dataset_bytes) =
+                    collect_pdata(assoc, PDataValueType::Data)?;
+
+                let ts_uid = assoc
+                    .presentation_contexts()
+                    .iter()
+                    .find(|pc| pc.id == data_pc_id)
+                    .map(|pc| pc.transfer_syntax.clone())
+                    .unwrap_or_else(|| "1.2.840.10008.1.2".to_string());
+                debug!(ts_uid, sop_instance = %sop_instance, "Received dataset");
+
+                results.push(CGetResult {
+                    sop_class_uid: sop_class.clone(),
+                    sop_instance_uid: sop_instance.clone(),
+                    transfer_syntax_uid: ts_uid,
+                    dataset_bytes,
+                });
+
+                let rsp = build_c_store_rsp(&sop_class, &sop_instance, store_msg_id, 0x0000);
+                send(assoc, Pdu::PData {
+                    data: vec![PDataValue {
+                        presentation_context_id: recv_pc_id,
+                        value_type: PDataValueType::Command,
+                        is_last: true,
+                        data: rsp,
+                    }],
+                })?;
+                debug!(sop_instance = %sop_instance, "Sent C-STORE-RSP");
+            }
+
+            // C-GET-RSP
+            0x8010 => {
+                let (status, _) = parse_command_response(&cmd_bytes)
+                    .map_err(|e| BrokerError::DicomParse(e.to_string()))?;
+                debug!(status = format!("0x{status:04X}"), "C-GET-RSP");
+                match status {
+                    0xFF00 | 0xFF01 => continue,
+                    0x0000 => break,
+                    0xB000 => { warn!("C-GET completed with warnings (0xB000)"); break; }
+                    _ => {
+                        warn!(status = format!("0x{status:04X}"), "C-GET non-success status");
+                        return Err(BrokerError::DimseStatus(status));
+                    }
+                }
+            }
+
+            other => {
+                warn!(cmd_field = format!("0x{other:04X}"), "Unexpected command field in C-GET loop");
+                return Err(BrokerError::UnexpectedPdu);
+            }
+        }
+    }
+
+    debug!(count = results.len(), "C-GET complete");
+    Ok(results)
+}

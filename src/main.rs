@@ -1,4 +1,5 @@
 mod config;
+mod error;
 mod dimse;
 mod dicomweb;
 mod archive;
