@@ -16,6 +16,8 @@ pub const C_FIND_RQ: u16 = 0x0020;
 pub const C_FIND_RSP: u16 = 0x8020;
 pub const C_GET_RQ: u16 = 0x0010;
 pub const C_GET_RSP: u16 = 0x8010;
+pub const C_MOVE_RQ: u16 = 0x0021;
+pub const C_MOVE_RSP: u16 = 0x8021;
 pub const C_STORE_RQ: u16 = 0x0001;
 pub const C_STORE_RSP: u16 = 0x8001;
 pub const C_ECHO_RQ: u16 = 0x0030;
@@ -52,6 +54,8 @@ pub const STUDY_ROOT_FIND: &str = "1.2.840.10008.5.1.4.1.2.2.1";
 pub const PATIENT_ROOT_FIND: &str = "1.2.840.10008.5.1.4.1.2.1.1";
 pub const STUDY_ROOT_GET: &str = "1.2.840.10008.5.1.4.1.2.2.3";
 pub const PATIENT_ROOT_GET: &str = "1.2.840.10008.5.1.4.1.2.1.3";
+pub const STUDY_ROOT_MOVE: &str = "1.2.840.10008.5.1.4.1.2.2.2";
+pub const PATIENT_ROOT_MOVE: &str = "1.2.840.10008.5.1.4.1.2.1.2";
 
 /// Common DICOM storage SOP class UIDs, registered to accept C-STORE sub-ops in C-GET.
 pub const STORAGE_SOP_CLASSES: &[&str] = &[
@@ -140,6 +144,8 @@ pub struct DimseCommand {
     pub dataset_type: u16,
     pub status: u16,
     pub affected_sop_instance: String,
+    /// MoveDestination (0000,0600) — present in C-MOVE-RQ.
+    pub move_destination: String,
 }
 
 impl DimseCommand {
@@ -202,6 +208,14 @@ impl DimseCommand {
                 (0x0000, 0x1000) => {
                     cmd.affected_sop_instance = decode_ui(value);
                 }
+                // MoveDestination
+                (0x0000, 0x0600) => {
+                    cmd.move_destination = std::str::from_utf8(value)
+                        .unwrap_or("")
+                        .trim_end_matches('\0')
+                        .trim()
+                        .to_string();
+                }
                 _ => {}
             }
 
@@ -258,6 +272,32 @@ pub fn build_cget_rsp_command(
     let mut tail: Vec<u8> = Vec::new();
     tail.extend(encode_ui_elem(0x0000, 0x0002, sop_class));     // AffectedSOPClassUID
     tail.extend(encode_us_elem(0x0000, 0x0100, C_GET_RSP));     // CommandField
+    tail.extend(encode_us_elem(0x0000, 0x0120, msg_id));        // MessageIDBeingRespondedTo
+    tail.extend(encode_us_elem(0x0000, 0x0800, DATASET_NONE));  // CommandDataSetType
+    tail.extend(encode_us_elem(0x0000, 0x0900, status));        // Status
+    tail.extend(encode_us_elem(0x0000, 0x1020, remaining));     // NumberOfRemainingSuboperations
+    tail.extend(encode_us_elem(0x0000, 0x1021, completed));     // NumberOfCompletedSuboperations
+    tail.extend(encode_us_elem(0x0000, 0x1022, failed));        // NumberOfFailedSuboperations
+    tail.extend(encode_us_elem(0x0000, 0x1023, warning));       // NumberOfWarningSuboperations
+
+    let mut buf = encode_ul_elem(0x0000, 0x0000, tail.len() as u32);
+    buf.extend(tail);
+    buf
+}
+
+/// Build a C-MOVE-RSP command set.
+pub fn build_cmove_rsp_command(
+    sop_class: &str,
+    msg_id: u16,
+    status: u16,
+    remaining: u16,
+    completed: u16,
+    failed: u16,
+    warning: u16,
+) -> Vec<u8> {
+    let mut tail: Vec<u8> = Vec::new();
+    tail.extend(encode_ui_elem(0x0000, 0x0002, sop_class));     // AffectedSOPClassUID
+    tail.extend(encode_us_elem(0x0000, 0x0100, C_MOVE_RSP));    // CommandField
     tail.extend(encode_us_elem(0x0000, 0x0120, msg_id));        // MessageIDBeingRespondedTo
     tail.extend(encode_us_elem(0x0000, 0x0800, DATASET_NONE));  // CommandDataSetType
     tail.extend(encode_us_elem(0x0000, 0x0900, status));        // Status

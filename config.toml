@@ -32,8 +32,22 @@ accept_any_aet = false
 #aet = "MODALITY1"
 ip  = "127.0.0.1"
 
+# C-MOVE destinations: each entry maps an AE title to the host/port the broker
+# will connect to when forwarding C-MOVE sub-operations (C-STORE SCU).
+# Add one [[move_destinations]] block per destination AE.
+#
+# [[move_destinations]]
+# ae_title = "WORKSTATION"
+# host = "192.168.1.20"
+# port = 11112
+# Optional DICOM-TLS (presence of tls_server_name enables TLS):
+# tls_server_name = "workstation.example.org"
+# tls_ca_cert    = "/etc/dicom-broker/ca.pem"
+# tls_client_cert = "/etc/dicom-broker/cert.pem"
+# tls_client_key  = "/etc/dicom-broker/key.pem"
+
 [log]
 # Minimum log level: trace, debug, info, warn, error
-level = "debug"
+level = "info"
 # Log file path. Omit or leave empty to log to stdout only.
 file = "dicom-broker.log"

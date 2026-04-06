@@ -9,7 +9,7 @@ Designed to run as a Windows Service or a Linux systemd service.
 
 | Frontend | Protocol | TLS |
 |---|---|---|
-| DIMSE SCP | C-FIND, C-GET, C-STORE, C-ECHO | DICOM-TLS (PS3.15) |
+| DIMSE SCP | C-FIND, C-GET, C-MOVE, C-STORE, C-ECHO | DICOM-TLS (PS3.15) |
 | DICOMWeb HTTP | QIDO-RS, WADO-RS, STOW-RS | HTTPS |
 
 For the "Local Archive" backend, both frontends can run simultaneously (`frontend.mode = "both"`) and share the same TLS certificate. See "Operation mapping" below.
@@ -28,6 +28,7 @@ For the "Local Archive" backend, both frontends can run simultaneously (`fronten
 |---|---|
 | C-FIND | QIDO-RS query / Local Archive lookup |
 | C-GET | WADO-RS retrieve / Local Archive read |
+| C-MOVE | WADO-RS / Local Archive read → C-STORE SCU to move destination |
 | C-STORE | STOW-RS store / Local Archive write |
 | QIDO-RS | C-FIND / Local Archive lookup |
 | WADO-RS | C-GET / Local Archive read |
@@ -306,6 +307,48 @@ bind_addr = "0.0.0.0:8443"
 [dicomweb]
 base_url = "https://upstream-pacs.example.org/wado"
 ```
+
+---
+
+## C-MOVE destinations
+
+C-MOVE is only supported on the DIMSE SCP frontend.  When a C-MOVE-RQ arrives,
+the broker retrieves the requested instances from the configured backend (WADO-RS
+or Local Archive) and then pushes them to the move destination via C-STORE SCU.
+
+### Named destinations
+
+Add one `[[move_destinations]]` block per destination AE title:
+
+```toml
+[[move_destinations]]
+ae_title = "WORKSTATION"   # matched against the MoveDestination field of C-MOVE-RQ
+host    = "192.168.1.20"
+port    = 11112
+
+# Optional — presence of tls_server_name enables DICOM-TLS for this destination
+# tls_server_name  = "workstation.example.org"
+# tls_ca_cert      = "/etc/certs/ca.pem"    # custom CA; default: OS trust store
+# tls_client_cert  = "/etc/certs/me.pem"    # mutual TLS
+# tls_client_key   = "/etc/certs/me.key"
+```
+
+Multiple destinations can be configured; the broker matches the destination AE
+title case-insensitively.
+
+### Auto-routing — `RET<port>`
+
+When the `MoveDestination` AE title matches the pattern `RET` followed by a
+decimal port number (e.g., `RET104`, `RET11112`), the broker automatically
+routes the transfer back to the requesting host without requiring a named
+destination entry:
+
+- **Host**: IP address of the incoming TCP connection (the calling AE's IP)
+- **Port**: the number after `RET`
+- **TLS**: disabled
+
+This allows a client to trigger a push to itself by simply using an AE title
+like `RET104`, without any broker-side configuration change.
 
 ---
 

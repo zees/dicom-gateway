@@ -74,6 +74,10 @@ pub struct Config {
     pub archive: Option<ArchiveConfig>,
     /// DIMSE SCU backend / DICOMWeb-frontend outbound DIMSE config.
     pub dimse_client: Option<DimseClientConfig>,
+    /// Named C-MOVE destinations.  Each entry maps an AE title to the
+    /// host/port the broker connects to when forwarding C-MOVE sub-operations.
+    #[serde(default)]
+    pub move_destinations: Vec<MoveDestinationConfig>,
     #[serde(default)]
     pub log: LogConfig,
 }
@@ -124,6 +128,25 @@ pub struct ArchiveConfig {
 pub struct AllowedCaller {
     pub ip: Option<String>,
     pub aet: Option<String>,
+}
+
+/// A named C-MOVE destination: maps an AE title to a host/port the broker will
+/// open an outbound C-STORE connection to when it receives a C-MOVE-RQ for that
+/// destination.
+#[derive(Debug, Clone, Deserialize)]
+pub struct MoveDestinationConfig {
+    /// AE title of the move destination (matched against the MoveDestination field of C-MOVE-RQ).
+    pub ae_title: String,
+    pub host: String,
+    pub port: u16,
+    /// SNI hostname for DICOM-TLS. When set, an encrypted connection is used.
+    pub tls_server_name: Option<String>,
+    /// Custom CA certificate (PEM) to verify the destination. Defaults to OS trust store.
+    pub tls_ca_cert: Option<PathBuf>,
+    /// Client certificate (PEM) for mutual TLS.
+    pub tls_client_cert: Option<PathBuf>,
+    /// Private key (PEM) for the client certificate.
+    pub tls_client_key: Option<PathBuf>,
 }
 
 /// Configuration for the DIMSE SCU (outbound connections to a PACS).

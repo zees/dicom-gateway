@@ -27,26 +27,40 @@ use crate::{
         requested_tags, series_row_to_cfind_dataset, study_row_to_cfind_dataset,
     },
     backend::Backend,
-    config::Config,
+    config::{Config, DimseClientConfig},
     dicomweb::client::qido::QidoClient,
+    dimse::scu::{
+        client::{establish_association_cstore, establish_association_cstore_tls},
+        cstore::{execute_cstore, find_pc_for_abstract_syntax},
+    },
 };
 use crate::dimse::{
-    build_cfind_rsp_command, build_cget_rsp_command, build_cstore_rq_command,
-    build_cstore_rsp_command, build_cecho_rsp_command,
-    C_FIND_RQ, C_GET_RQ, C_STORE_RQ, C_ECHO_RQ,
-    DimseCommand, EXPLICIT_VR_LE, IMPLICIT_VR_LE, PATIENT_ROOT_FIND, PATIENT_ROOT_GET,
+    build_cfind_rsp_command, build_cget_rsp_command, build_cmove_rsp_command,
+    build_cstore_rq_command, build_cstore_rsp_command, build_cecho_rsp_command,
+    C_FIND_RQ, C_GET_RQ, C_MOVE_RQ, C_STORE_RQ, C_ECHO_RQ,
+    DimseCommand, EXPLICIT_VR_LE, IMPLICIT_VR_LE,
+    PATIENT_ROOT_FIND, PATIENT_ROOT_GET, PATIENT_ROOT_MOVE,
     STATUS_FAILURE_CANNOT_UNDERSTAND, STATUS_PENDING, STATUS_SUCCESS,
-    STATUS_WARNING_SUBOP_INCOMPLETE, STORAGE_SOP_CLASSES, STUDY_ROOT_FIND, STUDY_ROOT_GET,
+    STATUS_WARNING_SUBOP_INCOMPLETE, STORAGE_SOP_CLASSES,
+    STUDY_ROOT_FIND, STUDY_ROOT_GET, STUDY_ROOT_MOVE,
     VERIFICATION_SOP_CLASS,
 };
 use super::mapping::{cget_uids, cfind_to_qido_params, qido_match_to_cfind_dataset, query_level};
 
-// ── Sub-op instance ───────────────────────────────────────────────────────────
+// ── Sub-op instances ──────────────────────────────────────────────────────────
 
 struct SubopInstance {
     sop_class_uid: String,
     sop_instance_uid: String,
     object: InMemDicomObject,
+}
+
+/// A fully-encoded instance ready to be forwarded via C-STORE to a move destination.
+struct CmoveItem {
+    sop_class_uid: String,
+    sop_instance_uid: String,
+    dataset_bytes: Vec<u8>,
+    transfer_syntax: String,
 }
 
 // ── Entry point ───────────────────────────────────────────────────────────────
@@ -74,6 +88,8 @@ pub async fn handle_connection(
         .with_abstract_syntax(PATIENT_ROOT_FIND)
         .with_abstract_syntax(STUDY_ROOT_GET)
         .with_abstract_syntax(PATIENT_ROOT_GET)
+        .with_abstract_syntax(STUDY_ROOT_MOVE)
+        .with_abstract_syntax(PATIENT_ROOT_MOVE)
         .with_abstract_syntax(VERIFICATION_SOP_CLASS)
         .with_transfer_syntax(EXPLICIT_VR_LE)
         .with_transfer_syntax(IMPLICIT_VR_LE)
@@ -184,6 +200,18 @@ where
                     let _ = tokio::task::block_in_place(|| send_command(&mut assoc, ctx_id, rsp));
                 }
             }
+            AssocMessage::CMove { cmd, id_bytes, ctx_id, ts_uid } => {
+                debug!(msg_id = cmd.message_id, sop_class = %cmd.affected_sop_class,
+                       destination = %cmd.move_destination, ctx_id, ts = %ts_uid, "C-MOVE-RQ received");
+                if let Err(e) = handle_cmove(&mut assoc, &cmd, &id_bytes, ctx_id, &ts_uid, backend, config, &peer_ip).await {
+                    error!(error = %e, "C-MOVE processing error");
+                    let rsp = build_cmove_rsp_command(
+                        &cmd.affected_sop_class, cmd.message_id,
+                        STATUS_FAILURE_CANNOT_UNDERSTAND, 0, 0, 0, 0,
+                    );
+                    let _ = tokio::task::block_in_place(|| send_command(&mut assoc, ctx_id, rsp));
+                }
+            }
             AssocMessage::CEcho { cmd, ctx_id } => {
                 debug!(msg_id = cmd.message_id, "C-ECHO-RQ received");
                 if let Err(e) = handle_cecho(&mut assoc, &cmd, ctx_id) {
@@ -234,6 +262,7 @@ where
 enum AssocMessage {
     CFind  { cmd: DimseCommand, id_bytes: Vec<u8>, ctx_id: u8, ts_uid: String },
     CGet   { cmd: DimseCommand, id_bytes: Vec<u8>, ctx_id: u8, ts_uid: String },
+    CMove  { cmd: DimseCommand, id_bytes: Vec<u8>, ctx_id: u8, ts_uid: String },
     CStore { cmd: DimseCommand, data_bytes: Vec<u8>, ctx_id: u8, ts_uid: String },
     CEcho  { cmd: DimseCommand, ctx_id: u8 },
     Release,
@@ -297,6 +326,7 @@ fn dispatch(cmd: DimseCommand, data_bytes: Vec<u8>, ctx_id: u8, ts_uid: String) 
     match cmd.command_field {
         C_FIND_RQ  => AssocMessage::CFind  { cmd, id_bytes: data_bytes, ctx_id, ts_uid },
         C_GET_RQ   => AssocMessage::CGet   { cmd, id_bytes: data_bytes, ctx_id, ts_uid },
+        C_MOVE_RQ  => AssocMessage::CMove  { cmd, id_bytes: data_bytes, ctx_id, ts_uid },
         C_STORE_RQ => AssocMessage::CStore { cmd, data_bytes, ctx_id, ts_uid },
         other      => AssocMessage::Unknown(other),
     }
@@ -571,6 +601,256 @@ where
 
     info!(msg_id = cmd.message_id, completed, failed, warnings, "Sending C-GET-RSP final");
     let rsp = build_cget_rsp_command(
+        &cmd.affected_sop_class, cmd.message_id, final_status,
+        0, completed, failed, warnings,
+    );
+    tokio::task::block_in_place(|| send_command(assoc, ctx_id, rsp))?;
+    Ok(())
+}
+
+// ── C-MOVE ────────────────────────────────────────────────────────────────────
+
+/// Send all `items` to the already-established C-STORE destination association.
+/// Returns `(completed, failed, warnings)`. Must run inside `spawn_blocking`.
+fn run_cmove_inner<S: Read + Write + CloseSocket>(
+    mut assoc: dicom_ul::ClientAssociation<S>,
+    items: Vec<CmoveItem>,
+) -> Result<(u16, u16, u16)> {
+    let mut completed = 0u16;
+    let mut failed = 0u16;
+    let warnings = 0u16;
+
+    for (msg_id, item) in items.into_iter().enumerate() {
+        let pc_id = match find_pc_for_abstract_syntax(&assoc, &item.sop_class_uid) {
+            Some(id) => id,
+            None => {
+                warn!(sop_class = %item.sop_class_uid, "No accepted presentation context for C-MOVE sub-op");
+                failed += 1;
+                continue;
+            }
+        };
+        match execute_cstore(
+            &mut assoc,
+            pc_id,
+            &item.sop_class_uid,
+            &item.sop_instance_uid,
+            item.dataset_bytes,
+            (msg_id + 1) as u16,
+        ) {
+            Ok(()) => {
+                info!(sop_instance = %item.sop_instance_uid, "C-MOVE sub-op stored at destination");
+                completed += 1;
+            }
+            Err(e) => {
+                warn!(sop_instance = %item.sop_instance_uid, error = %e, "C-MOVE sub-op failed at destination");
+                failed += 1;
+            }
+        }
+    }
+
+    let _ = assoc.release();
+    Ok((completed, failed, warnings))
+}
+
+async fn handle_cmove<S>(
+    assoc: &mut ServerAssociation<S>,
+    cmd: &DimseCommand,
+    id_bytes: &[u8],
+    ctx_id: u8,
+    ts_uid: &str,
+    backend: &Backend,
+    config: &Config,
+    peer_ip: &str,
+) -> Result<()>
+where
+    S: Read + Write + CloseSocket,
+    ServerAssociation<S>: SyncAssociation<S>,
+{
+    use crate::config::MoveDestinationConfig;
+
+    let destination = cmd.move_destination.trim().to_string();
+    let identifier = tokio::task::block_in_place(|| decode_dataset(id_bytes, ts_uid))?;
+    let level = query_level(&identifier).unwrap_or_else(|| "STUDY".to_string());
+    info!(msg_id = cmd.message_id, level = %level, destination = %destination, "Processing C-MOVE-RQ");
+
+    // ── Auto-route: RET<port> → peer IP, extracted port, no TLS ─────────────
+    let dest_cfg: MoveDestinationConfig = if let Some(port_str) = destination
+        .to_ascii_uppercase()
+        .strip_prefix("RET")
+        .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
+    {
+        let port: u16 = port_str
+            .parse()
+            .map_err(|_| anyhow!("RET destination port overflow: {}", port_str))?;
+        info!(destination = %destination, host = %peer_ip, port, "C-MOVE auto-route via RET<port>");
+        MoveDestinationConfig {
+            ae_title: destination.clone(),
+            host: peer_ip.to_string(),
+            port,
+            tls_server_name: None,
+            tls_ca_cert: None,
+            tls_client_cert: None,
+            tls_client_key: None,
+        }
+    } else {
+        config
+            .move_destinations
+            .iter()
+            .find(|d| d.ae_title.trim().eq_ignore_ascii_case(&destination))
+            .ok_or_else(|| anyhow!("Unknown move destination AE title: {:?}", destination))?
+            .clone()
+    };
+
+    let (study_uid, series_uid, sop_uid) = cget_uids(&identifier);
+    let study_uid = study_uid.ok_or_else(|| anyhow!("C-MOVE missing StudyInstanceUID"))?;
+
+    // ── Collect instances from the backend ────────────────────────────────────
+    let mut items: Vec<CmoveItem> = Vec::new();
+    let mut prefetch_failed: u16 = 0;
+
+    match backend {
+        Backend::DicomWeb { wado, .. } => {
+            let mut rx = match level.as_str() {
+                "STUDY" | "PATIENT" => wado.retrieve_study(&study_uid).await?,
+                "SERIES" => {
+                    let s = series_uid
+                        .ok_or_else(|| anyhow!("C-MOVE SERIES missing SeriesInstanceUID"))?;
+                    wado.retrieve_series(&study_uid, &s).await?
+                }
+                "IMAGE" => {
+                    let s = series_uid
+                        .ok_or_else(|| anyhow!("C-MOVE IMAGE missing SeriesInstanceUID"))?;
+                    let i = sop_uid
+                        .ok_or_else(|| anyhow!("C-MOVE IMAGE missing SOPInstanceUID"))?;
+                    wado.retrieve_instance(&study_uid, &s, &i).await?
+                }
+                other => {
+                    warn!(level = other, "Unknown QR level for C-MOVE; defaulting to STUDY");
+                    wado.retrieve_study(&study_uid).await?
+                }
+            };
+            while let Some(result) = rx.recv().await {
+                match result {
+                    Err(e) => {
+                        error!(error = %e, "WADO-RS error during C-MOVE prefetch");
+                        prefetch_failed += 1;
+                    }
+                    Ok(wi) => {
+                        match tokio::task::block_in_place(|| encode_dataset(&wi.object, EXPLICIT_VR_LE)) {
+                            Ok(bytes) => items.push(CmoveItem {
+                                sop_class_uid: wi.sop_class_uid,
+                                sop_instance_uid: wi.sop_instance_uid,
+                                dataset_bytes: bytes,
+                                transfer_syntax: EXPLICIT_VR_LE.to_string(),
+                            }),
+                            Err(e) => {
+                                error!(error = %e, "Failed to encode WADO-RS instance for C-MOVE");
+                                prefetch_failed += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Backend::LocalArchive(store) => {
+            let stored = tokio::task::block_in_place(|| {
+                match level.as_str() {
+                    "STUDY" | "PATIENT" => store.get_instances_for_study(&study_uid),
+                    "SERIES" => {
+                        let s = series_uid
+                            .ok_or_else(|| anyhow!("C-MOVE SERIES missing SeriesInstanceUID"))?;
+                        store.get_instances_for_series(&s)
+                    }
+                    "IMAGE" => {
+                        let i = sop_uid
+                            .ok_or_else(|| anyhow!("C-MOVE IMAGE missing SOPInstanceUID"))?;
+                        store.get_instance(&i)
+                    }
+                    other => {
+                        warn!(level = other, "Unknown QR level for C-MOVE; defaulting to STUDY");
+                        store.get_instances_for_study(&study_uid)
+                    }
+                }
+            })?;
+            for si in &stored {
+                match std::fs::read(&si.file_path) {
+                    Err(e) => {
+                        error!(error = %e, path = %si.file_path.display(), "Cannot read archive file for C-MOVE");
+                        prefetch_failed += 1;
+                    }
+                    Ok(bytes) => items.push(CmoveItem {
+                        sop_class_uid: si.sop_class_uid.clone(),
+                        sop_instance_uid: si.sop_instance_uid.clone(),
+                        dataset_bytes: bytes,
+                        transfer_syntax: si.transfer_syntax.clone(),
+                    }),
+                }
+            }
+        }
+        Backend::Dimse { .. } => {
+            return Err(anyhow!("DIMSE SCU backend is not supported for C-MOVE"));
+        }
+    }
+
+    info!(instances = items.len(), prefetch_failed, "C-MOVE: collected instances");
+
+    // ── Forward to destination via C-STORE SCU ────────────────────────────────
+    let (mut completed, mut failed, warnings) = if items.is_empty() {
+        (0u16, 0u16, 0u16)
+    } else {
+        let mut sop_classes: Vec<(String, String)> = items
+            .iter()
+            .map(|i| (i.sop_class_uid.clone(), i.transfer_syntax.clone()))
+            .collect();
+        sop_classes.sort();
+        sop_classes.dedup();
+
+        let calling_ae = config.scp.ae_title.clone();
+        let dest = dest_cfg.clone();
+
+        tokio::task::spawn_blocking(move || {
+            let cfg = DimseClientConfig {
+                host: dest.host.clone(),
+                port: dest.port,
+                calling_ae_title: calling_ae,
+                called_ae_title: dest.ae_title.clone(),
+                max_connections: 1,
+                tls_server_name: dest.tls_server_name.clone(),
+                tls_ca_cert: dest.tls_ca_cert.clone(),
+                tls_client_cert: dest.tls_client_cert.clone(),
+                tls_client_key: dest.tls_client_key.clone(),
+            };
+
+            if cfg.tls_server_name.is_some() {
+                run_cmove_inner(
+                    establish_association_cstore_tls(&cfg, &sop_classes)
+                        .map_err(|e| anyhow!("C-MOVE: cannot connect to {}: {}", dest.ae_title, e))?,
+                    items,
+                )
+            } else {
+                run_cmove_inner(
+                    establish_association_cstore(&cfg, &sop_classes)
+                        .map_err(|e| anyhow!("C-MOVE: cannot connect to {}: {}", dest.ae_title, e))?,
+                    items,
+                )
+            }
+        })
+        .await
+        .map_err(|e| anyhow!("C-MOVE spawn_blocking error: {}", e))??
+    };
+
+    failed += prefetch_failed;
+
+    let final_status = if failed == 0 && warnings == 0 {
+        STATUS_SUCCESS
+    } else if completed == 0 {
+        STATUS_FAILURE_CANNOT_UNDERSTAND
+    } else {
+        STATUS_WARNING_SUBOP_INCOMPLETE
+    };
+
+    info!(msg_id = cmd.message_id, completed, failed, warnings, "Sending C-MOVE-RSP final");
+    let rsp = build_cmove_rsp_command(
         &cmd.affected_sop_class, cmd.message_id, final_status,
         0, completed, failed, warnings,
     );
