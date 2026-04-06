@@ -23,6 +23,12 @@ pub struct FrontendConfig {
     #[serde(default)]
     pub mode: FrontendMode,
     pub dicomweb: Option<DicomWebFrontendConfig>,
+    /// Path to the PEM-encoded TLS certificate chain.
+    /// When both `tls_cert` and `tls_key` are set, both the DICOMWeb HTTPS
+    /// listener and the DICOM SCP use TLS with this certificate.
+    pub tls_cert: Option<PathBuf>,
+    /// Path to the PEM-encoded private key matching `tls_cert`.
+    pub tls_key: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -131,6 +137,16 @@ pub struct DimseClientConfig {
     pub called_ae_title: String,
     #[serde(default = "default_max_associations")]
     pub max_connections: usize,
+    /// Server name (SNI) for DICOM-TLS. Presence enables TLS on this connection.
+    /// Usually the same as `host` unless a DNS name differs from the IP/hostname used to connect.
+    pub tls_server_name: Option<String>,
+    /// Custom CA certificate (PEM) used to verify the PACS certificate.
+    /// When absent, the OS trust store is used.
+    pub tls_ca_cert: Option<PathBuf>,
+    /// Client certificate (PEM) for mutual TLS. Requires `tls_client_key`.
+    pub tls_client_cert: Option<PathBuf>,
+    /// Private key (PEM) for the client certificate.
+    pub tls_client_key: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]

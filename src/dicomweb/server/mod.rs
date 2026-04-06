@@ -7,13 +7,14 @@ pub mod wado;
 
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use axum::{routing::{get, post}, Router};
+use axum_server::tls_rustls::RustlsConfig;
 use tokio::sync::watch;
 use tower_http::trace::TraceLayer;
 use tracing::info;
 
-use crate::{app_state::AppState, config::DicomWebFrontendConfig};
+use crate::{app_state::AppState, config::{DicomWebFrontendConfig, FrontendConfig}};
 
 pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
@@ -42,24 +43,59 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 }
 
 pub async fn run(
-    cfg: &DicomWebFrontendConfig,
+    fe_cfg: &DicomWebFrontendConfig,
+    frontend: &FrontendConfig,
     state: Arc<AppState>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
     let router = build_router(state);
-    let listener = tokio::net::TcpListener::bind(&cfg.bind_addr).await?;
-    info!(addr = %cfg.bind_addr, "DICOMWeb server listening");
+    let addr: std::net::SocketAddr = fe_cfg.bind_addr.parse()
+        .with_context(|| format!("Invalid bind address: {}", fe_cfg.bind_addr))?;
 
-    axum::serve(listener, router)
-        .with_graceful_shutdown(async move {
-            loop {
-                if shutdown.changed().await.is_err() || *shutdown.borrow() {
-                    break;
+    match (&frontend.tls_cert, &frontend.tls_key) {
+        (Some(cert), Some(key)) => {
+            let tls = RustlsConfig::from_pem_file(cert, key).await
+                .with_context(|| format!(
+                    "Failed to load TLS certificate ({}) or key ({})",
+                    cert.display(), key.display()
+                ))?;
+            info!(addr = %addr, "DICOMWeb server listening (HTTPS)");
+            let handle = axum_server::Handle::new();
+            let shutdown_handle = handle.clone();
+            tokio::spawn(async move {
+                loop {
+                    if shutdown.changed().await.is_err() || *shutdown.borrow() {
+                        break;
+                    }
                 }
-            }
-            info!("DICOMWeb server shutting down");
-        })
-        .await?;
+                info!("DICOMWeb server shutting down");
+                shutdown_handle.graceful_shutdown(None);
+            });
+            axum_server::bind_rustls(addr, tls)
+                .handle(handle)
+                .serve(router.into_make_service())
+                .await?;
+        }
+        (None, None) => {
+            info!(addr = %addr, "DICOMWeb server listening (HTTP)");
+            let listener = tokio::net::TcpListener::bind(addr).await?;
+            axum::serve(listener, router)
+                .with_graceful_shutdown(async move {
+                    loop {
+                        if shutdown.changed().await.is_err() || *shutdown.borrow() {
+                            break;
+                        }
+                    }
+                    info!("DICOMWeb server shutting down");
+                })
+                .await?;
+        }
+        _ => {
+            anyhow::bail!(
+                "frontend.dicomweb: both tls_cert and tls_key must be set together"
+            );
+        }
+    }
 
     info!("DICOMWeb server stopped");
     Ok(())

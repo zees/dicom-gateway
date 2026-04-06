@@ -10,7 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 # DICOM Upper Layer (association / PDU)
-dicom-ul = "0.9"
+dicom-ul = { version = "0.9", features = ["sync-tls"] }
 # DICOM objects, elements, transfer syntaxes
 dicom-object = "0.9"
 dicom-core = "0.9"
@@ -23,7 +23,7 @@ dicom-web = "0.5"
 dicom-json = "0.9"
 
 # HTTP client for WADO-RS (reqwest already transitive via dicom-web, but we need it directly)
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "stream"] }
 futures-util = "0.3"
 
 # Async runtime
@@ -44,8 +44,14 @@ clap = { version = "4", features = ["derive"] }
 
 # HTTP server (DICOMWeb frontend)
 axum = "0.7"
+axum-server = { version = "0.7", features = ["tls-rustls"] }
 tower-http = { version = "0.5", features = ["cors", "trace"] }
 multer = "3"
+
+# TLS (shared between DICOMWeb HTTPS and DICOM-TLS)
+rustls = { version = "0.23", default-features = false, features = ["logging", "tls12", "std"] }
+rustls-pemfile = "2"
+rustls-native-certs = "0.8"
 
 # Error handling
 thiserror = "1"

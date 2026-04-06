@@ -1,5 +1,9 @@
 //! Per-connection DICOM association handler.
 
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::sync::Arc;
+
 use anyhow::{anyhow, Context, Result};
 use dicom_encoding::transfer_syntax::TransferSyntaxIndex;
 use dicom_object::InMemDicomObject;
@@ -7,8 +11,7 @@ use dicom_transfer_syntax_registry::TransferSyntaxRegistry;
 use dicom_ul::{
     association::{
         server::{ServerAssociation, ServerAssociationOptions},
-        Association,
-        SyncAssociation,
+        Association, CloseSocket, SyncAssociation,
     },
     pdu::{
         writer::write_pdu,
@@ -16,7 +19,6 @@ use dicom_ul::{
         AssociationRJSource, Pdu, PDataValue, PDataValueType,
     },
 };
-use std::net::TcpStream;
 use tracing::{debug, error, info, warn};
 
 use crate::{
@@ -53,6 +55,7 @@ pub async fn handle_connection(
     socket: TcpStream,
     config: &Config,
     backend: &Backend,
+    tls_config: Option<Arc<rustls::ServerConfig>>,
 ) -> Result<()> {
     let peer = socket
         .peer_addr()
@@ -80,11 +83,33 @@ pub async fn handle_connection(
         opts = opts.with_abstract_syntax(*sop);
     }
 
-    let mut assoc = tokio::task::block_in_place(|| {
+    if let Some(tls) = tls_config {
+        let assoc = tokio::task::block_in_place(|| {
+            opts.tls_config(tls)
+                .establish_tls(socket)
+                .map_err(|e| anyhow!("TLS association negotiation failed: {}", e))
+        })?;
+        return run_association(assoc, peer, peer_ip, config, backend).await;
+    }
+
+    let assoc = tokio::task::block_in_place(|| {
         opts.establish(socket)
             .map_err(|e| anyhow!("Association negotiation failed: {}", e))
     })?;
+    run_association(assoc, peer, peer_ip, config, backend).await
+}
 
+async fn run_association<S>(
+    mut assoc: ServerAssociation<S>,
+    peer: String,
+    peer_ip: String,
+    config: &Config,
+    backend: &Backend,
+) -> Result<()>
+where
+    S: Read + Write + CloseSocket + Send + 'static,
+    ServerAssociation<S>: SyncAssociation<S>,
+{
     info!(peer = %peer, peer_ae = assoc.peer_ae_title(), "Association established");
     debug!(
         acceptor_max_pdu = assoc.acceptor_max_pdu_length(),
@@ -216,7 +241,11 @@ enum AssocMessage {
     Unknown(u16),
 }
 
-fn receive_message(assoc: &mut ServerAssociation<TcpStream>) -> Result<AssocMessage> {
+fn receive_message<S>(assoc: &mut ServerAssociation<S>) -> Result<AssocMessage>
+where
+    S: Read + Write + CloseSocket,
+    ServerAssociation<S>: SyncAssociation<S>,
+{
     let mut cmd_bytes: Vec<u8> = Vec::new();
     let mut data_bytes: Vec<u8> = Vec::new();
     let mut ctx_id: u8 = 0;
@@ -235,7 +264,7 @@ fn receive_message(assoc: &mut ServerAssociation<TcpStream>) -> Result<AssocMess
             }
         }
 
-        let pdu = SyncAssociation::<TcpStream>::receive(assoc)
+        let pdu = assoc.receive()
             .map_err(|e| anyhow!("PDU receive error: {}", e))?;
 
         match pdu {
@@ -275,7 +304,11 @@ fn dispatch(cmd: DimseCommand, data_bytes: Vec<u8>, ctx_id: u8, ts_uid: String) 
 
 // ── C-ECHO ────────────────────────────────────────────────────────────────────
 
-fn handle_cecho(assoc: &mut ServerAssociation<TcpStream>, cmd: &DimseCommand, ctx_id: u8) -> Result<()> {
+fn handle_cecho<S>(assoc: &mut ServerAssociation<S>, cmd: &DimseCommand, ctx_id: u8) -> Result<()>
+where
+    S: Read + Write + CloseSocket,
+    ServerAssociation<S>: SyncAssociation<S>,
+{
     let rsp = build_cecho_rsp_command(&cmd.affected_sop_class, cmd.message_id);
     send_command(assoc, ctx_id, rsp)?;
     info!(msg_id = cmd.message_id, "C-ECHO-RSP sent");
@@ -310,14 +343,18 @@ async fn handle_cstore(
 
 // ── C-FIND ────────────────────────────────────────────────────────────────────
 
-async fn handle_cfind(
-    assoc: &mut ServerAssociation<TcpStream>,
+async fn handle_cfind<S>(
+    assoc: &mut ServerAssociation<S>,
     cmd: &DimseCommand,
     id_bytes: &[u8],
     ctx_id: u8,
     ts_uid: &str,
     backend: &Backend,
-) -> Result<()> {
+) -> Result<()>
+where
+    S: Read + Write + CloseSocket,
+    ServerAssociation<S>: SyncAssociation<S>,
+{
     let identifier = tokio::task::block_in_place(|| decode_dataset(id_bytes, ts_uid))?;
     let level = query_level(&identifier).unwrap_or_else(|| "STUDY".to_string());
     info!(msg_id = cmd.message_id, level = %level, "Processing C-FIND-RQ");
@@ -408,14 +445,18 @@ async fn cfind_dicomweb(
 
 // ── C-GET ─────────────────────────────────────────────────────────────────────
 
-async fn handle_cget(
-    assoc: &mut ServerAssociation<TcpStream>,
+async fn handle_cget<S>(
+    assoc: &mut ServerAssociation<S>,
     cmd: &DimseCommand,
     id_bytes: &[u8],
     ctx_id: u8,
     ts_uid: &str,
     backend: &Backend,
-) -> Result<()> {
+) -> Result<()>
+where
+    S: Read + Write + CloseSocket,
+    ServerAssociation<S>: SyncAssociation<S>,
+{
     let identifier = tokio::task::block_in_place(|| decode_dataset(id_bytes, ts_uid))?;
     let level = query_level(&identifier).unwrap_or_else(|| "STUDY".to_string());
     info!(msg_id = cmd.message_id, level = %level, "Processing C-GET-RQ");
@@ -539,11 +580,15 @@ async fn handle_cget(
 
 /// Send one C-STORE sub-op command+data, receive C-STORE-RSP.
 /// Must be called inside block_in_place.
-fn do_cstore_subop(
-    assoc: &mut ServerAssociation<TcpStream>,
+fn do_cstore_subop<S>(
+    assoc: &mut ServerAssociation<S>,
     subop: &SubopInstance,
     next_msg_id: &mut u16,
-) -> Result<u16> {
+) -> Result<u16>
+where
+    S: Read + Write + CloseSocket,
+    ServerAssociation<S>: SyncAssociation<S>,
+{
     let (store_ctx_id, store_ts) = find_presentation_context(assoc, &subop.sop_class_uid)
         .ok_or_else(|| anyhow!("No presentation context for SOP class {}", subop.sop_class_uid))?;
 
@@ -568,14 +613,18 @@ fn do_cstore_subop(
 /// Send one C-STORE sub-op using raw bytes, transcoding only if the stored
 /// transfer syntax differs from the negotiated one.
 /// Must be called inside block_in_place.
-fn do_cstore_subop_raw(
-    assoc: &mut ServerAssociation<TcpStream>,
+fn do_cstore_subop_raw<S>(
+    assoc: &mut ServerAssociation<S>,
     sop_class_uid: &str,
     sop_instance_uid: &str,
     raw: Vec<u8>,
     stored_ts: &str,
     next_msg_id: &mut u16,
-) -> Result<u16> {
+) -> Result<u16>
+where
+    S: Read + Write + CloseSocket,
+    ServerAssociation<S>: SyncAssociation<S>,
+{
     let (store_ctx_id, negotiated_ts) = find_presentation_context(assoc, sop_class_uid)
         .ok_or_else(|| anyhow!("No presentation context for SOP class {}", sop_class_uid))?;
 
@@ -616,7 +665,7 @@ fn update_counters(status: u16, completed: &mut u16, failed: &mut u16, warnings:
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-fn resolve_ts(assoc: &ServerAssociation<TcpStream>, ctx_id: u8) -> String {
+fn resolve_ts<S: Read + Write + CloseSocket>(assoc: &ServerAssociation<S>, ctx_id: u8) -> String {
     assoc.presentation_contexts().iter()
         .find(|pc| pc.id == ctx_id)
         .map(|pc| pc.transfer_syntax.clone())
@@ -628,21 +677,25 @@ fn log_pdv(pdv: &PDataValue) {
            is_last = pdv.is_last, bytes = pdv.data.len(), "P-DATA PDV");
 }
 
-fn find_presentation_context(assoc: &ServerAssociation<TcpStream>, sop_class_uid: &str) -> Option<(u8, String)> {
+fn find_presentation_context<S: Read + Write + CloseSocket>(assoc: &ServerAssociation<S>, sop_class_uid: &str) -> Option<(u8, String)> {
     use dicom_ul::pdu::PresentationContextResultReason;
     assoc.presentation_contexts().iter()
         .find(|pc| pc.abstract_syntax == sop_class_uid && pc.reason == PresentationContextResultReason::Acceptance)
         .map(|pc| (pc.id, pc.transfer_syntax.clone()))
 }
 
-fn receive_cstore_rsp(assoc: &mut ServerAssociation<TcpStream>) -> Result<u16> {
+fn receive_cstore_rsp<S>(assoc: &mut ServerAssociation<S>) -> Result<u16>
+where
+    S: Read + Write + CloseSocket,
+    ServerAssociation<S>: SyncAssociation<S>,
+{
     let mut cmd_bytes: Vec<u8> = Vec::new();
     let mut cmd_complete = false;
     loop {
         if cmd_complete {
             return Ok(DimseCommand::parse(&cmd_bytes)?.status);
         }
-        let pdu = SyncAssociation::<TcpStream>::receive(assoc)
+        let pdu = assoc.receive()
             .map_err(|e| anyhow!("PDU receive error waiting for C-STORE-RSP: {}", e))?;
         match pdu {
             Pdu::PData { data } => {
@@ -673,9 +726,13 @@ pub fn reject_connection(mut socket: TcpStream) {
     }
 }
 
-fn send_command(assoc: &mut ServerAssociation<TcpStream>, ctx_id: u8, data: Vec<u8>) -> Result<()> {
+fn send_command<S>(assoc: &mut ServerAssociation<S>, ctx_id: u8, data: Vec<u8>) -> Result<()>
+where
+    S: Read + Write + CloseSocket,
+    ServerAssociation<S>: SyncAssociation<S>,
+{
     let bytes = data.len();
-    SyncAssociation::<TcpStream>::send(assoc, &Pdu::PData { data: vec![PDataValue {
+    assoc.send(&Pdu::PData { data: vec![PDataValue {
         presentation_context_id: ctx_id, value_type: PDataValueType::Command,
         is_last: true, data,
     }] }).map_err(|e| anyhow!("Failed to send command PDV: {}", e))?;
@@ -683,9 +740,13 @@ fn send_command(assoc: &mut ServerAssociation<TcpStream>, ctx_id: u8, data: Vec<
     Ok(())
 }
 
-fn send_data(assoc: &mut ServerAssociation<TcpStream>, ctx_id: u8, data: Vec<u8>) -> Result<()> {
+fn send_data<S>(assoc: &mut ServerAssociation<S>, ctx_id: u8, data: Vec<u8>) -> Result<()>
+where
+    S: Read + Write + CloseSocket,
+    ServerAssociation<S>: SyncAssociation<S>,
+{
     let bytes = data.len();
-    SyncAssociation::<TcpStream>::send(assoc, &Pdu::PData { data: vec![PDataValue {
+    assoc.send(&Pdu::PData { data: vec![PDataValue {
         presentation_context_id: ctx_id, value_type: PDataValueType::Data,
         is_last: true, data,
     }] }).map_err(|e| anyhow!("Failed to send data PDV: {}", e))?;
@@ -693,12 +754,16 @@ fn send_data(assoc: &mut ServerAssociation<TcpStream>, ctx_id: u8, data: Vec<u8>
     Ok(())
 }
 
-fn send_data_chunked(
-    assoc: &mut ServerAssociation<TcpStream>,
+fn send_data_chunked<S>(
+    assoc: &mut ServerAssociation<S>,
     ctx_id: u8,
     data: Vec<u8>,
     max_pdu_length: usize,
-) -> Result<()> {
+) -> Result<()>
+where
+    S: Read + Write + CloseSocket,
+    ServerAssociation<S>: SyncAssociation<S>,
+{
     let chunk_size = max_pdu_length.saturating_sub(12).max(512);
     let total = data.len();
     if total == 0 {
@@ -710,7 +775,7 @@ fn send_data_chunked(
         let is_last = end == total;
         let chunk = data[offset..end].to_vec();
         offset = end;
-        SyncAssociation::<TcpStream>::send(assoc, &Pdu::PData { data: vec![PDataValue {
+        assoc.send(&Pdu::PData { data: vec![PDataValue {
             presentation_context_id: ctx_id, value_type: PDataValueType::Data,
             is_last, data: chunk,
         }] }).map_err(|e| anyhow!("Failed to send data PDV chunk: {}", e))?;

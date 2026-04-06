@@ -18,6 +18,9 @@ use dicom_object::InMemDicomObject;
 use dicom_transfer_syntax_registry::entries::IMPLICIT_VR_LITTLE_ENDIAN;
 use tracing::{debug, error, info};
 
+use dicom_ul::association::CloseSocket;
+use std::io::{Read, Write};
+
 use crate::{
     archive::store::{
         cfind_to_archive_filters, instance_row_to_cfind_dataset, requested_tags,
@@ -26,7 +29,7 @@ use crate::{
     backend::Backend,
     dimse::scu::{
         cfind::{execute_cfind, find_study_root_pc},
-        client::establish_association,
+        client::{establish_association, establish_association_tls},
     },
     error::{BrokerError, Result},
     AppState,
@@ -54,6 +57,16 @@ fn dicom_json_response(objects: Vec<InMemDicomObject>) -> Response {
 
 // ─── Core blocking task ────────────────────────────────────────────────────────
 
+fn run_cfind_inner<S: Read + Write + CloseSocket>(
+    mut assoc: dicom_ul::ClientAssociation<S>,
+    identifier_bytes: Vec<u8>,
+) -> Result<Vec<InMemDicomObject>> {
+    let pc_id = find_study_root_pc(&assoc)?;
+    let results = execute_cfind(&mut assoc, pc_id, 1, identifier_bytes)?;
+    assoc.release().map_err(|e| BrokerError::Dimse(e.to_string()))?;
+    Ok(results)
+}
+
 async fn run_cfind(
     state: Arc<AppState>,
     identifier_bytes: Vec<u8>,
@@ -70,11 +83,11 @@ async fn run_cfind(
             tokio::task::spawn_blocking(move || {
                 let _permit = permit;
                 debug!("Establishing DIMSE association");
-                let mut assoc = establish_association(&config)?;
-                let pc_id = find_study_root_pc(&assoc)?;
-                let results = execute_cfind(&mut assoc, pc_id, 1, identifier_bytes)?;
-                assoc.release().map_err(|e| BrokerError::Dimse(e.to_string()))?;
-                Ok(results)
+                if config.tls_server_name.is_some() {
+                    run_cfind_inner(establish_association_tls(&config)?, identifier_bytes)
+                } else {
+                    run_cfind_inner(establish_association(&config)?, identifier_bytes)
+                }
             })
             .await
             .map_err(|e| BrokerError::Config(format!("spawn_blocking join error: {e}")))?

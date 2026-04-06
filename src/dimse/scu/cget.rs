@@ -9,9 +9,10 @@
 //! **This module is fully synchronous** — callers must run it inside
 //! `tokio::task::spawn_blocking`.
 
-use std::net::TcpStream;
+use std::io::{Read, Write};
 
 use dicom_ul::{
+    association::CloseSocket,
     pdu::{PDataValue, PDataValueType, Pdu},
     ClientAssociation,
 };
@@ -41,7 +42,7 @@ pub struct CGetResult {
 // ─── PC lookup ───────────────────────────────────────────────────────────────
 
 /// Find the negotiated presentation-context ID for Study Root C-GET.
-pub fn find_study_root_get_pc(assoc: &ClientAssociation<TcpStream>) -> Result<u8> {
+pub fn find_study_root_get_pc<S: Read + Write + CloseSocket>(assoc: &ClientAssociation<S>) -> Result<u8> {
     assoc
         .presentation_contexts()
         .iter()
@@ -52,8 +53,8 @@ pub fn find_study_root_get_pc(assoc: &ClientAssociation<TcpStream>) -> Result<u8
 
 // ─── PDU helpers ─────────────────────────────────────────────────────────────
 
-fn collect_pdata(
-    assoc: &mut ClientAssociation<TcpStream>,
+fn collect_pdata<S: Read + Write + CloseSocket>(
+    assoc: &mut ClientAssociation<S>,
     want: PDataValueType,
 ) -> Result<(u8, Vec<u8>)> {
     let mut buf = Vec::new();
@@ -79,7 +80,7 @@ fn collect_pdata(
     }
 }
 
-fn send(assoc: &mut ClientAssociation<TcpStream>, pdu: Pdu) -> Result<()> {
+fn send<S: Read + Write + CloseSocket>(assoc: &mut ClientAssociation<S>, pdu: Pdu) -> Result<()> {
     assoc.send(&pdu).map_err(|e| BrokerError::Dimse(e.to_string()))
 }
 
@@ -89,8 +90,8 @@ fn send(assoc: &mut ClientAssociation<TcpStream>, pdu: Pdu) -> Result<()> {
 ///
 /// `identifier_bytes` must be a pre-encoded Implicit VR LE dataset containing
 /// QueryRetrieveLevel and the relevant UID(s).
-pub fn execute_cget(
-    assoc: &mut ClientAssociation<TcpStream>,
+pub fn execute_cget<S: Read + Write + CloseSocket>(
+    assoc: &mut ClientAssociation<S>,
     pc_id: u8,
     message_id: u16,
     identifier_bytes: Vec<u8>,

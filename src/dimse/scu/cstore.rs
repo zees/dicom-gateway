@@ -5,10 +5,10 @@
 //! **This module is fully synchronous** — callers must run it inside
 //! `tokio::task::spawn_blocking`.
 
-use std::io::Write;
-use std::net::TcpStream;
+use std::io::{Read, Write};
 
 use dicom_ul::{
+    association::CloseSocket,
     pdu::{PDataValue, PDataValueType, Pdu},
     ClientAssociation,
 };
@@ -21,8 +21,8 @@ use crate::error::{BrokerError, Result};
 
 /// Find the presentation-context ID accepted for `abstract_syntax`, or `None`
 /// if the PACS rejected it.
-pub fn find_pc_for_abstract_syntax(
-    assoc: &ClientAssociation<TcpStream>,
+pub fn find_pc_for_abstract_syntax<S: Read + Write + CloseSocket>(
+    assoc: &ClientAssociation<S>,
     abstract_syntax: &str,
 ) -> Option<u8> {
     assoc
@@ -39,8 +39,8 @@ pub fn find_pc_for_abstract_syntax(
 /// `dataset_bytes` must be encoded in the transfer syntax that was negotiated
 /// for `pc_id` (check `assoc.presentation_contexts()` after association
 /// establishment).
-pub fn execute_cstore(
-    assoc: &mut ClientAssociation<TcpStream>,
+pub fn execute_cstore<S: Read + Write + CloseSocket>(
+    assoc: &mut ClientAssociation<S>,
     pc_id: u8,
     sop_class: &str,
     sop_instance: &str,

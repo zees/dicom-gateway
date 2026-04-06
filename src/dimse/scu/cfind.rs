@@ -7,13 +7,14 @@
 //! The function is fully synchronous (blocking I/O via dicom-ul).  Callers
 //! must run it inside `tokio::task::spawn_blocking`.
 
-use std::io::Cursor;
+use std::io::{Cursor, Read, Write};
 
 use dicom_object::InMemDicomObject;
 use dicom_transfer_syntax_registry::{
     entries::IMPLICIT_VR_LITTLE_ENDIAN, TransferSyntaxIndex, TransferSyntaxRegistry,
 };
 use dicom_ul::{
+    association::CloseSocket,
     pdu::{PDataValue, PDataValueType, Pdu},
     ClientAssociation,
 };
@@ -24,13 +25,12 @@ use super::{
     encode::{encode_command_dataset, encode_empty, encode_uid, encode_us, parse_command_response},
 };
 use crate::error::{BrokerError, Result};
-use std::net::TcpStream;
 
 // ─── SOP-class lookup ─────────────────────────────────────────────────────────
 
 /// Find the negotiated presentation-context ID for the Study Root C-FIND SOP
 /// class.  Returns an error if the PACS rejected the context.
-pub fn find_study_root_pc(assoc: &ClientAssociation<TcpStream>) -> Result<u8> {
+pub fn find_study_root_pc<S: Read + Write + CloseSocket>(assoc: &ClientAssociation<S>) -> Result<u8> {
     assoc
         .presentation_contexts()
         .iter()
@@ -54,7 +54,7 @@ fn build_cfind_rq(sop_class: &str, message_id: u16) -> Vec<u8> {
 
 // ─── PDU-level helpers ────────────────────────────────────────────────────────
 
-fn collect_pdata(assoc: &mut ClientAssociation<TcpStream>, want: PDataValueType) -> Result<Vec<u8>> {
+fn collect_pdata<S: Read + Write + CloseSocket>(assoc: &mut ClientAssociation<S>, want: PDataValueType) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
     loop {
         match assoc.receive().map_err(|e| BrokerError::Dimse(e.to_string()))? {
@@ -76,7 +76,7 @@ fn collect_pdata(assoc: &mut ClientAssociation<TcpStream>, want: PDataValueType)
     }
 }
 
-fn send(assoc: &mut ClientAssociation<TcpStream>, pdu: Pdu) -> Result<()> {
+fn send<S: Read + Write + CloseSocket>(assoc: &mut ClientAssociation<S>, pdu: Pdu) -> Result<()> {
     assoc.send(&pdu).map_err(|e| BrokerError::Dimse(e.to_string()))
 }
 
@@ -99,8 +99,8 @@ fn parse_identifier(data: Vec<u8>, ts_uid: &str) -> Result<InMemDicomObject> {
 /// [`crate::dicomweb::server::qido::params`] to build it from HTTP query params.
 ///
 /// **This function blocks** — run it inside `tokio::task::spawn_blocking`.
-pub fn execute_cfind(
-    assoc: &mut ClientAssociation<TcpStream>,
+pub fn execute_cfind<S: Read + Write + CloseSocket>(
+    assoc: &mut ClientAssociation<S>,
     pc_id: u8,
     message_id: u16,
     identifier_bytes: Vec<u8>,

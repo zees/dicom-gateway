@@ -5,14 +5,16 @@
 //! `tokio::task::spawn_blocking`; tokio's blocking thread pool provides the
 //! parallelism — one blocking thread per concurrent QIDO request.
 
-use dicom_ul::ClientAssociationOptions;
+use std::net::TcpStream;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Context;
+use dicom_ul::{association::client::TlsStream, ClientAssociation, ClientAssociationOptions};
 use tracing::debug;
 
 use crate::config::DimseClientConfig;
 use crate::error::{BrokerError, Result};
-
-use std::net::TcpStream;
-use std::time::Duration;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
@@ -115,6 +117,146 @@ pub fn establish_association_cget(
     options
         .establish(addr)
         .map_err(|e| BrokerError::Dimse(e.to_string()))
+}
+
+/// Open a DIMSE-TLS association negotiating Study Root C-FIND.
+/// Requires `cfg.tls_server_name` to be set.
+///
+/// **This function blocks.**
+pub fn establish_association_tls(
+    cfg: &DimseClientConfig,
+) -> Result<dicom_ul::ClientAssociation<TlsStream>> {
+    let addr = format!("{}:{}", cfg.host, cfg.port);
+    let tls = build_client_tls(cfg).map_err(|e| BrokerError::Dimse(e.to_string()))?;
+    let server_name = cfg.tls_server_name.as_deref().unwrap_or(cfg.host.as_str());
+    debug!(
+        calling = %cfg.calling_ae_title,
+        called  = %cfg.called_ae_title,
+        addr    = %addr,
+        sni     = %server_name,
+        "Opening DIMSE-TLS association"
+    );
+    ClientAssociationOptions::new()
+        .calling_ae_title(&cfg.calling_ae_title)
+        .called_ae_title(&cfg.called_ae_title)
+        .connection_timeout(CONNECT_TIMEOUT)
+        .read_timeout(READ_TIMEOUT)
+        .with_presentation_context(STUDY_ROOT_FIND, vec![IMPLICIT_VR_LE, EXPLICIT_VR_LE])
+        .tls_config(tls)
+        .server_name(server_name)
+        .establish_tls(addr)
+        .map_err(|e| BrokerError::Dimse(e.to_string()))
+}
+
+/// Open a DIMSE-TLS association negotiating Study Root C-GET plus storage SOP classes.
+///
+/// **This function blocks.**
+pub fn establish_association_cget_tls(
+    cfg: &DimseClientConfig,
+) -> Result<dicom_ul::ClientAssociation<TlsStream>> {
+    let addr = format!("{}:{}", cfg.host, cfg.port);
+    let tls = build_client_tls(cfg).map_err(|e| BrokerError::Dimse(e.to_string()))?;
+    let server_name = cfg.tls_server_name.as_deref().unwrap_or(cfg.host.as_str());
+    debug!(
+        calling = %cfg.calling_ae_title,
+        called  = %cfg.called_ae_title,
+        addr    = %addr,
+        sni     = %server_name,
+        "Opening DIMSE-TLS association (C-GET)"
+    );
+    let mut options = ClientAssociationOptions::new()
+        .calling_ae_title(&cfg.calling_ae_title)
+        .called_ae_title(&cfg.called_ae_title)
+        .connection_timeout(CONNECT_TIMEOUT)
+        .read_timeout(READ_TIMEOUT)
+        .with_presentation_context(STUDY_ROOT_GET, vec![IMPLICIT_VR_LE, EXPLICIT_VR_LE])
+        .tls_config(tls)
+        .server_name(server_name);
+    for sop_class in COMMON_STORAGE_SOP_CLASSES {
+        options = options.with_presentation_context(
+            *sop_class,
+            vec![EXPLICIT_VR_LE, IMPLICIT_VR_LE],
+        );
+    }
+    options
+        .establish_tls(addr)
+        .map_err(|e| BrokerError::Dimse(e.to_string()))
+}
+
+/// Open a DIMSE-TLS association for outbound C-STORE operations.
+///
+/// **This function blocks.**
+pub fn establish_association_cstore_tls(
+    cfg: &DimseClientConfig,
+    sop_classes: &[(String, String)],
+) -> Result<dicom_ul::ClientAssociation<TlsStream>> {
+    let addr = format!("{}:{}", cfg.host, cfg.port);
+    let tls = build_client_tls(cfg).map_err(|e| BrokerError::Dimse(e.to_string()))?;
+    let server_name = cfg.tls_server_name.as_deref().unwrap_or(cfg.host.as_str());
+    debug!(
+        calling = %cfg.calling_ae_title,
+        called  = %cfg.called_ae_title,
+        addr    = %addr,
+        sni     = %server_name,
+        n_sop_classes = sop_classes.len(),
+        "Opening DIMSE-TLS association (C-STORE)"
+    );
+    let mut options = ClientAssociationOptions::new()
+        .calling_ae_title(&cfg.calling_ae_title)
+        .called_ae_title(&cfg.called_ae_title)
+        .connection_timeout(CONNECT_TIMEOUT)
+        .read_timeout(READ_TIMEOUT)
+        .tls_config(tls)
+        .server_name(server_name);
+    for (abs_syn, ts) in sop_classes {
+        options = options.with_presentation_context(
+            abs_syn.as_str(),
+            vec![ts.as_str(), EXPLICIT_VR_LE],
+        );
+    }
+    options
+        .establish_tls(addr)
+        .map_err(|e| BrokerError::Dimse(e.to_string()))
+}
+
+// ─── TLS config builder ───────────────────────────────────────────────────────
+
+fn build_client_tls(cfg: &DimseClientConfig) -> anyhow::Result<Arc<rustls::ClientConfig>> {
+    let mut root_store = rustls::RootCertStore::empty();
+
+    if let Some(ca_path) = &cfg.tls_ca_cert {
+        let pem = std::fs::read(ca_path)
+            .with_context(|| format!("Cannot read CA cert {}", ca_path.display()))?;
+        let mut cursor = std::io::Cursor::new(pem);
+        for cert in rustls_pemfile::certs(&mut cursor) {
+            root_store.add(cert.with_context(|| "Invalid CA certificate")?)?;
+        }
+    } else {
+        for cert in rustls_native_certs::load_native_certs().certs {
+            root_store.add(cert).ok();
+        }
+    }
+
+    let builder = rustls::ClientConfig::builder().with_root_certificates(root_store);
+
+    let config = match (&cfg.tls_client_cert, &cfg.tls_client_key) {
+        (Some(cert_path), Some(key_path)) => {
+            let pem = std::fs::read(cert_path)
+                .with_context(|| format!("Cannot read client cert {}", cert_path.display()))?;
+            let certs: Vec<_> = rustls_pemfile::certs(&mut std::io::Cursor::new(pem))
+                .collect::<std::result::Result<_, _>>()
+                .context("Invalid client certificate")?;
+            let key_pem = std::fs::read(key_path)
+                .with_context(|| format!("Cannot read client key {}", key_path.display()))?;
+            let key = rustls_pemfile::private_key(&mut std::io::Cursor::new(key_pem))
+                .context("Cannot parse private key")?
+                .context("No private key found")?;
+            builder.with_client_auth_cert(certs, key).context("Invalid client cert/key")?
+        }
+        _ => builder.with_no_client_auth(),
+    };
+
+    Ok(Arc::new(config))
 }
 
 /// Open a DIMSE association negotiating the given `(abstract_syntax, transfer_syntax)`

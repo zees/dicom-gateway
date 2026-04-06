@@ -165,7 +165,7 @@ pub async fn run_frontend(
             };
             info!(addr = %fe_cfg.bind_addr, "Frontend: DICOMWeb HTTP server");
             let state = Arc::new(AppState::new(backend));
-            dicomweb::server::run(fe_cfg, state, stop_rx).await
+            dicomweb::server::run(fe_cfg, &config.frontend, state, stop_rx).await
         }
         FrontendMode::Both => {
             // Open one ArchiveStore and share it between both frontends.
@@ -181,6 +181,7 @@ pub async fn run_frontend(
 
             let fe_cfg = config.frontend.dicomweb.clone()
                 .ok_or_else(|| anyhow!("[frontend.dicomweb] section missing"))?;
+            let frontend_cfg = config.frontend.clone();
 
             info!(
                 scp = format!("{}:{}", config.scp.host, config.scp.port),
@@ -190,7 +191,7 @@ pub async fn run_frontend(
 
             tokio::try_join!(
                 dimse::scp::run(config, scp_backend, stop_rx.clone()),
-                dicomweb::server::run(&fe_cfg, http_state, stop_rx),
+                dicomweb::server::run(&fe_cfg, &frontend_cfg, http_state, stop_rx),
             ).map(|_| ())
         }
     }

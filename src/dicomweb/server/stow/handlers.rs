@@ -15,11 +15,14 @@ use dicom_transfer_syntax_registry::entries::EXPLICIT_VR_LITTLE_ENDIAN;
 use futures_util::stream::once;
 use tracing::{debug, error, info, warn};
 
+use dicom_ul::association::CloseSocket;
+use std::io::{Read, Write};
+
 use crate::{
     archive::store::extract_instance_metadata,
     backend::Backend,
     dimse::scu::{
-        client::establish_association_cstore,
+        client::{establish_association_cstore, establish_association_cstore_tls},
         cstore::{execute_cstore, find_pc_for_abstract_syntax},
     },
     error::BrokerError,
@@ -87,6 +90,47 @@ async fn parse_instances(
     Ok(instances)
 }
 
+// ─── Core blocking task ───────────────────────────────────────────────────────
+
+fn run_cstore_inner<S: Read + Write + CloseSocket>(
+    mut assoc: dicom_ul::ClientAssociation<S>,
+    instances: Vec<StowInstance>,
+) -> crate::error::Result<(Vec<String>, Vec<String>)> {
+    let mut succeeded: Vec<String> = Vec::new();
+    let mut failed: Vec<String> = Vec::new();
+
+    for (msg_id, instance) in instances.into_iter().enumerate() {
+        let pc_id = match find_pc_for_abstract_syntax(&assoc, &instance.sop_class_uid) {
+            Some(id) => id,
+            None => {
+                warn!(sop_class = %instance.sop_class_uid, "No accepted presentation context");
+                failed.push(instance.sop_instance_uid);
+                continue;
+            }
+        };
+        match execute_cstore(
+            &mut assoc,
+            pc_id,
+            &instance.sop_class_uid,
+            &instance.sop_instance_uid,
+            instance.dataset_bytes,
+            (msg_id + 1) as u16,
+        ) {
+            Ok(()) => {
+                info!(sop_instance = %instance.sop_instance_uid, "Stored instance");
+                succeeded.push(instance.sop_instance_uid);
+            }
+            Err(e) => {
+                warn!(sop_instance = %instance.sop_instance_uid, error = %e, "Failed to store");
+                failed.push(instance.sop_instance_uid);
+            }
+        }
+    }
+
+    assoc.release().map_err(|e| BrokerError::Dimse(e.to_string()))?;
+    Ok((succeeded, failed))
+}
+
 // ─── Backend dispatch ─────────────────────────────────────────────────────────
 
 async fn run_store(
@@ -111,42 +155,17 @@ async fn run_store(
             tokio::task::spawn_blocking(move || {
                 let _permit = permit;
                 debug!("Establishing C-STORE association");
-                let mut assoc = establish_association_cstore(&config, &sop_classes)?;
-
-                let mut succeeded: Vec<String> = Vec::new();
-                let mut failed: Vec<String> = Vec::new();
-
-                for (msg_id, instance) in instances.into_iter().enumerate() {
-                    let pc_id = match find_pc_for_abstract_syntax(&assoc, &instance.sop_class_uid) {
-                        Some(id) => id,
-                        None => {
-                            warn!(sop_class = %instance.sop_class_uid, "No accepted presentation context");
-                            failed.push(instance.sop_instance_uid);
-                            continue;
-                        }
-                    };
-
-                    match execute_cstore(
-                        &mut assoc,
-                        pc_id,
-                        &instance.sop_class_uid,
-                        &instance.sop_instance_uid,
-                        instance.dataset_bytes,
-                        (msg_id + 1) as u16,
-                    ) {
-                        Ok(()) => {
-                            info!(sop_instance = %instance.sop_instance_uid, "Stored instance");
-                            succeeded.push(instance.sop_instance_uid);
-                        }
-                        Err(e) => {
-                            warn!(sop_instance = %instance.sop_instance_uid, error = %e, "Failed to store");
-                            failed.push(instance.sop_instance_uid);
-                        }
-                    }
+                if config.tls_server_name.is_some() {
+                    run_cstore_inner(
+                        establish_association_cstore_tls(&config, &sop_classes)?,
+                        instances,
+                    )
+                } else {
+                    run_cstore_inner(
+                        establish_association_cstore(&config, &sop_classes)?,
+                        instances,
+                    )
                 }
-
-                assoc.release().map_err(|e| BrokerError::Dimse(e.to_string()))?;
-                Ok((succeeded, failed))
             })
             .await
             .map_err(|e| BrokerError::Config(format!("spawn_blocking join error: {e}")))?

@@ -14,11 +14,14 @@ use dicom_transfer_syntax_registry::{
 };
 use tracing::{debug, error, info};
 
+use dicom_ul::association::CloseSocket;
+use std::io::{Read, Write};
+
 use crate::{
     backend::Backend,
     dimse::scu::{
         cget::{execute_cget, find_study_root_get_pc, CGetResult},
-        client::establish_association_cget,
+        client::{establish_association_cget, establish_association_cget_tls},
         encode::{encode_identifier_dataset, encode_str, encode_uid},
     },
     error::BrokerError,
@@ -63,6 +66,17 @@ fn instance_identifier(study_uid: &str, series_uid: &str, sop_uid: &str) -> Vec<
 
 // ─── Core blocking task ───────────────────────────────────────────────────────
 
+fn run_cget_inner<S: Read + Write + CloseSocket>(
+    mut assoc: dicom_ul::ClientAssociation<S>,
+    identifier_bytes: Vec<u8>,
+) -> crate::error::Result<Vec<CGetResult>> {
+    use crate::error::BrokerError;
+    let pc_id = find_study_root_get_pc(&assoc)?;
+    let results = execute_cget(&mut assoc, pc_id, 1, identifier_bytes)?;
+    assoc.release().map_err(|e| BrokerError::Dimse(e.to_string()))?;
+    Ok(results)
+}
+
 async fn run_cget(
     state: Arc<AppState>,
     query: WadoQuery,
@@ -84,11 +98,11 @@ async fn run_cget(
             tokio::task::spawn_blocking(move || {
                 let _permit = permit;
                 debug!("Establishing C-GET association");
-                let mut assoc = establish_association_cget(&config)?;
-                let pc_id = find_study_root_get_pc(&assoc)?;
-                let results = execute_cget(&mut assoc, pc_id, 1, identifier_bytes)?;
-                assoc.release().map_err(|e| BrokerError::Dimse(e.to_string()))?;
-                Ok(results)
+                if config.tls_server_name.is_some() {
+                    run_cget_inner(establish_association_cget_tls(&config)?, identifier_bytes)
+                } else {
+                    run_cget_inner(establish_association_cget(&config)?, identifier_bytes)
+                }
             })
             .await
             .map_err(|e| BrokerError::Config(format!("spawn_blocking join error: {e}")))?

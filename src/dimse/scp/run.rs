@@ -1,6 +1,7 @@
 //! DICOM SCP TCP listener.
 
 use anyhow::{anyhow, Context, Result};
+use std::io::BufReader;
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
@@ -22,13 +23,21 @@ pub async fn run(
         .await
         .with_context(|| format!("Cannot bind DICOM SCP to {}", bind_addr))?;
 
-    info!(
-        address = %bind_addr,
-        ae_title = %config.scp.ae_title,
-        max_associations = config.scp.max_associations,
-        "DICOM SCP listening"
-    );
-
+    // Build TLS config once, shared across all accepted connections.
+    let tls_config = match (&config.frontend.tls_cert, &config.frontend.tls_key) {
+        (Some(cert), Some(key)) => {
+            let cfg = build_server_tls(cert, key)?;
+            info!(address = %bind_addr, ae_title = %config.scp.ae_title, "DICOM SCP listening (TLS)");
+            Some(Arc::new(cfg))
+        }
+        (None, None) => {
+            info!(address = %bind_addr, ae_title = %config.scp.ae_title, "DICOM SCP listening");
+            None
+        }
+        _ => anyhow::bail!(
+            "frontend.tls_cert and frontend.tls_key must both be set (or both absent)"
+        ),
+    };
     let config = Arc::new(config);
     let semaphore = Arc::new(Semaphore::new(config.scp.max_associations));
 
@@ -66,10 +75,11 @@ pub async fn run(
 
                         let config = Arc::clone(&config);
                         let backend = Arc::clone(&backend);
+                        let tls = tls_config.clone();
 
                         tokio::spawn(async move {
                             let _permit = permit;
-                            if let Err(e) = handle_connection(std_stream, &config, &backend).await {
+                            if let Err(e) = handle_connection(std_stream, &config, &backend, tls).await {
                                 error!(peer = %peer_addr, error = %e, "Connection handler error");
                             }
                         });
@@ -90,4 +100,26 @@ pub async fn run(
 
     info!("DICOM SCP stopped");
     Ok(())
+}
+
+fn build_server_tls(
+    cert_path: &std::path::Path,
+    key_path: &std::path::Path,
+) -> Result<rustls::ServerConfig> {
+    let cert_pem = std::fs::read(cert_path)
+        .with_context(|| format!("Cannot read TLS certificate {}", cert_path.display()))?;
+    let certs: Vec<_> = rustls_pemfile::certs(&mut BufReader::new(cert_pem.as_slice()))
+        .collect::<std::result::Result<_, _>>()
+        .with_context(|| "Invalid TLS certificate")?;
+
+    let key_pem = std::fs::read(key_path)
+        .with_context(|| format!("Cannot read TLS private key {}", key_path.display()))?;
+    let key = rustls_pemfile::private_key(&mut BufReader::new(key_pem.as_slice()))
+        .context("Cannot parse TLS private key")?
+        .ok_or_else(|| anyhow!("No private key found in {}", key_path.display()))?;
+
+    rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .context("Invalid TLS certificate or key")
 }
