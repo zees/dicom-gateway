@@ -48,7 +48,7 @@ A legacy DICOM application (modality, PACS, workstation) sends DIMSE requests to
 which translates and forwards them to a DICOMWeb server.
 
 ```
-  ┌─────────────────────┐          ┌──────────────────────┐          ┌─────────────────────┐
+  ┌─────────────────────┐          ┌───────────────────────┐          ┌─────────────────────┐
   │   Legacy DICOM App  │          │     dicom-broker      │          │   DICOMWeb Server   │
   │  (modality / PACS)  │          │                       │          │  (VNA / cloud PACS) │
   │                     │  DIMSE   │  ┌─────────────────┐  │  HTTPS   │                     │
@@ -60,7 +60,7 @@ which translates and forwards them to a DICOMWeb server.
                                    │  │  DICOMWeb       │  │
                                    │  │  backend        │  │
                                    │  └─────────────────┘  │
-                                   └──────────────────────┘
+                                   └───────────────────────┘
 ```
 
 ```toml
@@ -90,7 +90,7 @@ Same as Scenario 1, but the broker accepts DICOM-TLS connections so the network 
 from the calling AE to the broker is encrypted.
 
 ```
-  ┌─────────────────────┐          ┌──────────────────────┐          ┌─────────────────────┐
+  ┌─────────────────────┐          ┌───────────────────────┐          ┌─────────────────────┐
   │   Legacy DICOM App  │          │     dicom-broker      │          │   DICOMWeb Server   │
   │  (TLS-capable)      │          │                       │          │  (VNA / cloud PACS) │
   │                     │ DICOM-   │  ┌─────────────────┐  │  HTTPS   │                     │
@@ -102,7 +102,7 @@ from the calling AE to the broker is encrypted.
                                    │  │  DICOMWeb       │  │
                                    │  │  backend        │  │
                                    │  └─────────────────┘  │
-                                   └──────────────────────┘
+                                   └───────────────────────┘
 ```
 
 ```toml
@@ -131,7 +131,7 @@ A DICOMWeb-capable client (viewer, AI application, web frontend) queries the bro
 REST; the broker translates and forwards to a legacy DIMSE-only PACS.
 
 ```
-  ┌─────────────────────┐          ┌──────────────────────┐          ┌─────────────────────┐
+  ┌─────────────────────┐          ┌───────────────────────┐          ┌─────────────────────┐
   │   DICOMWeb Client   │          │     dicom-broker      │          │    Legacy PACS      │
   │  (viewer / AI app)  │          │                       │          │  (DIMSE only)       │
   │                     │  HTTP    │  ┌─────────────────┐  │  DIMSE   │                     │
@@ -143,7 +143,7 @@ REST; the broker translates and forwards to a legacy DIMSE-only PACS.
                                    │  │  DIMSE SCU      │  │
                                    │  │  backend        │  │
                                    │  └─────────────────┘  │
-                                   └──────────────────────┘
+                                   └───────────────────────┘
 ```
 
 ```toml
@@ -171,7 +171,7 @@ max_connections  = 10
 Fully encrypted end-to-end: HTTPS inbound from the client, DICOM-TLS outbound to the PACS.
 
 ```
-  ┌─────────────────────┐          ┌──────────────────────┐          ┌─────────────────────┐
+  ┌─────────────────────┐          ┌───────────────────────┐          ┌─────────────────────┐
   │   DICOMWeb Client   │          │     dicom-broker      │          │    Legacy PACS      │
   │  (viewer / AI app)  │          │                       │          │  (DICOM-TLS)        │
   │                     │  HTTPS   │  ┌─────────────────┐  │ DICOM-   │                     │
@@ -183,7 +183,7 @@ Fully encrypted end-to-end: HTTPS inbound from the client, DICOM-TLS outbound to
                                    │  │  DIMSE-TLS SCU  │  │
                                    │  │  backend        │  │
                                    │  └─────────────────┘  │
-                                   └──────────────────────┘
+                                   └───────────────────────┘
 ```
 
 ```toml
@@ -218,8 +218,8 @@ Both a DIMSE SCP and a DICOMWeb HTTP server run side-by-side, sharing the same a
 Modalities store via DIMSE; viewers retrieve via DICOMWeb (or vice versa).
 
 ```
-  ┌─────────────────────┐          ┌──────────────────────────────────┐
-  │    DICOM Modality   │ DICOM-   │           dicom-broker           │
+  ┌─────────────────────┐          ┌─────────────────────────────────┐
+  │    DICOM Modality   │ DICOM-   │           dicom-broker          │
   │   (C-STORE sender)  │ TLS ─────▶  ┌──────────────────────────┐   │
   └─────────────────────┘          │  │      DIMSE SCP           │   │
                                    │  │      frontend (TLS)      │   │
@@ -234,7 +234,7 @@ Modalities store via DIMSE; viewers retrieve via DICOMWeb (or vice versa).
   └─────────────────────┘          │  │   DICOMWeb HTTP(S)       │   │
                                    │  │   frontend               │   │
                                    │  └──────────────────────────┘   │
-                                   └──────────────────────────────────┘
+                                   └─────────────────────────────────┘
 ```
 
 ```toml
@@ -276,7 +276,7 @@ The broker acts as a transparent DICOMWeb gateway, e.g. to add TLS termination,
 authentication, or routing in front of a DICOMWeb server.
 
 ```
-  ┌─────────────────────┐          ┌──────────────────────┐          ┌─────────────────────┐
+  ┌─────────────────────┐          ┌───────────────────────┐          ┌─────────────────────┐
   │   DICOMWeb Client   │          │     dicom-broker      │          │   DICOMWeb Server   │
   │  (viewer / AI app)  │          │                       │          │  (VNA / cloud PACS) │
   │                     │  HTTPS   │  ┌─────────────────┐  │  HTTPS   │                     │
@@ -288,7 +288,7 @@ authentication, or routing in front of a DICOMWeb server.
                                    │  │  DICOMWeb       │  │
                                    │  │  backend        │  │
                                    │  └─────────────────┘  │
-                                   └──────────────────────┘
+                                   └───────────────────────┘
 ```
 
 ```toml
