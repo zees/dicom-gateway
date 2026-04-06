@@ -8,13 +8,13 @@ use tracing::{error, info, warn};
 
 use crate::{
     backend::Backend,
-    config::{BackendMode, Config},
-    dicomweb::{qido::QidoClient, stow::StowClient, wado::WadoClient},
+    config::Config,
 };
 use super::handler::{handle_connection, reject_connection};
 
 pub async fn run(
     config: Config,
+    backend: Arc<Backend>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
     let bind_addr = format!("{}:{}", config.scp.host, config.scp.port);
@@ -28,30 +28,6 @@ pub async fn run(
         max_associations = config.scp.max_associations,
         "DICOM SCP listening"
     );
-    info!("DICOM SCP listening on: {}@{}:{}", config.scp.ae_title, config.scp.host, config.scp.port);
-
-    let backend: Arc<Backend> = match config.backend.mode {
-        BackendMode::DicomWeb => {
-            let dw = config.dicomweb.as_ref()
-                .ok_or_else(|| anyhow!("[dicomweb] section missing"))?;
-            info!("Backend: DICOMWeb — {}", dw.base_url);
-            Arc::new(Backend::DicomWeb {
-                qido: Arc::new(QidoClient::new(dw)),
-                wado: Arc::new(WadoClient::new(dw)),
-                stow: Arc::new(StowClient::new(dw)),
-            })
-        }
-        BackendMode::Archive => {
-            let arc_cfg = config.archive.as_ref()
-                .ok_or_else(|| anyhow!("[archive] section missing"))?;
-            info!(dir = %arc_cfg.dir.display(), "Backend: local archive");
-            let dir = arc_cfg.dir.clone();
-            let store = tokio::task::block_in_place(|| {
-                crate::archive::store::ArchiveStore::open(dir)
-            })?;
-            Arc::new(Backend::LocalArchive(Arc::new(store)))
-        }
-    };
 
     let config = Arc::new(config);
     let semaphore = Arc::new(Semaphore::new(config.scp.max_associations));

@@ -1,4 +1,6 @@
+mod app_state;
 mod config;
+mod error;
 mod dimse;
 mod dicomweb;
 mod archive;
@@ -6,18 +8,24 @@ mod backend;
 #[cfg(windows)]
 mod service;
 
-use anyhow::Result;
+pub use app_state::AppState;
+
+use anyhow::{anyhow, Result};
 use clap::{Parser, Subcommand};
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 use tracing::info;
 use tracing_subscriber::{fmt, EnvFilter, Layer, layer::SubscriberExt, util::SubscriberInitExt};
+
+use backend::Backend;
+use config::{BackendMode, FrontendMode};
+use dicomweb::client::{qido::QidoClient, stow::StowClient, wado::WadoClient};
 
 // ── CLI definition ────────────────────────────────────────────────────────────
 
 #[derive(Parser)]
 #[command(
     name = "dicom-broker",
-    about = "DICOM-DIMSE-to-DICOMWeb broker",
+    about = "DICOM broker — configurable DIMSE/DICOMWeb frontend and backend",
     version
 )]
 struct Cli {
@@ -54,13 +62,8 @@ enum Command {
 // ── Entry point ───────────────────────────────────────────────────────────────
 
 fn main() -> Result<()> {
-    // On Windows, if the process was started by the Service Control Manager
-    // (i.e. no interactive terminal / no CLI arguments pointing to subcommands),
-    // hand control to the service dispatcher.  This blocks until the service
-    // stops, then returns true.
     #[cfg(windows)]
     {
-        // Only attempt service dispatch when invoked without explicit subcommands
         let has_subcommand = std::env::args().len() > 1
             && !matches!(
                 std::env::args().nth(1).as_deref(),
@@ -71,19 +74,16 @@ fn main() -> Result<()> {
 
         if !has_subcommand {
             if service::try_dispatch() {
-                // Was running as a service; SCM dispatch finished.
                 return Ok(());
             }
         }
     }
 
-    println!("DICOM Broker - DICOM-DIMSE-to-DICOMWeb bridge");
-    println!("=============================================");
+    println!("DICOM Broker");
+    println!("============");
 
     let cli = Cli::parse();
-    info!("Loading configuration from: {}", cli.config.display());
     let config = config::load(&cli.config)?;
-    info!("Starting logging");
     init_logging(&config.log)?;
 
     match cli.command.unwrap_or(Command::Run) {
@@ -110,24 +110,119 @@ fn main() -> Result<()> {
                     info!("Shutdown signal received");
                     stop_tx.send(true).ok();
                 });
-                dimse::scp::run(config, stop_rx).await
+                run_frontend(config, stop_rx).await
             })
         }
 
         #[cfg(windows)]
         Command::Install => service::install(cli.config.to_str().unwrap_or("config.toml")),
-
         #[cfg(windows)]
         Command::Uninstall => service::uninstall(),
-
         #[cfg(windows)]
         Command::Start => service::start(),
-
         #[cfg(windows)]
         Command::Stop => service::stop(),
     }
 }
 
+pub async fn run_frontend(
+    config: config::Config,
+    stop_rx: tokio::sync::watch::Receiver<bool>,
+) -> Result<()> {
+    match config.frontend.mode {
+        FrontendMode::Dimse => {
+            let backend = Arc::new(build_scp_backend(&config)?);
+            info!("Frontend: DIMSE SCP");
+            dimse::scp::run(config, backend, stop_rx).await
+        }
+        FrontendMode::DicomWeb => {
+            let fe_cfg = config.frontend.dicomweb.as_ref()
+                .ok_or_else(|| anyhow!("[frontend.dicomweb] section missing"))?;
+            let backend = match config.backend.mode {
+                BackendMode::Dimse => {
+                    let dimse_cfg = config.dimse_client.clone()
+                        .ok_or_else(|| anyhow!("[dimse_client] section missing"))?;
+                    let max_conn = dimse_cfg.max_connections;
+                    info!(host = %dimse_cfg.host, port = dimse_cfg.port, "Backend: DIMSE SCU");
+                    Backend::Dimse {
+                        config: Arc::new(dimse_cfg),
+                        semaphore: Arc::new(tokio::sync::Semaphore::new(max_conn)),
+                    }
+                }
+                BackendMode::Archive => {
+                    let arc_cfg = config.archive.as_ref()
+                        .ok_or_else(|| anyhow!("[archive] section missing"))?;
+                    info!(dir = %arc_cfg.dir.display(), "Backend: local archive");
+                    let dir = arc_cfg.dir.clone();
+                    let store = tokio::task::block_in_place(|| {
+                        crate::archive::store::ArchiveStore::open(dir)
+                    })?;
+                    Backend::LocalArchive(Arc::new(store))
+                }
+                BackendMode::DicomWeb => {
+                    return Err(anyhow!("backend.mode = \"dicomweb\" is not supported with the DICOMWeb HTTP frontend"));
+                }
+            };
+            info!(addr = %fe_cfg.bind_addr, "Frontend: DICOMWeb HTTP server");
+            let state = Arc::new(AppState::new(backend));
+            dicomweb::server::run(fe_cfg, state, stop_rx).await
+        }
+        FrontendMode::Both => {
+            // Open one ArchiveStore and share it between both frontends.
+            let arc_cfg = config.archive.as_ref()
+                .ok_or_else(|| anyhow!("[archive] section missing"))?;
+            let store = Arc::new(tokio::task::block_in_place(|| {
+                crate::archive::store::ArchiveStore::open(arc_cfg.dir.clone())
+            })?);
+            info!(dir = %arc_cfg.dir.display(), "Backend: local archive (shared)");
+
+            let scp_backend = Arc::new(Backend::LocalArchive(Arc::clone(&store)));
+            let http_state = Arc::new(AppState::new(Backend::LocalArchive(Arc::clone(&store))));
+
+            let fe_cfg = config.frontend.dicomweb.clone()
+                .ok_or_else(|| anyhow!("[frontend.dicomweb] section missing"))?;
+
+            info!(
+                scp = format!("{}:{}", config.scp.host, config.scp.port),
+                http = %fe_cfg.bind_addr,
+                "Frontend: DIMSE SCP + DICOMWeb HTTP"
+            );
+
+            tokio::try_join!(
+                dimse::scp::run(config, scp_backend, stop_rx.clone()),
+                dicomweb::server::run(&fe_cfg, http_state, stop_rx),
+            ).map(|_| ())
+        }
+    }
+}
+
+/// Build the backend for the DIMSE SCP frontend from config.
+fn build_scp_backend(config: &config::Config) -> Result<Backend> {
+    match config.backend.mode {
+        BackendMode::DicomWeb => {
+            let dw = config.dicomweb.as_ref()
+                .ok_or_else(|| anyhow!("[dicomweb] section missing"))?;
+            info!("Backend: DICOMWeb — {}", dw.base_url);
+            Ok(Backend::DicomWeb {
+                qido: Arc::new(QidoClient::new(dw)),
+                wado: Arc::new(WadoClient::new(dw)),
+                stow: Arc::new(StowClient::new(dw)),
+            })
+        }
+        BackendMode::Dimse => {
+            Err(anyhow!("backend.mode = \"dimse\" is not supported with the DIMSE SCP frontend"))
+        }
+        BackendMode::Archive => {
+            let arc_cfg = config.archive.as_ref()
+                .ok_or_else(|| anyhow!("[archive] section missing"))?;
+            info!(dir = %arc_cfg.dir.display(), "Backend: local archive");
+            let store = tokio::task::block_in_place(|| {
+                crate::archive::store::ArchiveStore::open(arc_cfg.dir.clone())
+            })?;
+            Ok(Backend::LocalArchive(Arc::new(store)))
+        }
+    }
+}
 
 // ── Logging initialisation ────────────────────────────────────────────────────
 
@@ -137,16 +232,12 @@ fn init_logging(log: &config::LogConfig) -> Result<()> {
     match &log.file {
         Some(path) => {
             let path = std::path::Path::new(path);
-            let dir = path
-                .parent()
-                .unwrap_or_else(|| std::path::Path::new("."));
+            let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
             let file_name = path.file_name().unwrap_or_else(|| std::ffi::OsStr::new("dicom-broker.log"));
             let appender = tracing_appender::rolling::never(dir, file_name);
             let (non_blocking, guard) = tracing_appender::non_blocking(appender);
-            // Leak the guard so the background flusher lives for the whole program.
             std::mem::forget(guard);
 
-            // File layer: respects the configured log level.
             let file_layer = fmt::layer()
                 .with_thread_ids(true)
                 .with_target(true)
@@ -154,7 +245,6 @@ fn init_logging(log: &config::LogConfig) -> Result<()> {
                 .with_writer(non_blocking)
                 .with_filter(filter);
 
-            // Stdout layer: always shows INFO and above so operators see activity.
             let stdout_layer = fmt::layer()
                 .with_thread_ids(true)
                 .with_target(true)

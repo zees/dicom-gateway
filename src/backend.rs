@@ -1,17 +1,27 @@
-//! Backend abstraction: DICOMWeb forwarding or local file archive.
+//! Backend abstraction: DICOMWeb forwarding, DIMSE SCU, or local file archive.
 
 use std::sync::Arc;
 
+use tokio::sync::Semaphore;
+
 use crate::{
     archive::store::ArchiveStore,
-    dicomweb::{qido::QidoClient, stow::StowClient, wado::WadoClient},
+    config::DimseClientConfig,
+    dicomweb::client::{qido::QidoClient, stow::StowClient, wado::WadoClient},
 };
 
 pub enum Backend {
+    /// Forward to a DICOMWeb server (used by DIMSE SCP frontend).
     DicomWeb {
         qido: Arc<QidoClient>,
         wado: Arc<WadoClient>,
         stow: Arc<StowClient>,
     },
+    /// Reach a PACS via DIMSE SCU (used by DICOMWeb HTTP frontend).
+    Dimse {
+        config: Arc<DimseClientConfig>,
+        semaphore: Arc<Semaphore>,
+    },
+    /// Local file archive backed by SQLite (used by both frontends).
     LocalArchive(Arc<ArchiveStore>),
 }

@@ -9,6 +9,14 @@ port = 11112
 max_pdu_length = 4194304
 max_associations = 200
 
+[frontend]
+mode = "both"
+#mode = "dicom_web"
+#mode = "dimse"
+
+[frontend.dicomweb]
+bind_addr = "0.0.0.0:5136"
+
 [backend]
 mode = "archive"
 

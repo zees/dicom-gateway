@@ -63,7 +63,7 @@ fn run_service(_arguments: Vec<OsString>) -> Result<()> {
 
     let rt = tokio::runtime::Runtime::new()?;
     let result = rt.block_on(async move {
-        crate::dimse::scp::run(config, stop_rx).await
+        crate::run_frontend(config, stop_rx).await
     });
 
     let exit_code = match result {

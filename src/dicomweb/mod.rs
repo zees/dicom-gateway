@@ -1,5 +1,4 @@
-//! DICOMWeb client sub-modules (QIDO-RS and WADO-RS).
+//! DICOMWeb sub-modules: client (backend) and server (frontend).
 
-pub mod qido;
-pub mod wado;
-pub mod stow;
+pub mod client;
+pub mod server;
