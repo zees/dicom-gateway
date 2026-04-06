@@ -12,7 +12,7 @@ Designed to run as a Windows Service or a Linux systemd service.
 | DIMSE SCP | C-FIND, C-GET, C-STORE, C-ECHO | DICOM-TLS (PS3.15) |
 | DICOMWeb HTTP | QIDO-RS, WADO-RS, STOW-RS | HTTPS |
 
-Both frontends can run simultaneously (`frontend.mode = "both"`) and share the same TLS certificate.
+For the "Local Archive" backend, both frontends can run simultaneously (`frontend.mode = "both"`) and share the same TLS certificate. See "Operation mapping" below.
 
 ### Backends (outbound)
 
@@ -20,18 +20,18 @@ Both frontends can run simultaneously (`frontend.mode = "both"`) and share the s
 |---|---|---|
 | DICOMWeb | QIDO-RS, WADO-RS, STOW-RS | HTTPS via URL scheme |
 | DIMSE SCU | C-FIND, C-GET, C-STORE | DICOM-TLS (PS3.15) |
-| Local archive | SQLite + filesystem | — |
+| Local Archive | SQLite + filesystem | — |
 
 ### Operation mapping
 
 | Inbound | Outbound |
 |---|---|
-| C-FIND | QIDO-RS query / archive lookup |
-| C-GET | WADO-RS retrieve / archive read |
-| C-STORE | STOW-RS store / archive write |
-| QIDO-RS | C-FIND / archive lookup |
-| WADO-RS | C-GET / archive read |
-| STOW-RS | C-STORE / archive write |
+| C-FIND | QIDO-RS query / Local Archive lookup |
+| C-GET | WADO-RS retrieve / Local Archive read |
+| C-STORE | STOW-RS store / Local Archive write |
+| QIDO-RS | C-FIND / Local Archive lookup |
+| WADO-RS | C-GET / Local Archive read |
+| STOW-RS | C-STORE / Local Archive write |
 
 ---
 
@@ -40,9 +40,28 @@ Both frontends can run simultaneously (`frontend.mode = "both"`) and share the s
 The broker is configured via a TOML file (default: `config.toml`).
 Run with `--config /path/to/config.toml`.
 
+---
+
 ### Scenario 1 — DIMSE SCP → DICOMWeb backend (plain)
 
-Legacy DICOM application connects to the broker, which forwards to a DICOMWeb server.
+A legacy DICOM application (modality, PACS, workstation) sends DIMSE requests to the broker,
+which translates and forwards them to a DICOMWeb server.
+
+```
+  ┌─────────────────────┐          ┌──────────────────────┐          ┌─────────────────────┐
+  │   Legacy DICOM App  │          │     dicom-broker      │          │   DICOMWeb Server   │
+  │  (modality / PACS)  │          │                       │          │  (VNA / cloud PACS) │
+  │                     │  DIMSE   │  ┌─────────────────┐  │  HTTPS   │                     │
+  │                     │─────────▶│  │  DIMSE SCP      │  │─────────▶│  QIDO-RS / WADO-RS  │
+  │  C-FIND / C-GET /   │  TCP     │  │  frontend       │  │          │  STOW-RS            │
+  │  C-STORE            │◀─────────│  └────────┬────────┘  │◀─────────│                     │
+  │                     │          │           │           │          │                     │
+  └─────────────────────┘          │  ┌────────▼────────┐  │          └─────────────────────┘
+                                   │  │  DICOMWeb       │  │
+                                   │  │  backend        │  │
+                                   │  └─────────────────┘  │
+                                   └──────────────────────┘
+```
 
 ```toml
 [frontend]
@@ -65,9 +84,26 @@ level = "info"
 
 ---
 
-### Scenario 2 — DIMSE SCP → DICOMWeb backend (with DICOM-TLS frontend)
+### Scenario 2 — DIMSE SCP → DICOMWeb backend (DICOM-TLS frontend)
 
-Same as above, but the broker accepts DICOM-TLS connections from the calling AE.
+Same as Scenario 1, but the broker accepts DICOM-TLS connections so the network path
+from the calling AE to the broker is encrypted.
+
+```
+  ┌─────────────────────┐          ┌──────────────────────┐          ┌─────────────────────┐
+  │   Legacy DICOM App  │          │     dicom-broker      │          │   DICOMWeb Server   │
+  │  (TLS-capable)      │          │                       │          │  (VNA / cloud PACS) │
+  │                     │ DICOM-   │  ┌─────────────────┐  │  HTTPS   │                     │
+  │                     │ TLS ─────▶  │  DIMSE SCP      │  │─────────▶│  QIDO-RS / WADO-RS  │
+  │  C-FIND / C-GET /   │  TCP/TLS │  │  frontend (TLS) │  │          │  STOW-RS            │
+  │  C-STORE            │◀─────────│  └────────┬────────┘  │◀─────────│                     │
+  │                     │          │           │           │          │                     │
+  └─────────────────────┘          │  ┌────────▼────────┐  │          └─────────────────────┘
+                                   │  │  DICOMWeb       │  │
+                                   │  │  backend        │  │
+                                   │  └─────────────────┘  │
+                                   └──────────────────────┘
+```
 
 ```toml
 [frontend]
@@ -89,9 +125,26 @@ base_url = "https://pacs.example.org/wado"
 
 ---
 
-### Scenario 3 — DICOMWeb HTTP frontend → DIMSE SCU backend
+### Scenario 3 — DICOMWeb frontend → DIMSE SCU backend (plain)
 
-Web client or viewer connects via DICOMWeb REST API; broker forwards to a PACS via DIMSE.
+A DICOMWeb-capable client (viewer, AI application, web frontend) queries the broker via
+REST; the broker translates and forwards to a legacy DIMSE-only PACS.
+
+```
+  ┌─────────────────────┐          ┌──────────────────────┐          ┌─────────────────────┐
+  │   DICOMWeb Client   │          │     dicom-broker      │          │    Legacy PACS      │
+  │  (viewer / AI app)  │          │                       │          │  (DIMSE only)       │
+  │                     │  HTTP    │  ┌─────────────────┐  │  DIMSE   │                     │
+  │  QIDO-RS / WADO-RS  │─────────▶│  │  DICOMWeb HTTP  │  │─────────▶│  C-FIND / C-GET /   │
+  │  STOW-RS            │          │  │  frontend       │  │  TCP     │  C-STORE            │
+  │                     │◀─────────│  └────────┬────────┘  │◀─────────│                     │
+  │                     │          │           │           │          │                     │
+  └─────────────────────┘          │  ┌────────▼────────┐  │          └─────────────────────┘
+                                   │  │  DIMSE SCU      │  │
+                                   │  │  backend        │  │
+                                   │  └─────────────────┘  │
+                                   └──────────────────────┘
+```
 
 ```toml
 [frontend]
@@ -115,7 +168,23 @@ max_connections  = 10
 
 ### Scenario 4 — DICOMWeb HTTPS frontend → DIMSE-TLS backend
 
-Fully encrypted: HTTPS inbound, DICOM-TLS outbound.
+Fully encrypted end-to-end: HTTPS inbound from the client, DICOM-TLS outbound to the PACS.
+
+```
+  ┌─────────────────────┐          ┌──────────────────────┐          ┌─────────────────────┐
+  │   DICOMWeb Client   │          │     dicom-broker      │          │    Legacy PACS      │
+  │  (viewer / AI app)  │          │                       │          │  (DICOM-TLS)        │
+  │                     │  HTTPS   │  ┌─────────────────┐  │ DICOM-   │                     │
+  │  QIDO-RS / WADO-RS  │─────────▶│  │  DICOMWeb HTTPS │  │ TLS ────▶│  C-FIND / C-GET /   │
+  │  STOW-RS            │  TLS     │  │  frontend       │  │  TCP/TLS │  C-STORE            │
+  │                     │◀─────────│  └────────┬────────┘  │◀─────────│                     │
+  │                     │          │           │           │          │                     │
+  └─────────────────────┘          │  ┌────────▼────────┐  │          └─────────────────────┘
+                                   │  │  DIMSE-TLS SCU  │  │
+                                   │  │  backend        │  │
+                                   │  └─────────────────┘  │
+                                   └──────────────────────┘
+```
 
 ```toml
 [frontend]
@@ -146,6 +215,27 @@ tls_server_name  = "pacs.example.org"   # presence enables DICOM-TLS
 
 The broker stores and serves DICOM instances from a local file archive backed by SQLite.
 Both a DIMSE SCP and a DICOMWeb HTTP server run side-by-side, sharing the same archive.
+Modalities store via DIMSE; viewers retrieve via DICOMWeb (or vice versa).
+
+```
+  ┌─────────────────────┐          ┌──────────────────────────────────┐
+  │    DICOM Modality   │ DICOM-   │           dicom-broker           │
+  │   (C-STORE sender)  │ TLS ─────▶  ┌──────────────────────────┐   │
+  └─────────────────────┘          │  │      DIMSE SCP           │   │
+                                   │  │      frontend (TLS)      │   │
+  ┌─────────────────────┐          │  └────────────┬─────────────┘   │
+  │    Legacy DICOM AE  │  DIMSE   │               │                 │
+  │  (C-FIND / C-GET)   │─────────▶│  ┌────────────▼─────────────┐   │
+  └─────────────────────┘          │  │      Local Archive       │   │
+                                   │  │  (SQLite + filesystem)   │   │
+  ┌─────────────────────┐          │  └────────────▲─────────────┘   │
+  │   DICOMWeb Client   │  HTTPS   │               │                 │
+  │  (viewer / AI app)  │─────────▶│  ┌────────────┴─────────────┐   │
+  └─────────────────────┘          │  │   DICOMWeb HTTP(S)       │   │
+                                   │  │   frontend               │   │
+                                   │  └──────────────────────────┘   │
+                                   └──────────────────────────────────┘
+```
 
 ```toml
 [frontend]
@@ -159,10 +249,10 @@ mode = "archive"
 [scp]
 ae_title = "BROKER"
 host = "0.0.0.0"
-port = 11112              # or 2762 for DICOM-TLS
+port = 2762              # or 11112 for plain DIMSE
 
 [frontend.dicomweb]
-bind_addr = "0.0.0.0:8080"   # or 8443 for HTTPS
+bind_addr = "0.0.0.0:8443"   # or 8080 for plain HTTP
 
 [archive]
 dir = "/var/lib/dicom-broker/store"
@@ -180,17 +270,38 @@ level = "info"
 
 ---
 
-### Scenario 6 — DICOMWeb frontend → DICOMWeb backend (proxy)
+### Scenario 6 — DICOMWeb proxy (DICOMWeb frontend → DICOMWeb backend)
+
+The broker acts as a transparent DICOMWeb gateway, e.g. to add TLS termination,
+authentication, or routing in front of a DICOMWeb server.
+
+```
+  ┌─────────────────────┐          ┌──────────────────────┐          ┌─────────────────────┐
+  │   DICOMWeb Client   │          │     dicom-broker      │          │   DICOMWeb Server   │
+  │  (viewer / AI app)  │          │                       │          │  (VNA / cloud PACS) │
+  │                     │  HTTPS   │  ┌─────────────────┐  │  HTTPS   │                     │
+  │  QIDO-RS / WADO-RS  │─────────▶│  │  DICOMWeb HTTPS │  │─────────▶│  QIDO-RS / WADO-RS  │
+  │  STOW-RS            │  TLS     │  │  frontend       │  │          │  STOW-RS            │
+  │                     │◀─────────│  └────────┬────────┘  │◀─────────│                     │
+  │                     │          │           │           │          │                     │
+  └─────────────────────┘          │  ┌────────▼────────┐  │          └─────────────────────┘
+                                   │  │  DICOMWeb       │  │
+                                   │  │  backend        │  │
+                                   │  └─────────────────┘  │
+                                   └──────────────────────┘
+```
 
 ```toml
 [frontend]
 mode = "dicomweb"
+tls_cert = "/etc/dicom-broker/cert.pem"
+tls_key  = "/etc/dicom-broker/key.pem"
 
 [backend]
 mode = "dicomweb"
 
 [frontend.dicomweb]
-bind_addr = "0.0.0.0:8080"
+bind_addr = "0.0.0.0:8443"
 
 [dicomweb]
 base_url = "https://upstream-pacs.example.org/wado"
