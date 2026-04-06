@@ -9,6 +9,9 @@ use std::path::{Path, PathBuf};
 pub enum FrontendMode {
     Dimse,
     DicomWeb,
+    /// Run both DIMSE SCP and DICOMWeb HTTP frontends simultaneously.
+    /// Only valid with backend.mode = "archive".
+    Both,
 }
 
 impl Default for FrontendMode {
@@ -182,6 +185,23 @@ pub fn validate(config: &Config) -> Result<()> {
         }
         FrontendMode::Dimse => {
             // [scp] has defaults so it is always present; validate backend below.
+        }
+        FrontendMode::Both => {
+            if config.backend.mode != BackendMode::Archive {
+                return Err(anyhow!(
+                    "frontend.mode = \"both\" requires backend.mode = \"archive\""
+                ));
+            }
+            if config.archive.is_none() {
+                return Err(anyhow!(
+                    "frontend.mode = \"both\" requires an [archive] section"
+                ));
+            }
+            if config.frontend.dicomweb.is_none() {
+                return Err(anyhow!(
+                    "frontend.mode = \"both\" requires a [frontend.dicomweb] section"
+                ));
+            }
         }
     }
 

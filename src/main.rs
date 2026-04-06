@@ -18,6 +18,7 @@ use tracing_subscriber::{fmt, EnvFilter, Layer, layer::SubscriberExt, util::Subs
 
 use backend::Backend;
 use config::{BackendMode, FrontendMode};
+use dicomweb::client::{qido::QidoClient, stow::StowClient, wado::WadoClient};
 
 // ── CLI definition ────────────────────────────────────────────────────────────
 
@@ -130,8 +131,9 @@ pub async fn run_frontend(
 ) -> Result<()> {
     match config.frontend.mode {
         FrontendMode::Dimse => {
+            let backend = Arc::new(build_scp_backend(&config)?);
             info!("Frontend: DIMSE SCP");
-            dimse::scp::run(config, stop_rx).await
+            dimse::scp::run(config, backend, stop_rx).await
         }
         FrontendMode::DicomWeb => {
             let fe_cfg = config.frontend.dicomweb.as_ref()
@@ -164,6 +166,60 @@ pub async fn run_frontend(
             info!(addr = %fe_cfg.bind_addr, "Frontend: DICOMWeb HTTP server");
             let state = Arc::new(AppState::new(backend));
             dicomweb::server::run(fe_cfg, state, stop_rx).await
+        }
+        FrontendMode::Both => {
+            // Open one ArchiveStore and share it between both frontends.
+            let arc_cfg = config.archive.as_ref()
+                .ok_or_else(|| anyhow!("[archive] section missing"))?;
+            let store = Arc::new(tokio::task::block_in_place(|| {
+                crate::archive::store::ArchiveStore::open(arc_cfg.dir.clone())
+            })?);
+            info!(dir = %arc_cfg.dir.display(), "Backend: local archive (shared)");
+
+            let scp_backend = Arc::new(Backend::LocalArchive(Arc::clone(&store)));
+            let http_state = Arc::new(AppState::new(Backend::LocalArchive(Arc::clone(&store))));
+
+            let fe_cfg = config.frontend.dicomweb.clone()
+                .ok_or_else(|| anyhow!("[frontend.dicomweb] section missing"))?;
+
+            info!(
+                scp = format!("{}:{}", config.scp.host, config.scp.port),
+                http = %fe_cfg.bind_addr,
+                "Frontend: DIMSE SCP + DICOMWeb HTTP"
+            );
+
+            tokio::try_join!(
+                dimse::scp::run(config, scp_backend, stop_rx.clone()),
+                dicomweb::server::run(&fe_cfg, http_state, stop_rx),
+            ).map(|_| ())
+        }
+    }
+}
+
+/// Build the backend for the DIMSE SCP frontend from config.
+fn build_scp_backend(config: &config::Config) -> Result<Backend> {
+    match config.backend.mode {
+        BackendMode::DicomWeb => {
+            let dw = config.dicomweb.as_ref()
+                .ok_or_else(|| anyhow!("[dicomweb] section missing"))?;
+            info!("Backend: DICOMWeb — {}", dw.base_url);
+            Ok(Backend::DicomWeb {
+                qido: Arc::new(QidoClient::new(dw)),
+                wado: Arc::new(WadoClient::new(dw)),
+                stow: Arc::new(StowClient::new(dw)),
+            })
+        }
+        BackendMode::Dimse => {
+            Err(anyhow!("backend.mode = \"dimse\" is not supported with the DIMSE SCP frontend"))
+        }
+        BackendMode::Archive => {
+            let arc_cfg = config.archive.as_ref()
+                .ok_or_else(|| anyhow!("[archive] section missing"))?;
+            info!(dir = %arc_cfg.dir.display(), "Backend: local archive");
+            let store = tokio::task::block_in_place(|| {
+                crate::archive::store::ArchiveStore::open(arc_cfg.dir.clone())
+            })?;
+            Ok(Backend::LocalArchive(Arc::new(store)))
         }
     }
 }
