@@ -194,7 +194,7 @@ impl DimseCommand {
                     cmd.message_id_resp = u16::from_le_bytes([value[0], value[1]]);
                 }
                 // Priority
-                (0x0000, 0x0600) if len >= 2 => {
+                (0x0000, 0x0700) if len >= 2 => {
                     cmd.priority = u16::from_le_bytes([value[0], value[1]]);
                 }
                 // CommandDataSetType
