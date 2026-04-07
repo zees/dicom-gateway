@@ -149,6 +149,15 @@ pub struct MoveDestinationConfig {
     pub tls_client_key: Option<PathBuf>,
 }
 
+/// Retrieval method used by the DIMSE SCU backend.
+#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RetrieveMethod {
+    #[default]
+    CGet,
+    CMove,
+}
+
 /// Configuration for the DIMSE SCU (outbound connections to a PACS).
 /// Used both as the backend when frontend.mode = "dicomweb",
 /// and as the backend when backend.mode = "dimse".
@@ -170,6 +179,23 @@ pub struct DimseClientConfig {
     pub tls_client_cert: Option<PathBuf>,
     /// Private key (PEM) for the client certificate.
     pub tls_client_key: Option<PathBuf>,
+    /// Whether to use C-GET (default) or C-MOVE for retrieval.
+    #[serde(default)]
+    pub retrieve_method: RetrieveMethod,
+    /// AE title under which the local C-MOVE listener identifies itself.
+    /// Required when `retrieve_method = "c_move"`.
+    /// May use the `RET<port>` convention (e.g. `RET11113`) to encode the listen
+    /// port directly in the AET — in that case `move_port` may be omitted.
+    pub move_aet: Option<String>,
+    /// TCP port on which the local C-MOVE listener binds (`0.0.0.0:<port>`).
+    /// Optional when `move_aet` encodes the port via the `RET<port>` convention.
+    pub move_port: Option<u16>,
+}
+
+/// If an AE title follows the `RET<number>` convention (e.g. `RET1234`),
+/// return the embedded number as the implied C-MOVE listener port.
+pub fn aet_implied_port(aet: &str) -> Option<u16> {
+    aet.trim().strip_prefix("RET")?.parse().ok()
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]

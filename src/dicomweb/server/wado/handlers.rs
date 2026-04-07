@@ -19,9 +19,14 @@ use std::io::{Read, Write};
 
 use crate::{
     backend::Backend,
+    config::{aet_implied_port, RetrieveMethod},
     dimse::scu::{
         cget::{execute_cget, find_study_root_get_pc, CGetResult},
-        client::{establish_association_cget, establish_association_cget_tls},
+        cmove::{execute_cmove, find_study_root_move_pc},
+        client::{
+            establish_association_cget, establish_association_cget_tls,
+            establish_association_cmove, establish_association_cmove_tls,
+        },
         encode::{encode_identifier_dataset, encode_str, encode_uid},
     },
     error::BrokerError,
@@ -64,20 +69,31 @@ fn instance_identifier(study_uid: &str, series_uid: &str, sop_uid: &str) -> Vec<
     ])
 }
 
-// ─── Core blocking task ───────────────────────────────────────────────────────
+// ─── Core blocking tasks ──────────────────────────────────────────────────────
 
 fn run_cget_inner<S: Read + Write + CloseSocket>(
     mut assoc: dicom_ul::ClientAssociation<S>,
     identifier_bytes: Vec<u8>,
 ) -> crate::error::Result<Vec<CGetResult>> {
-    use crate::error::BrokerError;
     let pc_id = find_study_root_get_pc(&assoc)?;
     let results = execute_cget(&mut assoc, pc_id, 1, identifier_bytes)?;
     assoc.release().map_err(|e| BrokerError::Dimse(e.to_string()))?;
     Ok(results)
 }
 
-async fn run_cget(
+fn run_cmove_inner<S: Read + Write + CloseSocket>(
+    mut assoc: dicom_ul::ClientAssociation<S>,
+    identifier_bytes: Vec<u8>,
+    move_aet: String,
+    move_port: u16,
+) -> crate::error::Result<Vec<CGetResult>> {
+    let pc_id = find_study_root_move_pc(&assoc)?;
+    let results = execute_cmove(&mut assoc, pc_id, 1, identifier_bytes, &move_aet, move_port)?;
+    assoc.release().map_err(|e| BrokerError::Dimse(e.to_string()))?;
+    Ok(results)
+}
+
+async fn run_retrieve(
     state: Arc<AppState>,
     query: WadoQuery,
 ) -> crate::error::Result<Vec<CGetResult>> {
@@ -95,17 +111,57 @@ async fn run_cget(
                 WadoQuery::Instance(st, se, so) => instance_identifier(st, se, so),
             };
 
-            tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                debug!("Establishing C-GET association");
-                if config.tls_server_name.is_some() {
-                    run_cget_inner(establish_association_cget_tls(&config)?, identifier_bytes)
-                } else {
-                    run_cget_inner(establish_association_cget(&config)?, identifier_bytes)
+            match &config.retrieve_method {
+                RetrieveMethod::CGet => {
+                    tokio::task::spawn_blocking(move || {
+                        let _permit = permit;
+                        debug!("Establishing C-GET association");
+                        if config.tls_server_name.is_some() {
+                            run_cget_inner(establish_association_cget_tls(&config)?, identifier_bytes)
+                        } else {
+                            run_cget_inner(establish_association_cget(&config)?, identifier_bytes)
+                        }
+                    })
+                    .await
+                    .map_err(|e| BrokerError::Config(format!("spawn_blocking join error: {e}")))?
                 }
-            })
-            .await
-            .map_err(|e| BrokerError::Config(format!("spawn_blocking join error: {e}")))?
+
+                RetrieveMethod::CMove => {
+                    let move_aet = config.move_aet.clone().ok_or_else(|| {
+                        BrokerError::Config("retrieve_method = \"c_move\" requires move_aet".into())
+                    })?;
+                    let move_port = config.move_port
+                        .or_else(|| aet_implied_port(&move_aet))
+                        .ok_or_else(|| {
+                            BrokerError::Config(
+                                "C-MOVE: move_port is not set and move_aet does not encode a port \
+                                 (expected RET<port> format)".into(),
+                            )
+                        })?;
+
+                    tokio::task::spawn_blocking(move || {
+                        let _permit = permit;
+                        debug!("Establishing C-MOVE association");
+                        if config.tls_server_name.is_some() {
+                            run_cmove_inner(
+                                establish_association_cmove_tls(&config)?,
+                                identifier_bytes,
+                                move_aet,
+                                move_port,
+                            )
+                        } else {
+                            run_cmove_inner(
+                                establish_association_cmove(&config)?,
+                                identifier_bytes,
+                                move_aet,
+                                move_port,
+                            )
+                        }
+                    })
+                    .await
+                    .map_err(|e| BrokerError::Config(format!("spawn_blocking join error: {e}")))?
+                }
+            }
         }
 
         Backend::LocalArchive(store) => {
@@ -204,7 +260,7 @@ pub async fn retrieve_study(
     Path(study_uid): Path<String>,
 ) -> Response {
     info!(study_uid = %study_uid, "WADO-RS: retrieve study");
-    match run_cget(state, WadoQuery::Study(study_uid)).await {
+    match run_retrieve(state, WadoQuery::Study(study_uid)).await {
         Ok(results) if results.is_empty() => StatusCode::NO_CONTENT.into_response(),
         Ok(results) => {
             info!(count = results.len(), "WADO-RS study retrieve: {} instances", results.len());
@@ -222,7 +278,7 @@ pub async fn retrieve_series(
     Path((study_uid, series_uid)): Path<(String, String)>,
 ) -> Response {
     info!(study_uid = %study_uid, series_uid = %series_uid, "WADO-RS: retrieve series");
-    match run_cget(state, WadoQuery::Series(study_uid, series_uid)).await {
+    match run_retrieve(state, WadoQuery::Series(study_uid, series_uid)).await {
         Ok(results) if results.is_empty() => StatusCode::NO_CONTENT.into_response(),
         Ok(results) => {
             info!(count = results.len(), "WADO-RS series retrieve: {} instances", results.len());
@@ -240,7 +296,7 @@ pub async fn retrieve_instance(
     Path((study_uid, series_uid, sop_uid)): Path<(String, String, String)>,
 ) -> Response {
     info!(study_uid = %study_uid, series_uid = %series_uid, sop_uid = %sop_uid, "WADO-RS: retrieve instance");
-    match run_cget(state, WadoQuery::Instance(study_uid, series_uid, sop_uid)).await {
+    match run_retrieve(state, WadoQuery::Instance(study_uid, series_uid, sop_uid)).await {
         Ok(results) if results.is_empty() => StatusCode::NO_CONTENT.into_response(),
         Ok(results) => {
             info!(count = results.len(), "WADO-RS instance retrieve: {} instances", results.len());

@@ -33,6 +33,8 @@ pub const EXPLICIT_VR_LE: &str = "1.2.840.10008.1.2.1";
 pub const STUDY_ROOT_FIND: &str = "1.2.840.10008.5.1.4.1.2.2.1";
 /// Study Root Query/Retrieve — GET (used by WADO-RS)
 pub const STUDY_ROOT_GET: &str = "1.2.840.10008.5.1.4.1.2.2.3";
+/// Study Root Query/Retrieve — MOVE (used by C-MOVE SCU)
+pub const STUDY_ROOT_MOVE: &str = "1.2.840.10008.5.1.4.1.2.2.2";
 
 /// Common storage SOP classes offered when negotiating C-GET sub-operation
 /// receive contexts.  The PACS will only use the ones it actually needs.
@@ -142,6 +144,63 @@ pub fn establish_association_tls(
         .connection_timeout(CONNECT_TIMEOUT)
         .read_timeout(READ_TIMEOUT)
         .with_presentation_context(STUDY_ROOT_FIND, vec![IMPLICIT_VR_LE, EXPLICIT_VR_LE])
+        .tls_config(tls)
+        .server_name(server_name)
+        .establish_tls(addr)
+        .map_err(|e| BrokerError::Dimse(e.to_string()))
+}
+
+/// Open a DIMSE association negotiating Study Root C-MOVE.
+///
+/// **This function blocks.**
+pub fn establish_association_cmove(
+    cfg: &DimseClientConfig,
+) -> Result<dicom_ul::ClientAssociation<TcpStream>> {
+    let addr = format!("{}:{}", cfg.host, cfg.port);
+    debug!(
+        calling = %cfg.calling_ae_title,
+        called  = %cfg.called_ae_title,
+        addr    = %addr,
+        "Opening DIMSE association (C-MOVE)"
+    );
+    ClientAssociationOptions::new()
+        .calling_ae_title(&cfg.calling_ae_title)
+        .called_ae_title(&cfg.called_ae_title)
+        .connection_timeout(CONNECT_TIMEOUT)
+        .read_timeout(READ_TIMEOUT)
+        .with_presentation_context(
+            STUDY_ROOT_MOVE,
+            vec![IMPLICIT_VR_LE, EXPLICIT_VR_LE],
+        )
+        .establish(addr)
+        .map_err(|e| BrokerError::Dimse(e.to_string()))
+}
+
+/// Open a DIMSE-TLS association negotiating Study Root C-MOVE.
+///
+/// **This function blocks.**
+pub fn establish_association_cmove_tls(
+    cfg: &DimseClientConfig,
+) -> Result<dicom_ul::ClientAssociation<TlsStream>> {
+    let addr = format!("{}:{}", cfg.host, cfg.port);
+    let tls = build_client_tls(cfg).map_err(|e| BrokerError::Dimse(e.to_string()))?;
+    let server_name = cfg.tls_server_name.as_deref().unwrap_or(cfg.host.as_str());
+    debug!(
+        calling = %cfg.calling_ae_title,
+        called  = %cfg.called_ae_title,
+        addr    = %addr,
+        sni     = %server_name,
+        "Opening DIMSE-TLS association (C-MOVE)"
+    );
+    ClientAssociationOptions::new()
+        .calling_ae_title(&cfg.calling_ae_title)
+        .called_ae_title(&cfg.called_ae_title)
+        .connection_timeout(CONNECT_TIMEOUT)
+        .read_timeout(READ_TIMEOUT)
+        .with_presentation_context(
+            STUDY_ROOT_MOVE,
+            vec![IMPLICIT_VR_LE, EXPLICIT_VR_LE],
+        )
         .tls_config(tls)
         .server_name(server_name)
         .establish_tls(addr)

@@ -129,6 +129,19 @@ pub fn parse_command_response(cmd_bytes: &[u8]) -> std::io::Result<(u16, bool)> 
 
 // ─── C-GET / C-STORE command builders ────────────────────────────────────────
 
+/// Build a C-MOVE-RQ command set encoded as Implicit VR LE bytes.
+pub fn build_c_move_rq(sop_class: &str, move_destination: &str, message_id: u16) -> Vec<u8> {
+    // MoveDestination (0000,0600) is AE VR — space-padded to even length.
+    encode_command_dataset(&[
+        (0x0000, 0x0002, encode_uid(sop_class)),           // AffectedSOPClassUID
+        (0x0000, 0x0100, encode_us(0x0021)),               // CommandField: C-MOVE-RQ
+        (0x0000, 0x0110, encode_us(message_id)),           // MessageID
+        (0x0000, 0x0600, encode_str(move_destination)),    // MoveDestination
+        (0x0000, 0x0700, encode_us(0x0000)),               // Priority: medium
+        (0x0000, 0x0800, encode_us(0x0000)),               // CommandDataSetType: dataset follows
+    ])
+}
+
 /// Build a C-GET-RQ command set encoded as Implicit VR LE bytes.
 pub fn build_c_get_rq(sop_class: &str, message_id: u16) -> Vec<u8> {
     encode_command_dataset(&[

@@ -819,6 +819,9 @@ where
                 tls_ca_cert: dest.tls_ca_cert.clone(),
                 tls_client_cert: dest.tls_client_cert.clone(),
                 tls_client_key: dest.tls_client_key.clone(),
+                retrieve_method: crate::config::RetrieveMethod::CGet,
+                move_aet: None,
+                move_port: None,
             };
 
             if cfg.tls_server_name.is_some() {
