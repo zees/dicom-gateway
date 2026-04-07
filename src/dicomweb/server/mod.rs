@@ -38,6 +38,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         // ── Health ────────────────────────────────────────────────────────────
         .route("/health",
             get(http::handlers::get_health))
+        .route("/dicomweb/health",
+            get(http::handlers::get_health))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }
