@@ -495,3 +495,7 @@ dicom-broker --config config.toml run
 ```
 
 Press `Ctrl-C` to stop.
+
+## Icon
+
+[Icon by Freepik - Flaticon](https://www.flaticon.com/free-icons/cpu)
