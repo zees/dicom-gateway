@@ -19,7 +19,7 @@ For the "Local Archive" backend, both frontends can run simultaneously (`fronten
 | Backend | Protocol | TLS |
 |---|---|---|
 | DICOMWeb | QIDO-RS, WADO-RS, STOW-RS | HTTPS via URL scheme |
-| DIMSE SCU | C-FIND, C-GET, C-STORE | DICOM-TLS (PS3.15) |
+| DIMSE SCU | C-FIND, C-GET, C-Store, C-MOVE | DICOM-TLS (PS3.15) |
 | Local Archive | SQLite + filesystem | — |
 
 ### Operation mapping
