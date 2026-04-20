@@ -30,7 +30,7 @@ accept_any_aet = false
 
 [[archive.allowed_callers]]
 #aet = "MODALITY1"
-ip  = "127.0.0.1"
+#ip  = "127.0.0.1"
 
 # C-MOVE destinations: each entry maps an AE title to the host/port the broker
 # will connect to when forwarding C-MOVE sub-operations (C-STORE SCU).

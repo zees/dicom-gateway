@@ -615,6 +615,8 @@ where
 fn run_cmove_inner<S: Read + Write + CloseSocket>(
     mut assoc: dicom_ul::ClientAssociation<S>,
     items: Vec<CmoveItem>,
+    move_originator_aet: String,
+    move_originator_msg_id: u16,
 ) -> Result<(u16, u16, u16)> {
     let mut completed = 0u16;
     let mut failed = 0u16;
@@ -636,6 +638,7 @@ fn run_cmove_inner<S: Read + Write + CloseSocket>(
             &item.sop_instance_uid,
             item.dataset_bytes,
             (msg_id + 1) as u16,
+            Some((move_originator_aet.as_str(), move_originator_msg_id)),
         ) {
             Ok(()) => {
                 info!(sop_instance = %item.sop_instance_uid, "C-MOVE sub-op stored at destination");
@@ -807,6 +810,8 @@ where
 
         let calling_ae = config.scp.ae_title.clone();
         let dest = dest_cfg.clone();
+        let originator_aet = assoc.peer_ae_title().trim().to_string();
+        let originator_msg_id = cmd.message_id;
 
         tokio::task::spawn_blocking(move || {
             let cfg = DimseClientConfig {
@@ -829,12 +834,16 @@ where
                     establish_association_cstore_tls(&cfg, &sop_classes)
                         .map_err(|e| anyhow!("C-MOVE: cannot connect to {}: {}", dest.ae_title, e))?,
                     items,
+                    originator_aet,
+                    originator_msg_id,
                 )
             } else {
                 run_cmove_inner(
                     establish_association_cstore(&cfg, &sop_classes)
                         .map_err(|e| anyhow!("C-MOVE: cannot connect to {}: {}", dest.ae_title, e))?,
                     items,
+                    originator_aet,
+                    originator_msg_id,
                 )
             }
         })

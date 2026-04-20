@@ -154,15 +154,30 @@ pub fn build_c_get_rq(sop_class: &str, message_id: u16) -> Vec<u8> {
 }
 
 /// Build a C-STORE-RQ command set encoded as Implicit VR LE bytes.
-pub fn build_c_store_rq(sop_class: &str, sop_instance: &str, message_id: u16) -> Vec<u8> {
-    encode_command_dataset(&[
+///
+/// `move_originator`: when this C-STORE is a C-MOVE sub-operation, supply
+/// `Some((originator_aet, originator_msg_id))` so that PS3.7 §9.3.5 tags
+/// (0000,1030) and (0000,1031) are included, allowing the destination SCP to
+/// correlate sub-operations back to the originating C-MOVE request.
+pub fn build_c_store_rq(
+    sop_class: &str,
+    sop_instance: &str,
+    message_id: u16,
+    move_originator: Option<(&str, u16)>,
+) -> Vec<u8> {
+    let mut elems = vec![
         (0x0000, 0x0002, encode_uid(sop_class)),      // AffectedSOPClassUID
         (0x0000, 0x0100, encode_us(0x0001)),           // CommandField: C-STORE-RQ
         (0x0000, 0x0110, encode_us(message_id)),       // MessageID
         (0x0000, 0x0700, encode_us(0x0000)),           // Priority: medium
         (0x0000, 0x0800, encode_us(0x0000)),           // CommandDataSetType: dataset follows
         (0x0000, 0x1000, encode_uid(sop_instance)),    // AffectedSOPInstanceUID
-    ])
+    ];
+    if let Some((aet, orig_msg_id)) = move_originator {
+        elems.push((0x0000, 0x1030, encode_str(aet)));  // MoveOriginatorAET
+        elems.push((0x0000, 0x1031, encode_us(orig_msg_id))); // MoveOriginatorMessageID
+    }
+    encode_command_dataset(&elems)
 }
 
 /// Build a C-STORE-RSP command set encoded as Implicit VR LE bytes.
