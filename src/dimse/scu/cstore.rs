@@ -46,8 +46,9 @@ pub fn execute_cstore<S: Read + Write + CloseSocket>(
     sop_instance: &str,
     dataset_bytes: Vec<u8>,
     message_id: u16,
+    move_originator: Option<(&str, u16)>,
 ) -> Result<()> {
-    let cmd = build_c_store_rq(sop_class, sop_instance, message_id);
+    let cmd = build_c_store_rq(sop_class, sop_instance, message_id, move_originator);
     debug!(
         pc_id,
         message_id,

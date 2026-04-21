@@ -115,6 +115,7 @@ fn run_cstore_inner<S: Read + Write + CloseSocket>(
             &instance.sop_instance_uid,
             instance.dataset_bytes,
             (msg_id + 1) as u16,
+            None,
         ) {
             Ok(()) => {
                 info!(sop_instance = %instance.sop_instance_uid, "Stored instance");
