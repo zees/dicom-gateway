@@ -226,6 +226,56 @@ pub async fn run_frontend(
     }
 }
 
+// ── Config file watcher ───────────────────────────────────────────────────────
+
+fn spawn_config_watcher(path: PathBuf, stop_tx: Arc<tokio::sync::watch::Sender<bool>>) {
+    let initial_mtime = std::fs::metadata(&path)
+        .and_then(|m| m.modified())
+        .ok();
+
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
+        loop {
+            interval.tick().await;
+
+            // Stop watching once shutdown is already in progress.
+            if *stop_tx.borrow() {
+                break;
+            }
+
+            let current_mtime = std::fs::metadata(&path)
+                .and_then(|m| m.modified())
+                .ok();
+
+            if current_mtime != initial_mtime {
+                info!(path = %path.display(), "Config file changed — restarting");
+                // Brief pause so editors that write in two steps finish.
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                stop_tx.send(true).ok();
+                restart_process();
+            }
+        }
+    });
+}
+
+fn restart_process() -> ! {
+    let exe = std::env::current_exe().expect("Cannot resolve current executable");
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let err = std::process::Command::new(&exe).args(&args).exec();
+        panic!("exec failed: {err}");
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = std::process::Command::new(&exe).args(&args).spawn();
+        std::process::exit(0);
+    }
+}
+
 /// Build the backend for the DIMSE SCP frontend from config.
 fn build_scp_backend(config: &config::Config) -> Result<Backend> {
     match config.backend.mode {
