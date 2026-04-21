@@ -8,13 +8,24 @@ pub mod wado;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use axum::{routing::{get, post}, Router};
+use axum::{extract::State, middleware, response::Response, routing::{get, post}, Router};
 use axum_server::tls_rustls::RustlsConfig;
 use tokio::sync::watch;
 use tower_http::trace::TraceLayer;
 use tracing::info;
 
 use crate::{app_state::AppState, config::{DicomWebFrontendConfig, FrontendConfig}};
+
+async fn track_http_request(
+    State(state): State<Arc<AppState>>,
+    request: axum::extract::Request,
+    next: middleware::Next,
+) -> Response {
+    state.broker.inc_http();
+    let response = next.run(request).await;
+    state.broker.dec_http();
+    response
+}
 
 pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
@@ -40,6 +51,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(http::handlers::get_health))
         .route("/dicomweb/health",
             get(http::handlers::get_health))
+        .layer(middleware::from_fn_with_state(Arc::clone(&state), track_http_request))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }

@@ -10,6 +10,7 @@ use tracing::{error, info, warn};
 use crate::{
     backend::Backend,
     config::Config,
+    tui::BrokerState,
 };
 use super::handler::{handle_connection, reject_connection};
 
@@ -17,8 +18,9 @@ pub async fn run(
     config: Config,
     backend: Arc<Backend>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
+    broker: Arc<BrokerState>,
 ) -> Result<()> {
-    let bind_addr = format!("{}:{}", config.scp.host, config.scp.port);
+    let bind_addr = format!("{}:{}", config.frontend.scp.host, config.frontend.scp.port);
     let listener = TcpListener::bind(&bind_addr)
         .await
         .with_context(|| format!("Cannot bind DICOM SCP to {}", bind_addr))?;
@@ -27,11 +29,11 @@ pub async fn run(
     let tls_config = match (&config.frontend.tls_cert, &config.frontend.tls_key) {
         (Some(cert), Some(key)) => {
             let cfg = build_server_tls(cert, key)?;
-            info!(address = %bind_addr, ae_title = %config.scp.ae_title, "DICOM SCP listening (TLS)");
+            info!(address = %bind_addr, ae_title = %config.frontend.scp.ae_title, "DICOM SCP listening (TLS)");
             Some(Arc::new(cfg))
         }
         (None, None) => {
-            info!(address = %bind_addr, ae_title = %config.scp.ae_title, "DICOM SCP listening");
+            info!(address = %bind_addr, ae_title = %config.frontend.scp.ae_title, "DICOM SCP listening");
             None
         }
         _ => anyhow::bail!(
@@ -39,7 +41,7 @@ pub async fn run(
         ),
     };
     let config = Arc::new(config);
-    let semaphore = Arc::new(Semaphore::new(config.scp.max_associations));
+    let semaphore = Arc::new(Semaphore::new(config.frontend.scp.max_associations));
 
     loop {
         tokio::select! {
@@ -65,7 +67,7 @@ pub async fn run(
                             Err(_) => {
                                 warn!(
                                     peer = %peer_addr,
-                                    max = config.scp.max_associations,
+                                    max = config.frontend.scp.max_associations,
                                     "Max associations reached, sending A-ASSOCIATE-RJ"
                                 );
                                 tokio::task::spawn_blocking(move || reject_connection(std_stream));
@@ -76,10 +78,11 @@ pub async fn run(
                         let config = Arc::clone(&config);
                         let backend = Arc::clone(&backend);
                         let tls = tls_config.clone();
+                        let guard = broker.register_scp_assoc(peer_addr.to_string());
 
                         tokio::spawn(async move {
                             let _permit = permit;
-                            if let Err(e) = handle_connection(std_stream, &config, &backend, tls).await {
+                            if let Err(e) = handle_connection(std_stream, &config, &backend, tls, guard).await {
                                 error!(peer = %peer_addr, error = %e, "Connection handler error");
                             }
                         });
