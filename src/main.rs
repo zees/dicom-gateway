@@ -5,6 +5,7 @@ mod dimse;
 mod dicomweb;
 mod archive;
 mod backend;
+mod tui;
 #[cfg(windows)]
 mod service;
 
@@ -19,6 +20,7 @@ use tracing_subscriber::{fmt, EnvFilter, Layer, layer::SubscriberExt, util::Subs
 use backend::Backend;
 use config::{BackendMode, FrontendMode};
 use dicomweb::client::{qido::QidoClient, stow::StowClient, wado::WadoClient};
+use tui::{BrokerConfig, BrokerState};
 
 // ── CLI definition ────────────────────────────────────────────────────────────
 
@@ -32,6 +34,10 @@ struct Cli {
     /// Path to the configuration file
     #[arg(short, long, default_value = "config.toml")]
     config: PathBuf,
+
+    /// Disable the terminal UI even when running interactively
+    #[arg(long)]
+    no_tui: bool,
 
     #[command(subcommand)]
     command: Option<Command>,
@@ -79,19 +85,31 @@ fn main() -> Result<()> {
         }
     }
 
-    println!("DICOM Broker");
-    println!("============");
-
     let cli = Cli::parse();
     let config = config::load(&cli.config)?;
-    init_logging(&config.log)?;
+
+    let use_tui = tui::is_tty() && !cli.no_tui;
+
+    // Build BrokerConfig from the loaded configuration.
+    let broker_cfg = build_broker_config(&config);
+    let broker = BrokerState::new(broker_cfg);
+
+    init_logging(&config.log, use_tui, Arc::clone(&broker))?;
 
     match cli.command.unwrap_or(Command::Run) {
         Command::Run => {
+            if !use_tui {
+                println!("DICOM Broker");
+                println!("============");
+            }
             info!(version = env!("CARGO_PKG_VERSION"), "Starting DICOM Broker");
+
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(async {
                 let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+                let stop_tx = Arc::new(stop_tx);
+
+                let stop_tx_signal = Arc::clone(&stop_tx);
                 tokio::spawn(async move {
                     #[cfg(unix)]
                     {
@@ -108,9 +126,16 @@ fn main() -> Result<()> {
                         .await
                         .expect("Failed to register Ctrl-C handler");
                     info!("Shutdown signal received");
-                    stop_tx.send(true).ok();
+                    stop_tx_signal.send(true).ok();
                 });
-                run_frontend(config, stop_rx).await
+
+                if use_tui {
+                    tui::start_tui(Arc::clone(&broker), stop_rx.clone(), Arc::clone(&stop_tx));
+                }
+
+                spawn_config_watcher(cli.config.clone(), Arc::clone(&stop_tx));
+
+                run_frontend(config, stop_rx, broker).await
             })
         }
 
@@ -128,12 +153,13 @@ fn main() -> Result<()> {
 pub async fn run_frontend(
     config: config::Config,
     stop_rx: tokio::sync::watch::Receiver<bool>,
+    broker: Arc<BrokerState>,
 ) -> Result<()> {
     match config.frontend.mode {
         FrontendMode::Dimse => {
             let backend = Arc::new(build_scp_backend(&config)?);
             info!("Frontend: DIMSE SCP");
-            dimse::scp::run(config, backend, stop_rx).await
+            dimse::scp::run(config, backend, stop_rx, Arc::clone(&broker)).await
         }
         FrontendMode::DicomWeb => {
             let fe_cfg = config.frontend.dicomweb.as_ref()
@@ -164,7 +190,7 @@ pub async fn run_frontend(
                 }
             };
             info!(addr = %fe_cfg.bind_addr, "Frontend: DICOMWeb HTTP server");
-            let state = Arc::new(AppState::new(backend));
+            let state = Arc::new(AppState::new(backend, Arc::clone(&broker)));
             dicomweb::server::run(fe_cfg, &config.frontend, state, stop_rx).await
         }
         FrontendMode::Both => {
@@ -177,7 +203,10 @@ pub async fn run_frontend(
             info!(dir = %arc_cfg.dir.display(), "Backend: local archive (shared)");
 
             let scp_backend = Arc::new(Backend::LocalArchive(Arc::clone(&store)));
-            let http_state = Arc::new(AppState::new(Backend::LocalArchive(Arc::clone(&store))));
+            let http_state = Arc::new(AppState::new(
+                Backend::LocalArchive(Arc::clone(&store)),
+                Arc::clone(&broker),
+            ));
 
             let fe_cfg = config.frontend.dicomweb.clone()
                 .ok_or_else(|| anyhow!("[frontend.dicomweb] section missing"))?;
@@ -190,7 +219,7 @@ pub async fn run_frontend(
             );
 
             tokio::try_join!(
-                dimse::scp::run(config, scp_backend, stop_rx.clone()),
+                dimse::scp::run(config, scp_backend, stop_rx.clone(), Arc::clone(&broker)),
                 dicomweb::server::run(&fe_cfg, &frontend_cfg, http_state, stop_rx),
             ).map(|_| ())
         }
@@ -225,43 +254,111 @@ fn build_scp_backend(config: &config::Config) -> Result<Backend> {
     }
 }
 
+// ── BrokerConfig builder ──────────────────────────────────────────────────────
+
+fn build_broker_config(config: &config::Config) -> BrokerConfig {
+    let dimse_scp = match config.frontend.mode {
+        FrontendMode::Dimse | FrontendMode::Both => Some(format!(
+            "{}:{} ({})",
+            config.scp.host, config.scp.port, config.scp.ae_title,
+        )),
+        _ => None,
+    };
+
+    let dicomweb_frontend = match config.frontend.mode {
+        FrontendMode::DicomWeb | FrontendMode::Both => config
+            .frontend.dicomweb.as_ref()
+            .map(|c| c.bind_addr.clone()),
+        _ => None,
+    };
+
+    let dimse_scu = match config.backend.mode {
+        BackendMode::Dimse => config.dimse_client.as_ref().map(|c| {
+            format!("{}:{} / {} / max {}", c.host, c.port, c.called_ae_title, c.max_connections)
+        }),
+        _ => None,
+    };
+
+    let dicomweb_backend = match config.backend.mode {
+        BackendMode::DicomWeb => config.dicomweb.as_ref().map(|c| c.base_url.clone()),
+        _ => None,
+    };
+
+    let archive = match config.backend.mode {
+        BackendMode::Archive => config.archive.as_ref().map(|c| c.dir.display().to_string()),
+        _ => None,
+    };
+
+    BrokerConfig { dimse_scp, dicomweb_frontend, dimse_scu, dicomweb_backend, archive }
+}
+
 // ── Logging initialisation ────────────────────────────────────────────────────
 
-fn init_logging(log: &config::LogConfig) -> Result<()> {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(&log.level));
+fn init_logging(log: &config::LogConfig, use_tui: bool, broker: Arc<BrokerState>) -> Result<()> {
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new(&log.level));
 
-    match &log.file {
-        Some(path) => {
-            let path = std::path::Path::new(path);
-            let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
-            let file_name = path.file_name().unwrap_or_else(|| std::ffi::OsStr::new("dicom-broker.log"));
-            let appender = tracing_appender::rolling::never(dir, file_name);
-            let (non_blocking, guard) = tracing_appender::non_blocking(appender);
-            std::mem::forget(guard);
+    if use_tui {
+        // In TUI mode all log output goes into the ring buffer (+ optional file).
+        let tui_layer = tui::log_layer::TuiLogLayer::new(Arc::clone(&broker))
+            .with_filter(filter);
 
-            let file_layer = fmt::layer()
-                .with_thread_ids(true)
-                .with_target(true)
-                .with_ansi(false)
-                .with_writer(non_blocking)
-                .with_filter(filter);
-
-            let stdout_layer = fmt::layer()
-                .with_thread_ids(true)
-                .with_target(true)
-                .with_filter(EnvFilter::new("info"));
-
-            tracing_subscriber::registry()
-                .with(file_layer)
-                .with(stdout_layer)
-                .init();
+        match &log.file {
+            Some(path) => {
+                let path = std::path::Path::new(path);
+                let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+                let fname = path.file_name()
+                    .unwrap_or_else(|| std::ffi::OsStr::new("dicom-broker.log"));
+                let appender = tracing_appender::rolling::never(dir, fname);
+                let (non_blocking, guard) = tracing_appender::non_blocking(appender);
+                std::mem::forget(guard);
+                let file_layer = fmt::layer()
+                    .with_thread_ids(true)
+                    .with_target(true)
+                    .with_ansi(false)
+                    .with_writer(non_blocking);
+                tracing_subscriber::registry()
+                    .with(tui_layer)
+                    .with(file_layer)
+                    .init();
+            }
+            None => {
+                tracing_subscriber::registry().with(tui_layer).init();
+            }
         }
-        None => {
-            fmt()
-                .with_env_filter(filter)
-                .with_thread_ids(true)
-                .with_target(true)
-                .init();
+    } else {
+        // Plain mode: existing stdout (+ optional file) logging.
+        match &log.file {
+            Some(path) => {
+                let path = std::path::Path::new(path);
+                let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+                let fname = path.file_name()
+                    .unwrap_or_else(|| std::ffi::OsStr::new("dicom-broker.log"));
+                let appender = tracing_appender::rolling::never(dir, fname);
+                let (non_blocking, guard) = tracing_appender::non_blocking(appender);
+                std::mem::forget(guard);
+                let file_layer = fmt::layer()
+                    .with_thread_ids(true)
+                    .with_target(true)
+                    .with_ansi(false)
+                    .with_writer(non_blocking)
+                    .with_filter(filter);
+                let stdout_layer = fmt::layer()
+                    .with_thread_ids(true)
+                    .with_target(true)
+                    .with_filter(EnvFilter::new("info"));
+                tracing_subscriber::registry()
+                    .with(file_layer)
+                    .with(stdout_layer)
+                    .init();
+            }
+            None => {
+                fmt()
+                    .with_env_filter(filter)
+                    .with_thread_ids(true)
+                    .with_target(true)
+                    .init();
+            }
         }
     }
 

@@ -33,6 +33,7 @@ use crate::{
         client::{establish_association_cstore, establish_association_cstore_tls},
         cstore::{execute_cstore, find_pc_for_abstract_syntax},
     },
+    tui::{ScpAssocGuard, ScpOp},
 };
 use crate::dimse::{
     build_cfind_rsp_command, build_cget_rsp_command, build_cmove_rsp_command,
@@ -70,6 +71,7 @@ pub async fn handle_connection(
     config: &Config,
     backend: &Backend,
     tls_config: Option<Arc<rustls::ServerConfig>>,
+    guard: ScpAssocGuard,
 ) -> Result<()> {
     let peer = socket
         .peer_addr()
@@ -105,14 +107,14 @@ pub async fn handle_connection(
                 .establish_tls(socket)
                 .map_err(|e| anyhow!("TLS association negotiation failed: {}", e))
         })?;
-        return run_association(assoc, peer, peer_ip, config, backend).await;
+        return run_association(assoc, peer, peer_ip, config, backend, guard).await;
     }
 
     let assoc = tokio::task::block_in_place(|| {
         opts.establish(socket)
             .map_err(|e| anyhow!("Association negotiation failed: {}", e))
     })?;
-    run_association(assoc, peer, peer_ip, config, backend).await
+    run_association(assoc, peer, peer_ip, config, backend, guard).await
 }
 
 async fn run_association<S>(
@@ -121,11 +123,13 @@ async fn run_association<S>(
     peer_ip: String,
     config: &Config,
     backend: &Backend,
+    guard: ScpAssocGuard,
 ) -> Result<()>
 where
     S: Read + Write + CloseSocket + Send + 'static,
     ServerAssociation<S>: SyncAssociation<S>,
 {
+    guard.set_aet(assoc.peer_ae_title().trim());
     info!(peer = %peer, peer_ae = assoc.peer_ae_title(), "Association established");
     debug!(
         acceptor_max_pdu = assoc.acceptor_max_pdu_length(),
@@ -179,6 +183,7 @@ where
             AssocMessage::CFind { cmd, id_bytes, ctx_id, ts_uid } => {
                 debug!(msg_id = cmd.message_id, sop_class = %cmd.affected_sop_class,
                        ctx_id, ts = %ts_uid, "C-FIND-RQ received");
+                guard.set_op(ScpOp::CFind);
                 if let Err(e) = handle_cfind(&mut assoc, &cmd, &id_bytes, ctx_id, &ts_uid, backend).await {
                     error!(error = %e, "C-FIND processing error");
                     let rsp = build_cfind_rsp_command(
@@ -187,10 +192,12 @@ where
                     );
                     let _ = tokio::task::block_in_place(|| send_command(&mut assoc, ctx_id, rsp));
                 }
+                guard.set_op(ScpOp::Idle);
             }
             AssocMessage::CGet { cmd, id_bytes, ctx_id, ts_uid } => {
                 debug!(msg_id = cmd.message_id, sop_class = %cmd.affected_sop_class,
                        ctx_id, ts = %ts_uid, "C-GET-RQ received");
+                guard.set_op(ScpOp::CGet);
                 if let Err(e) = handle_cget(&mut assoc, &cmd, &id_bytes, ctx_id, &ts_uid, backend).await {
                     error!(error = %e, "C-GET processing error");
                     let rsp = build_cget_rsp_command(
@@ -199,10 +206,12 @@ where
                     );
                     let _ = tokio::task::block_in_place(|| send_command(&mut assoc, ctx_id, rsp));
                 }
+                guard.set_op(ScpOp::Idle);
             }
             AssocMessage::CMove { cmd, id_bytes, ctx_id, ts_uid } => {
                 debug!(msg_id = cmd.message_id, sop_class = %cmd.affected_sop_class,
                        destination = %cmd.move_destination, ctx_id, ts = %ts_uid, "C-MOVE-RQ received");
+                guard.set_op(ScpOp::CMove);
                 if let Err(e) = handle_cmove(&mut assoc, &cmd, &id_bytes, ctx_id, &ts_uid, backend, config, &peer_ip).await {
                     error!(error = %e, "C-MOVE processing error");
                     let rsp = build_cmove_rsp_command(
@@ -211,16 +220,20 @@ where
                     );
                     let _ = tokio::task::block_in_place(|| send_command(&mut assoc, ctx_id, rsp));
                 }
+                guard.set_op(ScpOp::Idle);
             }
             AssocMessage::CEcho { cmd, ctx_id } => {
                 debug!(msg_id = cmd.message_id, "C-ECHO-RQ received");
+                guard.set_op(ScpOp::CEcho);
                 if let Err(e) = handle_cecho(&mut assoc, &cmd, ctx_id) {
                     error!(error = %e, "C-ECHO processing error");
                 }
+                guard.set_op(ScpOp::Idle);
             }
             AssocMessage::CStore { cmd, data_bytes, ctx_id, ts_uid } => {
                 debug!(msg_id = cmd.message_id, sop_class = %cmd.affected_sop_class,
                        ctx_id, ts = %ts_uid, "C-STORE-RQ received");
+                guard.set_op(ScpOp::CStore);
                 let status = match handle_cstore(&cmd, &data_bytes, &ts_uid, backend).await {
                     Ok(()) => STATUS_SUCCESS,
                     Err(e) => {
@@ -228,6 +241,7 @@ where
                         STATUS_FAILURE_CANNOT_UNDERSTAND
                     }
                 };
+                guard.set_op(ScpOp::Idle);
                 let rsp = build_cstore_rsp_command(
                     &cmd.affected_sop_class, cmd.message_id, status, &cmd.affected_sop_instance,
                 );

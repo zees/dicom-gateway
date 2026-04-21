@@ -10,6 +10,7 @@ use tracing::{error, info, warn};
 use crate::{
     backend::Backend,
     config::Config,
+    tui::BrokerState,
 };
 use super::handler::{handle_connection, reject_connection};
 
@@ -17,6 +18,7 @@ pub async fn run(
     config: Config,
     backend: Arc<Backend>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
+    broker: Arc<BrokerState>,
 ) -> Result<()> {
     let bind_addr = format!("{}:{}", config.scp.host, config.scp.port);
     let listener = TcpListener::bind(&bind_addr)
@@ -76,10 +78,11 @@ pub async fn run(
                         let config = Arc::clone(&config);
                         let backend = Arc::clone(&backend);
                         let tls = tls_config.clone();
+                        let guard = broker.register_scp_assoc(peer_addr.to_string());
 
                         tokio::spawn(async move {
                             let _permit = permit;
-                            if let Err(e) = handle_connection(std_stream, &config, &backend, tls).await {
+                            if let Err(e) = handle_connection(std_stream, &config, &backend, tls, guard).await {
                                 error!(peer = %peer_addr, error = %e, "Connection handler error");
                             }
                         });
