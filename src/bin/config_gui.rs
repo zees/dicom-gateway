@@ -1,0 +1,793 @@
+use dicom_broker::config::{
+    self, BackendMode, FrontendMode, RetrieveMethod,
+};
+use eframe::egui;
+use std::path::PathBuf;
+use toml_edit::{value, Array, DocumentMut, Item, Table};
+
+// ── Editable mirror structs (all Strings for text inputs) ─────────────────────
+
+#[derive(Default)]
+struct ScpEdit {
+    ae_title: String,
+    host: String,
+    port: String,
+    max_pdu: String,
+    max_assoc: String,
+}
+
+#[derive(Default)]
+struct FrontendEdit {
+    mode: usize, // 0=dimse 1=dicomweb 2=both
+    bind_addr: String,
+    tls_cert: String,
+    tls_key: String,
+}
+
+#[derive(Default)]
+struct BackendEdit {
+    mode: usize, // 0=archive 1=dicomweb 2=dimse
+}
+
+#[derive(Default)]
+struct DicomWebBackendEdit {
+    base_url: String,
+}
+
+#[derive(Default)]
+struct ArchiveEdit {
+    dir: String,
+    accept_any_aet: bool,
+    allowed_callers: Vec<AllowedCallerEdit>,
+}
+
+#[derive(Default, Clone)]
+struct AllowedCallerEdit {
+    ip: String,
+    aet: String,
+}
+
+#[derive(Default)]
+struct DimseClientEdit {
+    host: String,
+    port: String,
+    calling_aet: String,
+    called_aet: String,
+    max_connections: String,
+    retrieve_method: usize, // 0=c_get 1=c_move
+    move_aet: String,
+    move_port: String,
+    tls_server_name: String,
+    tls_ca_cert: String,
+    tls_client_cert: String,
+    tls_client_key: String,
+}
+
+#[derive(Default, Clone)]
+struct MoveDestEdit {
+    ae_title: String,
+    host: String,
+    port: String,
+    tls_server_name: String,
+    tls_ca_cert: String,
+    tls_client_cert: String,
+    tls_client_key: String,
+}
+
+#[derive(Default)]
+struct LogEdit {
+    level: usize, // 0=trace 1=debug 2=info 3=warn 4=error
+    file: String,
+}
+
+// ── Main app ──────────────────────────────────────────────────────────────────
+
+struct ConfigApp {
+    config_path: PathBuf,
+    scp: ScpEdit,
+    frontend: FrontendEdit,
+    backend: BackendEdit,
+    dw_backend: DicomWebBackendEdit,
+    archive: ArchiveEdit,
+    dimse_client: DimseClientEdit,
+    move_destinations: Vec<MoveDestEdit>,
+    log: LogEdit,
+    status: String,
+    status_error: bool,
+}
+
+const FRONTEND_MODES: &[&str] = &["dimse", "dicomweb", "both"];
+const BACKEND_MODES: &[&str] = &["archive", "dicomweb", "dimse"];
+const RETRIEVE_METHODS: &[&str] = &["c_get", "c_move"];
+const LOG_LEVELS: &[&str] = &["trace", "debug", "info", "warn", "error"];
+
+impl ConfigApp {
+    fn load(path: PathBuf) -> Self {
+        let mut app = Self {
+            config_path: path.clone(),
+            scp: ScpEdit::default(),
+            frontend: FrontendEdit::default(),
+            backend: BackendEdit::default(),
+            dw_backend: DicomWebBackendEdit::default(),
+            archive: ArchiveEdit { accept_any_aet: true, ..Default::default() },
+            dimse_client: DimseClientEdit { max_connections: "10".into(), ..Default::default() },
+            move_destinations: vec![],
+            log: LogEdit { level: 2, ..Default::default() },
+            status: String::new(),
+            status_error: false,
+        };
+        app.reload();
+        app
+    }
+
+    fn reload(&mut self) {
+        match config::load(&self.config_path) {
+            Ok(cfg) => {
+                // SCP (nested under frontend)
+                self.scp.ae_title = cfg.frontend.scp.ae_title.clone();
+                self.scp.host = cfg.frontend.scp.host.clone();
+                self.scp.port = cfg.frontend.scp.port.to_string();
+                self.scp.max_pdu = cfg.frontend.scp.max_pdu_length.to_string();
+                self.scp.max_assoc = cfg.frontend.scp.max_associations.to_string();
+
+                // Frontend
+                self.frontend.mode = match cfg.frontend.mode {
+                    FrontendMode::Dimse => 0,
+                    FrontendMode::DicomWeb => 1,
+                    FrontendMode::Both => 2,
+                };
+                self.frontend.bind_addr = cfg.frontend.dicomweb
+                    .as_ref().map(|c| c.bind_addr.clone()).unwrap_or_default();
+                self.frontend.tls_cert = cfg.frontend.tls_cert
+                    .as_ref().map(|p| p.display().to_string()).unwrap_or_default();
+                self.frontend.tls_key = cfg.frontend.tls_key
+                    .as_ref().map(|p| p.display().to_string()).unwrap_or_default();
+
+                // Backend
+                self.backend.mode = match cfg.backend.mode {
+                    BackendMode::Archive => 0,
+                    BackendMode::DicomWeb => 1,
+                    BackendMode::Dimse => 2,
+                };
+
+                // DICOMWeb backend
+                self.dw_backend.base_url = cfg.dicomweb
+                    .as_ref().map(|c| c.base_url.clone()).unwrap_or_default();
+
+                // Archive backend
+                if let Some(arc) = &cfg.archive {
+                    self.archive.dir = arc.dir.display().to_string();
+                    self.archive.accept_any_aet = arc.accept_any_aet;
+                    self.archive.allowed_callers = arc.allowed_callers.iter().map(|c| AllowedCallerEdit {
+                        ip: c.ip.clone().unwrap_or_default(),
+                        aet: c.aet.clone().unwrap_or_default(),
+                    }).collect();
+                }
+
+                // DIMSE client backend
+                if let Some(dc) = &cfg.dimse_client {
+                    self.dimse_client.host = dc.host.clone();
+                    self.dimse_client.port = dc.port.to_string();
+                    self.dimse_client.calling_aet = dc.calling_ae_title.clone();
+                    self.dimse_client.called_aet = dc.called_ae_title.clone();
+                    self.dimse_client.max_connections = dc.max_connections.to_string();
+                    self.dimse_client.retrieve_method = match dc.retrieve_method {
+                        RetrieveMethod::CGet => 0,
+                        RetrieveMethod::CMove => 1,
+                    };
+                    self.dimse_client.move_aet = dc.move_aet.clone().unwrap_or_default();
+                    self.dimse_client.move_port = dc.move_port.map(|p| p.to_string()).unwrap_or_default();
+                    self.dimse_client.tls_server_name = dc.tls_server_name.clone().unwrap_or_default();
+                    self.dimse_client.tls_ca_cert = dc.tls_ca_cert.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
+                    self.dimse_client.tls_client_cert = dc.tls_client_cert.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
+                    self.dimse_client.tls_client_key = dc.tls_client_key.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
+                }
+
+                // Move destinations
+                self.move_destinations = cfg.move_destinations.iter().map(|m| MoveDestEdit {
+                    ae_title: m.ae_title.clone(),
+                    host: m.host.clone(),
+                    port: m.port.to_string(),
+                    tls_server_name: m.tls_server_name.clone().unwrap_or_default(),
+                    tls_ca_cert: m.tls_ca_cert.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
+                    tls_client_cert: m.tls_client_cert.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
+                    tls_client_key: m.tls_client_key.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
+                }).collect();
+
+                // Log
+                self.log.level = LOG_LEVELS.iter().position(|&l| l == cfg.log.level.as_str()).unwrap_or(2);
+                self.log.file = cfg.log.file.clone().unwrap_or_default();
+
+                self.status = format!("Loaded {}", self.config_path.display());
+                self.status_error = false;
+            }
+            Err(e) => {
+                self.status = format!("Load error: {e}");
+                self.status_error = true;
+            }
+        }
+    }
+
+    fn save(&mut self) {
+        // Read original document for round-trip preservation
+        let original_text = match std::fs::read_to_string(&self.config_path) {
+            Ok(t) => t,
+            Err(e) => {
+                self.status = format!("Cannot read file: {e}");
+                self.status_error = true;
+                return;
+            }
+        };
+
+        let mut doc: DocumentMut = match original_text.parse() {
+            Ok(d) => d,
+            Err(e) => {
+                self.status = format!("Cannot parse TOML: {e}");
+                self.status_error = true;
+                return;
+            }
+        };
+
+        // Remove legacy top-level [scp] if present
+        doc.remove("scp");
+
+        // [frontend]
+        {
+            let fe = doc["frontend"].or_insert(Item::Table(Table::new()));
+            let t = fe.as_table_mut().unwrap();
+            t["mode"] = value(FRONTEND_MODES[self.frontend.mode]);
+
+            // [frontend.scp]
+            {
+                let scp = t["scp"].or_insert(Item::Table(Table::new()));
+                let st = scp.as_table_mut().unwrap();
+                st["ae_title"] = value(self.scp.ae_title.trim());
+                st["host"] = value(self.scp.host.trim());
+                if let Ok(p) = self.scp.port.trim().parse::<i64>() { st["port"] = value(p); }
+                if let Ok(p) = self.scp.max_pdu.trim().parse::<i64>() { st["max_pdu_length"] = value(p); }
+                if let Ok(p) = self.scp.max_assoc.trim().parse::<i64>() { st["max_associations"] = value(p); }
+            }
+
+            let has_dw = self.frontend.mode == 1 || self.frontend.mode == 2;
+            if has_dw {
+                let dw = t["dicomweb"].or_insert(Item::Table(Table::new()));
+                let dt = dw.as_table_mut().unwrap();
+                dt["bind_addr"] = value(self.frontend.bind_addr.trim());
+            } else {
+                t.remove("dicomweb");
+            }
+            set_optional_str(t, "tls_cert", &self.frontend.tls_cert);
+            set_optional_str(t, "tls_key", &self.frontend.tls_key);
+        }
+
+        // [backend]
+        {
+            let be = doc["backend"].or_insert(Item::Table(Table::new()));
+            let t = be.as_table_mut().unwrap();
+            t["mode"] = value(BACKEND_MODES[self.backend.mode]);
+        }
+
+        // [dicomweb] (backend)
+        match self.backend.mode {
+            1 => {
+                let dw = doc["dicomweb"].or_insert(Item::Table(Table::new()));
+                let t = dw.as_table_mut().unwrap();
+                t["base_url"] = value(self.dw_backend.base_url.trim());
+            }
+            _ => { doc.remove("dicomweb"); }
+        }
+
+        // [archive]
+        match self.backend.mode {
+            0 => {
+                let arc = doc["archive"].or_insert(Item::Table(Table::new()));
+                let t = arc.as_table_mut().unwrap();
+                t["dir"] = value(self.archive.dir.trim());
+                t["accept_any_aet"] = value(self.archive.accept_any_aet);
+                // allowed_callers
+                if self.archive.allowed_callers.is_empty() {
+                    t.remove("allowed_callers");
+                } else {
+                    let mut arr = Array::new();
+                    for c in &self.archive.allowed_callers {
+                        let mut inner = toml_edit::InlineTable::new();
+                        if !c.ip.trim().is_empty() {
+                            inner.insert("ip", c.ip.trim().into());
+                        }
+                        if !c.aet.trim().is_empty() {
+                            inner.insert("aet", c.aet.trim().into());
+                        }
+                        arr.push(toml_edit::Value::InlineTable(inner));
+                    }
+                    t["allowed_callers"] = Item::Value(toml_edit::Value::Array(arr));
+                }
+            }
+            _ => {
+                // Only remove if backend is NOT archive AND not "both" frontend (which always needs archive)
+                if self.frontend.mode != 2 {
+                    doc.remove("archive");
+                }
+            }
+        }
+
+        // [dimse_client]
+        match self.backend.mode {
+            2 => {
+                let dc = doc["dimse_client"].or_insert(Item::Table(Table::new()));
+                let t = dc.as_table_mut().unwrap();
+                t["host"] = value(self.dimse_client.host.trim());
+                if let Ok(p) = self.dimse_client.port.trim().parse::<i64>() { t["port"] = value(p); }
+                t["calling_ae_title"] = value(self.dimse_client.calling_aet.trim());
+                t["called_ae_title"] = value(self.dimse_client.called_aet.trim());
+                if let Ok(p) = self.dimse_client.max_connections.trim().parse::<i64>() { t["max_connections"] = value(p); }
+                t["retrieve_method"] = value(RETRIEVE_METHODS[self.dimse_client.retrieve_method]);
+                set_optional_str(t, "move_aet", &self.dimse_client.move_aet);
+                if let Ok(p) = self.dimse_client.move_port.trim().parse::<i64>() {
+                    t["move_port"] = value(p);
+                } else {
+                    t.remove("move_port");
+                }
+                set_optional_str(t, "tls_server_name", &self.dimse_client.tls_server_name);
+                set_optional_str(t, "tls_ca_cert", &self.dimse_client.tls_ca_cert);
+                set_optional_str(t, "tls_client_cert", &self.dimse_client.tls_client_cert);
+                set_optional_str(t, "tls_client_key", &self.dimse_client.tls_client_key);
+            }
+            _ => { doc.remove("dimse_client"); }
+        }
+
+        // [[move_destinations]]
+        if self.move_destinations.is_empty() {
+            doc.remove("move_destinations");
+        } else {
+            let mut arr = toml_edit::ArrayOfTables::new();
+            for dest in &self.move_destinations {
+                let mut t = Table::new();
+                t["ae_title"] = value(dest.ae_title.trim());
+                t["host"] = value(dest.host.trim());
+                if let Ok(p) = dest.port.trim().parse::<i64>() { t["port"] = value(p); }
+                set_optional_str(&mut t, "tls_server_name", &dest.tls_server_name);
+                set_optional_str(&mut t, "tls_ca_cert", &dest.tls_ca_cert);
+                set_optional_str(&mut t, "tls_client_cert", &dest.tls_client_cert);
+                set_optional_str(&mut t, "tls_client_key", &dest.tls_client_key);
+                arr.push(t);
+            }
+            doc["move_destinations"] = Item::ArrayOfTables(arr);
+        }
+
+        // [log]
+        {
+            let log = doc["log"].or_insert(Item::Table(Table::new()));
+            let t = log.as_table_mut().unwrap();
+            t["level"] = value(LOG_LEVELS[self.log.level]);
+            set_optional_str(t, "file", &self.log.file);
+        }
+
+        match std::fs::write(&self.config_path, doc.to_string()) {
+            Ok(_) => {
+                self.status = format!("Saved {}", self.config_path.display());
+                self.status_error = false;
+            }
+            Err(e) => {
+                self.status = format!("Save error: {e}");
+                self.status_error = true;
+            }
+        }
+    }
+}
+
+fn set_optional_str(table: &mut Table, key: &str, val: &str) {
+    let v = val.trim();
+    if v.is_empty() {
+        table.remove(key);
+    } else {
+        table[key] = value(v);
+    }
+}
+
+// ── egui rendering ────────────────────────────────────────────────────────────
+
+impl eframe::App for ConfigApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // ── Top bar: file path ────────────────────────────────────────────────
+        egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Config file:");
+                ui.monospace(self.config_path.display().to_string());
+                if ui.button("Open…").clicked() {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("TOML", &["toml"])
+                        .pick_file()
+                    {
+                        self.config_path = path;
+                        self.reload();
+                    }
+                }
+            });
+        });
+
+        // ── Bottom bar: save / reload / status ────────────────────────────────
+        egui::TopBottomPanel::bottom("bottom_bar").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                if ui.button("💾  Save").clicked() { self.save(); }
+                ui.separator();
+                if ui.button("↺  Reload").clicked() { self.reload(); }
+                ui.separator();
+                if !self.status.is_empty() {
+                    let color = if self.status_error { egui::Color32::RED } else { egui::Color32::GREEN };
+                    ui.colored_label(color, &self.status);
+                }
+            });
+        });
+
+        // ── Log panel: full-width strip above the save bar ────────────────────
+        egui::TopBottomPanel::bottom("log_panel").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.heading("Logging");
+                ui.separator();
+                ui.label("Level");
+                egui::ComboBox::from_id_salt("log_level")
+                    .selected_text(LOG_LEVELS[self.log.level])
+                    .show_ui(ui, |ui| {
+                        for (i, &l) in LOG_LEVELS.iter().enumerate() {
+                            ui.selectable_value(&mut self.log.level, i, l);
+                        }
+                    });
+                ui.separator();
+                ui.label("Log file");
+                ui.text_edit_singleline(&mut self.log.file);
+                if ui.small_button("…").clicked() {
+                    if let Some(p) = rfd::FileDialog::new().save_file() {
+                        self.log.file = p.display().to_string();
+                    }
+                }
+            });
+        });
+
+        // ── Left panel: Frontend ──────────────────────────────────────────────
+        egui::SidePanel::left("frontend_panel")
+            .resizable(true)
+            .default_width(ctx.screen_rect().width() / 2.0)
+            .show(ctx, |ui| {
+                ui.heading("Frontend");
+                ui.separator();
+                egui::ScrollArea::vertical().id_salt("fe_scroll").show(ui, |ui| {
+                    egui::Grid::new("fe_mode_grid").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
+                        ui.label("Mode");
+                        egui::ComboBox::from_id_salt("fe_mode")
+                            .selected_text(FRONTEND_MODES[self.frontend.mode])
+                            .show_ui(ui, |ui| {
+                                for (i, &m) in FRONTEND_MODES.iter().enumerate() {
+                                    ui.selectable_value(&mut self.frontend.mode, i, m);
+                                }
+                            });
+                        ui.end_row();
+                    });
+
+                    // DIMSE SCP — shown when mode is dimse or both
+                    if self.frontend.mode == 0 || self.frontend.mode == 2 {
+                        ui.add_space(8.0);
+                        ui.label(egui::RichText::new("DIMSE SCP listener").strong());
+                        ui.separator();
+                        egui::Grid::new("scp_grid").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
+                            ui.label("AE Title");
+                            ui.text_edit_singleline(&mut self.scp.ae_title);
+                            ui.end_row();
+                            ui.label("Host");
+                            ui.text_edit_singleline(&mut self.scp.host);
+                            ui.end_row();
+                            ui.label("Port");
+                            ui.text_edit_singleline(&mut self.scp.port);
+                            ui.end_row();
+                            ui.label("Max PDU length");
+                            ui.text_edit_singleline(&mut self.scp.max_pdu);
+                            ui.end_row();
+                            ui.label("Max associations");
+                            ui.text_edit_singleline(&mut self.scp.max_assoc);
+                            ui.end_row();
+                        });
+                        // Allowed callers live in [archive] in the TOML but are an SCP access-control concern
+                        if self.backend.mode == 0 {
+                            ui.add_space(4.0);
+                            show_allowed_callers(ui, &mut self.archive);
+                        }
+                    }
+
+                    // DICOMWeb HTTP — shown when mode is dicomweb or both
+                    if self.frontend.mode == 1 || self.frontend.mode == 2 {
+                        ui.add_space(8.0);
+                        ui.label(egui::RichText::new("DICOMWeb HTTP listener").strong());
+                        ui.separator();
+                        egui::Grid::new("fe_dw_grid").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
+                            ui.label("Bind address");
+                            ui.text_edit_singleline(&mut self.frontend.bind_addr);
+                            ui.end_row();
+                        });
+                    }
+
+                    // TLS — always shown (shared between SCP and HTTP)
+                    ui.add_space(8.0);
+                    ui.label(egui::RichText::new("TLS (optional, shared)").strong());
+                    ui.separator();
+                    egui::Grid::new("fe_tls_grid").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
+                        ui.label("Cert");
+                        ui.horizontal(|ui| {
+                            ui.text_edit_singleline(&mut self.frontend.tls_cert);
+                            if ui.small_button("…").clicked() {
+                                if let Some(p) = rfd::FileDialog::new().pick_file() {
+                                    self.frontend.tls_cert = p.display().to_string();
+                                }
+                            }
+                        });
+                        ui.end_row();
+                        ui.label("Key");
+                        ui.horizontal(|ui| {
+                            ui.text_edit_singleline(&mut self.frontend.tls_key);
+                            if ui.small_button("…").clicked() {
+                                if let Some(p) = rfd::FileDialog::new().pick_file() {
+                                    self.frontend.tls_key = p.display().to_string();
+                                }
+                            }
+                        });
+                        ui.end_row();
+                    });
+
+                    // Move destinations — only relevant for DIMSE frontend
+                    if self.frontend.mode == 0 || self.frontend.mode == 2 {
+                        ui.add_space(8.0);
+                        ui.label(egui::RichText::new("Move destinations").strong());
+                        ui.separator();
+                        let mut to_remove: Option<usize> = None;
+                        for (i, dest) in self.move_destinations.iter_mut().enumerate() {
+                            ui.push_id(i, |ui| {
+                                egui::Frame::group(ui.style()).show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.strong(format!("Destination {}", i + 1));
+                                        if ui.small_button("✕ Remove").clicked() {
+                                            to_remove = Some(i);
+                                        }
+                                    });
+                                    egui::Grid::new("dest_grid").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
+                                        ui.label("AE Title");
+                                        ui.text_edit_singleline(&mut dest.ae_title);
+                                        ui.end_row();
+                                        ui.label("Host");
+                                        ui.text_edit_singleline(&mut dest.host);
+                                        ui.end_row();
+                                        ui.label("Port");
+                                        ui.text_edit_singleline(&mut dest.port);
+                                        ui.end_row();
+                                        ui.label("TLS server name");
+                                        ui.text_edit_singleline(&mut dest.tls_server_name);
+                                        ui.end_row();
+                                        ui.label("TLS CA cert");
+                                        ui.horizontal(|ui| {
+                                            ui.text_edit_singleline(&mut dest.tls_ca_cert);
+                                            if ui.small_button("…").clicked() {
+                                                if let Some(p) = rfd::FileDialog::new().pick_file() {
+                                                    dest.tls_ca_cert = p.display().to_string();
+                                                }
+                                            }
+                                        });
+                                        ui.end_row();
+                                        ui.label("TLS client cert");
+                                        ui.horizontal(|ui| {
+                                            ui.text_edit_singleline(&mut dest.tls_client_cert);
+                                            if ui.small_button("…").clicked() {
+                                                if let Some(p) = rfd::FileDialog::new().pick_file() {
+                                                    dest.tls_client_cert = p.display().to_string();
+                                                }
+                                            }
+                                        });
+                                        ui.end_row();
+                                        ui.label("TLS client key");
+                                        ui.horizontal(|ui| {
+                                            ui.text_edit_singleline(&mut dest.tls_client_key);
+                                            if ui.small_button("…").clicked() {
+                                                if let Some(p) = rfd::FileDialog::new().pick_file() {
+                                                    dest.tls_client_key = p.display().to_string();
+                                                }
+                                            }
+                                        });
+                                        ui.end_row();
+                                    });
+                                });
+                            });
+                            ui.add_space(4.0);
+                        }
+                        if let Some(i) = to_remove {
+                            self.move_destinations.remove(i);
+                        }
+                        if ui.button("+ Add destination").clicked() {
+                            self.move_destinations.push(MoveDestEdit::default());
+                        }
+                    }
+                });
+            });
+
+        // ── Central panel: Backend + Move destinations + Logging ──────────────
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.heading("Backend");
+            ui.separator();
+            egui::ScrollArea::vertical().id_salt("be_scroll").show(ui, |ui| {
+                egui::Grid::new("be_mode_grid").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
+                    ui.label("Mode");
+                    egui::ComboBox::from_id_salt("be_mode")
+                        .selected_text(BACKEND_MODES[self.backend.mode])
+                        .show_ui(ui, |ui| {
+                            for (i, &m) in BACKEND_MODES.iter().enumerate() {
+                                ui.selectable_value(&mut self.backend.mode, i, m);
+                            }
+                        });
+                    ui.end_row();
+                });
+
+                ui.add_space(8.0);
+                match self.backend.mode {
+                    0 => {
+                        ui.label(egui::RichText::new("Archive").strong());
+                        ui.separator();
+                        show_archive(ui, &mut self.archive);
+                    }
+                    1 => {
+                        ui.label(egui::RichText::new("DICOMWeb").strong());
+                        ui.separator();
+                        show_dw_backend(ui, &mut self.dw_backend);
+                    }
+                    2 => {
+                        ui.label(egui::RichText::new("DIMSE SCU").strong());
+                        ui.separator();
+                        show_dimse_client(ui, &mut self.dimse_client);
+                    }
+                    _ => {}
+                }
+
+            });
+        });
+    }
+}
+
+fn show_archive(ui: &mut egui::Ui, arc: &mut ArchiveEdit) {
+    egui::Grid::new("arc_grid").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
+        ui.label("Directory");
+        ui.horizontal(|ui| {
+            ui.text_edit_singleline(&mut arc.dir);
+            if ui.small_button("…").clicked() {
+                if let Some(p) = rfd::FileDialog::new().pick_folder() {
+                    arc.dir = p.display().to_string();
+                }
+            }
+        });
+        ui.end_row();
+    });
+}
+
+fn show_allowed_callers(ui: &mut egui::Ui, arc: &mut ArchiveEdit) {
+    egui::Grid::new("ac_grid").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
+        ui.label("Accept any AET");
+        ui.checkbox(&mut arc.accept_any_aet, "");
+        ui.end_row();
+    });
+    ui.add_space(4.0);
+    ui.label("Allowed callers:");
+    let mut to_remove: Option<usize> = None;
+    for (i, caller) in arc.allowed_callers.iter_mut().enumerate() {
+        ui.push_id(i + 10000, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("IP:");
+                ui.add(egui::TextEdit::singleline(&mut caller.ip).desired_width(120.0));
+                ui.label("AET:");
+                ui.add(egui::TextEdit::singleline(&mut caller.aet).desired_width(120.0));
+                if ui.small_button("✕").clicked() {
+                    to_remove = Some(i);
+                }
+            });
+        });
+    }
+    if let Some(i) = to_remove {
+        arc.allowed_callers.remove(i);
+    }
+    if ui.small_button("+ Add caller").clicked() {
+        arc.allowed_callers.push(AllowedCallerEdit::default());
+    }
+}
+
+fn show_dw_backend(ui: &mut egui::Ui, dw: &mut DicomWebBackendEdit) {
+    egui::Grid::new("dw_be_grid").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
+        ui.label("Base URL");
+        ui.text_edit_singleline(&mut dw.base_url);
+        ui.end_row();
+    });
+}
+
+fn show_dimse_client(ui: &mut egui::Ui, dc: &mut DimseClientEdit) {
+    egui::Grid::new("dc_grid").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
+        ui.label("Host");
+        ui.text_edit_singleline(&mut dc.host);
+        ui.end_row();
+        ui.label("Port");
+        ui.text_edit_singleline(&mut dc.port);
+        ui.end_row();
+        ui.label("Calling AE Title");
+        ui.text_edit_singleline(&mut dc.calling_aet);
+        ui.end_row();
+        ui.label("Called AE Title");
+        ui.text_edit_singleline(&mut dc.called_aet);
+        ui.end_row();
+        ui.label("Max connections");
+        ui.text_edit_singleline(&mut dc.max_connections);
+        ui.end_row();
+        ui.label("Retrieve method");
+        egui::ComboBox::from_id_salt("retrieve_method")
+            .selected_text(RETRIEVE_METHODS[dc.retrieve_method])
+            .show_ui(ui, |ui| {
+                for (i, &m) in RETRIEVE_METHODS.iter().enumerate() {
+                    ui.selectable_value(&mut dc.retrieve_method, i, m);
+                }
+            });
+        ui.end_row();
+        if dc.retrieve_method == 1 {
+            ui.label("Move AET");
+            ui.text_edit_singleline(&mut dc.move_aet);
+            ui.end_row();
+            ui.label("Move port");
+            ui.text_edit_singleline(&mut dc.move_port);
+            ui.end_row();
+        }
+        ui.label("TLS server name");
+        ui.text_edit_singleline(&mut dc.tls_server_name);
+        ui.end_row();
+        ui.label("TLS CA cert");
+        ui.horizontal(|ui| {
+            ui.text_edit_singleline(&mut dc.tls_ca_cert);
+            if ui.small_button("…").clicked() {
+                if let Some(p) = rfd::FileDialog::new().pick_file() {
+                    dc.tls_ca_cert = p.display().to_string();
+                }
+            }
+        });
+        ui.end_row();
+        ui.label("TLS client cert");
+        ui.horizontal(|ui| {
+            ui.text_edit_singleline(&mut dc.tls_client_cert);
+            if ui.small_button("…").clicked() {
+                if let Some(p) = rfd::FileDialog::new().pick_file() {
+                    dc.tls_client_cert = p.display().to_string();
+                }
+            }
+        });
+        ui.end_row();
+        ui.label("TLS client key");
+        ui.horizontal(|ui| {
+            ui.text_edit_singleline(&mut dc.tls_client_key);
+            if ui.small_button("…").clicked() {
+                if let Some(p) = rfd::FileDialog::new().pick_file() {
+                    dc.tls_client_key = p.display().to_string();
+                }
+            }
+        });
+        ui.end_row();
+    });
+}
+
+// ── Entry point ───────────────────────────────────────────────────────────────
+
+fn main() {
+    let path = std::env::args()
+        .nth(1)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("config.toml"));
+
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("dicom-broker config")
+            .with_inner_size([1000.0, 700.0]),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "dicom-broker config",
+        options,
+        Box::new(move |_cc| Ok(Box::new(ConfigApp::load(path)))),
+    )
+    .expect("Failed to start GUI");
+}

@@ -213,7 +213,7 @@ pub async fn run_frontend(
             let frontend_cfg = config.frontend.clone();
 
             info!(
-                scp = format!("{}:{}", config.scp.host, config.scp.port),
+                scp = format!("{}:{}", config.frontend.scp.host, config.frontend.scp.port),
                 http = %fe_cfg.bind_addr,
                 "Frontend: DIMSE SCP + DICOMWeb HTTP"
             );
@@ -310,7 +310,7 @@ fn build_broker_config(config: &config::Config) -> BrokerConfig {
     let dimse_scp = match config.frontend.mode {
         FrontendMode::Dimse | FrontendMode::Both => Some(format!(
             "{}:{} ({})",
-            config.scp.host, config.scp.port, config.scp.ae_title,
+            config.frontend.scp.host, config.frontend.scp.port, config.frontend.scp.ae_title,
         )),
         _ => None,
     };

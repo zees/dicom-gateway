@@ -85,7 +85,7 @@ pub async fn handle_connection(
     info!(peer = %peer, "Accepted DICOM connection");
 
     let mut opts = ServerAssociationOptions::new()
-        .ae_title(config.scp.ae_title.as_str())
+        .ae_title(config.frontend.scp.ae_title.as_str())
         .with_abstract_syntax(STUDY_ROOT_FIND)
         .with_abstract_syntax(PATIENT_ROOT_FIND)
         .with_abstract_syntax(STUDY_ROOT_GET)
@@ -95,7 +95,7 @@ pub async fn handle_connection(
         .with_abstract_syntax(VERIFICATION_SOP_CLASS)
         .with_transfer_syntax(EXPLICIT_VR_LE)
         .with_transfer_syntax(IMPLICIT_VR_LE)
-        .max_pdu_length(config.scp.max_pdu_length);
+        .max_pdu_length(config.frontend.scp.max_pdu_length);
 
     for sop in STORAGE_SOP_CLASSES {
         opts = opts.with_abstract_syntax(*sop);
@@ -822,7 +822,7 @@ where
         sop_classes.sort();
         sop_classes.dedup();
 
-        let calling_ae = config.scp.ae_title.clone();
+        let calling_ae = config.frontend.scp.ae_title.clone();
         let dest = dest_cfg.clone();
         let originator_aet = assoc.peer_ae_title().trim().to_string();
         let originator_msg_id = cmd.message_id;

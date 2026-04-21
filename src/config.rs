@@ -22,6 +22,9 @@ impl Default for FrontendMode {
 pub struct FrontendConfig {
     #[serde(default)]
     pub mode: FrontendMode,
+    /// DIMSE SCP listener settings — used when mode = "dimse" or "both".
+    #[serde(default)]
+    pub scp: ScpConfig,
     pub dicomweb: Option<DicomWebFrontendConfig>,
     /// Path to the PEM-encoded TLS certificate chain.
     /// When both `tls_cert` and `tls_key` are set, both the DICOMWeb HTTPS
@@ -61,9 +64,6 @@ pub struct BackendConfig {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Config {
-    /// DIMSE SCP configuration — required when frontend.mode = "dimse".
-    #[serde(default)]
-    pub scp: ScpConfig,
     #[serde(default)]
     pub frontend: FrontendConfig,
     #[serde(default)]
