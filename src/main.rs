@@ -13,7 +13,7 @@ pub use app_state::AppState;
 
 use anyhow::{anyhow, Result};
 use clap::{Parser, Subcommand};
-use std::{path::PathBuf, sync::Arc};
+use std::{path::PathBuf, sync::{atomic::{AtomicBool, Ordering}, Arc}};
 use tracing::info;
 use tracing_subscriber::{fmt, EnvFilter, Layer, layer::SubscriberExt, util::SubscriberInitExt};
 
@@ -104,10 +104,12 @@ fn main() -> Result<()> {
             }
             info!(version = env!("CARGO_PKG_VERSION"), "Starting DICOM Broker");
 
+            let restart_requested = Arc::new(AtomicBool::new(false));
             let rt = tokio::runtime::Runtime::new()?;
-            rt.block_on(async {
+            let result = rt.block_on(async {
                 let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
                 let stop_tx = Arc::new(stop_tx);
+                let restart_requested_for_watcher = Arc::clone(&restart_requested);
 
                 let stop_tx_signal = Arc::clone(&stop_tx);
                 tokio::spawn(async move {
@@ -133,10 +135,21 @@ fn main() -> Result<()> {
                     tui::start_tui(Arc::clone(&broker), stop_rx.clone(), Arc::clone(&stop_tx));
                 }
 
-                spawn_config_watcher(cli.config.clone(), Arc::clone(&stop_tx));
+                spawn_config_watcher(
+                    cli.config.clone(),
+                    Arc::clone(&stop_tx),
+                    restart_requested_for_watcher,
+                );
 
                 run_frontend(config, stop_rx, broker).await
-            })
+            });
+
+            if restart_requested.load(Ordering::SeqCst) {
+                info!("Restarting after graceful shutdown");
+                restart_process();
+            }
+
+            result
         }
 
         #[cfg(windows)]
@@ -228,7 +241,11 @@ pub async fn run_frontend(
 
 // ── Config file watcher ───────────────────────────────────────────────────────
 
-fn spawn_config_watcher(path: PathBuf, stop_tx: Arc<tokio::sync::watch::Sender<bool>>) {
+fn spawn_config_watcher(
+    path: PathBuf,
+    stop_tx: Arc<tokio::sync::watch::Sender<bool>>,
+    restart_requested: Arc<AtomicBool>,
+) {
     let initial_mtime = std::fs::metadata(&path)
         .and_then(|m| m.modified())
         .ok();
@@ -251,8 +268,9 @@ fn spawn_config_watcher(path: PathBuf, stop_tx: Arc<tokio::sync::watch::Sender<b
                 info!(path = %path.display(), "Config file changed — restarting");
                 // Brief pause so editors that write in two steps finish.
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                restart_requested.store(true, Ordering::SeqCst);
                 stop_tx.send(true).ok();
-                restart_process();
+                break;
             }
         }
     });

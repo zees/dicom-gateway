@@ -32,16 +32,16 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         // ── QIDO-RS (PS3.18 §6.7) ────────────────────────────────────────────
         .route("/dicomweb/studies",
             get(qido::handlers::search_studies))
-        .route("/dicomweb/studies/:study_uid/series",
+        .route("/dicomweb/studies/{study_uid}/series",
             get(qido::handlers::search_series))
-        .route("/dicomweb/studies/:study_uid/series/:series_uid/instances",
+        .route("/dicomweb/studies/{study_uid}/series/{series_uid}/instances",
             get(qido::handlers::search_instances))
         // ── WADO-RS (PS3.18 §6.5) ────────────────────────────────────────────
-        .route("/dicomweb/studies/:study_uid",
+        .route("/dicomweb/studies/{study_uid}",
             get(wado::handlers::retrieve_study))
-        .route("/dicomweb/studies/:study_uid/series/:series_uid",
+        .route("/dicomweb/studies/{study_uid}/series/{series_uid}",
             get(wado::handlers::retrieve_series))
-        .route("/dicomweb/studies/:study_uid/series/:series_uid/instances/:sop_uid",
+        .route("/dicomweb/studies/{study_uid}/series/{series_uid}/instances/{sop_uid}",
             get(wado::handlers::retrieve_instance))
         // ── STOW-RS (PS3.18 §6.6) ────────────────────────────────────────────
         .route("/dicomweb/studies",
