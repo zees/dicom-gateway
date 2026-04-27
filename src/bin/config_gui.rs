@@ -2,7 +2,8 @@ use dicom_broker::config::{
     self, BackendMode, FrontendMode, RetrieveMethod,
 };
 use eframe::egui;
-use std::path::PathBuf;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
 use toml_edit::{value, Array, DocumentMut, Item, Table};
 
 // ── Editable mirror structs (all Strings for text inputs) ─────────────────────
@@ -100,6 +101,11 @@ const FRONTEND_MODES: &[&str] = &["dimse", "dicomweb", "both"];
 const BACKEND_MODES: &[&str] = &["archive", "dicomweb", "dimse"];
 const RETRIEVE_METHODS: &[&str] = &["c_get", "c_move"];
 const LOG_LEVELS: &[&str] = &["trace", "debug", "info", "warn", "error"];
+
+enum FrontendTlsTarget {
+    Dimse,
+    DicomWeb,
+}
 
 impl ConfigApp {
     fn load(path: PathBuf) -> Self {
@@ -373,6 +379,53 @@ impl ConfigApp {
             }
         }
     }
+
+    fn generate_self_signed_frontend_tls(&mut self, target: FrontendTlsTarget) {
+        let (prefix, host_hint) = match target {
+            FrontendTlsTarget::Dimse => ("dimse-frontend", Some(self.scp.host.trim().to_string())),
+            FrontendTlsTarget::DicomWeb => (
+                "dicomweb-frontend",
+                extract_host_from_bind_addr(self.frontend.bind_addr.trim()),
+            ),
+        };
+
+        let base_dir = self
+            .config_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        let cert_path = base_dir.join(format!("{prefix}-selfsigned-cert.pem"));
+        let key_path = base_dir.join(format!("{prefix}-selfsigned-key.pem"));
+
+        match create_self_signed_cert_and_key(prefix, host_hint.as_deref()) {
+            Ok((cert_pem, key_pem)) => {
+                if let Err(e) = std::fs::write(&cert_path, cert_pem) {
+                    self.status = format!("Failed to write cert: {e}");
+                    self.status_error = true;
+                    return;
+                }
+                if let Err(e) = std::fs::write(&key_path, key_pem) {
+                    self.status = format!("Failed to write key: {e}");
+                    self.status_error = true;
+                    return;
+                }
+
+                // Frontend TLS paths are shared by DIMSE and DICOMWeb listeners.
+                self.frontend.tls_cert = cert_path.display().to_string();
+                self.frontend.tls_key = key_path.display().to_string();
+                self.status = format!(
+                    "Created self-signed cert and key: {}, {}",
+                    cert_path.display(),
+                    key_path.display()
+                );
+                self.status_error = false;
+            }
+            Err(e) => {
+                self.status = format!("Certificate generation failed: {e}");
+                self.status_error = true;
+            }
+        }
+    }
 }
 
 fn set_optional_str(table: &mut Table, key: &str, val: &str) {
@@ -382,6 +435,59 @@ fn set_optional_str(table: &mut Table, key: &str, val: &str) {
     } else {
         table[key] = value(v);
     }
+}
+
+fn extract_host_from_bind_addr(bind_addr: &str) -> Option<String> {
+    let trimmed = bind_addr.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    if let Some(stripped) = trimmed.strip_prefix('[') {
+        if let Some(end) = stripped.find(']') {
+            return Some(stripped[..end].to_string());
+        }
+    }
+
+    if let Some((host, _)) = trimmed.rsplit_once(':') {
+        if !host.is_empty() {
+            return Some(host.to_string());
+        }
+    }
+
+    Some(trimmed.to_string())
+}
+
+fn create_self_signed_cert_and_key(
+    common_name: &str,
+    host_hint: Option<&str>,
+) -> Result<(String, String), String> {
+    let mut params = rcgen::CertificateParams::new(vec!["localhost".to_string()]);
+    let mut dn = rcgen::DistinguishedName::new();
+    dn.push(rcgen::DnType::CommonName, common_name);
+    params.distinguished_name = dn;
+
+    if let Some(host) = host_hint.map(str::trim) {
+        if !host.is_empty() && host != "0.0.0.0" && host != "::" {
+            if let Ok(ip) = host.parse::<IpAddr>() {
+                params
+                    .subject_alt_names
+                    .push(rcgen::SanType::IpAddress(ip));
+            } else {
+                params
+                    .subject_alt_names
+                    .push(rcgen::SanType::DnsName(host.to_string()));
+            }
+        }
+    }
+
+    let cert = rcgen::Certificate::from_params(params)
+        .map_err(|e| format!("could not build certificate: {e}"))?;
+    let cert_pem = cert
+        .serialize_pem()
+        .map_err(|e| format!("could not encode certificate: {e}"))?;
+    let key_pem = cert.serialize_private_key_pem();
+    Ok((cert_pem, key_pem))
 }
 
 // ── egui rendering ────────────────────────────────────────────────────────────
@@ -485,6 +591,9 @@ impl eframe::App for ConfigApp {
                             ui.text_edit_singleline(&mut self.scp.max_assoc);
                             ui.end_row();
                         });
+                        if ui.button("Create self-signed TLS cert (DIMSE)").clicked() {
+                            self.generate_self_signed_frontend_tls(FrontendTlsTarget::Dimse);
+                        }
                         // Allowed callers live in [archive] in the TOML but are an SCP access-control concern
                         if self.backend.mode == 0 {
                             ui.add_space(4.0);
@@ -502,6 +611,9 @@ impl eframe::App for ConfigApp {
                             ui.text_edit_singleline(&mut self.frontend.bind_addr);
                             ui.end_row();
                         });
+                        if ui.button("Create self-signed TLS cert (DICOMWeb)").clicked() {
+                            self.generate_self_signed_frontend_tls(FrontendTlsTarget::DicomWeb);
+                        }
                     }
 
                     // TLS — always shown (shared between SCP and HTTP)
