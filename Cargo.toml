@@ -56,6 +56,7 @@ multer = "3"
 rustls = { version = "0.23", default-features = false, features = ["logging", "tls12", "std"] }
 rustls-pemfile = "2"
 rustls-native-certs = "0.8"
+x509-parser = "0.16"
 
 # Error handling
 thiserror = "2"

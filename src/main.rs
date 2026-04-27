@@ -16,11 +16,12 @@ use clap::{Parser, Subcommand};
 use std::{path::PathBuf, sync::{atomic::{AtomicBool, Ordering}, Arc}};
 use tracing::info;
 use tracing_subscriber::{fmt, EnvFilter, Layer, layer::SubscriberExt, util::SubscriberInitExt};
+use x509_parser::{extensions::GeneralName, prelude::parse_x509_certificate};
 
 use backend::Backend;
 use config::{BackendMode, FrontendMode};
 use dicomweb::client::{qido::QidoClient, stow::StowClient, wado::WadoClient};
-use tui::{BrokerConfig, BrokerState};
+use tui::{BrokerConfig, BrokerState, state::FrontendTlsCertInfo};
 
 // ── CLI definition ────────────────────────────────────────────────────────────
 
@@ -357,7 +358,99 @@ fn build_broker_config(config: &config::Config) -> BrokerConfig {
         _ => None,
     };
 
-    BrokerConfig { dimse_scp, dicomweb_frontend, dimse_scu, dicomweb_backend, archive }
+    let frontend_tls = matches!((&config.frontend.tls_cert, &config.frontend.tls_key), (Some(_), Some(_)));
+    let frontend_tls_cert = build_frontend_tls_cert_info(config);
+
+    BrokerConfig {
+        dimse_scp,
+        dicomweb_frontend,
+        frontend_tls,
+        frontend_tls_cert,
+        dimse_scu,
+        dicomweb_backend,
+        archive,
+    }
+}
+
+fn build_frontend_tls_cert_info(config: &config::Config) -> Option<FrontendTlsCertInfo> {
+    let (cert_path, key_path) = match (&config.frontend.tls_cert, &config.frontend.tls_key) {
+        (Some(cert), Some(key)) => (cert, key),
+        _ => return None,
+    };
+
+    let mut info = FrontendTlsCertInfo {
+        cert_path: cert_path.display().to_string(),
+        key_path: key_path.display().to_string(),
+        subject: None,
+        issuer: None,
+        serial: None,
+        not_before: None,
+        not_after: None,
+        sans: Vec::new(),
+        parse_error: None,
+    };
+
+    let cert_pem = match std::fs::read(cert_path) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            info.parse_error = Some(format!("Cannot read certificate file: {e}"));
+            return Some(info);
+        }
+    };
+
+    let certs = match rustls_pemfile::certs(&mut std::io::BufReader::new(cert_pem.as_slice()))
+        .collect::<std::result::Result<Vec<_>, _>>()
+    {
+        Ok(certs) if !certs.is_empty() => certs,
+        Ok(_) => {
+            info.parse_error = Some("No certificate found in PEM file".to_string());
+            return Some(info);
+        }
+        Err(e) => {
+            info.parse_error = Some(format!("Invalid certificate PEM: {e}"));
+            return Some(info);
+        }
+    };
+
+    let cert_der = certs[0].as_ref();
+    let parsed = parse_x509_certificate(cert_der);
+    let (_, cert) = match parsed {
+        Ok(v) => v,
+        Err(e) => {
+            info.parse_error = Some(format!("Failed to parse X.509 certificate: {e}"));
+            return Some(info);
+        }
+    };
+
+    info.subject = Some(cert.subject().to_string());
+    info.issuer = Some(cert.issuer().to_string());
+    info.serial = Some(cert.raw_serial_as_string());
+    info.not_before = Some(cert.validity().not_before.to_string());
+    info.not_after = Some(cert.validity().not_after.to_string());
+
+    if let Ok(Some(san)) = cert.subject_alternative_name() {
+        for name in &san.value.general_names {
+            match name {
+                GeneralName::DNSName(dns) => info.sans.push(format!("DNS:{dns}")),
+                GeneralName::IPAddress(ip) => {
+                    if ip.len() == 4 {
+                        info.sans.push(format!("IP:{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]));
+                    } else if ip.len() == 16 {
+                        let mut groups = Vec::new();
+                        for chunk in ip.chunks(2) {
+                            if chunk.len() == 2 {
+                                groups.push(format!("{:02x}{:02x}", chunk[0], chunk[1]));
+                            }
+                        }
+                        info.sans.push(format!("IP:{}", groups.join(":")));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    Some(info)
 }
 
 // ── Logging initialisation ────────────────────────────────────────────────────

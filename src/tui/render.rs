@@ -6,12 +6,12 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Cell, Paragraph, Row, Table},
+    widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, Wrap},
 };
 
 use super::state::{BrokerState, LogLevel, ScpOp};
 
-pub fn render(frame: &mut Frame, state: &BrokerState, log_scroll: u16) {
+pub fn render(frame: &mut Frame, state: &BrokerState, log_scroll: u16, show_cert_dialog: bool) {
     let area = frame.area();
 
     // Title bar + content
@@ -58,11 +58,15 @@ pub fn render(frame: &mut Frame, state: &BrokerState, log_scroll: u16) {
     render_dw_backend_panel(frame, state, dw_be_area);
     render_archive_panel(frame, state, archive_area);
     render_logs_panel(frame, state, logs_area, log_scroll);
+
+    if show_cert_dialog && state.cfg.frontend_tls {
+        render_cert_dialog(frame, state);
+    }
 }
 
 fn render_title(frame: &mut Frame, area: Rect) {
     let text = format!(
-        " dicom-broker {}   │   q quit   ↑↓ scroll logs",
+        " dicom-broker {}   │   q quit   c cert details   ↑↓ scroll logs",
         env!("CARGO_PKG_VERSION"),
     );
     frame.render_widget(
@@ -72,21 +76,125 @@ fn render_title(frame: &mut Frame, area: Rect) {
     );
 }
 
+fn render_cert_dialog(frame: &mut Frame, state: &BrokerState) {
+    let popup = centered_rect(85, 70, frame.area());
+    frame.render_widget(Clear, popup);
+
+    let mut lines: Vec<Line> = Vec::new();
+    lines.push(Line::from(Span::styled(
+        "Press c or Esc to close",
+        Style::default().fg(Color::DarkGray),
+    )));
+    lines.push(Line::from(""));
+
+    if let Some(info) = &state.cfg.frontend_tls_cert {
+        lines.push(Line::from(format!("Certificate file: {}", info.cert_path)));
+        lines.push(Line::from(format!("Private key file: {}", info.key_path)));
+
+        if let Some(subject) = &info.subject {
+            lines.push(Line::from(format!("Subject: {subject}")));
+        }
+        if let Some(issuer) = &info.issuer {
+            lines.push(Line::from(format!("Issuer: {issuer}")));
+        }
+        if let Some(serial) = &info.serial {
+            lines.push(Line::from(format!("Serial: {serial}")));
+        }
+        if let Some(not_before) = &info.not_before {
+            lines.push(Line::from(format!("Not before: {not_before}")));
+        }
+        if let Some(not_after) = &info.not_after {
+            lines.push(Line::from(format!("Not after: {not_after}")));
+        }
+
+        if info.sans.is_empty() {
+            lines.push(Line::from("SAN: (none)"));
+        } else {
+            lines.push(Line::from("SAN:"));
+            for san in &info.sans {
+                lines.push(Line::from(format!("  - {san}")));
+            }
+        }
+
+        if let Some(err) = &info.parse_error {
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                format!("Certificate parse warning: {err}"),
+                Style::default().fg(Color::Yellow),
+            )));
+        }
+    } else {
+        lines.push(Line::from(Span::styled(
+            "TLS certificate details are unavailable.",
+            Style::default().fg(Color::Yellow),
+        )));
+    }
+
+    let block = Block::default()
+        .title(" TLS Certificate Details ")
+        .borders(Borders::ALL)
+        .style(Style::default().bg(Color::Black));
+
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(block)
+            .wrap(Wrap { trim: false }),
+        popup,
+    );
+}
+
+fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
+    let [_, vertical, _] = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Percentage((100 - percent_y) / 2),
+            Constraint::Percentage(percent_y),
+            Constraint::Percentage((100 - percent_y) / 2),
+        ])
+        .areas(area);
+
+    let [_, horizontal, _] = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage((100 - percent_x) / 2),
+            Constraint::Percentage(percent_x),
+            Constraint::Percentage((100 - percent_x) / 2),
+        ])
+        .areas(vertical);
+
+    horizontal
+}
+
 // ── DIMSE SCP ─────────────────────────────────────────────────────────────────
 
 fn render_scp_panel(frame: &mut Frame, state: &BrokerState, area: Rect) {
     let label = state.cfg.dimse_scp.as_deref().unwrap_or("not configured");
+    let tls = if state.cfg.frontend_tls { "on" } else { "off" };
     let block = Block::default()
-        .title(format!(" DIMSE SCP frontend  {label} "))
+        .title(format!(" DIMSE SCP frontend  {label}  | TLS {tls} "))
         .borders(Borders::ALL)
         .style(border_style(state.cfg.dimse_scp.is_some()));
 
     let assocs = state.scp_assocs.lock().unwrap_or_else(|e| e.into_inner());
 
     if assocs.is_empty() {
+        let tls_line = if state.cfg.frontend_tls {
+            Line::from(vec![
+                Span::raw("  TLS: "),
+                Span::styled("enabled", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
+            ])
+        } else {
+            Line::from(vec![
+                Span::raw("  TLS: "),
+                Span::styled("disabled", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+            ])
+        };
+
         frame.render_widget(
-            Paragraph::new("  no active associations")
-                .style(Style::default().fg(Color::DarkGray))
+            Paragraph::new(vec![
+                tls_line,
+                Line::from(Span::styled("  no active associations", Style::default().fg(Color::DarkGray))),
+            ])
                 .block(block),
             area,
         );
@@ -133,20 +241,30 @@ fn render_scp_panel(frame: &mut Frame, state: &BrokerState, area: Rect) {
 
 fn render_http_frontend_panel(frame: &mut Frame, state: &BrokerState, area: Rect) {
     let label = state.cfg.dicomweb_frontend.as_deref().unwrap_or("not configured");
+    let tls = if state.cfg.frontend_tls { "on" } else { "off" };
     let active = state.http_active.load(Ordering::Relaxed);
     let block = Block::default()
-        .title(format!(" DICOMWeb HTTP frontend  {label} "))
+        .title(format!(" DICOMWeb HTTP frontend  {label}  | TLS {tls} "))
         .borders(Borders::ALL)
         .style(border_style(state.cfg.dicomweb_frontend.is_some()));
 
-    let text = if state.cfg.dicomweb_frontend.is_some() {
-        format!("  Active requests: {active}")
+    let lines: Vec<Line> = if state.cfg.dicomweb_frontend.is_some() {
+        let tls_state = if state.cfg.frontend_tls {
+            Span::styled("enabled", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD))
+        } else {
+            Span::styled("disabled", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))
+        };
+
+        vec![
+            Line::from(vec![Span::raw("  TLS: "), tls_state]),
+            Line::from(format!("  Active requests: {active}")),
+        ]
     } else {
-        "  not configured".to_string()
+        vec![Line::from(Span::styled("  not configured", Style::default().fg(Color::DarkGray)))]
     };
 
     frame.render_widget(
-        Paragraph::new(text).block(block),
+        Paragraph::new(lines).block(block),
         area,
     );
 }
