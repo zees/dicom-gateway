@@ -61,9 +61,12 @@ fn run_service(_arguments: Vec<OsString>) -> Result<()> {
 
     let config = crate::config::load(std::path::Path::new("config.toml"))?;
 
+    let broker_cfg = crate::build_broker_config(&config);
+    let broker = crate::tui::BrokerState::new(broker_cfg);
+
     let rt = tokio::runtime::Runtime::new()?;
     let result = rt.block_on(async move {
-        crate::run_frontend(config, stop_rx).await
+        crate::run_frontend(config, stop_rx, broker).await
     });
 
     let exit_code = match result {

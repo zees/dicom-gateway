@@ -93,6 +93,7 @@ struct ConfigApp {
     dimse_client: DimseClientEdit,
     move_destinations: Vec<MoveDestEdit>,
     log: LogEdit,
+    cert_dialog: Option<CertDialogState>,
     status: String,
     status_error: bool,
 }
@@ -102,9 +103,27 @@ const BACKEND_MODES: &[&str] = &["archive", "dicomweb", "dimse"];
 const RETRIEVE_METHODS: &[&str] = &["c_get", "c_move"];
 const LOG_LEVELS: &[&str] = &["trace", "debug", "info", "warn", "error"];
 
+#[derive(Clone, Copy)]
 enum FrontendTlsTarget {
     Dimse,
     DicomWeb,
+}
+
+#[derive(Default, Clone)]
+struct CertDetailsEdit {
+    common_name: String,
+    organization: String,
+    organizational_unit: String,
+    country: String,
+    state_or_province: String,
+    locality: String,
+    san_dns_csv: String,
+    san_ip_csv: String,
+}
+
+struct CertDialogState {
+    target: FrontendTlsTarget,
+    details: CertDetailsEdit,
 }
 
 impl ConfigApp {
@@ -119,6 +138,7 @@ impl ConfigApp {
             dimse_client: DimseClientEdit { max_connections: "10".into(), ..Default::default() },
             move_destinations: vec![],
             log: LogEdit { level: 2, ..Default::default() },
+            cert_dialog: None,
             status: String::new(),
             status_error: false,
         };
@@ -380,14 +400,47 @@ impl ConfigApp {
         }
     }
 
-    fn generate_self_signed_frontend_tls(&mut self, target: FrontendTlsTarget) {
-        let (prefix, host_hint) = match target {
+    fn frontend_tls_prefix_and_host_hint(
+        &self,
+        target: FrontendTlsTarget,
+    ) -> (&'static str, Option<String>) {
+        match target {
             FrontendTlsTarget::Dimse => ("dimse-frontend", Some(self.scp.host.trim().to_string())),
             FrontendTlsTarget::DicomWeb => (
                 "dicomweb-frontend",
                 extract_host_from_bind_addr(self.frontend.bind_addr.trim()),
             ),
+        }
+    }
+
+    fn open_cert_dialog(&mut self, target: FrontendTlsTarget) {
+        let (prefix, host_hint) = self.frontend_tls_prefix_and_host_hint(target);
+        let mut details = CertDetailsEdit {
+            common_name: prefix.to_string(),
+            organization: "dicom-broker".to_string(),
+            san_dns_csv: "localhost".to_string(),
+            ..Default::default()
         };
+
+        if let Some(host) = host_hint.map(|h| h.trim().to_string()) {
+            if !host.is_empty() && host != "0.0.0.0" && host != "::" {
+                if host.parse::<IpAddr>().is_ok() {
+                    details.san_ip_csv = host;
+                } else {
+                    details.san_dns_csv = format!("localhost,{host}");
+                }
+            }
+        }
+
+        self.cert_dialog = Some(CertDialogState { target, details });
+    }
+
+    fn generate_self_signed_frontend_tls(
+        &mut self,
+        target: FrontendTlsTarget,
+        details: &CertDetailsEdit,
+    ) {
+        let (prefix, _) = self.frontend_tls_prefix_and_host_hint(target);
 
         let base_dir = self
             .config_path
@@ -397,7 +450,7 @@ impl ConfigApp {
         let cert_path = base_dir.join(format!("{prefix}-selfsigned-cert.pem"));
         let key_path = base_dir.join(format!("{prefix}-selfsigned-key.pem"));
 
-        match create_self_signed_cert_and_key(prefix, host_hint.as_deref()) {
+        match create_self_signed_cert_and_key(details) {
             Ok((cert_pem, key_pem)) => {
                 if let Err(e) = std::fs::write(&cert_path, cert_pem) {
                     self.status = format!("Failed to write cert: {e}");
@@ -424,6 +477,86 @@ impl ConfigApp {
                 self.status = format!("Certificate generation failed: {e}");
                 self.status_error = true;
             }
+        }
+    }
+
+    fn show_cert_dialog(&mut self, ctx: &egui::Context) {
+        let mut open = self.cert_dialog.is_some();
+        let mut action: Option<(FrontendTlsTarget, CertDetailsEdit)> = None;
+
+        if let Some(dialog) = self.cert_dialog.as_mut() {
+            let mut clicked_generate = false;
+            let mut clicked_cancel = false;
+            egui::Window::new("Create self-signed certificate")
+                .collapsible(false)
+                .resizable(true)
+                .open(&mut open)
+                .show(ctx, |ui| {
+                    ui.label("Certificate subject fields");
+                    ui.separator();
+                    egui::Grid::new("cert_subject_grid")
+                        .num_columns(2)
+                        .spacing([12.0, 4.0])
+                        .show(ui, |ui| {
+                            ui.label("Common Name (CN)");
+                            ui.text_edit_singleline(&mut dialog.details.common_name);
+                            ui.end_row();
+                            ui.label("Organization (O)");
+                            ui.text_edit_singleline(&mut dialog.details.organization);
+                            ui.end_row();
+                            ui.label("Org Unit (OU)");
+                            ui.text_edit_singleline(&mut dialog.details.organizational_unit);
+                            ui.end_row();
+                            ui.label("Country (C)");
+                            ui.text_edit_singleline(&mut dialog.details.country);
+                            ui.end_row();
+                            ui.label("State/Province (ST)");
+                            ui.text_edit_singleline(&mut dialog.details.state_or_province);
+                            ui.end_row();
+                            ui.label("Locality (L)");
+                            ui.text_edit_singleline(&mut dialog.details.locality);
+                            ui.end_row();
+                        });
+
+                    ui.add_space(8.0);
+                    ui.label("Subject Alternative Names (comma-separated)");
+                    egui::Grid::new("cert_san_grid")
+                        .num_columns(2)
+                        .spacing([12.0, 4.0])
+                        .show(ui, |ui| {
+                            ui.label("DNS SANs");
+                            ui.text_edit_singleline(&mut dialog.details.san_dns_csv);
+                            ui.end_row();
+                            ui.label("IP SANs");
+                            ui.text_edit_singleline(&mut dialog.details.san_ip_csv);
+                            ui.end_row();
+                        });
+
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Generate").clicked() {
+                            clicked_generate = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            clicked_cancel = true;
+                        }
+                    });
+                });
+
+            if clicked_generate {
+                action = Some((dialog.target, dialog.details.clone()));
+                open = false;
+            }
+            if clicked_cancel {
+                open = false;
+            }
+        }
+
+        if !open {
+            self.cert_dialog = None;
+        }
+        if let Some((target, details)) = action {
+            self.generate_self_signed_frontend_tls(target, &details);
         }
     }
 }
@@ -458,44 +591,81 @@ fn extract_host_from_bind_addr(bind_addr: &str) -> Option<String> {
     Some(trimmed.to_string())
 }
 
-fn create_self_signed_cert_and_key(
-    common_name: &str,
-    host_hint: Option<&str>,
-) -> Result<(String, String), String> {
-    let mut params = rcgen::CertificateParams::new(vec!["localhost".to_string()]);
-    let mut dn = rcgen::DistinguishedName::new();
-    dn.push(rcgen::DnType::CommonName, common_name);
-    params.distinguished_name = dn;
+fn parse_csv_items(input: &str) -> Vec<String> {
+    input
+        .split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
 
-    if let Some(host) = host_hint.map(str::trim) {
-        if !host.is_empty() && host != "0.0.0.0" && host != "::" {
-            if let Ok(ip) = host.parse::<IpAddr>() {
-                params
-                    .subject_alt_names
-                    .push(rcgen::SanType::IpAddress(ip));
-            } else {
-                params
-                    .subject_alt_names
-                    .push(rcgen::SanType::DnsName(host.to_string()));
-            }
-        }
+fn create_self_signed_cert_and_key(details: &CertDetailsEdit) -> Result<(String, String), String> {
+    let mut subject_alt_names = parse_csv_items(&details.san_dns_csv);
+    if subject_alt_names.is_empty() && parse_csv_items(&details.san_ip_csv).is_empty() {
+        subject_alt_names.push("localhost".to_string());
     }
 
-    let cert = rcgen::Certificate::from_params(params)
+    let mut params = rcgen::CertificateParams::new(subject_alt_names)
+        .map_err(|e| format!("could not build certificate parameters: {e}"))?;
+    let mut dn = rcgen::DistinguishedName::new();
+    let common_name = details.common_name.trim();
+    dn.push(
+        rcgen::DnType::CommonName,
+        if common_name.is_empty() {
+            "dicom-broker-selfsigned"
+        } else {
+            common_name
+        },
+    );
+    let organization = details.organization.trim();
+    if !organization.is_empty() {
+        dn.push(rcgen::DnType::OrganizationName, organization);
+    }
+    let organizational_unit = details.organizational_unit.trim();
+    if !organizational_unit.is_empty() {
+        dn.push(rcgen::DnType::OrganizationalUnitName, organizational_unit);
+    }
+    let country = details.country.trim();
+    if !country.is_empty() {
+        dn.push(rcgen::DnType::CountryName, country);
+    }
+    let state_or_province = details.state_or_province.trim();
+    if !state_or_province.is_empty() {
+        dn.push(rcgen::DnType::StateOrProvinceName, state_or_province);
+    }
+    let locality = details.locality.trim();
+    if !locality.is_empty() {
+        dn.push(rcgen::DnType::LocalityName, locality);
+    }
+    params.distinguished_name = dn;
+
+    for ip_text in parse_csv_items(&details.san_ip_csv) {
+        let ip = ip_text
+            .parse::<IpAddr>()
+            .map_err(|_| format!("Invalid SAN IP: {ip_text}"))?;
+        params
+            .subject_alt_names
+            .push(rcgen::SanType::IpAddress(ip));
+    }
+
+    let signing_key = rcgen::KeyPair::generate()
+        .map_err(|e| format!("could not generate private key: {e}"))?;
+    let cert = params
+        .self_signed(&signing_key)
         .map_err(|e| format!("could not build certificate: {e}"))?;
-    let cert_pem = cert
-        .serialize_pem()
-        .map_err(|e| format!("could not encode certificate: {e}"))?;
-    let key_pem = cert.serialize_private_key_pem();
+    let cert_pem = cert.pem();
+    let key_pem = signing_key.serialize_pem();
     Ok((cert_pem, key_pem))
 }
 
 // ── egui rendering ────────────────────────────────────────────────────────────
 
 impl eframe::App for ConfigApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
         // ── Top bar: file path ────────────────────────────────────────────────
-        egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
+        egui::TopBottomPanel::top("top_bar").show(&ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label("Config file:");
                 ui.monospace(self.config_path.display().to_string());
@@ -512,7 +682,7 @@ impl eframe::App for ConfigApp {
         });
 
         // ── Bottom bar: save / reload / status ────────────────────────────────
-        egui::TopBottomPanel::bottom("bottom_bar").show(ctx, |ui| {
+        egui::TopBottomPanel::bottom("bottom_bar").show(&ctx, |ui| {
             ui.horizontal(|ui| {
                 if ui.button("💾  Save").clicked() { self.save(); }
                 ui.separator();
@@ -526,7 +696,7 @@ impl eframe::App for ConfigApp {
         });
 
         // ── Log panel: full-width strip above the save bar ────────────────────
-        egui::TopBottomPanel::bottom("log_panel").show(ctx, |ui| {
+        egui::TopBottomPanel::bottom("log_panel").show(&ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.heading("Logging");
                 ui.separator();
@@ -553,7 +723,7 @@ impl eframe::App for ConfigApp {
         egui::SidePanel::left("frontend_panel")
             .resizable(true)
             .default_width(ctx.screen_rect().width() / 2.0)
-            .show(ctx, |ui| {
+            .show(&ctx, |ui| {
                 ui.heading("Frontend");
                 ui.separator();
                 egui::ScrollArea::vertical().id_salt("fe_scroll").show(ui, |ui| {
@@ -592,7 +762,7 @@ impl eframe::App for ConfigApp {
                             ui.end_row();
                         });
                         if ui.button("Create self-signed TLS cert (DIMSE)").clicked() {
-                            self.generate_self_signed_frontend_tls(FrontendTlsTarget::Dimse);
+                            self.open_cert_dialog(FrontendTlsTarget::Dimse);
                         }
                         // Allowed callers live in [archive] in the TOML but are an SCP access-control concern
                         if self.backend.mode == 0 {
@@ -612,7 +782,7 @@ impl eframe::App for ConfigApp {
                             ui.end_row();
                         });
                         if ui.button("Create self-signed TLS cert (DICOMWeb)").clicked() {
-                            self.generate_self_signed_frontend_tls(FrontendTlsTarget::DicomWeb);
+                            self.open_cert_dialog(FrontendTlsTarget::DicomWeb);
                         }
                     }
 
@@ -717,7 +887,7 @@ impl eframe::App for ConfigApp {
             });
 
         // ── Central panel: Backend + Move destinations + Logging ──────────────
-        egui::CentralPanel::default().show(ctx, |ui| {
+        egui::CentralPanel::default().show(&ctx, |ui| {
             ui.heading("Backend");
             ui.separator();
             egui::ScrollArea::vertical().id_salt("be_scroll").show(ui, |ui| {
@@ -755,6 +925,8 @@ impl eframe::App for ConfigApp {
 
             });
         });
+
+        self.show_cert_dialog(&ctx);
     }
 }
 
