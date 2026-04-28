@@ -358,7 +358,15 @@ fn build_broker_config(config: &config::Config) -> BrokerConfig {
         _ => None,
     };
 
-    let frontend_tls = matches!((&config.frontend.tls_cert, &config.frontend.tls_key), (Some(_), Some(_)));
+    let has_tls_material = matches!((&config.frontend.tls_cert, &config.frontend.tls_key), (Some(_), Some(_)));
+    let frontend_tls = has_tls_material
+        && match config.frontend.mode {
+            FrontendMode::Dimse => config.frontend.dimse_tls_enabled(),
+            FrontendMode::DicomWeb => config.frontend.dicomweb_tls_enabled(),
+            FrontendMode::Both => {
+                config.frontend.dimse_tls_enabled() || config.frontend.dicomweb_tls_enabled()
+            }
+        };
     let frontend_tls_cert = build_frontend_tls_cert_info(config);
 
     BrokerConfig {
@@ -373,6 +381,17 @@ fn build_broker_config(config: &config::Config) -> BrokerConfig {
 }
 
 fn build_frontend_tls_cert_info(config: &config::Config) -> Option<FrontendTlsCertInfo> {
+    let should_show_tls_cert = match config.frontend.mode {
+        FrontendMode::Dimse => config.frontend.dimse_tls_enabled(),
+        FrontendMode::DicomWeb => config.frontend.dicomweb_tls_enabled(),
+        FrontendMode::Both => {
+            config.frontend.dimse_tls_enabled() || config.frontend.dicomweb_tls_enabled()
+        }
+    };
+    if !should_show_tls_cert {
+        return None;
+    }
+
     let (cert_path, key_path) = match (&config.frontend.tls_cert, &config.frontend.tls_key) {
         (Some(cert), Some(key)) => (cert, key),
         _ => return None,

@@ -26,19 +26,25 @@ pub async fn run(
         .with_context(|| format!("Cannot bind DICOM SCP to {}", bind_addr))?;
 
     // Build TLS config once, shared across all accepted connections.
-    let tls_config = match (&config.frontend.tls_cert, &config.frontend.tls_key) {
-        (Some(cert), Some(key)) => {
-            let cfg = build_server_tls(cert, key)?;
-            info!(address = %bind_addr, ae_title = %config.frontend.scp.ae_title, "DICOM SCP listening (TLS)");
-            Some(Arc::new(cfg))
+    let tls_config = if config.frontend.dimse_tls_enabled() {
+        match (&config.frontend.tls_cert, &config.frontend.tls_key) {
+            (Some(cert), Some(key)) => {
+                let cfg = build_server_tls(cert, key, config.frontend.tls_protocol_versions())?;
+                info!(address = %bind_addr, ae_title = %config.frontend.scp.ae_title, "DICOM SCP listening (TLS)");
+                Some(Arc::new(cfg))
+            }
+            _ => {
+                warn!(
+                    address = %bind_addr,
+                    "DIMSE frontend TLS enabled but frontend.tls_cert/frontend.tls_key are missing; falling back to plain TCP"
+                );
+                info!(address = %bind_addr, ae_title = %config.frontend.scp.ae_title, "DICOM SCP listening");
+                None
+            }
         }
-        (None, None) => {
-            info!(address = %bind_addr, ae_title = %config.frontend.scp.ae_title, "DICOM SCP listening");
-            None
-        }
-        _ => anyhow::bail!(
-            "frontend.tls_cert and frontend.tls_key must both be set (or both absent)"
-        ),
+    } else {
+        info!(address = %bind_addr, ae_title = %config.frontend.scp.ae_title, "DICOM SCP listening");
+        None
     };
     let config = Arc::new(config);
     let semaphore = Arc::new(Semaphore::new(config.frontend.scp.max_associations));
@@ -108,6 +114,7 @@ pub async fn run(
 fn build_server_tls(
     cert_path: &std::path::Path,
     key_path: &std::path::Path,
+    protocol_versions: &'static [&'static rustls::SupportedProtocolVersion],
 ) -> Result<rustls::ServerConfig> {
     let cert_pem = std::fs::read(cert_path)
         .with_context(|| format!("Cannot read TLS certificate {}", cert_path.display()))?;
@@ -121,7 +128,7 @@ fn build_server_tls(
         .context("Cannot parse TLS private key")?
         .ok_or_else(|| anyhow!("No private key found in {}", key_path.display()))?;
 
-    rustls::ServerConfig::builder()
+    rustls::ServerConfig::builder_with_protocol_versions(protocol_versions)
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .context("Invalid TLS certificate or key")

@@ -1,5 +1,7 @@
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+
 use dicom_broker::config::{
-    self, BackendMode, FrontendMode, RetrieveMethod,
+    self, BackendMode, FrontendMode, FrontendTlsVersionMode, RetrieveMethod,
 };
 use eframe::egui;
 use std::net::IpAddr;
@@ -21,6 +23,9 @@ struct ScpEdit {
 struct FrontendEdit {
     mode: usize, // 0=dimse 1=dicomweb 2=both
     bind_addr: String,
+    tls_version_mode: usize, // 0=tls13 1=tls13_fallback_tls12 2=tls12
+    tls_dimse_enabled: bool,
+    tls_dicomweb_enabled: bool,
     tls_cert: String,
     tls_key: String,
 }
@@ -99,6 +104,11 @@ struct ConfigApp {
 }
 
 const FRONTEND_MODES: &[&str] = &["dimse", "dicomweb", "both"];
+const FRONTEND_TLS_VERSION_MODE_LABELS: &[&str] = &[
+    "TLS 1.3",
+    "TLS 1.3 with fallback 1.2",
+    "TLS 1.2",
+];
 const BACKEND_MODES: &[&str] = &["archive", "dicomweb", "dimse"];
 const RETRIEVE_METHODS: &[&str] = &["c_get", "c_move"];
 const LOG_LEVELS: &[&str] = &["trace", "debug", "info", "warn", "error"];
@@ -166,6 +176,13 @@ impl ConfigApp {
                 };
                 self.frontend.bind_addr = cfg.frontend.dicomweb
                     .as_ref().map(|c| c.bind_addr.clone()).unwrap_or_default();
+                self.frontend.tls_version_mode = match cfg.frontend.tls_version_mode {
+                    FrontendTlsVersionMode::Tls13 => 0,
+                    FrontendTlsVersionMode::Tls13WithFallback12 => 1,
+                    FrontendTlsVersionMode::Tls12 => 2,
+                };
+                self.frontend.tls_dimse_enabled = cfg.frontend.dimse_tls_enabled();
+                self.frontend.tls_dicomweb_enabled = cfg.frontend.dicomweb_tls_enabled();
                 self.frontend.tls_cert = cfg.frontend.tls_cert
                     .as_ref().map(|p| p.display().to_string()).unwrap_or_default();
                 self.frontend.tls_key = cfg.frontend.tls_key
@@ -286,6 +303,14 @@ impl ConfigApp {
             }
             set_optional_str(t, "tls_cert", &self.frontend.tls_cert);
             set_optional_str(t, "tls_key", &self.frontend.tls_key);
+            t["tls_version_mode"] = value(match self.frontend.tls_version_mode {
+                0 => FrontendTlsVersionMode::Tls13.as_str(),
+                1 => FrontendTlsVersionMode::Tls13WithFallback12.as_str(),
+                2 => FrontendTlsVersionMode::Tls12.as_str(),
+                _ => FrontendTlsVersionMode::Tls13.as_str(),
+            });
+            t["tls_dimse_enabled"] = value(self.frontend.tls_dimse_enabled);
+            t["tls_dicomweb_enabled"] = value(self.frontend.tls_dicomweb_enabled);
         }
 
         // [backend]
@@ -390,10 +415,21 @@ impl ConfigApp {
             set_optional_str(t, "file", &self.log.file);
         }
 
+        let warnings = self.frontend_tls_config_warnings();
+
         match std::fs::write(&self.config_path, doc.to_string()) {
             Ok(_) => {
-                self.status = format!("Saved {}", self.config_path.display());
-                self.status_error = false;
+                if warnings.is_empty() {
+                    self.status = format!("Saved {}", self.config_path.display());
+                    self.status_error = false;
+                } else {
+                    self.status = format!(
+                        "Saved {} (Warning: {})",
+                        self.config_path.display(),
+                        warnings.join("; ")
+                    );
+                    self.status_error = true;
+                }
             }
             Err(e) => {
                 self.status = format!("Save error: {e}");
@@ -421,6 +457,7 @@ impl ConfigApp {
             common_name: prefix.to_string(),
             organization: "dicom-broker".to_string(),
             san_dns_csv: "localhost".to_string(),
+            san_ip_csv: "127.0.0.1,::1".to_string(),
             valid_from_ymd: "2026-01-01".to_string(),
             valid_to_ymd: "2036-01-01".to_string(),
             ..Default::default()
@@ -429,9 +466,9 @@ impl ConfigApp {
         if let Some(host) = host_hint.map(|h| h.trim().to_string()) {
             if !host.is_empty() && host != "0.0.0.0" && host != "::" {
                 if host.parse::<IpAddr>().is_ok() {
-                    details.san_ip_csv = host;
+                    details.san_ip_csv = merge_csv_values(&details.san_ip_csv, &host);
                 } else {
-                    details.san_dns_csv = format!("localhost,{host}");
+                    details.san_dns_csv = merge_csv_values(&details.san_dns_csv, &host);
                 }
             }
         }
@@ -470,6 +507,10 @@ impl ConfigApp {
                 // Frontend TLS paths are shared by DIMSE and DICOMWeb listeners.
                 self.frontend.tls_cert = cert_path.display().to_string();
                 self.frontend.tls_key = key_path.display().to_string();
+                match target {
+                    FrontendTlsTarget::Dimse => self.frontend.tls_dimse_enabled = true,
+                    FrontendTlsTarget::DicomWeb => self.frontend.tls_dicomweb_enabled = true,
+                }
                 self.status = format!(
                     "Created self-signed cert and key: {}, {}",
                     cert_path.display(),
@@ -577,6 +618,25 @@ impl ConfigApp {
             self.generate_self_signed_frontend_tls(target, &details);
         }
     }
+
+    fn frontend_tls_config_warnings(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        let cert_missing = self.frontend.tls_cert.trim().is_empty();
+        let key_missing = self.frontend.tls_key.trim().is_empty();
+        let missing_material = cert_missing || key_missing;
+
+        let dimse_active = self.frontend.mode == 0 || self.frontend.mode == 2;
+        if dimse_active && self.frontend.tls_dimse_enabled && missing_material {
+            warnings.push("DIMSE frontend TLS is enabled but cert/key files are missing".to_string());
+        }
+
+        let dicomweb_active = self.frontend.mode == 1 || self.frontend.mode == 2;
+        if dicomweb_active && self.frontend.tls_dicomweb_enabled && missing_material {
+            warnings.push("DICOMWeb frontend TLS is enabled but cert/key files are missing".to_string());
+        }
+
+        warnings
+    }
 }
 
 fn set_optional_str(table: &mut Table, key: &str, val: &str) {
@@ -618,6 +678,16 @@ fn parse_csv_items(input: &str) -> Vec<String> {
         .collect()
 }
 
+fn merge_csv_values(base: &str, extra: &str) -> String {
+    let mut merged = parse_csv_items(base);
+    for item in parse_csv_items(extra) {
+        if !merged.iter().any(|existing| existing == &item) {
+            merged.push(item);
+        }
+    }
+    merged.join(",")
+}
+
 fn parse_ymd_date(input: &str, field_name: &str) -> Result<Option<time::OffsetDateTime>, String> {
     let text = input.trim();
     if text.is_empty() {
@@ -656,8 +726,11 @@ fn parse_ymd_date(input: &str, field_name: &str) -> Result<Option<time::OffsetDa
 
 fn create_self_signed_cert_and_key(details: &CertDetailsEdit) -> Result<(String, String), String> {
     let mut subject_alt_names = parse_csv_items(&details.san_dns_csv);
-    if subject_alt_names.is_empty() && parse_csv_items(&details.san_ip_csv).is_empty() {
+    let mut san_ips = parse_csv_items(&details.san_ip_csv);
+    if subject_alt_names.is_empty() && san_ips.is_empty() {
         subject_alt_names.push("localhost".to_string());
+        san_ips.push("127.0.0.1".to_string());
+        san_ips.push("::1".to_string());
     }
 
     let mut params = rcgen::CertificateParams::new(subject_alt_names)
@@ -694,7 +767,7 @@ fn create_self_signed_cert_and_key(details: &CertDetailsEdit) -> Result<(String,
     }
     params.distinguished_name = dn;
 
-    for ip_text in parse_csv_items(&details.san_ip_csv) {
+    for ip_text in san_ips {
         let ip = ip_text
             .parse::<IpAddr>()
             .map_err(|_| format!("Invalid SAN IP: {ip_text}"))?;
@@ -810,6 +883,7 @@ impl eframe::App for ConfigApp {
                         ui.add_space(8.0);
                         ui.label(egui::RichText::new("DIMSE SCP listener").strong());
                         ui.separator();
+                        ui.checkbox(&mut self.frontend.tls_dimse_enabled, "Enable TLS for DIMSE frontend");
                         egui::Grid::new("scp_grid").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
                             ui.label("AE Title");
                             ui.text_edit_singleline(&mut self.scp.ae_title);
@@ -827,9 +901,6 @@ impl eframe::App for ConfigApp {
                             ui.text_edit_singleline(&mut self.scp.max_assoc);
                             ui.end_row();
                         });
-                        if ui.button("Create self-signed TLS cert (DIMSE)").clicked() {
-                            self.open_cert_dialog(FrontendTlsTarget::Dimse);
-                        }
                         // Allowed callers live in [archive] in the TOML but are an SCP access-control concern
                         if self.backend.mode == 0 {
                             ui.add_space(4.0);
@@ -842,21 +913,33 @@ impl eframe::App for ConfigApp {
                         ui.add_space(8.0);
                         ui.label(egui::RichText::new("DICOMWeb HTTP listener").strong());
                         ui.separator();
+                        ui.checkbox(&mut self.frontend.tls_dicomweb_enabled, "Enable TLS for DICOMWeb frontend");
                         egui::Grid::new("fe_dw_grid").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
                             ui.label("Bind address");
                             ui.text_edit_singleline(&mut self.frontend.bind_addr);
                             ui.end_row();
                         });
-                        if ui.button("Create self-signed TLS cert (DICOMWeb)").clicked() {
-                            self.open_cert_dialog(FrontendTlsTarget::DicomWeb);
-                        }
                     }
 
                     // TLS — always shown (shared between SCP and HTTP)
                     ui.add_space(8.0);
-                    ui.label(egui::RichText::new("TLS (optional, shared)").strong());
+                    ui.label(egui::RichText::new("TLS settings (shared)").strong());
                     ui.separator();
                     egui::Grid::new("fe_tls_grid").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
+                        ui.label("Protocol versions");
+                        egui::ComboBox::from_id_salt("fe_tls_version_mode")
+                            .selected_text(
+                                FRONTEND_TLS_VERSION_MODE_LABELS
+                                    .get(self.frontend.tls_version_mode)
+                                    .copied()
+                                    .unwrap_or(FRONTEND_TLS_VERSION_MODE_LABELS[0]),
+                            )
+                            .show_ui(ui, |ui| {
+                                for (i, &m) in FRONTEND_TLS_VERSION_MODE_LABELS.iter().enumerate() {
+                                    ui.selectable_value(&mut self.frontend.tls_version_mode, i, m);
+                                }
+                            });
+                        ui.end_row();
                         ui.label("Cert");
                         ui.horizontal(|ui| {
                             ui.text_edit_singleline(&mut self.frontend.tls_cert);
@@ -878,6 +961,9 @@ impl eframe::App for ConfigApp {
                         });
                         ui.end_row();
                     });
+                    if ui.button("Create self-signed TLS cert (DICOMWeb)").clicked() {
+                        self.open_cert_dialog(FrontendTlsTarget::DicomWeb);
+                    }
 
                     // Move destinations — only relevant for DIMSE frontend
                     if self.frontend.mode == 0 || self.frontend.mode == 2 {

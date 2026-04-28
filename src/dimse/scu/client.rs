@@ -296,7 +296,8 @@ fn build_client_tls(cfg: &DimseClientConfig) -> anyhow::Result<Arc<rustls::Clien
         }
     }
 
-    let builder = rustls::ClientConfig::builder().with_root_certificates(root_store);
+    let builder = rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+        .with_root_certificates(root_store);
 
     let config = match (&cfg.tls_client_cert, &cfg.tls_client_key) {
         (Some(cert_path), Some(key_path)) => {
