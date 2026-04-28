@@ -75,6 +75,7 @@ egui = "0.34"
 toml_edit = "0.25"
 rfd = "0.17"
 rcgen = "0.14"
+time = "0.3"
 
 [target.'cfg(windows)'.dependencies]
 windows-service = "0.8"
