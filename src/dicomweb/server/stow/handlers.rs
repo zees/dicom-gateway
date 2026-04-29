@@ -83,10 +83,10 @@ async fn parse_instances(
 
         let inner = dicom_obj.into_inner();
         let study = inner.element_opt(STUDY_UID)
-            .and_then(|e| e.to_str().ok().map(|s| s.trim().to_string()))
+            .ok().flatten().and_then(|e| e.to_str().ok().map(|s| s.trim().to_string()))
             .unwrap_or_default();
         let series = inner.element_opt(SERIES_UID)
-            .and_then(|e| e.to_str().ok().map(|s| s.trim().to_string()))
+            .ok().flatten().and_then(|e| e.to_str().ok().map(|s| s.trim().to_string()))
             .unwrap_or_default();
 
         let ts = EXPLICIT_VR_LITTLE_ENDIAN.erased();

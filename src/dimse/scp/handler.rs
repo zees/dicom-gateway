@@ -76,10 +76,10 @@ fn extract_transfer_uids(data: &[u8], ts: &str) -> (String, String) {
     match decode_dataset(data, ts) {
         Ok(obj) => {
             let st = obj.element_opt(STUDY_UID)
-                .and_then(|e| e.to_str().ok().map(|s| s.trim().to_string()))
+                .ok().flatten().and_then(|e| e.to_str().ok().map(|s| s.trim().to_string()))
                 .unwrap_or_default();
             let se = obj.element_opt(SERIES_UID)
-                .and_then(|e| e.to_str().ok().map(|s| s.trim().to_string()))
+                .ok().flatten().and_then(|e| e.to_str().ok().map(|s| s.trim().to_string()))
                 .unwrap_or_default();
             (st, se)
         }
@@ -606,10 +606,10 @@ where
                         const STUDY_UID:  Tag = Tag(0x0020, 0x000D);
                         const SERIES_UID: Tag = Tag(0x0020, 0x000E);
                         let study = wi.object.element_opt(STUDY_UID)
-                            .and_then(|e| e.to_str().ok().map(|s| s.trim().to_string()))
+                            .ok().flatten().and_then(|e| e.to_str().ok().map(|s| s.trim().to_string()))
                             .unwrap_or_default();
                         let series = wi.object.element_opt(SERIES_UID)
-                            .and_then(|e| e.to_str().ok().map(|s| s.trim().to_string()))
+                            .ok().flatten().and_then(|e| e.to_str().ok().map(|s| s.trim().to_string()))
                             .unwrap_or_default();
                         Some((SubopInstance {
                             sop_class_uid: wi.sop_class_uid,
@@ -881,10 +881,10 @@ where
                         const STUDY_UID:  Tag = Tag(0x0020, 0x000D);
                         const SERIES_UID: Tag = Tag(0x0020, 0x000E);
                         let study = wi.object.element_opt(STUDY_UID)
-                            .and_then(|e| e.to_str().ok().map(|s| s.trim().to_string()))
+                            .ok().flatten().and_then(|e| e.to_str().ok().map(|s| s.trim().to_string()))
                             .unwrap_or_default();
                         let series = wi.object.element_opt(SERIES_UID)
-                            .and_then(|e| e.to_str().ok().map(|s| s.trim().to_string()))
+                            .ok().flatten().and_then(|e| e.to_str().ok().map(|s| s.trim().to_string()))
                             .unwrap_or_default();
                         match tokio::task::block_in_place(|| encode_dataset(&wi.object, EXPLICIT_VR_LE)) {
                             Ok(bytes) => items.push(CmoveItem {
