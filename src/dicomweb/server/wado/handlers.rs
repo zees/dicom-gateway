@@ -1,10 +1,12 @@
 //! Axum route handlers for WADO-RS retrieve (PS3.18 §6.5).
 
 use std::io::Cursor;
+use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use axum::{
-    extract::{Path, State},
+    extract::{ConnectInfo, Path, State},
     http::{header, StatusCode},
     response::{IntoResponse, Response},
 };
@@ -30,6 +32,7 @@ use crate::{
         encode::{encode_identifier_dataset, encode_str, encode_uid},
     },
     error::BrokerError,
+    tui::state::TransferEntry,
     AppState,
 };
 
@@ -253,17 +256,44 @@ fn build_multipart_response(results: Vec<CGetResult>) -> Result<Response, Broker
         .into_response())
 }
 
+// ─── Outgoing transfer recording ─────────────────────────────────────────────
+
+fn record_wado_outgoing(
+    state: &AppState,
+    results: &[CGetResult],
+    study_uid: &str,
+    series_uid: &str,
+    peer_addr: &str,
+) {
+    for result in results {
+        state.broker.push_outgoing(TransferEntry {
+            seq: state.broker.next_seq(),
+            sop_instance_uid: result.sop_instance_uid.clone(),
+            sop_class_uid: result.sop_class_uid.clone(),
+            study_instance_uid: study_uid.to_string(),
+            series_instance_uid: series_uid.to_string(),
+            peer_aet: String::new(),
+            peer_addr: peer_addr.to_string(),
+            incoming: false,
+            time: SystemTime::now(),
+        });
+    }
+}
+
 // ─── Route handlers ───────────────────────────────────────────────────────────
 
 pub async fn retrieve_study(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Path(study_uid): Path<String>,
 ) -> Response {
     info!(study_uid = %study_uid, "WADO-RS: retrieve study");
-    match run_retrieve(state, WadoQuery::Study(study_uid)).await {
+    let peer_addr = addr.to_string();
+    match run_retrieve(Arc::clone(&state), WadoQuery::Study(study_uid.clone())).await {
         Ok(results) if results.is_empty() => StatusCode::NO_CONTENT.into_response(),
         Ok(results) => {
             info!(count = results.len(), "WADO-RS study retrieve: {} instances", results.len());
+            record_wado_outgoing(&state, &results, &study_uid, "", &peer_addr);
             match build_multipart_response(results) {
                 Ok(r) => r,
                 Err(e) => { error!(error = %e, "Failed to build WADO-RS response"); e.into_response() }
@@ -275,13 +305,16 @@ pub async fn retrieve_study(
 
 pub async fn retrieve_series(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Path((study_uid, series_uid)): Path<(String, String)>,
 ) -> Response {
     info!(study_uid = %study_uid, series_uid = %series_uid, "WADO-RS: retrieve series");
-    match run_retrieve(state, WadoQuery::Series(study_uid, series_uid)).await {
+    let peer_addr = addr.to_string();
+    match run_retrieve(Arc::clone(&state), WadoQuery::Series(study_uid.clone(), series_uid.clone())).await {
         Ok(results) if results.is_empty() => StatusCode::NO_CONTENT.into_response(),
         Ok(results) => {
             info!(count = results.len(), "WADO-RS series retrieve: {} instances", results.len());
+            record_wado_outgoing(&state, &results, &study_uid, &series_uid, &peer_addr);
             match build_multipart_response(results) {
                 Ok(r) => r,
                 Err(e) => { error!(error = %e, "Failed to build WADO-RS response"); e.into_response() }
@@ -293,13 +326,16 @@ pub async fn retrieve_series(
 
 pub async fn retrieve_instance(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Path((study_uid, series_uid, sop_uid)): Path<(String, String, String)>,
 ) -> Response {
     info!(study_uid = %study_uid, series_uid = %series_uid, sop_uid = %sop_uid, "WADO-RS: retrieve instance");
-    match run_retrieve(state, WadoQuery::Instance(study_uid, series_uid, sop_uid)).await {
+    let peer_addr = addr.to_string();
+    match run_retrieve(Arc::clone(&state), WadoQuery::Instance(study_uid.clone(), series_uid.clone(), sop_uid)).await {
         Ok(results) if results.is_empty() => StatusCode::NO_CONTENT.into_response(),
         Ok(results) => {
             info!(count = results.len(), "WADO-RS instance retrieve: {} instances", results.len());
+            record_wado_outgoing(&state, &results, &study_uid, &series_uid, &peer_addr);
             match build_multipart_response(results) {
                 Ok(r) => r,
                 Err(e) => { error!(error = %e, "Failed to build WADO-RS response"); e.into_response() }

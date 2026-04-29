@@ -19,6 +19,9 @@ use crossterm::{
 use ratatui::{backend::CrosstermBackend, Terminal};
 use tokio::sync::watch;
 
+use render::{FocusPanel, UiState};
+use state::TransferEntry;
+
 /// Returns `true` when stdout is an interactive terminal (as opposed to a pipe
 /// or a redirected file, which is the case when running as a service).
 pub fn is_tty() -> bool {
@@ -37,7 +40,6 @@ pub fn start_tui(
 ) {
     std::thread::spawn(move || {
         if let Err(e) = run_tui_loop(state, &mut stop_rx, &stop_tx) {
-            // Ensure terminal is restored even if setup partially succeeded.
             let _ = disable_raw_mode();
             let _ = execute!(io::stdout(), LeaveAlternateScreen);
             eprintln!("TUI error: {e}");
@@ -54,7 +56,6 @@ fn run_tui_loop(
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
 
-    // Restore terminal if the process panics.
     let original_hook = panic::take_hook();
     panic::set_hook(Box::new(move |info| {
         let _ = disable_raw_mode();
@@ -65,17 +66,27 @@ fn run_tui_loop(
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
 
-    let mut log_scroll: u16 = u16::MAX; // start pinned to bottom
+    let mut log_scroll: u16 = u16::MAX;
     let mut log_max_scroll: u16 = 0;
     let mut show_cert_dialog = false;
 
+    let mut focus = FocusPanel::None;
+    let mut incoming_sel: usize = 0;
+    let mut outgoing_sel: usize = 0;
+    let mut detail_entry: Option<TransferEntry> = None;
+
     loop {
-        // Render
+        let ui = UiState {
+            focus,
+            incoming_sel,
+            outgoing_sel,
+            detail_entry: detail_entry.clone(),
+        };
+
         terminal.draw(|frame| {
-            log_max_scroll = render::render(frame, &state, log_scroll, show_cert_dialog);
+            log_max_scroll = render::render(frame, &state, &ui, log_scroll, show_cert_dialog);
         })?;
 
-        // Poll for keyboard input with a short timeout so we stay responsive.
         if event::poll(Duration::from_millis(100))? {
             if let Event::Key(key) = event::read()? {
                 if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
@@ -86,46 +97,83 @@ fn run_tui_loop(
                         stop_tx.send(true).ok();
                         break;
                     }
+                    KeyCode::Tab => {
+                        detail_entry = None;
+                        focus = match focus {
+                            FocusPanel::None     => FocusPanel::Incoming,
+                            FocusPanel::Incoming => FocusPanel::Outgoing,
+                            FocusPanel::Outgoing => FocusPanel::None,
+                        };
+                    }
+                    KeyCode::Enter => {
+                        if detail_entry.is_none() {
+                            detail_entry = match focus {
+                                FocusPanel::Incoming => {
+                                    let q = state.incoming.lock().unwrap_or_else(|e| e.into_inner());
+                                    q.iter().nth(incoming_sel).cloned()
+                                }
+                                FocusPanel::Outgoing => {
+                                    let q = state.outgoing.lock().unwrap_or_else(|e| e.into_inner());
+                                    q.iter().nth(outgoing_sel).cloned()
+                                }
+                                FocusPanel::None => None,
+                            };
+                        }
+                    }
                     KeyCode::Char('c') | KeyCode::Char('C') => {
                         if state.cfg.frontend_tls {
                             show_cert_dialog = !show_cert_dialog;
                         }
                     }
                     KeyCode::Esc => {
-                        show_cert_dialog = false;
+                        if detail_entry.is_some() {
+                            detail_entry = None;
+                        } else if focus != FocusPanel::None {
+                            focus = FocusPanel::None;
+                        } else {
+                            show_cert_dialog = false;
+                        }
                     }
                     KeyCode::Up => {
-                        log_scroll = if log_scroll == u16::MAX {
-                            log_max_scroll.saturating_sub(1)
+                        if detail_entry.is_some() { /* ignore while dialog is open */ }
+                        else if focus == FocusPanel::Incoming {
+                            incoming_sel = incoming_sel.saturating_sub(1);
+                        } else if focus == FocusPanel::Outgoing {
+                            outgoing_sel = outgoing_sel.saturating_sub(1);
                         } else {
-                            log_scroll.saturating_sub(1)
-                        };
-                    }
-                    KeyCode::Down => {
-                        if log_scroll != u16::MAX {
-                            let next = log_scroll.saturating_add(1);
-                            log_scroll = if next >= log_max_scroll {
-                                u16::MAX
+                            log_scroll = if log_scroll == u16::MAX {
+                                log_max_scroll.saturating_sub(1)
                             } else {
-                                next
+                                log_scroll.saturating_sub(1)
                             };
                         }
                     }
+                    KeyCode::Down => {
+                        if detail_entry.is_some() { /* ignore while dialog is open */ }
+                        else if focus == FocusPanel::Incoming {
+                            let len = state.incoming.lock().unwrap_or_else(|e| e.into_inner()).len();
+                            if len > 0 { incoming_sel = (incoming_sel + 1).min(len - 1); }
+                        } else if focus == FocusPanel::Outgoing {
+                            let len = state.outgoing.lock().unwrap_or_else(|e| e.into_inner()).len();
+                            if len > 0 { outgoing_sel = (outgoing_sel + 1).min(len - 1); }
+                        } else if log_scroll != u16::MAX {
+                            let next = log_scroll.saturating_add(1);
+                            log_scroll = if next >= log_max_scroll { u16::MAX } else { next };
+                        }
+                    }
                     KeyCode::PageUp => {
-                        log_scroll = if log_scroll == u16::MAX {
-                            log_max_scroll.saturating_sub(10)
-                        } else {
-                            log_scroll.saturating_sub(10)
-                        };
+                        if detail_entry.is_none() {
+                            log_scroll = if log_scroll == u16::MAX {
+                                log_max_scroll.saturating_sub(10)
+                            } else {
+                                log_scroll.saturating_sub(10)
+                            };
+                        }
                     }
                     KeyCode::PageDown => {
-                        if log_scroll != u16::MAX {
+                        if detail_entry.is_none() && log_scroll != u16::MAX {
                             let next = log_scroll.saturating_add(10);
-                            log_scroll = if next >= log_max_scroll {
-                                u16::MAX
-                            } else {
-                                next
-                            };
+                            log_scroll = if next >= log_max_scroll { u16::MAX } else { next };
                         }
                     }
                     KeyCode::End  => { log_scroll = u16::MAX; }
@@ -135,13 +183,11 @@ fn run_tui_loop(
             }
         }
 
-        // Exit if the application is shutting down.
         if *stop_rx.borrow() {
             break;
         }
     }
 
-    // Restore terminal
     disable_raw_mode()?;
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
     terminal.show_cursor()?;

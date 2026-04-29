@@ -20,6 +20,7 @@ dicom-object = "0.9"
 dicom-core = "0.9"
 dicom-encoding = "0.9"
 dicom-transfer-syntax-registry = "0.9"
+dicom-dictionary-std = { version = "0.9", features = ["sop-class"] }
 
 # DICOMweb client (QIDO-RS); brings reqwest 0.13 (rustls), serde_json
 dicom-web = "0.5"

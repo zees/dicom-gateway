@@ -1,11 +1,13 @@
 //! Axum route handler for STOW-RS (PS3.18 §6.6).
 
 use std::io::Cursor;
+use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use axum::{
     body::Bytes,
-    extract::State,
+    extract::{ConnectInfo, State},
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     Json,
@@ -26,12 +28,15 @@ use crate::{
         cstore::{execute_cstore, find_pc_for_abstract_syntax},
     },
     error::BrokerError,
+    tui::state::TransferEntry,
     AppState,
 };
 
 struct StowInstance {
     sop_class_uid: String,
     sop_instance_uid: String,
+    study_instance_uid: String,
+    series_instance_uid: String,
     transfer_syntax_uid: String,
     dataset_bytes: Vec<u8>,
 }
@@ -40,6 +45,10 @@ async fn parse_instances(
     content_type: &str,
     body: Bytes,
 ) -> Result<Vec<StowInstance>, BrokerError> {
+    use dicom_core::Tag;
+    const STUDY_UID:  Tag = Tag(0x0020, 0x000D);
+    const SERIES_UID: Tag = Tag(0x0020, 0x000E);
+
     let boundary = multer::parse_boundary(content_type)
         .map_err(|e| BrokerError::Config(format!("Cannot parse multipart boundary: {e}")))?;
 
@@ -72,16 +81,25 @@ async fn parse_instances(
             .trim_end_matches('\0')
             .to_string();
 
+        let inner = dicom_obj.into_inner();
+        let study = inner.element_opt(STUDY_UID)
+            .and_then(|e| e.to_str().ok().map(|s| s.trim().to_string()))
+            .unwrap_or_default();
+        let series = inner.element_opt(SERIES_UID)
+            .and_then(|e| e.to_str().ok().map(|s| s.trim().to_string()))
+            .unwrap_or_default();
+
         let ts = EXPLICIT_VR_LITTLE_ENDIAN.erased();
         let mut dataset_bytes = Vec::new();
-        dicom_obj
-            .into_inner()
+        inner
             .write_dataset_with_ts(&mut dataset_bytes, &ts)
             .map_err(|e| BrokerError::DicomParse(format!("Failed to encode dataset: {e}")))?;
 
         instances.push(StowInstance {
             sop_class_uid: sop_class,
             sop_instance_uid: sop_instance,
+            study_instance_uid: study,
+            series_instance_uid: series,
             transfer_syntax_uid: EXPLICIT_VR_LITTLE_ENDIAN.uid().to_string(),
             dataset_bytes,
         });
@@ -137,6 +155,7 @@ fn run_cstore_inner<S: Read + Write + CloseSocket>(
 async fn run_store(
     state: Arc<AppState>,
     instances: Vec<StowInstance>,
+    peer_addr: String,
 ) -> crate::error::Result<(Vec<String>, Vec<String>)> {
     match state.backend.as_ref() {
         Backend::Dimse { config, semaphore } => {
@@ -153,7 +172,16 @@ async fn run_store(
                 .await
                 .map_err(|_| BrokerError::Config("DIMSE semaphore closed".into()))?;
 
-            tokio::task::spawn_blocking(move || {
+            let broker = Arc::clone(&state.broker);
+            let transfer_meta: Vec<_> = instances.iter().map(|i| (
+                i.sop_instance_uid.clone(),
+                i.sop_class_uid.clone(),
+                i.study_instance_uid.clone(),
+                i.series_instance_uid.clone(),
+            )).collect();
+            let peer_addr_clone = peer_addr.clone();
+
+            let result = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
                 debug!("Establishing C-STORE association");
                 if config.tls_server_name.is_some() {
@@ -169,12 +197,41 @@ async fn run_store(
                 }
             })
             .await
-            .map_err(|e| BrokerError::Config(format!("spawn_blocking join error: {e}")))?
+            .map_err(|e| BrokerError::Config(format!("spawn_blocking join error: {e}")))?;
+
+            if let Ok((ref succeeded, _)) = result {
+                let succeeded_set: std::collections::HashSet<&str> =
+                    succeeded.iter().map(|s| s.as_str()).collect();
+                for (sop_instance, sop_class, study, series) in transfer_meta {
+                    if succeeded_set.contains(sop_instance.as_str()) {
+                        broker.push_incoming(TransferEntry {
+                            seq: broker.next_seq(),
+                            sop_instance_uid: sop_instance,
+                            sop_class_uid: sop_class,
+                            study_instance_uid: study,
+                            series_instance_uid: series,
+                            peer_aet: String::new(),
+                            peer_addr: peer_addr_clone.clone(),
+                            incoming: true,
+                            time: SystemTime::now(),
+                        });
+                    }
+                }
+            }
+            result
         }
 
         Backend::LocalArchive(store) => {
             let store = Arc::clone(store);
-            tokio::task::spawn_blocking(move || {
+            let broker = Arc::clone(&state.broker);
+            let transfer_meta: Vec<_> = instances.iter().map(|i| (
+                i.sop_instance_uid.clone(),
+                i.sop_class_uid.clone(),
+                i.study_instance_uid.clone(),
+                i.series_instance_uid.clone(),
+            )).collect();
+
+            let result = tokio::task::spawn_blocking(move || {
                 let mut succeeded: Vec<String> = Vec::new();
                 let mut failed: Vec<String> = Vec::new();
 
@@ -216,7 +273,28 @@ async fn run_store(
                 Ok((succeeded, failed))
             })
             .await
-            .map_err(|e| BrokerError::Config(format!("spawn_blocking join error: {e}")))?
+            .map_err(|e| BrokerError::Config(format!("spawn_blocking join error: {e}")))?;
+
+            if let Ok((ref succeeded, _)) = result {
+                let succeeded_set: std::collections::HashSet<&str> =
+                    succeeded.iter().map(|s| s.as_str()).collect();
+                for (sop_instance, sop_class, study, series) in transfer_meta {
+                    if succeeded_set.contains(sop_instance.as_str()) {
+                        broker.push_incoming(TransferEntry {
+                            seq: broker.next_seq(),
+                            sop_instance_uid: sop_instance,
+                            sop_class_uid: sop_class,
+                            study_instance_uid: study,
+                            series_instance_uid: series,
+                            peer_aet: String::new(),
+                            peer_addr: peer_addr.clone(),
+                            incoming: true,
+                            time: SystemTime::now(),
+                        });
+                    }
+                }
+            }
+            result
         }
 
         Backend::DicomWeb { .. } => Err(BrokerError::Config(
@@ -230,10 +308,13 @@ async fn run_store(
 /// `POST /dicomweb/studies`
 pub async fn store_instances(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     info!("STOW-RS: store instances");
+
+    let peer_addr = addr.to_string();
 
     let content_type = match headers
         .get(header::CONTENT_TYPE)
@@ -257,7 +338,7 @@ pub async fn store_instances(
 
     info!(count = instances.len(), "Parsed {} DICOM instances for STOW-RS", instances.len());
 
-    match run_store(state, instances).await {
+    match run_store(state, instances, peer_addr).await {
         Ok((succeeded, failed)) => {
             let status = if failed.is_empty() {
                 StatusCode::OK

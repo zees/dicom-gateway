@@ -1,65 +1,57 @@
 use std::sync::atomic::Ordering;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
 use ratatui::{
     Frame,
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, Wrap},
+    widgets::{Block, Borders, Clear, Paragraph, Wrap},
 };
 
-use super::state::{BrokerState, LogLevel, ScpOp};
+use super::state::{BrokerState, LogLevel, TransferEntry};
 
-pub fn render(frame: &mut Frame, state: &BrokerState, log_scroll: u16, show_cert_dialog: bool) -> u16 {
+#[derive(Clone, Copy, PartialEq)]
+pub enum FocusPanel {
+    None,
+    Incoming,
+    Outgoing,
+}
+
+pub struct UiState {
+    pub focus: FocusPanel,
+    pub incoming_sel: usize,
+    pub outgoing_sel: usize,
+    pub detail_entry: Option<TransferEntry>,
+}
+
+pub fn render(
+    frame: &mut Frame,
+    state: &BrokerState,
+    ui: &UiState,
+    log_scroll: u16,
+    show_cert_dialog: bool,
+) -> u16 {
     let area = frame.area();
 
-    // Title bar + content
-    let [title_area, content_area] = Layout::default()
+    let [title_area, config_area, transfers_area, logs_area] = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Min(0)])
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(4),
+            Constraint::Min(8),
+            Constraint::Percentage(30),
+        ])
         .areas(area);
 
     render_title(frame, title_area);
-
-    // Panels (top 55%) + logs (bottom 45%)
-    let [panels_area, logs_area] = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
-        .areas(content_area);
-
-    // Frontends (left 50%) | backends (right 50%)
-    let [frontends_area, backends_area] = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-        .areas(panels_area);
-
-    // Left: DIMSE SCP (70%) + DICOMWeb HTTP (30%)
-    let [scp_area, http_fe_area] = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Percentage(70), Constraint::Percentage(30)])
-        .areas(frontends_area);
-
-    // Right top: DIMSE SCU | DICOMWeb backend (50/50 horizontal)
-    // Right bottom: Archive
-    let [backends_top, archive_area] = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-        .areas(backends_area);
-
-    let [scu_area, dw_be_area] = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-        .areas(backends_top);
-
-    render_scp_panel(frame, state, scp_area);
-    render_http_frontend_panel(frame, state, http_fe_area);
-    render_scu_panel(frame, state, scu_area);
-    render_dw_backend_panel(frame, state, dw_be_area);
-    render_archive_panel(frame, state, archive_area);
+    render_config_strip(frame, state, config_area);
+    render_transfer_panels(frame, state, ui, transfers_area);
     let log_max_scroll = render_logs_panel(frame, state, logs_area, log_scroll);
 
-    if show_cert_dialog && state.cfg.frontend_tls {
+    if let Some(entry) = &ui.detail_entry {
+        render_detail_dialog(frame, entry);
+    } else if show_cert_dialog && state.cfg.frontend_tls {
         render_cert_dialog(frame, state);
     }
 
@@ -68,15 +60,337 @@ pub fn render(frame: &mut Frame, state: &BrokerState, log_scroll: u16, show_cert
 
 fn render_title(frame: &mut Frame, area: Rect) {
     let text = format!(
-        " dicom-broker {}   │   q quit   c cert details   ↑↓ scroll logs",
+        " dicom-broker {}  │  Tab focus  ↑↓ select/scroll  Enter details  Esc close  q quit  c cert",
         env!("CARGO_PKG_VERSION"),
     );
     frame.render_widget(
-        Paragraph::new(text)
-            .style(Style::default().bg(Color::DarkGray).fg(Color::White)),
+        Paragraph::new(text).style(Style::default().bg(Color::DarkGray).fg(Color::White)),
         area,
     );
 }
+
+// ── Compact config strip ──────────────────────────────────────────────────────
+
+fn render_config_strip(frame: &mut Frame, state: &BrokerState, area: Rect) {
+    let [fe_area, sep_area, be_area] = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage(40),
+            Constraint::Length(1),
+            Constraint::Percentage(60),
+        ])
+        .areas(area);
+
+    let sep_lines: Vec<Line> = (0..sep_area.height as usize)
+        .map(|_| Line::from(Span::styled("│", Style::default().fg(Color::DarkGray))))
+        .collect();
+    frame.render_widget(Paragraph::new(sep_lines), sep_area);
+
+    let [scp_a, dw_srv_a] = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .areas(fe_area);
+
+    let [scu_a, dw_cli_a, arc_a] = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Ratio(1, 3),
+            Constraint::Ratio(1, 3),
+            Constraint::Ratio(1, 3),
+        ])
+        .areas(be_area);
+
+    render_scp_compact(frame, state, scp_a);
+    render_dw_server_compact(frame, state, dw_srv_a);
+    render_scu_compact(frame, state, scu_a);
+    render_dw_client_compact(frame, state, dw_cli_a);
+    render_archive_compact(frame, state, arc_a);
+}
+
+fn render_scp_compact(frame: &mut Frame, state: &BrokerState, area: Rect) {
+    let configured = state.cfg.dimse_scp.is_some();
+    let tls_label = if state.cfg.frontend_tls { " TLS" } else { "" };
+    let block = Block::default()
+        .title(format!(" DIMSE SCP{tls_label} "))
+        .borders(Borders::ALL)
+        .style(border_style(configured));
+
+    let assoc_count = state.scp_assocs.lock().unwrap_or_else(|e| e.into_inner()).len();
+    let lines: Vec<Line> = if let Some(addr) = &state.cfg.dimse_scp {
+        vec![
+            Line::from(format!(" {addr}")),
+            Line::from(format!(" {assoc_count} assoc")),
+        ]
+    } else {
+        vec![
+            Line::from(Span::styled(" not configured", Style::default().fg(Color::DarkGray))),
+            Line::from(""),
+        ]
+    };
+
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn render_dw_server_compact(frame: &mut Frame, state: &BrokerState, area: Rect) {
+    let configured = state.cfg.dicomweb_frontend.is_some();
+    let tls_label = if state.cfg.frontend_tls { " TLS" } else { "" };
+    let block = Block::default()
+        .title(format!(" DICOMWeb server{tls_label} "))
+        .borders(Borders::ALL)
+        .style(border_style(configured));
+
+    let active = state.http_active.load(Ordering::Relaxed);
+    let lines: Vec<Line> = if let Some(addr) = &state.cfg.dicomweb_frontend {
+        vec![
+            Line::from(format!(" {addr}")),
+            Line::from(format!(" {active} req")),
+        ]
+    } else {
+        vec![
+            Line::from(Span::styled(" not configured", Style::default().fg(Color::DarkGray))),
+            Line::from(""),
+        ]
+    };
+
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn render_scu_compact(frame: &mut Frame, state: &BrokerState, area: Rect) {
+    let configured = state.cfg.dimse_scu.is_some();
+    let block = Block::default()
+        .title(" DIMSE SCU ")
+        .borders(Borders::ALL)
+        .style(border_style(configured));
+
+    let active = state.scu_active.load(Ordering::Relaxed);
+    let lines: Vec<Line> = if let Some(info) = &state.cfg.dimse_scu {
+        vec![
+            Line::from(format!(" {info}")),
+            Line::from(format!(" {active} ops")),
+        ]
+    } else {
+        vec![
+            Line::from(Span::styled(" not configured", Style::default().fg(Color::DarkGray))),
+            Line::from(""),
+        ]
+    };
+
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn render_dw_client_compact(frame: &mut Frame, state: &BrokerState, area: Rect) {
+    let configured = state.cfg.dicomweb_backend.is_some();
+    let block = Block::default()
+        .title(" DICOMWeb client ")
+        .borders(Borders::ALL)
+        .style(border_style(configured));
+
+    let active = state.dw_backend_active.load(Ordering::Relaxed);
+    let lines: Vec<Line> = if let Some(url) = &state.cfg.dicomweb_backend {
+        vec![
+            Line::from(format!(" {url}")),
+            Line::from(format!(" {active} ops")),
+        ]
+    } else {
+        vec![
+            Line::from(Span::styled(" not configured", Style::default().fg(Color::DarkGray))),
+            Line::from(""),
+        ]
+    };
+
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn render_archive_compact(frame: &mut Frame, state: &BrokerState, area: Rect) {
+    let configured = state.cfg.archive.is_some();
+    let block = Block::default()
+        .title(" Archive ")
+        .borders(Borders::ALL)
+        .style(border_style(configured));
+
+    let active = state.archive_active.load(Ordering::Relaxed);
+    let lines: Vec<Line> = if let Some(dir) = &state.cfg.archive {
+        vec![
+            Line::from(format!(" {dir}")),
+            Line::from(format!(" {active} ops")),
+        ]
+    } else {
+        vec![
+            Line::from(Span::styled(" not configured", Style::default().fg(Color::DarkGray))),
+            Line::from(""),
+        ]
+    };
+
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+// ── Transfer panels ───────────────────────────────────────────────────────────
+
+fn render_transfer_panels(frame: &mut Frame, state: &BrokerState, ui: &UiState, area: Rect) {
+    let [incoming_area, outgoing_area] = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .areas(area);
+
+    render_transfer_panel(
+        frame, state, incoming_area,
+        " Incoming ",
+        ui.focus == FocusPanel::Incoming,
+        ui.incoming_sel,
+        true,
+    );
+    render_transfer_panel(
+        frame, state, outgoing_area,
+        " Outgoing ",
+        ui.focus == FocusPanel::Outgoing,
+        ui.outgoing_sel,
+        false,
+    );
+}
+
+fn render_transfer_panel(
+    frame: &mut Frame,
+    state: &BrokerState,
+    area: Rect,
+    title: &str,
+    focused: bool,
+    sel: usize,
+    incoming: bool,
+) {
+    let border_color = if focused { Color::Cyan } else { Color::Reset };
+    let block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .style(Style::default().fg(border_color));
+
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
+
+    let entries: Vec<TransferEntry> = if incoming {
+        let q = state.incoming.lock().unwrap_or_else(|e| e.into_inner());
+        q.iter().cloned().collect()
+    } else {
+        let q = state.outgoing.lock().unwrap_or_else(|e| e.into_inner());
+        q.iter().cloned().collect()
+    };
+
+    if entries.is_empty() {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                " no transfers yet",
+                Style::default().fg(Color::DarkGray),
+            ))),
+            inner,
+        );
+        return;
+    }
+
+    let visible_height = inner.height as usize;
+    let sel = sel.min(entries.len().saturating_sub(1));
+    let scroll_offset = if sel < visible_height {
+        0
+    } else {
+        sel - visible_height + 1
+    };
+
+    // seq: 4 digits + 2 leading spaces + 2 trailing spaces = 8 overhead
+    let uid_width = inner.width.saturating_sub(8) as usize;
+
+    let lines: Vec<Line> = entries
+        .iter()
+        .enumerate()
+        .skip(scroll_offset)
+        .take(visible_height)
+        .map(|(i, e)| {
+            let uid = shorten_uid(&e.sop_instance_uid, uid_width);
+            let text = format!(" {:>4}  {uid}", e.seq);
+            let style = if focused && i == sel {
+                Style::default().add_modifier(Modifier::REVERSED)
+            } else {
+                Style::default()
+            };
+            Line::from(Span::styled(text, style))
+        })
+        .collect();
+
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+// ── Detail dialog ─────────────────────────────────────────────────────────────
+
+fn render_detail_dialog(frame: &mut Frame, entry: &TransferEntry) {
+    let popup = centered_rect(80, 65, frame.area());
+    frame.render_widget(Clear, popup);
+
+    let direction = if entry.incoming { "Incoming" } else { "Outgoing" };
+    let (peer_aet_label, peer_addr_label) = if entry.incoming {
+        ("Source AET:", "Source addr:")
+    } else {
+        ("Dest AET:", "Dest addr:")
+    };
+
+    let sop_name = sop_class_name(&entry.sop_class_uid);
+    let time_str = fmt_system_time(entry.time);
+    let peer_aet_display = if entry.peer_aet.is_empty() { "—" } else { &entry.peer_aet };
+
+    let mut lines: Vec<Line> = vec![
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("  SOP Instance:  ", Style::default().add_modifier(Modifier::BOLD)),
+            Span::raw(entry.sop_instance_uid.clone()),
+        ]),
+        Line::from(vec![
+            Span::styled("  Study UID:     ", Style::default().add_modifier(Modifier::BOLD)),
+            Span::raw(if entry.study_instance_uid.is_empty() { "—".into() } else { entry.study_instance_uid.clone() }),
+        ]),
+        Line::from(vec![
+            Span::styled("  Series UID:    ", Style::default().add_modifier(Modifier::BOLD)),
+            Span::raw(if entry.series_instance_uid.is_empty() { "—".into() } else { entry.series_instance_uid.clone() }),
+        ]),
+        Line::from(vec![
+            Span::styled("  SOP Class:     ", Style::default().add_modifier(Modifier::BOLD)),
+            Span::raw(entry.sop_class_uid.clone()),
+        ]),
+    ];
+    if !sop_name.is_empty() {
+        lines.push(Line::from(format!("                   {sop_name}")));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(vec![
+        Span::styled(format!("  {peer_aet_label:<15}"), Style::default().add_modifier(Modifier::BOLD)),
+        Span::raw(peer_aet_display.to_string()),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled(format!("  {peer_addr_label:<15}"), Style::default().add_modifier(Modifier::BOLD)),
+        Span::raw(entry.peer_addr.clone()),
+    ]));
+    lines.push(Line::from(""));
+    lines.push(Line::from(vec![
+        Span::styled("  Time:          ", Style::default().add_modifier(Modifier::BOLD)),
+        Span::raw(time_str),
+    ]));
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "  Press Esc to close",
+        Style::default().fg(Color::DarkGray),
+    )));
+
+    let block = Block::default()
+        .title(format!(" Instance Details ({direction}) "))
+        .borders(Borders::ALL)
+        .style(Style::default().bg(Color::Black));
+
+    frame.render_widget(
+        Paragraph::new(lines).block(block).wrap(Wrap { trim: false }),
+        popup,
+    );
+}
+
+// ── Certificate dialog ────────────────────────────────────────────────────────
 
 fn render_cert_dialog(frame: &mut Frame, state: &BrokerState) {
     let popup = centered_rect(85, 70, frame.area());
@@ -138,9 +452,7 @@ fn render_cert_dialog(frame: &mut Frame, state: &BrokerState) {
         .style(Style::default().bg(Color::Black));
 
     frame.render_widget(
-        Paragraph::new(lines)
-            .block(block)
-            .wrap(Wrap { trim: false }),
+        Paragraph::new(lines).block(block).wrap(Wrap { trim: false }),
         popup,
     );
 }
@@ -165,176 +477,6 @@ fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
         .areas(vertical);
 
     horizontal
-}
-
-// ── DIMSE SCP ─────────────────────────────────────────────────────────────────
-
-fn render_scp_panel(frame: &mut Frame, state: &BrokerState, area: Rect) {
-    let label = state.cfg.dimse_scp.as_deref().unwrap_or("not configured");
-    let tls = if state.cfg.frontend_tls { "on" } else { "off" };
-    let block = Block::default()
-        .title(format!(" DIMSE SCP frontend  {label}  | TLS {tls} "))
-        .borders(Borders::ALL)
-        .style(border_style(state.cfg.dimse_scp.is_some()));
-
-    let assocs = state.scp_assocs.lock().unwrap_or_else(|e| e.into_inner());
-
-    if assocs.is_empty() {
-        let tls_line = if state.cfg.frontend_tls {
-            Line::from(vec![
-                Span::raw("  TLS: "),
-                Span::styled("enabled", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
-            ])
-        } else {
-            Line::from(vec![
-                Span::raw("  TLS: "),
-                Span::styled("disabled", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
-            ])
-        };
-
-        frame.render_widget(
-            Paragraph::new(vec![
-                tls_line,
-                Line::from(Span::styled("  no active associations", Style::default().fg(Color::DarkGray))),
-            ])
-                .block(block),
-            area,
-        );
-        return;
-    }
-
-    let header = Row::new(["Peer", "AET", "Op", "Duration"])
-        .style(Style::default().add_modifier(Modifier::BOLD));
-
-    let rows: Vec<Row> = assocs.iter().map(|e| {
-        let dur = fmt_duration(e.started.elapsed());
-        let op_style = match e.op {
-            ScpOp::Idle  => Style::default().fg(Color::DarkGray),
-            ScpOp::CFind => Style::default().fg(Color::Cyan),
-            ScpOp::CGet  => Style::default().fg(Color::Green),
-            ScpOp::CMove => Style::default().fg(Color::Yellow),
-            ScpOp::CStore => Style::default().fg(Color::Blue),
-            ScpOp::CEcho => Style::default().fg(Color::Magenta),
-        };
-        Row::new([
-            Cell::from(e.peer_addr.clone()),
-            Cell::from(if e.peer_aet.is_empty() { "—".to_string() } else { e.peer_aet.clone() }),
-            Cell::from(e.op.label()).style(op_style),
-            Cell::from(dur),
-        ])
-    }).collect();
-
-    let widths = [
-        Constraint::Min(22),
-        Constraint::Length(12),
-        Constraint::Length(7),
-        Constraint::Length(8),
-    ];
-
-    let table = Table::new(rows, widths)
-        .header(header)
-        .block(block)
-        .row_highlight_style(Style::default().add_modifier(Modifier::REVERSED));
-
-    frame.render_widget(table, area);
-}
-
-// ── DICOMWeb HTTP frontend ────────────────────────────────────────────────────
-
-fn render_http_frontend_panel(frame: &mut Frame, state: &BrokerState, area: Rect) {
-    let label = state.cfg.dicomweb_frontend.as_deref().unwrap_or("not configured");
-    let tls = if state.cfg.frontend_tls { "on" } else { "off" };
-    let active = state.http_active.load(Ordering::Relaxed);
-    let block = Block::default()
-        .title(format!(" DICOMWeb HTTP frontend  {label}  | TLS {tls} "))
-        .borders(Borders::ALL)
-        .style(border_style(state.cfg.dicomweb_frontend.is_some()));
-
-    let lines: Vec<Line> = if state.cfg.dicomweb_frontend.is_some() {
-        let tls_state = if state.cfg.frontend_tls {
-            Span::styled("enabled", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD))
-        } else {
-            Span::styled("disabled", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))
-        };
-
-        vec![
-            Line::from(vec![Span::raw("  TLS: "), tls_state]),
-            Line::from(format!("  Active requests: {active}")),
-        ]
-    } else {
-        vec![Line::from(Span::styled("  not configured", Style::default().fg(Color::DarkGray)))]
-    };
-
-    frame.render_widget(
-        Paragraph::new(lines).block(block),
-        area,
-    );
-}
-
-// ── DIMSE SCU backend ─────────────────────────────────────────────────────────
-
-fn render_scu_panel(frame: &mut Frame, state: &BrokerState, area: Rect) {
-    let configured = state.cfg.dimse_scu.is_some();
-    let block = Block::default()
-        .title(" DIMSE SCU backend ")
-        .borders(Borders::ALL)
-        .style(border_style(configured));
-
-    let lines: Vec<Line> = if let Some(info) = &state.cfg.dimse_scu {
-        let active = state.scu_active.load(Ordering::Relaxed);
-        vec![
-            Line::from(format!("  {info}")),
-            Line::from(format!("  Active ops: {active}")),
-        ]
-    } else {
-        vec![Line::from(Span::styled("  not configured", Style::default().fg(Color::DarkGray)))]
-    };
-
-    frame.render_widget(Paragraph::new(lines).block(block), area);
-}
-
-// ── DICOMWeb backend ──────────────────────────────────────────────────────────
-
-fn render_dw_backend_panel(frame: &mut Frame, state: &BrokerState, area: Rect) {
-    let configured = state.cfg.dicomweb_backend.is_some();
-    let block = Block::default()
-        .title(" DICOMWeb backend ")
-        .borders(Borders::ALL)
-        .style(border_style(configured));
-
-    let lines: Vec<Line> = if let Some(url) = &state.cfg.dicomweb_backend {
-        let active = state.dw_backend_active.load(Ordering::Relaxed);
-        vec![
-            Line::from(format!("  {url}")),
-            Line::from(format!("  Active ops: {active}")),
-        ]
-    } else {
-        vec![Line::from(Span::styled("  not configured", Style::default().fg(Color::DarkGray)))]
-    };
-
-    frame.render_widget(Paragraph::new(lines).block(block), area);
-}
-
-// ── Archive backend ───────────────────────────────────────────────────────────
-
-fn render_archive_panel(frame: &mut Frame, state: &BrokerState, area: Rect) {
-    let configured = state.cfg.archive.is_some();
-    let block = Block::default()
-        .title(" Archive backend ")
-        .borders(Borders::ALL)
-        .style(border_style(configured));
-
-    let lines: Vec<Line> = if let Some(dir) = &state.cfg.archive {
-        let active = state.archive_active.load(Ordering::Relaxed);
-        vec![
-            Line::from(format!("  {dir}")),
-            Line::from(format!("  Active ops: {active}")),
-        ]
-    } else {
-        vec![Line::from(Span::styled("  not configured", Style::default().fg(Color::DarkGray)))]
-    };
-
-    frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
 // ── Log panel ─────────────────────────────────────────────────────────────────
@@ -363,8 +505,8 @@ fn render_logs_panel(frame: &mut Frame, state: &BrokerState, area: Rect, scroll:
             let (level_str, level_color) = match log.level {
                 LogLevel::Trace => ("TRACE", Color::DarkGray),
                 LogLevel::Debug => ("DEBUG", Color::DarkGray),
-                LogLevel::Info => ("INFO ", Color::Green),
-                LogLevel::Warn => ("WARN ", Color::Yellow),
+                LogLevel::Info  => ("INFO ", Color::Green),
+                LogLevel::Warn  => ("WARN ", Color::Yellow),
                 LogLevel::Error => ("ERROR", Color::Red),
             };
 
@@ -375,12 +517,7 @@ fn render_logs_panel(frame: &mut Frame, state: &BrokerState, area: Rect, scroll:
             Line::from(vec![
                 Span::styled(time_str, Style::default().fg(Color::DarkGray)),
                 Span::raw(" "),
-                Span::styled(
-                    level_str,
-                    Style::default()
-                        .fg(level_color)
-                        .add_modifier(Modifier::BOLD),
-                ),
+                Span::styled(level_str, Style::default().fg(level_color).add_modifier(Modifier::BOLD)),
                 Span::raw(" "),
                 Span::raw(log.message.clone()),
             ])
@@ -393,9 +530,7 @@ fn render_logs_panel(frame: &mut Frame, state: &BrokerState, area: Rect, scroll:
 
     frame.render_widget(block, area);
     frame.render_widget(
-        Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .scroll((offset, 0)),
+        Paragraph::new(lines).wrap(Wrap { trim: false }).scroll((offset, 0)),
         text_area,
     );
 
@@ -423,14 +558,36 @@ fn render_logs_panel(frame: &mut Frame, state: &BrokerState, area: Rect, scroll:
             } else {
                 Style::default().fg(Color::DarkGray)
             };
-            let glyph = if is_thumb { "#" } else { "|" };
-            bar_lines.push(Line::from(Span::styled(glyph, style)));
+            bar_lines.push(Line::from(Span::styled(if is_thumb { "#" } else { "|" }, style)));
         }
     }
-
     frame.render_widget(Paragraph::new(bar_lines), scrollbar_area);
 
     max_scroll
+}
+
+// ── Helpers ───────────────────────────────────────────────────────────────────
+
+fn shorten_uid(uid: &str, max_width: usize) -> String {
+    if uid.len() <= max_width {
+        return uid.to_string();
+    }
+    if max_width < 8 {
+        return uid[..max_width.min(uid.len())].to_string();
+    }
+    let avail = max_width.saturating_sub(3);
+    let left = avail / 2;
+    let right = avail - left;
+    format!("{}...{}", &uid[..left], &uid[uid.len() - right..])
+}
+
+fn sop_class_name(uid: &str) -> String {
+    use dicom_core::dictionary::UidDictionary;
+    use dicom_dictionary_std::StandardSopClassDictionary;
+    StandardSopClassDictionary
+        .by_uid(uid)
+        .map(|e| e.name.to_string())
+        .unwrap_or_default()
 }
 
 fn wrapped_line_count(text: &str, width: usize) -> u16 {
@@ -444,25 +601,8 @@ fn wrapped_line_count(text: &str, width: usize) -> u16 {
     ((chars - 1) / width + 1) as u16
 }
 
-// ── Helpers ───────────────────────────────────────────────────────────────────
-
 fn border_style(active: bool) -> Style {
-    if active {
-        Style::default()
-    } else {
-        Style::default().fg(Color::DarkGray)
-    }
-}
-
-fn fmt_duration(d: Duration) -> String {
-    let s = d.as_secs();
-    if s < 60 {
-        format!("{s}s")
-    } else if s < 3600 {
-        format!("{}m{:02}s", s / 60, s % 60)
-    } else {
-        format!("{}h{:02}m", s / 3600, (s % 3600) / 60)
-    }
+    if active { Style::default() } else { Style::default().fg(Color::DarkGray) }
 }
 
 fn fmt_system_time(t: std::time::SystemTime) -> String {

@@ -5,7 +5,7 @@ pub mod qido;
 pub mod stow;
 pub mod wado;
 
-use std::{io::BufReader, sync::{Arc, atomic::{AtomicBool, Ordering}}};
+use std::{io::BufReader, net::SocketAddr, sync::{Arc, atomic::{AtomicBool, Ordering}}};
 
 use anyhow::{Context, Result};
 use axum::{extract::State, middleware, response::Response, routing::{get, post}, Router};
@@ -111,7 +111,7 @@ pub async fn run(
                 });
                 axum_server::bind_rustls(addr, tls)
                     .handle(handle)
-                    .serve(router.into_make_service())
+                    .serve(router.into_make_service_with_connect_info::<SocketAddr>())
                     .await?;
             }
             _ => {
@@ -136,7 +136,7 @@ pub async fn run(
     } else {
         info!(addr = %addr, "DICOMWeb server listening (HTTP)");
         let listener = tokio::net::TcpListener::bind(addr).await?;
-        axum::serve(listener, router)
+        axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>())
             .with_graceful_shutdown(async move {
                 loop {
                     if shutdown.changed().await.is_err() || *shutdown.borrow() {
