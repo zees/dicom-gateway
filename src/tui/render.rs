@@ -338,43 +338,106 @@ fn render_archive_panel(frame: &mut Frame, state: &BrokerState, area: Rect) {
 // ── Log panel ─────────────────────────────────────────────────────────────────
 
 fn render_logs_panel(frame: &mut Frame, state: &BrokerState, area: Rect, scroll: u16) {
-    let block = Block::default()
-        .title(" Logs ")
-        .borders(Borders::ALL);
+    let block = Block::default().title(" Logs ").borders(Borders::ALL);
+    let inner = block.inner(area);
 
+    if inner.width == 0 || inner.height == 0 {
+        frame.render_widget(block, area);
+        return;
+    }
+
+    let [text_area, scrollbar_area] = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Min(1), Constraint::Length(1)])
+        .areas(inner);
+
+    let wrap_width = text_area.width.max(1) as usize;
     let logs = state.logs.lock().unwrap_or_else(|e| e.into_inner());
 
-    let lines: Vec<Line> = logs.iter().map(|log| {
-        let (level_str, level_color) = match log.level {
-            LogLevel::Trace => ("TRACE", Color::DarkGray),
-            LogLevel::Debug => ("DEBUG", Color::DarkGray),
-            LogLevel::Info  => ("INFO ", Color::Green),
-            LogLevel::Warn  => ("WARN ", Color::Yellow),
-            LogLevel::Error => ("ERROR", Color::Red),
-        };
+    let mut visual_total: u16 = 0;
+    let lines: Vec<Line> = logs
+        .iter()
+        .map(|log| {
+            let (level_str, level_color) = match log.level {
+                LogLevel::Trace => ("TRACE", Color::DarkGray),
+                LogLevel::Debug => ("DEBUG", Color::DarkGray),
+                LogLevel::Info => ("INFO ", Color::Green),
+                LogLevel::Warn => ("WARN ", Color::Yellow),
+                LogLevel::Error => ("ERROR", Color::Red),
+            };
 
-        let time_str = fmt_system_time(log.time);
+            let time_str = fmt_system_time(log.time);
+            let plain_text = format!("{time_str} {level_str} {}", log.message);
+            visual_total = visual_total.saturating_add(wrapped_line_count(&plain_text, wrap_width));
 
-        Line::from(vec![
-            Span::styled(time_str, Style::default().fg(Color::DarkGray)),
-            Span::raw(" "),
-            Span::styled(level_str, Style::default().fg(level_color).add_modifier(Modifier::BOLD)),
-            Span::raw(" "),
-            Span::raw(log.message.clone()),
-        ])
-    }).collect();
+            Line::from(vec![
+                Span::styled(time_str, Style::default().fg(Color::DarkGray)),
+                Span::raw(" "),
+                Span::styled(
+                    level_str,
+                    Style::default()
+                        .fg(level_color)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(" "),
+                Span::raw(log.message.clone()),
+            ])
+        })
+        .collect();
 
-    let total = lines.len() as u16;
-    let inner_height = area.height.saturating_sub(2);
-    let max_scroll = total.saturating_sub(inner_height);
+    let inner_height = text_area.height;
+    let max_scroll = visual_total.saturating_sub(inner_height);
     let offset = scroll.min(max_scroll);
 
+    frame.render_widget(block, area);
     frame.render_widget(
         Paragraph::new(lines)
-            .block(block)
+            .wrap(Wrap { trim: false })
             .scroll((offset, 0)),
-        area,
+        text_area,
     );
+
+    let mut bar_lines: Vec<Line> = Vec::with_capacity(inner_height as usize);
+    if inner_height > 0 {
+        let thumb_height = if visual_total <= inner_height {
+            inner_height
+        } else {
+            ((inner_height as u32 * inner_height as u32) / visual_total as u32)
+                .max(1)
+                .min(inner_height as u32) as u16
+        };
+
+        let thumb_start = if max_scroll == 0 || inner_height <= thumb_height {
+            0
+        } else {
+            ((offset as u32 * (inner_height - thumb_height) as u32) / max_scroll as u32) as u16
+        };
+        let thumb_end = thumb_start.saturating_add(thumb_height);
+
+        for row in 0..inner_height {
+            let is_thumb = row >= thumb_start && row < thumb_end;
+            let style = if is_thumb {
+                Style::default().fg(Color::White).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::DarkGray)
+            };
+            let glyph = if is_thumb { "#" } else { "|" };
+            bar_lines.push(Line::from(Span::styled(glyph, style)));
+        }
+    }
+
+    frame.render_widget(Paragraph::new(bar_lines), scrollbar_area);
+}
+
+fn wrapped_line_count(text: &str, width: usize) -> u16 {
+    if width == 0 {
+        return 0;
+    }
+    let chars = text.chars().count();
+    if chars == 0 {
+        return 1;
+    }
+    ((chars - 1) / width + 1) as u16
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
