@@ -5,7 +5,7 @@ pub mod qido;
 pub mod stow;
 pub mod wado;
 
-use std::{io::BufReader, sync::Arc};
+use std::{io::BufReader, sync::{Arc, atomic::{AtomicBool, Ordering}}};
 
 use anyhow::{Context, Result};
 use axum::{extract::State, middleware, response::Response, routing::{get, post}, Router};
@@ -16,14 +16,37 @@ use tracing::{info, warn};
 
 use crate::{app_state::AppState, config::{DicomWebFrontendConfig, FrontendConfig}};
 
+#[derive(Clone)]
+struct InFlightHttpRequest {
+    inner: Arc<InFlightHttpRequestInner>,
+}
+
+struct InFlightHttpRequestInner {
+    broker: Arc<crate::tui::BrokerState>,
+    finished: AtomicBool,
+}
+
+impl Drop for InFlightHttpRequest {
+    fn drop(&mut self) {
+        if !self.inner.finished.swap(true, Ordering::AcqRel) {
+            self.inner.broker.dec_http();
+        }
+    }
+}
+
 async fn track_http_request(
     State(state): State<Arc<AppState>>,
     request: axum::extract::Request,
     next: middleware::Next,
 ) -> Response {
     state.broker.inc_http();
-    let response = next.run(request).await;
-    state.broker.dec_http();
+    let mut response = next.run(request).await;
+    response.extensions_mut().insert(InFlightHttpRequest {
+        inner: Arc::new(InFlightHttpRequestInner {
+            broker: Arc::clone(&state.broker),
+            finished: AtomicBool::new(false),
+        }),
+    });
     response
 }
 

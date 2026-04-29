@@ -11,7 +11,7 @@ use ratatui::{
 
 use super::state::{BrokerState, LogLevel, ScpOp};
 
-pub fn render(frame: &mut Frame, state: &BrokerState, log_scroll: u16, show_cert_dialog: bool) {
+pub fn render(frame: &mut Frame, state: &BrokerState, log_scroll: u16, show_cert_dialog: bool) -> u16 {
     let area = frame.area();
 
     // Title bar + content
@@ -57,11 +57,13 @@ pub fn render(frame: &mut Frame, state: &BrokerState, log_scroll: u16, show_cert
     render_scu_panel(frame, state, scu_area);
     render_dw_backend_panel(frame, state, dw_be_area);
     render_archive_panel(frame, state, archive_area);
-    render_logs_panel(frame, state, logs_area, log_scroll);
+    let log_max_scroll = render_logs_panel(frame, state, logs_area, log_scroll);
 
     if show_cert_dialog && state.cfg.frontend_tls {
         render_cert_dialog(frame, state);
     }
+
+    log_max_scroll
 }
 
 fn render_title(frame: &mut Frame, area: Rect) {
@@ -337,13 +339,13 @@ fn render_archive_panel(frame: &mut Frame, state: &BrokerState, area: Rect) {
 
 // ── Log panel ─────────────────────────────────────────────────────────────────
 
-fn render_logs_panel(frame: &mut Frame, state: &BrokerState, area: Rect, scroll: u16) {
+fn render_logs_panel(frame: &mut Frame, state: &BrokerState, area: Rect, scroll: u16) -> u16 {
     let block = Block::default().title(" Logs ").borders(Borders::ALL);
     let inner = block.inner(area);
 
     if inner.width == 0 || inner.height == 0 {
         frame.render_widget(block, area);
-        return;
+        return 0;
     }
 
     let [text_area, scrollbar_area] = Layout::default()
@@ -427,6 +429,8 @@ fn render_logs_panel(frame: &mut Frame, state: &BrokerState, area: Rect, scroll:
     }
 
     frame.render_widget(Paragraph::new(bar_lines), scrollbar_area);
+
+    max_scroll
 }
 
 fn wrapped_line_count(text: &str, width: usize) -> u16 {
