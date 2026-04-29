@@ -13,14 +13,15 @@ pub use app_state::AppState;
 
 use anyhow::{anyhow, Result};
 use clap::{Parser, Subcommand};
-use std::{path::PathBuf, sync::Arc};
+use std::{path::PathBuf, sync::{atomic::{AtomicBool, Ordering}, Arc}};
 use tracing::info;
 use tracing_subscriber::{fmt, EnvFilter, Layer, layer::SubscriberExt, util::SubscriberInitExt};
+use x509_parser::{extensions::GeneralName, prelude::parse_x509_certificate};
 
 use backend::Backend;
 use config::{BackendMode, FrontendMode};
 use dicomweb::client::{qido::QidoClient, stow::StowClient, wado::WadoClient};
-use tui::{BrokerConfig, BrokerState};
+use tui::{BrokerConfig, BrokerState, state::FrontendTlsCertInfo};
 
 // ── CLI definition ────────────────────────────────────────────────────────────
 
@@ -104,10 +105,12 @@ fn main() -> Result<()> {
             }
             info!(version = env!("CARGO_PKG_VERSION"), "Starting DICOM Broker");
 
+            let restart_requested = Arc::new(AtomicBool::new(false));
             let rt = tokio::runtime::Runtime::new()?;
-            rt.block_on(async {
+            let result = rt.block_on(async {
                 let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
                 let stop_tx = Arc::new(stop_tx);
+                let restart_requested_for_watcher = Arc::clone(&restart_requested);
 
                 let stop_tx_signal = Arc::clone(&stop_tx);
                 tokio::spawn(async move {
@@ -133,10 +136,21 @@ fn main() -> Result<()> {
                     tui::start_tui(Arc::clone(&broker), stop_rx.clone(), Arc::clone(&stop_tx));
                 }
 
-                spawn_config_watcher(cli.config.clone(), Arc::clone(&stop_tx));
+                spawn_config_watcher(
+                    cli.config.clone(),
+                    Arc::clone(&stop_tx),
+                    restart_requested_for_watcher,
+                );
 
                 run_frontend(config, stop_rx, broker).await
-            })
+            });
+
+            if restart_requested.load(Ordering::SeqCst) {
+                info!("Restarting after graceful shutdown");
+                restart_process();
+            }
+
+            result
         }
 
         #[cfg(windows)]
@@ -228,7 +242,11 @@ pub async fn run_frontend(
 
 // ── Config file watcher ───────────────────────────────────────────────────────
 
-fn spawn_config_watcher(path: PathBuf, stop_tx: Arc<tokio::sync::watch::Sender<bool>>) {
+fn spawn_config_watcher(
+    path: PathBuf,
+    stop_tx: Arc<tokio::sync::watch::Sender<bool>>,
+    restart_requested: Arc<AtomicBool>,
+) {
     let initial_mtime = std::fs::metadata(&path)
         .and_then(|m| m.modified())
         .ok();
@@ -251,8 +269,9 @@ fn spawn_config_watcher(path: PathBuf, stop_tx: Arc<tokio::sync::watch::Sender<b
                 info!(path = %path.display(), "Config file changed — restarting");
                 // Brief pause so editors that write in two steps finish.
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                restart_requested.store(true, Ordering::SeqCst);
                 stop_tx.send(true).ok();
-                restart_process();
+                break;
             }
         }
     });
@@ -339,7 +358,118 @@ fn build_broker_config(config: &config::Config) -> BrokerConfig {
         _ => None,
     };
 
-    BrokerConfig { dimse_scp, dicomweb_frontend, dimse_scu, dicomweb_backend, archive }
+    let has_tls_material = matches!((&config.frontend.tls_cert, &config.frontend.tls_key), (Some(_), Some(_)));
+    let frontend_tls = has_tls_material
+        && match config.frontend.mode {
+            FrontendMode::Dimse => config.frontend.dimse_tls_enabled(),
+            FrontendMode::DicomWeb => config.frontend.dicomweb_tls_enabled(),
+            FrontendMode::Both => {
+                config.frontend.dimse_tls_enabled() || config.frontend.dicomweb_tls_enabled()
+            }
+        };
+    let frontend_tls_cert = build_frontend_tls_cert_info(config);
+
+    BrokerConfig {
+        dimse_scp,
+        dicomweb_frontend,
+        frontend_tls,
+        frontend_tls_cert,
+        dimse_scu,
+        dicomweb_backend,
+        archive,
+    }
+}
+
+fn build_frontend_tls_cert_info(config: &config::Config) -> Option<FrontendTlsCertInfo> {
+    let should_show_tls_cert = match config.frontend.mode {
+        FrontendMode::Dimse => config.frontend.dimse_tls_enabled(),
+        FrontendMode::DicomWeb => config.frontend.dicomweb_tls_enabled(),
+        FrontendMode::Both => {
+            config.frontend.dimse_tls_enabled() || config.frontend.dicomweb_tls_enabled()
+        }
+    };
+    if !should_show_tls_cert {
+        return None;
+    }
+
+    let (cert_path, key_path) = match (&config.frontend.tls_cert, &config.frontend.tls_key) {
+        (Some(cert), Some(key)) => (cert, key),
+        _ => return None,
+    };
+
+    let mut info = FrontendTlsCertInfo {
+        cert_path: cert_path.display().to_string(),
+        key_path: key_path.display().to_string(),
+        subject: None,
+        issuer: None,
+        serial: None,
+        not_before: None,
+        not_after: None,
+        sans: Vec::new(),
+        parse_error: None,
+    };
+
+    let cert_pem = match std::fs::read(cert_path) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            info.parse_error = Some(format!("Cannot read certificate file: {e}"));
+            return Some(info);
+        }
+    };
+
+    let certs = match rustls_pemfile::certs(&mut std::io::BufReader::new(cert_pem.as_slice()))
+        .collect::<std::result::Result<Vec<_>, _>>()
+    {
+        Ok(certs) if !certs.is_empty() => certs,
+        Ok(_) => {
+            info.parse_error = Some("No certificate found in PEM file".to_string());
+            return Some(info);
+        }
+        Err(e) => {
+            info.parse_error = Some(format!("Invalid certificate PEM: {e}"));
+            return Some(info);
+        }
+    };
+
+    let cert_der = certs[0].as_ref();
+    let parsed = parse_x509_certificate(cert_der);
+    let (_, cert) = match parsed {
+        Ok(v) => v,
+        Err(e) => {
+            info.parse_error = Some(format!("Failed to parse X.509 certificate: {e}"));
+            return Some(info);
+        }
+    };
+
+    info.subject = Some(cert.subject().to_string());
+    info.issuer = Some(cert.issuer().to_string());
+    info.serial = Some(cert.raw_serial_as_string());
+    info.not_before = Some(cert.validity().not_before.to_string());
+    info.not_after = Some(cert.validity().not_after.to_string());
+
+    if let Ok(Some(san)) = cert.subject_alternative_name() {
+        for name in &san.value.general_names {
+            match name {
+                GeneralName::DNSName(dns) => info.sans.push(format!("DNS:{dns}")),
+                GeneralName::IPAddress(ip) => {
+                    if ip.len() == 4 {
+                        info.sans.push(format!("IP:{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]));
+                    } else if ip.len() == 16 {
+                        let mut groups = Vec::new();
+                        for chunk in ip.chunks(2) {
+                            if chunk.len() == 2 {
+                                groups.push(format!("{:02x}{:02x}", chunk[0], chunk[1]));
+                            }
+                        }
+                        info.sans.push(format!("IP:{}", groups.join(":")));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    Some(info)
 }
 
 // ── Logging initialisation ────────────────────────────────────────────────────

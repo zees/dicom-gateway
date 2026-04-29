@@ -12,7 +12,7 @@ use std::{
 };
 
 use crossterm::{
-    event::{self, Event, KeyCode},
+    event::{self, Event, KeyCode, KeyEventKind},
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
@@ -66,25 +66,68 @@ fn run_tui_loop(
     let mut terminal = Terminal::new(backend)?;
 
     let mut log_scroll: u16 = u16::MAX; // start pinned to bottom
+    let mut log_max_scroll: u16 = 0;
+    let mut show_cert_dialog = false;
 
     loop {
         // Render
         terminal.draw(|frame| {
-            render::render(frame, &state, log_scroll);
+            log_max_scroll = render::render(frame, &state, log_scroll, show_cert_dialog);
         })?;
 
         // Poll for keyboard input with a short timeout so we stay responsive.
         if event::poll(Duration::from_millis(100))? {
             if let Event::Key(key) = event::read()? {
+                if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+                    continue;
+                }
                 match key.code {
                     KeyCode::Char('q') | KeyCode::Char('Q') => {
                         stop_tx.send(true).ok();
                         break;
                     }
-                    KeyCode::Up   => { log_scroll = log_scroll.saturating_sub(1); }
-                    KeyCode::Down => { log_scroll = log_scroll.saturating_add(1); }
-                    KeyCode::PageUp   => { log_scroll = log_scroll.saturating_sub(10); }
-                    KeyCode::PageDown => { log_scroll = log_scroll.saturating_add(10); }
+                    KeyCode::Char('c') | KeyCode::Char('C') => {
+                        if state.cfg.frontend_tls {
+                            show_cert_dialog = !show_cert_dialog;
+                        }
+                    }
+                    KeyCode::Esc => {
+                        show_cert_dialog = false;
+                    }
+                    KeyCode::Up => {
+                        log_scroll = if log_scroll == u16::MAX {
+                            log_max_scroll.saturating_sub(1)
+                        } else {
+                            log_scroll.saturating_sub(1)
+                        };
+                    }
+                    KeyCode::Down => {
+                        if log_scroll != u16::MAX {
+                            let next = log_scroll.saturating_add(1);
+                            log_scroll = if next >= log_max_scroll {
+                                u16::MAX
+                            } else {
+                                next
+                            };
+                        }
+                    }
+                    KeyCode::PageUp => {
+                        log_scroll = if log_scroll == u16::MAX {
+                            log_max_scroll.saturating_sub(10)
+                        } else {
+                            log_scroll.saturating_sub(10)
+                        };
+                    }
+                    KeyCode::PageDown => {
+                        if log_scroll != u16::MAX {
+                            let next = log_scroll.saturating_add(10);
+                            log_scroll = if next >= log_max_scroll {
+                                u16::MAX
+                            } else {
+                                next
+                            };
+                        }
+                    }
                     KeyCode::End  => { log_scroll = u16::MAX; }
                     KeyCode::Home => { log_scroll = 0; }
                     _ => {}

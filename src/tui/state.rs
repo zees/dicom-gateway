@@ -58,6 +58,19 @@ pub struct LogLine {
     pub time:    SystemTime,
 }
 
+#[derive(Clone, Debug)]
+pub struct FrontendTlsCertInfo {
+    pub cert_path: String,
+    pub key_path: String,
+    pub subject: Option<String>,
+    pub issuer: Option<String>,
+    pub serial: Option<String>,
+    pub not_before: Option<String>,
+    pub not_after: Option<String>,
+    pub sans: Vec<String>,
+    pub parse_error: Option<String>,
+}
+
 // ── Static config info for display ───────────────────────────────────────────
 
 /// Describes which components are configured, for display in the TUI.
@@ -66,6 +79,10 @@ pub struct BrokerConfig {
     pub dimse_scp: Option<String>,
     /// e.g. "0.0.0.0:8080"
     pub dicomweb_frontend: Option<String>,
+    /// True when frontend listeners are configured to use TLS.
+    pub frontend_tls: bool,
+    /// Parsed X.509 details for the shared frontend TLS certificate.
+    pub frontend_tls_cert: Option<FrontendTlsCertInfo>,
     /// e.g. "pacs.example.com:104 / AET PACS / max 4"
     pub dimse_scu: Option<String>,
     /// e.g. "https://dicomweb.example.com/wado"

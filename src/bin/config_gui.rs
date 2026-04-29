@@ -1,8 +1,11 @@
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+
 use dicom_broker::config::{
-    self, BackendMode, FrontendMode, RetrieveMethod,
+    self, BackendMode, FrontendMode, FrontendTlsVersionMode, RetrieveMethod,
 };
 use eframe::egui;
-use std::path::PathBuf;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
 use toml_edit::{value, Array, DocumentMut, Item, Table};
 
 // ── Editable mirror structs (all Strings for text inputs) ─────────────────────
@@ -20,6 +23,9 @@ struct ScpEdit {
 struct FrontendEdit {
     mode: usize, // 0=dimse 1=dicomweb 2=both
     bind_addr: String,
+    tls_version_mode: usize, // 0=tls13 1=tls13_fallback_tls12 2=tls12
+    tls_dimse_enabled: bool,
+    tls_dicomweb_enabled: bool,
     tls_cert: String,
     tls_key: String,
 }
@@ -92,14 +98,45 @@ struct ConfigApp {
     dimse_client: DimseClientEdit,
     move_destinations: Vec<MoveDestEdit>,
     log: LogEdit,
+    cert_dialog: Option<CertDialogState>,
     status: String,
     status_error: bool,
 }
 
 const FRONTEND_MODES: &[&str] = &["dimse", "dicomweb", "both"];
+const FRONTEND_TLS_VERSION_MODE_LABELS: &[&str] = &[
+    "TLS 1.3",
+    "TLS 1.3 with fallback 1.2",
+    "TLS 1.2",
+];
 const BACKEND_MODES: &[&str] = &["archive", "dicomweb", "dimse"];
 const RETRIEVE_METHODS: &[&str] = &["c_get", "c_move"];
 const LOG_LEVELS: &[&str] = &["trace", "debug", "info", "warn", "error"];
+
+#[derive(Clone, Copy)]
+enum FrontendTlsTarget {
+    Dimse,
+    DicomWeb,
+}
+
+#[derive(Default, Clone)]
+struct CertDetailsEdit {
+    common_name: String,
+    organization: String,
+    organizational_unit: String,
+    country: String,
+    state_or_province: String,
+    locality: String,
+    san_dns_csv: String,
+    san_ip_csv: String,
+    valid_from_ymd: String,
+    valid_to_ymd: String,
+}
+
+struct CertDialogState {
+    target: FrontendTlsTarget,
+    details: CertDetailsEdit,
+}
 
 impl ConfigApp {
     fn load(path: PathBuf) -> Self {
@@ -113,6 +150,7 @@ impl ConfigApp {
             dimse_client: DimseClientEdit { max_connections: "10".into(), ..Default::default() },
             move_destinations: vec![],
             log: LogEdit { level: 2, ..Default::default() },
+            cert_dialog: None,
             status: String::new(),
             status_error: false,
         };
@@ -138,6 +176,13 @@ impl ConfigApp {
                 };
                 self.frontend.bind_addr = cfg.frontend.dicomweb
                     .as_ref().map(|c| c.bind_addr.clone()).unwrap_or_default();
+                self.frontend.tls_version_mode = match cfg.frontend.tls_version_mode {
+                    FrontendTlsVersionMode::Tls13 => 0,
+                    FrontendTlsVersionMode::Tls13WithFallback12 => 1,
+                    FrontendTlsVersionMode::Tls12 => 2,
+                };
+                self.frontend.tls_dimse_enabled = cfg.frontend.dimse_tls_enabled();
+                self.frontend.tls_dicomweb_enabled = cfg.frontend.dicomweb_tls_enabled();
                 self.frontend.tls_cert = cfg.frontend.tls_cert
                     .as_ref().map(|p| p.display().to_string()).unwrap_or_default();
                 self.frontend.tls_key = cfg.frontend.tls_key
@@ -258,6 +303,14 @@ impl ConfigApp {
             }
             set_optional_str(t, "tls_cert", &self.frontend.tls_cert);
             set_optional_str(t, "tls_key", &self.frontend.tls_key);
+            t["tls_version_mode"] = value(match self.frontend.tls_version_mode {
+                0 => FrontendTlsVersionMode::Tls13.as_str(),
+                1 => FrontendTlsVersionMode::Tls13WithFallback12.as_str(),
+                2 => FrontendTlsVersionMode::Tls12.as_str(),
+                _ => FrontendTlsVersionMode::Tls13.as_str(),
+            });
+            t["tls_dimse_enabled"] = value(self.frontend.tls_dimse_enabled);
+            t["tls_dicomweb_enabled"] = value(self.frontend.tls_dicomweb_enabled);
         }
 
         // [backend]
@@ -362,16 +415,227 @@ impl ConfigApp {
             set_optional_str(t, "file", &self.log.file);
         }
 
+        let warnings = self.frontend_tls_config_warnings();
+
         match std::fs::write(&self.config_path, doc.to_string()) {
             Ok(_) => {
-                self.status = format!("Saved {}", self.config_path.display());
-                self.status_error = false;
+                if warnings.is_empty() {
+                    self.status = format!("Saved {}", self.config_path.display());
+                    self.status_error = false;
+                } else {
+                    self.status = format!(
+                        "Saved {} (Warning: {})",
+                        self.config_path.display(),
+                        warnings.join("; ")
+                    );
+                    self.status_error = true;
+                }
             }
             Err(e) => {
                 self.status = format!("Save error: {e}");
                 self.status_error = true;
             }
         }
+    }
+
+    fn frontend_tls_prefix_and_host_hint(
+        &self,
+        target: FrontendTlsTarget,
+    ) -> (&'static str, Option<String>) {
+        match target {
+            FrontendTlsTarget::Dimse => ("dimse-frontend", Some(self.scp.host.trim().to_string())),
+            FrontendTlsTarget::DicomWeb => (
+                "dicomweb-frontend",
+                extract_host_from_bind_addr(self.frontend.bind_addr.trim()),
+            ),
+        }
+    }
+
+    fn open_cert_dialog(&mut self, target: FrontendTlsTarget) {
+        let (prefix, host_hint) = self.frontend_tls_prefix_and_host_hint(target);
+        let mut details = CertDetailsEdit {
+            common_name: prefix.to_string(),
+            organization: "dicom-broker".to_string(),
+            san_dns_csv: "localhost".to_string(),
+            san_ip_csv: "127.0.0.1,::1".to_string(),
+            valid_from_ymd: "2026-01-01".to_string(),
+            valid_to_ymd: "2036-01-01".to_string(),
+            ..Default::default()
+        };
+
+        if let Some(host) = host_hint.map(|h| h.trim().to_string()) {
+            if !host.is_empty() && host != "0.0.0.0" && host != "::" {
+                if host.parse::<IpAddr>().is_ok() {
+                    details.san_ip_csv = merge_csv_values(&details.san_ip_csv, &host);
+                } else {
+                    details.san_dns_csv = merge_csv_values(&details.san_dns_csv, &host);
+                }
+            }
+        }
+
+        self.cert_dialog = Some(CertDialogState { target, details });
+    }
+
+    fn generate_self_signed_frontend_tls(
+        &mut self,
+        target: FrontendTlsTarget,
+        details: &CertDetailsEdit,
+    ) {
+        let (prefix, _) = self.frontend_tls_prefix_and_host_hint(target);
+
+        let base_dir = self
+            .config_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        let cert_path = base_dir.join(format!("{prefix}-selfsigned-cert.pem"));
+        let key_path = base_dir.join(format!("{prefix}-selfsigned-key.pem"));
+
+        match create_self_signed_cert_and_key(details) {
+            Ok((cert_pem, key_pem)) => {
+                if let Err(e) = std::fs::write(&cert_path, cert_pem) {
+                    self.status = format!("Failed to write cert: {e}");
+                    self.status_error = true;
+                    return;
+                }
+                if let Err(e) = std::fs::write(&key_path, key_pem) {
+                    self.status = format!("Failed to write key: {e}");
+                    self.status_error = true;
+                    return;
+                }
+
+                // Frontend TLS paths are shared by DIMSE and DICOMWeb listeners.
+                self.frontend.tls_cert = cert_path.display().to_string();
+                self.frontend.tls_key = key_path.display().to_string();
+                match target {
+                    FrontendTlsTarget::Dimse => self.frontend.tls_dimse_enabled = true,
+                    FrontendTlsTarget::DicomWeb => self.frontend.tls_dicomweb_enabled = true,
+                }
+                self.status = format!(
+                    "Created self-signed cert and key: {}, {}",
+                    cert_path.display(),
+                    key_path.display()
+                );
+                self.status_error = false;
+            }
+            Err(e) => {
+                self.status = format!("Certificate generation failed: {e}");
+                self.status_error = true;
+            }
+        }
+    }
+
+    fn show_cert_dialog(&mut self, ctx: &egui::Context) {
+        let mut open = self.cert_dialog.is_some();
+        let mut action: Option<(FrontendTlsTarget, CertDetailsEdit)> = None;
+
+        if let Some(dialog) = self.cert_dialog.as_mut() {
+            let mut clicked_generate = false;
+            let mut clicked_cancel = false;
+            egui::Window::new("Create self-signed certificate")
+                .collapsible(false)
+                .resizable(true)
+                .open(&mut open)
+                .show(ctx, |ui| {
+                    ui.label("Certificate subject fields");
+                    ui.separator();
+                    egui::Grid::new("cert_subject_grid")
+                        .num_columns(2)
+                        .spacing([12.0, 4.0])
+                        .show(ui, |ui| {
+                            ui.label("Common Name (CN)");
+                            ui.text_edit_singleline(&mut dialog.details.common_name);
+                            ui.end_row();
+                            ui.label("Organization (O)");
+                            ui.text_edit_singleline(&mut dialog.details.organization);
+                            ui.end_row();
+                            ui.label("Org Unit (OU)");
+                            ui.text_edit_singleline(&mut dialog.details.organizational_unit);
+                            ui.end_row();
+                            ui.label("Country (C)");
+                            ui.text_edit_singleline(&mut dialog.details.country);
+                            ui.end_row();
+                            ui.label("State/Province (ST)");
+                            ui.text_edit_singleline(&mut dialog.details.state_or_province);
+                            ui.end_row();
+                            ui.label("Locality (L)");
+                            ui.text_edit_singleline(&mut dialog.details.locality);
+                            ui.end_row();
+                        });
+
+                    ui.add_space(8.0);
+                    ui.label("Subject Alternative Names (comma-separated)");
+                    egui::Grid::new("cert_san_grid")
+                        .num_columns(2)
+                        .spacing([12.0, 4.0])
+                        .show(ui, |ui| {
+                            ui.label("DNS SANs");
+                            ui.text_edit_singleline(&mut dialog.details.san_dns_csv);
+                            ui.end_row();
+                            ui.label("IP SANs");
+                            ui.text_edit_singleline(&mut dialog.details.san_ip_csv);
+                            ui.end_row();
+                        });
+
+                    ui.add_space(8.0);
+                    ui.label("Validity (YYYY-MM-DD)");
+                    egui::Grid::new("cert_validity_grid")
+                        .num_columns(2)
+                        .spacing([12.0, 4.0])
+                        .show(ui, |ui| {
+                            ui.label("Valid from");
+                            ui.text_edit_singleline(&mut dialog.details.valid_from_ymd);
+                            ui.end_row();
+                            ui.label("Valid to");
+                            ui.text_edit_singleline(&mut dialog.details.valid_to_ymd);
+                            ui.end_row();
+                        });
+
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Generate").clicked() {
+                            clicked_generate = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            clicked_cancel = true;
+                        }
+                    });
+                });
+
+            if clicked_generate {
+                action = Some((dialog.target, dialog.details.clone()));
+                open = false;
+            }
+            if clicked_cancel {
+                open = false;
+            }
+        }
+
+        if !open {
+            self.cert_dialog = None;
+        }
+        if let Some((target, details)) = action {
+            self.generate_self_signed_frontend_tls(target, &details);
+        }
+    }
+
+    fn frontend_tls_config_warnings(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        let cert_missing = self.frontend.tls_cert.trim().is_empty();
+        let key_missing = self.frontend.tls_key.trim().is_empty();
+        let missing_material = cert_missing || key_missing;
+
+        let dimse_active = self.frontend.mode == 0 || self.frontend.mode == 2;
+        if dimse_active && self.frontend.tls_dimse_enabled && missing_material {
+            warnings.push("DIMSE frontend TLS is enabled but cert/key files are missing".to_string());
+        }
+
+        let dicomweb_active = self.frontend.mode == 1 || self.frontend.mode == 2;
+        if dicomweb_active && self.frontend.tls_dicomweb_enabled && missing_material {
+            warnings.push("DICOMWeb frontend TLS is enabled but cert/key files are missing".to_string());
+        }
+
+        warnings
     }
 }
 
@@ -384,12 +648,163 @@ fn set_optional_str(table: &mut Table, key: &str, val: &str) {
     }
 }
 
+fn extract_host_from_bind_addr(bind_addr: &str) -> Option<String> {
+    let trimmed = bind_addr.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    if let Some(stripped) = trimmed.strip_prefix('[') {
+        if let Some(end) = stripped.find(']') {
+            return Some(stripped[..end].to_string());
+        }
+    }
+
+    if let Some((host, _)) = trimmed.rsplit_once(':') {
+        if !host.is_empty() {
+            return Some(host.to_string());
+        }
+    }
+
+    Some(trimmed.to_string())
+}
+
+fn parse_csv_items(input: &str) -> Vec<String> {
+    input
+        .split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+fn merge_csv_values(base: &str, extra: &str) -> String {
+    let mut merged = parse_csv_items(base);
+    for item in parse_csv_items(extra) {
+        if !merged.iter().any(|existing| existing == &item) {
+            merged.push(item);
+        }
+    }
+    merged.join(",")
+}
+
+fn parse_ymd_date(input: &str, field_name: &str) -> Result<Option<time::OffsetDateTime>, String> {
+    let text = input.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+
+    let mut parts = text.split('-');
+    let year = parts
+        .next()
+        .ok_or_else(|| format!("{field_name} must be YYYY-MM-DD"))?
+        .parse::<i32>()
+        .map_err(|_| format!("{field_name} has invalid year"))?;
+    let month = parts
+        .next()
+        .ok_or_else(|| format!("{field_name} must be YYYY-MM-DD"))?
+        .parse::<u8>()
+        .map_err(|_| format!("{field_name} has invalid month"))?;
+    let day = parts
+        .next()
+        .ok_or_else(|| format!("{field_name} must be YYYY-MM-DD"))?
+        .parse::<u8>()
+        .map_err(|_| format!("{field_name} has invalid day"))?;
+    if parts.next().is_some() {
+        return Err(format!("{field_name} must be YYYY-MM-DD"));
+    }
+
+    let month = time::Month::try_from(month)
+        .map_err(|_| format!("{field_name} has invalid month"))?;
+    let date = time::Date::from_calendar_date(year, month, day)
+        .map_err(|e| format!("{field_name} is not a valid date: {e}"))?;
+    let datetime = date
+        .with_hms(0, 0, 0)
+        .map_err(|e| format!("{field_name} is not a valid date: {e}"))?;
+    Ok(Some(datetime.assume_utc()))
+}
+
+fn create_self_signed_cert_and_key(details: &CertDetailsEdit) -> Result<(String, String), String> {
+    let mut subject_alt_names = parse_csv_items(&details.san_dns_csv);
+    let mut san_ips = parse_csv_items(&details.san_ip_csv);
+    if subject_alt_names.is_empty() && san_ips.is_empty() {
+        subject_alt_names.push("localhost".to_string());
+        san_ips.push("127.0.0.1".to_string());
+        san_ips.push("::1".to_string());
+    }
+
+    let mut params = rcgen::CertificateParams::new(subject_alt_names)
+        .map_err(|e| format!("could not build certificate parameters: {e}"))?;
+    let mut dn = rcgen::DistinguishedName::new();
+    let common_name = details.common_name.trim();
+    dn.push(
+        rcgen::DnType::CommonName,
+        if common_name.is_empty() {
+            "dicom-broker-selfsigned"
+        } else {
+            common_name
+        },
+    );
+    let organization = details.organization.trim();
+    if !organization.is_empty() {
+        dn.push(rcgen::DnType::OrganizationName, organization);
+    }
+    let organizational_unit = details.organizational_unit.trim();
+    if !organizational_unit.is_empty() {
+        dn.push(rcgen::DnType::OrganizationalUnitName, organizational_unit);
+    }
+    let country = details.country.trim();
+    if !country.is_empty() {
+        dn.push(rcgen::DnType::CountryName, country);
+    }
+    let state_or_province = details.state_or_province.trim();
+    if !state_or_province.is_empty() {
+        dn.push(rcgen::DnType::StateOrProvinceName, state_or_province);
+    }
+    let locality = details.locality.trim();
+    if !locality.is_empty() {
+        dn.push(rcgen::DnType::LocalityName, locality);
+    }
+    params.distinguished_name = dn;
+
+    for ip_text in san_ips {
+        let ip = ip_text
+            .parse::<IpAddr>()
+            .map_err(|_| format!("Invalid SAN IP: {ip_text}"))?;
+        params
+            .subject_alt_names
+            .push(rcgen::SanType::IpAddress(ip));
+    }
+
+    let not_before = parse_ymd_date(&details.valid_from_ymd, "Valid from")?;
+    let not_after = parse_ymd_date(&details.valid_to_ymd, "Valid to")?;
+    if let Some(v) = not_before {
+        params.not_before = v;
+    }
+    if let Some(v) = not_after {
+        params.not_after = v;
+    }
+    if params.not_after <= params.not_before {
+        return Err("Valid to must be after valid from".to_string());
+    }
+
+    let signing_key = rcgen::KeyPair::generate()
+        .map_err(|e| format!("could not generate private key: {e}"))?;
+    let cert = params
+        .self_signed(&signing_key)
+        .map_err(|e| format!("could not build certificate: {e}"))?;
+    let cert_pem = cert.pem();
+    let key_pem = signing_key.serialize_pem();
+    Ok((cert_pem, key_pem))
+}
+
 // ── egui rendering ────────────────────────────────────────────────────────────
 
 impl eframe::App for ConfigApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
         // ── Top bar: file path ────────────────────────────────────────────────
-        egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
+        egui::Panel::top("top_bar").show_inside(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label("Config file:");
                 ui.monospace(self.config_path.display().to_string());
@@ -406,7 +821,7 @@ impl eframe::App for ConfigApp {
         });
 
         // ── Bottom bar: save / reload / status ────────────────────────────────
-        egui::TopBottomPanel::bottom("bottom_bar").show(ctx, |ui| {
+        egui::Panel::bottom("bottom_bar").show_inside(ui, |ui| {
             ui.horizontal(|ui| {
                 if ui.button("💾  Save").clicked() { self.save(); }
                 ui.separator();
@@ -420,7 +835,7 @@ impl eframe::App for ConfigApp {
         });
 
         // ── Log panel: full-width strip above the save bar ────────────────────
-        egui::TopBottomPanel::bottom("log_panel").show(ctx, |ui| {
+        egui::Panel::bottom("log_panel").show_inside(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.heading("Logging");
                 ui.separator();
@@ -444,10 +859,10 @@ impl eframe::App for ConfigApp {
         });
 
         // ── Left panel: Frontend ──────────────────────────────────────────────
-        egui::SidePanel::left("frontend_panel")
+        egui::Panel::left("frontend_panel")
             .resizable(true)
-            .default_width(ctx.screen_rect().width() / 2.0)
-            .show(ctx, |ui| {
+            .default_size(ctx.content_rect().width() / 2.0)
+            .show_inside(ui, |ui| {
                 ui.heading("Frontend");
                 ui.separator();
                 egui::ScrollArea::vertical().id_salt("fe_scroll").show(ui, |ui| {
@@ -468,6 +883,7 @@ impl eframe::App for ConfigApp {
                         ui.add_space(8.0);
                         ui.label(egui::RichText::new("DIMSE SCP listener").strong());
                         ui.separator();
+                        ui.checkbox(&mut self.frontend.tls_dimse_enabled, "Enable TLS for DIMSE frontend");
                         egui::Grid::new("scp_grid").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
                             ui.label("AE Title");
                             ui.text_edit_singleline(&mut self.scp.ae_title);
@@ -497,6 +913,7 @@ impl eframe::App for ConfigApp {
                         ui.add_space(8.0);
                         ui.label(egui::RichText::new("DICOMWeb HTTP listener").strong());
                         ui.separator();
+                        ui.checkbox(&mut self.frontend.tls_dicomweb_enabled, "Enable TLS for DICOMWeb frontend");
                         egui::Grid::new("fe_dw_grid").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
                             ui.label("Bind address");
                             ui.text_edit_singleline(&mut self.frontend.bind_addr);
@@ -506,9 +923,23 @@ impl eframe::App for ConfigApp {
 
                     // TLS — always shown (shared between SCP and HTTP)
                     ui.add_space(8.0);
-                    ui.label(egui::RichText::new("TLS (optional, shared)").strong());
+                    ui.label(egui::RichText::new("TLS settings (shared)").strong());
                     ui.separator();
                     egui::Grid::new("fe_tls_grid").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
+                        ui.label("Protocol versions");
+                        egui::ComboBox::from_id_salt("fe_tls_version_mode")
+                            .selected_text(
+                                FRONTEND_TLS_VERSION_MODE_LABELS
+                                    .get(self.frontend.tls_version_mode)
+                                    .copied()
+                                    .unwrap_or(FRONTEND_TLS_VERSION_MODE_LABELS[0]),
+                            )
+                            .show_ui(ui, |ui| {
+                                for (i, &m) in FRONTEND_TLS_VERSION_MODE_LABELS.iter().enumerate() {
+                                    ui.selectable_value(&mut self.frontend.tls_version_mode, i, m);
+                                }
+                            });
+                        ui.end_row();
                         ui.label("Cert");
                         ui.horizontal(|ui| {
                             ui.text_edit_singleline(&mut self.frontend.tls_cert);
@@ -530,6 +961,9 @@ impl eframe::App for ConfigApp {
                         });
                         ui.end_row();
                     });
+                    if ui.button("Create self-signed TLS cert (DICOMWeb)").clicked() {
+                        self.open_cert_dialog(FrontendTlsTarget::DicomWeb);
+                    }
 
                     // Move destinations — only relevant for DIMSE frontend
                     if self.frontend.mode == 0 || self.frontend.mode == 2 {
@@ -605,7 +1039,7 @@ impl eframe::App for ConfigApp {
             });
 
         // ── Central panel: Backend + Move destinations + Logging ──────────────
-        egui::CentralPanel::default().show(ctx, |ui| {
+        egui::CentralPanel::default().show_inside(ui, |ui| {
             ui.heading("Backend");
             ui.separator();
             egui::ScrollArea::vertical().id_salt("be_scroll").show(ui, |ui| {
@@ -643,6 +1077,8 @@ impl eframe::App for ConfigApp {
 
             });
         });
+
+        self.show_cert_dialog(&ctx);
     }
 }
 

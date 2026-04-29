@@ -18,6 +18,48 @@ impl Default for FrontendMode {
     fn default() -> Self { FrontendMode::Dimse }
 }
 
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FrontendTlsVersionMode {
+    #[serde(rename = "tls_1_3")]
+    Tls13,
+    #[serde(rename = "tls_1_3_with_fallback_1_2")]
+    Tls13WithFallback12,
+    #[serde(rename = "tls_1_2")]
+    Tls12,
+}
+
+impl Default for FrontendTlsVersionMode {
+    fn default() -> Self { FrontendTlsVersionMode::Tls13 }
+}
+
+static FRONTEND_TLS_PROTOCOLS_TLS13: [&rustls::SupportedProtocolVersion; 1] =
+    [&rustls::version::TLS13];
+static FRONTEND_TLS_PROTOCOLS_TLS13_FALLBACK_TLS12: [&rustls::SupportedProtocolVersion; 2] =
+    [&rustls::version::TLS13, &rustls::version::TLS12];
+static FRONTEND_TLS_PROTOCOLS_TLS12: [&rustls::SupportedProtocolVersion; 1] =
+    [&rustls::version::TLS12];
+
+impl FrontendTlsVersionMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FrontendTlsVersionMode::Tls13 => "tls_1_3",
+            FrontendTlsVersionMode::Tls13WithFallback12 => "tls_1_3_with_fallback_1_2",
+            FrontendTlsVersionMode::Tls12 => "tls_1_2",
+        }
+    }
+
+    pub fn protocol_versions(self) -> &'static [&'static rustls::SupportedProtocolVersion] {
+        match self {
+            FrontendTlsVersionMode::Tls13 => &FRONTEND_TLS_PROTOCOLS_TLS13,
+            FrontendTlsVersionMode::Tls13WithFallback12 => {
+                &FRONTEND_TLS_PROTOCOLS_TLS13_FALLBACK_TLS12
+            }
+            FrontendTlsVersionMode::Tls12 => &FRONTEND_TLS_PROTOCOLS_TLS12,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct FrontendConfig {
     #[serde(default)]
@@ -32,6 +74,41 @@ pub struct FrontendConfig {
     pub tls_cert: Option<PathBuf>,
     /// Path to the PEM-encoded private key matching `tls_cert`.
     pub tls_key: Option<PathBuf>,
+    /// TLS protocol versions for frontend listeners sharing `tls_cert`/`tls_key`.
+    ///
+    /// Defaults to `tls_1_3` when omitted.
+    #[serde(default)]
+    pub tls_version_mode: FrontendTlsVersionMode,
+    /// Explicitly enable TLS for the DIMSE frontend.
+    ///
+    /// If omitted, TLS is considered enabled when both `tls_cert` and
+    /// `tls_key` are present (backward-compatible behavior).
+    pub tls_dimse_enabled: Option<bool>,
+    /// Explicitly enable TLS for the DICOMWeb frontend.
+    ///
+    /// If omitted, TLS is considered enabled when both `tls_cert` and
+    /// `tls_key` are present (backward-compatible behavior).
+    pub tls_dicomweb_enabled: Option<bool>,
+}
+
+impl FrontendConfig {
+    fn tls_material_present(&self) -> bool {
+        matches!((&self.tls_cert, &self.tls_key), (Some(_), Some(_)))
+    }
+
+    pub fn dimse_tls_enabled(&self) -> bool {
+        self.tls_dimse_enabled
+            .unwrap_or_else(|| self.tls_material_present())
+    }
+
+    pub fn dicomweb_tls_enabled(&self) -> bool {
+        self.tls_dicomweb_enabled
+            .unwrap_or_else(|| self.tls_material_present())
+    }
+
+    pub fn tls_protocol_versions(&self) -> &'static [&'static rustls::SupportedProtocolVersion] {
+        self.tls_version_mode.protocol_versions()
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
