@@ -41,6 +41,25 @@ pub struct ScpAssocEntry {
     pub started:   Instant,
 }
 
+// ── Transfer history entries ──────────────────────────────────────────────────
+
+/// A single DICOM instance that passed through the broker.
+#[derive(Clone, Debug)]
+pub struct TransferEntry {
+    pub seq:                 u64,
+    pub sop_instance_uid:    String,
+    pub study_instance_uid:  String,
+    pub series_instance_uid: String,
+    pub sop_class_uid:       String,
+    /// Source AET (incoming) or destination AET (outgoing). Empty for HTTP peers.
+    pub peer_aet:            String,
+    /// Source address (incoming) or destination address (outgoing).
+    pub peer_addr:           String,
+    /// True for incoming, false for outgoing — controls dialog labels.
+    pub incoming:            bool,
+    pub time:                SystemTime,
+}
+
 // ── Log ring buffer ───────────────────────────────────────────────────────────
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -101,7 +120,9 @@ pub struct BrokerState {
     pub dw_backend_active: AtomicU32,
     pub archive_active:    AtomicU32,
     pub logs:              Mutex<VecDeque<LogLine>>,
-    next_id:               AtomicU64,
+    pub incoming:          Mutex<VecDeque<TransferEntry>>,
+    pub outgoing:          Mutex<VecDeque<TransferEntry>>,
+    pub next_id:           AtomicU64,
 }
 
 impl BrokerState {
@@ -114,6 +135,8 @@ impl BrokerState {
             dw_backend_active: AtomicU32::new(0),
             archive_active:    AtomicU32::new(0),
             logs:              Mutex::new(VecDeque::with_capacity(1000)),
+            incoming:          Mutex::new(VecDeque::new()),
+            outgoing:          Mutex::new(VecDeque::new()),
             next_id:           AtomicU64::new(1),
         })
     }
@@ -124,6 +147,26 @@ impl BrokerState {
             logs.pop_front();
         }
         logs.push_back(LogLine { level, message, time: SystemTime::now() });
+    }
+
+    pub fn push_incoming(&self, entry: TransferEntry) {
+        let mut q = self.incoming.lock().unwrap_or_else(|e| e.into_inner());
+        if q.len() >= 200 {
+            q.pop_front();
+        }
+        q.push_back(entry);
+    }
+
+    pub fn push_outgoing(&self, entry: TransferEntry) {
+        let mut q = self.outgoing.lock().unwrap_or_else(|e| e.into_inner());
+        if q.len() >= 200 {
+            q.pop_front();
+        }
+        q.push_back(entry);
+    }
+
+    pub fn next_seq(&self) -> u64 {
+        self.next_id.fetch_add(1, Ordering::Relaxed)
     }
 
     /// Register a new inbound DIMSE association. The returned guard removes the
@@ -164,6 +207,20 @@ pub struct ScpAssocGuard {
 }
 
 impl ScpAssocGuard {
+    pub fn broker_state(&self) -> &Arc<BrokerState> {
+        &self.state
+    }
+
+    /// Returns `(peer_addr, peer_aet)` for the association this guard tracks.
+    pub fn peer_info(&self) -> (String, String) {
+        if let Ok(g) = self.state.scp_assocs.lock() {
+            if let Some(e) = g.iter().find(|e| e.id == self.id) {
+                return (e.peer_addr.clone(), e.peer_aet.clone());
+            }
+        }
+        (String::new(), String::new())
+    }
+
     pub fn set_aet(&self, aet: impl Into<String>) {
         if let Ok(mut g) = self.state.scp_assocs.lock() {
             if let Some(e) = g.iter_mut().find(|e| e.id == self.id) {

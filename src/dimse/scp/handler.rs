@@ -33,7 +33,8 @@ use crate::{
         client::{establish_association_cstore, establish_association_cstore_tls},
         cstore::{execute_cstore, find_pc_for_abstract_syntax},
     },
-    tui::{ScpAssocGuard, ScpOp},
+    tui::{BrokerState, ScpAssocGuard, ScpOp},
+    tui::state::TransferEntry,
 };
 use crate::dimse::{
     build_cfind_rsp_command, build_cget_rsp_command, build_cmove_rsp_command,
@@ -60,8 +61,30 @@ struct SubopInstance {
 struct CmoveItem {
     sop_class_uid: String,
     sop_instance_uid: String,
+    study_instance_uid: String,
+    series_instance_uid: String,
     dataset_bytes: Vec<u8>,
     transfer_syntax: String,
+}
+
+/// Extract Study and Series Instance UIDs from raw dataset bytes.
+/// Returns empty strings on failure — used for non-blocking transfer recording only.
+fn extract_transfer_uids(data: &[u8], ts: &str) -> (String, String) {
+    use dicom_core::Tag;
+    const STUDY_UID:  Tag = Tag(0x0020, 0x000D);
+    const SERIES_UID: Tag = Tag(0x0020, 0x000E);
+    match decode_dataset(data, ts) {
+        Ok(obj) => {
+            let st = obj.element_opt(STUDY_UID)
+                .ok().flatten().and_then(|e| e.to_str().ok().map(|s| s.trim().to_string()))
+                .unwrap_or_default();
+            let se = obj.element_opt(SERIES_UID)
+                .ok().flatten().and_then(|e| e.to_str().ok().map(|s| s.trim().to_string()))
+                .unwrap_or_default();
+            (st, se)
+        }
+        Err(_) => (String::new(), String::new()),
+    }
 }
 
 // ── Entry point ───────────────────────────────────────────────────────────────
@@ -198,7 +221,11 @@ where
                 debug!(msg_id = cmd.message_id, sop_class = %cmd.affected_sop_class,
                        ctx_id, ts = %ts_uid, "C-GET-RQ received");
                 guard.set_op(ScpOp::CGet);
-                if let Err(e) = handle_cget(&mut assoc, &cmd, &id_bytes, ctx_id, &ts_uid, backend).await {
+                let (peer_addr, peer_aet) = guard.peer_info();
+                if let Err(e) = handle_cget(
+                    &mut assoc, &cmd, &id_bytes, ctx_id, &ts_uid, backend,
+                    guard.broker_state(), &peer_aet, &peer_addr,
+                ).await {
                     error!(error = %e, "C-GET processing error");
                     let rsp = build_cget_rsp_command(
                         &cmd.affected_sop_class, cmd.message_id,
@@ -212,7 +239,10 @@ where
                 debug!(msg_id = cmd.message_id, sop_class = %cmd.affected_sop_class,
                        destination = %cmd.move_destination, ctx_id, ts = %ts_uid, "C-MOVE-RQ received");
                 guard.set_op(ScpOp::CMove);
-                if let Err(e) = handle_cmove(&mut assoc, &cmd, &id_bytes, ctx_id, &ts_uid, backend, config, &peer_ip).await {
+                if let Err(e) = handle_cmove(
+                    &mut assoc, &cmd, &id_bytes, ctx_id, &ts_uid, backend, config, &peer_ip,
+                    guard.broker_state(),
+                ).await {
                     error!(error = %e, "C-MOVE processing error");
                     let rsp = build_cmove_rsp_command(
                         &cmd.affected_sop_class, cmd.message_id,
@@ -234,19 +264,46 @@ where
                 debug!(msg_id = cmd.message_id, sop_class = %cmd.affected_sop_class,
                        ctx_id, ts = %ts_uid, "C-STORE-RQ received");
                 guard.set_op(ScpOp::CStore);
-                let status = match handle_cstore(&cmd, &data_bytes, &ts_uid, backend).await {
-                    Ok(()) => STATUS_SUCCESS,
+                let store_result = handle_cstore(&cmd, &data_bytes, &ts_uid, backend).await;
+                guard.set_op(ScpOp::Idle);
+                let status = match &store_result {
+                    Ok(_) => STATUS_SUCCESS,
                     Err(e) => {
                         error!(error = %e, "C-STORE processing error");
                         STATUS_FAILURE_CANNOT_UNDERSTAND
                     }
                 };
-                guard.set_op(ScpOp::Idle);
+                // Send C-STORE-RSP before any recording work so the peer is not blocked.
                 let rsp = build_cstore_rsp_command(
                     &cmd.affected_sop_class, cmd.message_id, status, &cmd.affected_sop_instance,
                 );
                 if let Err(e) = tokio::task::block_in_place(|| send_command(&mut assoc, ctx_id, rsp)) {
                     error!(error = %e, "Failed to send C-STORE-RSP");
+                }
+                // Fire-and-forget: record transfer after response is sent.
+                if let Ok((study_uid, series_uid)) = store_result {
+                    let bs = Arc::clone(guard.broker_state());
+                    let (peer_addr, peer_aet) = guard.peer_info();
+                    let sop_instance_uid = cmd.affected_sop_instance.clone();
+                    let sop_class_uid    = cmd.affected_sop_class.clone();
+                    let (final_study, final_series) = if study_uid.is_empty() {
+                        extract_transfer_uids(&data_bytes, &ts_uid)
+                    } else {
+                        (study_uid, series_uid)
+                    };
+                    tokio::spawn(async move {
+                        bs.push_incoming(TransferEntry {
+                            seq: bs.next_seq(),
+                            sop_instance_uid,
+                            sop_class_uid,
+                            study_instance_uid: final_study,
+                            series_instance_uid: final_series,
+                            peer_aet,
+                            peer_addr,
+                            incoming: true,
+                            time: std::time::SystemTime::now(),
+                        });
+                    });
                 }
             }
             AssocMessage::Release => {
@@ -361,28 +418,31 @@ where
 
 // ── C-STORE ───────────────────────────────────────────────────────────────────
 
+/// Returns `(study_uid, series_uid)` when available from an already-decoded object
+/// (LocalArchive path), or empty strings when the raw bytes were forwarded as-is.
 async fn handle_cstore(
     cmd: &DimseCommand,
     data_bytes: &[u8],
     ts_uid: &str,
     backend: &Backend,
-) -> Result<()> {
+) -> Result<(String, String)> {
     match backend {
         Backend::DicomWeb { stow, .. } => {
             stow.store_instance(data_bytes).await?;
             info!(msg_id = cmd.message_id, "C-STORE forwarded to STOW-RS");
+            Ok((String::new(), String::new()))
         }
         Backend::Dimse { .. } => {
-            return Err(anyhow!("DIMSE SCU backend is not supported for DIMSE SCP frontend"));
+            Err(anyhow!("DIMSE SCU backend is not supported for DIMSE SCP frontend"))
         }
         Backend::LocalArchive(store) => {
             let obj = tokio::task::block_in_place(|| decode_dataset(data_bytes, ts_uid))?;
             let meta = extract_instance_metadata(&obj)?;
             tokio::task::block_in_place(|| store.store_instance(data_bytes, ts_uid, &meta))?;
             info!(msg_id = cmd.message_id, sop = %meta.sop_instance_uid, "C-STORE archived");
+            Ok((meta.study_instance_uid.clone(), meta.series_instance_uid.clone()))
         }
     }
-    Ok(())
 }
 
 // ── C-FIND ────────────────────────────────────────────────────────────────────
@@ -496,6 +556,9 @@ async fn handle_cget<S>(
     ctx_id: u8,
     ts_uid: &str,
     backend: &Backend,
+    broker: &Arc<BrokerState>,
+    dest_aet: &str,
+    dest_addr: &str,
 ) -> Result<()>
 where
     S: Read + Write + CloseSocket,
@@ -538,15 +601,41 @@ where
             while let Some(result) = rx.recv().await {
                 let subop_opt = match result {
                     Err(e) => { error!(error = %e, "WADO-RS instance error"); failed += 1; None }
-                    Ok(wi) => Some(SubopInstance {
-                        sop_class_uid: wi.sop_class_uid,
-                        sop_instance_uid: wi.sop_instance_uid,
-                        object: wi.object,
-                    }),
+                    Ok(wi) => {
+                        use dicom_core::Tag;
+                        const STUDY_UID:  Tag = Tag(0x0020, 0x000D);
+                        const SERIES_UID: Tag = Tag(0x0020, 0x000E);
+                        let study = wi.object.element_opt(STUDY_UID)
+                            .ok().flatten().and_then(|e| e.to_str().ok().map(|s| s.trim().to_string()))
+                            .unwrap_or_default();
+                        let series = wi.object.element_opt(SERIES_UID)
+                            .ok().flatten().and_then(|e| e.to_str().ok().map(|s| s.trim().to_string()))
+                            .unwrap_or_default();
+                        Some((SubopInstance {
+                            sop_class_uid: wi.sop_class_uid,
+                            sop_instance_uid: wi.sop_instance_uid,
+                            object: wi.object,
+                        }, study, series))
+                    }
                 };
-                if let Some(subop) = subop_opt {
+                if let Some((subop, study_uid, series_uid)) = subop_opt {
                     match tokio::task::block_in_place(|| do_cstore_subop(assoc, &subop, &mut next_msg_id)) {
-                        Ok(status) => update_counters(status, &mut completed, &mut failed, &mut warnings),
+                        Ok(status) => {
+                            update_counters(status, &mut completed, &mut failed, &mut warnings);
+                            if status == 0x0000 || status & 0xF000 == 0xB000 {
+                                broker.push_outgoing(TransferEntry {
+                                    seq: broker.next_seq(),
+                                    sop_instance_uid: subop.sop_instance_uid.clone(),
+                                    sop_class_uid: subop.sop_class_uid.clone(),
+                                    study_instance_uid: study_uid,
+                                    series_instance_uid: series_uid,
+                                    peer_aet: dest_aet.to_string(),
+                                    peer_addr: dest_addr.to_string(),
+                                    incoming: false,
+                                    time: std::time::SystemTime::now(),
+                                });
+                            }
+                        }
                         Err(e) => { error!(error = %e, "C-STORE sub-op failed"); failed += 1; }
                     }
                 }
@@ -587,10 +676,26 @@ where
                 match subop_result {
                     Err(e) => { error!(error = %e, "Failed to load archived instance"); failed += 1; }
                     Ok((raw, stored_ts)) => {
+                        let (study_uid, series_uid) = extract_transfer_uids(&raw, &stored_ts);
                         match tokio::task::block_in_place(|| {
                             do_cstore_subop_raw(assoc, &si.sop_class_uid, &si.sop_instance_uid, raw, &stored_ts, &mut next_msg_id)
                         }) {
-                            Ok(status) => update_counters(status, &mut completed, &mut failed, &mut warnings),
+                            Ok(status) => {
+                                update_counters(status, &mut completed, &mut failed, &mut warnings);
+                                if status == 0x0000 || status & 0xF000 == 0xB000 {
+                                    broker.push_outgoing(TransferEntry {
+                                        seq: broker.next_seq(),
+                                        sop_instance_uid: si.sop_instance_uid.clone(),
+                                        sop_class_uid: si.sop_class_uid.clone(),
+                                        study_instance_uid: study_uid,
+                                        series_instance_uid: series_uid,
+                                        peer_aet: dest_aet.to_string(),
+                                        peer_addr: dest_addr.to_string(),
+                                        incoming: false,
+                                        time: std::time::SystemTime::now(),
+                                    });
+                                }
+                            }
                             Err(e) => { error!(error = %e, "C-STORE sub-op failed"); failed += 1; }
                         }
                     }
@@ -631,6 +736,9 @@ fn run_cmove_inner<S: Read + Write + CloseSocket>(
     items: Vec<CmoveItem>,
     move_originator_aet: String,
     move_originator_msg_id: u16,
+    broker: Arc<BrokerState>,
+    dest_aet: String,
+    dest_addr: String,
 ) -> Result<(u16, u16, u16)> {
     let mut completed = 0u16;
     let mut failed = 0u16;
@@ -645,6 +753,10 @@ fn run_cmove_inner<S: Read + Write + CloseSocket>(
                 continue;
             }
         };
+        let sop_instance_uid   = item.sop_instance_uid.clone();
+        let sop_class_uid      = item.sop_class_uid.clone();
+        let study_instance_uid = item.study_instance_uid.clone();
+        let series_instance_uid = item.series_instance_uid.clone();
         match execute_cstore(
             &mut assoc,
             pc_id,
@@ -655,11 +767,22 @@ fn run_cmove_inner<S: Read + Write + CloseSocket>(
             Some((move_originator_aet.as_str(), move_originator_msg_id)),
         ) {
             Ok(()) => {
-                info!(sop_instance = %item.sop_instance_uid, "C-MOVE sub-op stored at destination");
+                info!(sop_instance = %sop_instance_uid, "C-MOVE sub-op stored at destination");
                 completed += 1;
+                broker.push_outgoing(TransferEntry {
+                    seq: broker.next_seq(),
+                    sop_instance_uid,
+                    sop_class_uid,
+                    study_instance_uid,
+                    series_instance_uid,
+                    peer_aet: dest_aet.clone(),
+                    peer_addr: dest_addr.clone(),
+                    incoming: false,
+                    time: std::time::SystemTime::now(),
+                });
             }
             Err(e) => {
-                warn!(sop_instance = %item.sop_instance_uid, error = %e, "C-MOVE sub-op failed at destination");
+                warn!(sop_instance = %sop_instance_uid, error = %e, "C-MOVE sub-op failed at destination");
                 failed += 1;
             }
         }
@@ -678,6 +801,7 @@ async fn handle_cmove<S>(
     backend: &Backend,
     config: &Config,
     peer_ip: &str,
+    broker: &Arc<BrokerState>,
 ) -> Result<()>
 where
     S: Read + Write + CloseSocket,
@@ -753,10 +877,21 @@ where
                         prefetch_failed += 1;
                     }
                     Ok(wi) => {
+                        use dicom_core::Tag;
+                        const STUDY_UID:  Tag = Tag(0x0020, 0x000D);
+                        const SERIES_UID: Tag = Tag(0x0020, 0x000E);
+                        let study = wi.object.element_opt(STUDY_UID)
+                            .ok().flatten().and_then(|e| e.to_str().ok().map(|s| s.trim().to_string()))
+                            .unwrap_or_default();
+                        let series = wi.object.element_opt(SERIES_UID)
+                            .ok().flatten().and_then(|e| e.to_str().ok().map(|s| s.trim().to_string()))
+                            .unwrap_or_default();
                         match tokio::task::block_in_place(|| encode_dataset(&wi.object, EXPLICIT_VR_LE)) {
                             Ok(bytes) => items.push(CmoveItem {
                                 sop_class_uid: wi.sop_class_uid,
                                 sop_instance_uid: wi.sop_instance_uid,
+                                study_instance_uid: study,
+                                series_instance_uid: series,
                                 dataset_bytes: bytes,
                                 transfer_syntax: EXPLICIT_VR_LE.to_string(),
                             }),
@@ -795,12 +930,17 @@ where
                         error!(error = %e, path = %si.file_path.display(), "Cannot read archive file for C-MOVE");
                         prefetch_failed += 1;
                     }
-                    Ok(bytes) => items.push(CmoveItem {
-                        sop_class_uid: si.sop_class_uid.clone(),
-                        sop_instance_uid: si.sop_instance_uid.clone(),
-                        dataset_bytes: bytes,
-                        transfer_syntax: si.transfer_syntax.clone(),
-                    }),
+                    Ok(bytes) => {
+                        let (study_uid, series_uid) = extract_transfer_uids(&bytes, &si.transfer_syntax);
+                        items.push(CmoveItem {
+                            sop_class_uid: si.sop_class_uid.clone(),
+                            sop_instance_uid: si.sop_instance_uid.clone(),
+                            study_instance_uid: study_uid,
+                            series_instance_uid: series_uid,
+                            dataset_bytes: bytes,
+                            transfer_syntax: si.transfer_syntax.clone(),
+                        });
+                    }
                 }
             }
         }
@@ -826,6 +966,9 @@ where
         let dest = dest_cfg.clone();
         let originator_aet = assoc.peer_ae_title().trim().to_string();
         let originator_msg_id = cmd.message_id;
+        let broker_clone = Arc::clone(broker);
+        let dest_aet_str  = dest_cfg.ae_title.clone();
+        let dest_addr_str = format!("{}:{}", dest_cfg.host, dest_cfg.port);
 
         tokio::task::spawn_blocking(move || {
             let cfg = DimseClientConfig {
@@ -850,6 +993,9 @@ where
                     items,
                     originator_aet,
                     originator_msg_id,
+                    broker_clone,
+                    dest_aet_str,
+                    dest_addr_str,
                 )
             } else {
                 run_cmove_inner(
@@ -858,6 +1004,9 @@ where
                     items,
                     originator_aet,
                     originator_msg_id,
+                    broker_clone,
+                    dest_aet_str,
+                    dest_addr_str,
                 )
             }
         })
