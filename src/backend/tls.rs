@@ -30,7 +30,7 @@ pub fn build_rustls_client_config(paths: OutboundTlsPaths<'_>) -> Result<Arc<rus
 }
 
 pub fn build_reqwest_client(paths: OutboundTlsPaths<'_>) -> Result<reqwest::Client> {
-    let mut builder = reqwest::ClientBuilder::new().tls_backend_native();
+    let mut builder = reqwest::ClientBuilder::new();
 
     if let Some(ca_path) = paths.ca_cert {
         let roots = load_reqwest_root_certificates(ca_path)?;
