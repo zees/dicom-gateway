@@ -119,7 +119,7 @@ async fn run_retrieve(
                     tokio::task::spawn_blocking(move || {
                         let _permit = permit;
                         debug!("Establishing C-GET association");
-                        if config.tls_server_name.is_some() {
+                        if config.use_tls_enabled() {
                             run_cget_inner(establish_association_cget_tls(&config)?, identifier_bytes)
                         } else {
                             run_cget_inner(establish_association_cget(&config)?, identifier_bytes)
@@ -145,7 +145,7 @@ async fn run_retrieve(
                     tokio::task::spawn_blocking(move || {
                         let _permit = permit;
                         debug!("Establishing C-MOVE association");
-                        if config.tls_server_name.is_some() {
+                        if config.use_tls_enabled() {
                             run_cmove_inner(
                                 establish_association_cmove_tls(&config)?,
                                 identifier_bytes,

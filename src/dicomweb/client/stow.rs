@@ -4,6 +4,7 @@ use anyhow::{anyhow, Result};
 use reqwest::Client;
 use tracing::info;
 
+use crate::backend::tls::{self, OutboundTlsPaths};
 use crate::config::DicomWebConfig;
 
 #[derive(Clone)]
@@ -14,10 +15,12 @@ pub struct StowClient {
 
 impl StowClient {
     pub fn new(cfg: &DicomWebConfig) -> Self {
-        let client = Client::builder()
-            .use_rustls_tls()
-            .build()
-            .expect("Failed to build STOW-RS HTTP client");
+        let client = tls::build_reqwest_client(OutboundTlsPaths {
+            ca_cert: cfg.tls_ca_cert.as_deref(),
+            client_cert: cfg.tls_client_cert.as_deref(),
+            client_key: cfg.tls_client_key.as_deref(),
+        })
+        .expect("Failed to build STOW-RS HTTP client");
         Self {
             base_url: cfg.base_url.trim_end_matches('/').to_string(),
             client,

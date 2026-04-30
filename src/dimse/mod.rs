@@ -325,6 +325,19 @@ pub fn build_cecho_rsp_command(sop_class: &str, msg_id: u16) -> Vec<u8> {
     buf
 }
 
+/// Build a C-ECHO-RQ command set.
+pub fn build_cecho_rq_command(sop_class: &str, msg_id: u16) -> Vec<u8> {
+    let mut tail: Vec<u8> = Vec::new();
+    tail.extend(encode_ui_elem(0x0000, 0x0002, sop_class)); // AffectedSOPClassUID
+    tail.extend(encode_us_elem(0x0000, 0x0100, C_ECHO_RQ)); // CommandField
+    tail.extend(encode_us_elem(0x0000, 0x0110, msg_id)); // MessageID
+    tail.extend(encode_us_elem(0x0000, 0x0800, DATASET_NONE)); // CommandDataSetType
+
+    let mut buf = encode_ul_elem(0x0000, 0x0000, tail.len() as u32);
+    buf.extend(tail);
+    buf
+}
+
 /// Build a C-STORE-RSP command set.
 pub fn build_cstore_rsp_command(
     sop_class: &str,

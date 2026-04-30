@@ -184,7 +184,7 @@ async fn run_store(
             let result = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
                 debug!("Establishing C-STORE association");
-                if config.tls_server_name.is_some() {
+                if config.use_tls_enabled() {
                     run_cstore_inner(
                         establish_association_cstore_tls(&config, &sop_classes)?,
                         instances,

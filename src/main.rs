@@ -341,6 +341,13 @@ fn build_broker_config(config: &config::Config) -> BrokerConfig {
         _ => None,
     };
 
+    let dicomweb_frontend_path = match config.frontend.mode {
+        FrontendMode::DicomWeb | FrontendMode::Both => config
+            .frontend.dicomweb.as_ref()
+            .map(|c| c.path.clone()),
+        _ => None,
+    };
+
     let dimse_scu = match config.backend.mode {
         BackendMode::Dimse => config.dimse_client.as_ref().map(|c| {
             format!("{}:{} / {} / max {}", c.host, c.port, c.called_ae_title, c.max_connections)
@@ -372,6 +379,7 @@ fn build_broker_config(config: &config::Config) -> BrokerConfig {
     BrokerConfig {
         dimse_scp,
         dicomweb_frontend,
+        dicomweb_frontend_path,
         frontend_tls,
         frontend_tls_cert,
         dimse_scu,

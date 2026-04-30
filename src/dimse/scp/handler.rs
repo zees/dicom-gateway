@@ -977,6 +977,7 @@ where
                 calling_ae_title: calling_ae,
                 called_ae_title: dest.ae_title.clone(),
                 max_connections: 1,
+                use_tls: Some(dest.tls_server_name.is_some()),
                 tls_server_name: dest.tls_server_name.clone(),
                 tls_ca_cert: dest.tls_ca_cert.clone(),
                 tls_client_cert: dest.tls_client_cert.clone(),
@@ -986,7 +987,7 @@ where
                 move_port: None,
             };
 
-            if cfg.tls_server_name.is_some() {
+            if cfg.use_tls_enabled() {
                 run_cmove_inner(
                     establish_association_cstore_tls(&cfg, &sop_classes)
                         .map_err(|e| anyhow!("C-MOVE: cannot connect to {}: {}", dest.ae_title, e))?,

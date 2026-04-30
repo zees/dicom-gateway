@@ -4,6 +4,8 @@ use std::sync::Arc;
 
 use tokio::sync::Semaphore;
 
+pub mod tls;
+
 use crate::{
     archive::store::ArchiveStore,
     config::DimseClientConfig,

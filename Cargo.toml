@@ -28,7 +28,7 @@ dicom-web = "0.5"
 dicom-json = "0.9"
 
 # HTTP client for WADO-RS (reqwest already transitive via dicom-web, but we need it directly)
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream"] }
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "stream"] }
 futures-util = "0.3"
 
 # Async runtime
@@ -58,6 +58,7 @@ rustls = { version = "0.23", default-features = false, features = ["logging", "t
 rustls-pemfile = "2"
 rustls-native-certs = "0.8"
 x509-parser = "0.16"
+base64 = "0.22"
 
 # Error handling
 thiserror = "2"

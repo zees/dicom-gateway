@@ -115,6 +115,8 @@ impl FrontendConfig {
 pub struct DicomWebFrontendConfig {
     #[serde(default = "default_bind_addr")]
     pub bind_addr: String,
+    #[serde(default = "default_dicomweb_path")]
+    pub path: String,
 }
 
 // ── Backend ───────────────────────────────────────────────────────────────────
@@ -190,6 +192,33 @@ impl Default for ScpConfig {
 #[derive(Debug, Clone, Deserialize)]
 pub struct DicomWebConfig {
     pub base_url: String,
+    /// Explicitly enable TLS for the outbound DICOMWeb backend connection.
+    ///
+    /// If omitted, TLS is inferred from `base_url` (https://) and TLS material.
+    pub use_tls: Option<bool>,
+    /// Optional hostname override for TLS verification/SNI.
+    pub tls_server_name: Option<String>,
+    /// Custom CA certificate (PEM) used to verify HTTPS server cert.
+    pub tls_ca_cert: Option<PathBuf>,
+    /// Client certificate (PEM) for mutual TLS.
+    pub tls_client_cert: Option<PathBuf>,
+    /// Private key (PEM) for the client certificate.
+    pub tls_client_key: Option<PathBuf>,
+}
+
+impl DicomWebConfig {
+    pub fn use_tls_enabled(&self) -> bool {
+        self.use_tls.unwrap_or_else(|| {
+            self.base_url
+                .trim_start()
+                .to_ascii_lowercase()
+                .starts_with("https://")
+                || self.tls_server_name.is_some()
+                || self.tls_ca_cert.is_some()
+                || self.tls_client_cert.is_some()
+                || self.tls_client_key.is_some()
+        })
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -236,7 +265,7 @@ pub enum RetrieveMethod {
 }
 
 /// Configuration for the DIMSE SCU (outbound connections to a PACS).
-/// Used both as the backend when frontend.mode = "dicomweb",
+/// Used both as the backend when frontend.mode = "dicom_web",
 /// and as the backend when backend.mode = "dimse".
 #[derive(Debug, Clone, Deserialize)]
 pub struct DimseClientConfig {
@@ -246,6 +275,10 @@ pub struct DimseClientConfig {
     pub called_ae_title: String,
     #[serde(default = "default_max_associations")]
     pub max_connections: usize,
+    /// Explicitly enable TLS for the outbound DIMSE backend connection.
+    ///
+    /// If omitted, TLS is inferred from TLS-related fields.
+    pub use_tls: Option<bool>,
     /// Server name (SNI) for DICOM-TLS. Presence enables TLS on this connection.
     /// Usually the same as `host` unless a DNS name differs from the IP/hostname used to connect.
     pub tls_server_name: Option<String>,
@@ -267,6 +300,17 @@ pub struct DimseClientConfig {
     /// TCP port on which the local C-MOVE listener binds (`0.0.0.0:<port>`).
     /// Optional when `move_aet` encodes the port via the `RET<port>` convention.
     pub move_port: Option<u16>,
+}
+
+impl DimseClientConfig {
+    pub fn use_tls_enabled(&self) -> bool {
+        self.use_tls.unwrap_or_else(|| {
+            self.tls_server_name.is_some()
+                || self.tls_ca_cert.is_some()
+                || self.tls_client_cert.is_some()
+                || self.tls_client_key.is_some()
+        })
+    }
 }
 
 /// If an AE title follows the `RET<number>` convention (e.g. `RET1234`),
@@ -292,6 +336,7 @@ fn default_max_associations() -> usize { 10 }
 fn default_log_level() -> String { "info".to_string() }
 fn default_true() -> bool { true }
 fn default_bind_addr() -> String { "0.0.0.0:8080".to_string() }
+fn default_dicomweb_path() -> String { "/dicomweb".to_string() }
 
 // ── Load & validate ───────────────────────────────────────────────────────────
 

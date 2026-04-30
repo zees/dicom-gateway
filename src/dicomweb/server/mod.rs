@@ -50,30 +50,51 @@ async fn track_http_request(
     response
 }
 
-pub fn build_router(state: Arc<AppState>) -> Router {
-    Router::new()
+fn normalize_mount_path(path: &str) -> String {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed == "/" {
+        return "/dicomweb".to_string();
+    }
+
+    let mut normalized = if trimmed.starts_with('/') {
+        trimmed.to_string()
+    } else {
+        format!("/{trimmed}")
+    };
+
+    while normalized.len() > 1 && normalized.ends_with('/') {
+        normalized.pop();
+    }
+
+    normalized
+}
+
+pub fn build_router(state: Arc<AppState>, mount_path: &str) -> Router {
+    let mount_path = normalize_mount_path(mount_path);
+
+    let dicomweb_routes = Router::new()
         // ── QIDO-RS (PS3.18 §6.7) ────────────────────────────────────────────
-        .route("/dicomweb/studies",
+        .route("/studies",
             get(qido::handlers::search_studies))
-        .route("/dicomweb/studies/{study_uid}/series",
+        .route("/studies/{study_uid}/series",
             get(qido::handlers::search_series))
-        .route("/dicomweb/studies/{study_uid}/series/{series_uid}/instances",
+        .route("/studies/{study_uid}/series/{series_uid}/instances",
             get(qido::handlers::search_instances))
         // ── WADO-RS (PS3.18 §6.5) ────────────────────────────────────────────
-        .route("/dicomweb/studies/{study_uid}",
+        .route("/studies/{study_uid}",
             get(wado::handlers::retrieve_study))
-        .route("/dicomweb/studies/{study_uid}/series/{series_uid}",
+        .route("/studies/{study_uid}/series/{series_uid}",
             get(wado::handlers::retrieve_series))
-        .route("/dicomweb/studies/{study_uid}/series/{series_uid}/instances/{sop_uid}",
+        .route("/studies/{study_uid}/series/{series_uid}/instances/{sop_uid}",
             get(wado::handlers::retrieve_instance))
         // ── STOW-RS (PS3.18 §6.6) ────────────────────────────────────────────
-        .route("/dicomweb/studies",
+        .route("/studies",
             post(stow::handlers::store_instances))
-        // ── Health ────────────────────────────────────────────────────────────
-        .route("/health",
-            get(http::handlers::get_health))
-        .route("/dicomweb/health",
-            get(http::handlers::get_health))
+        .route("/health", get(http::handlers::get_health));
+
+    Router::new()
+        .route("/health", get(http::handlers::get_health))
+        .nest(&mount_path, dicomweb_routes)
         .layer(middleware::from_fn_with_state(Arc::clone(&state), track_http_request))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
@@ -85,7 +106,7 @@ pub async fn run(
     state: Arc<AppState>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
-    let router = build_router(state);
+    let router = build_router(state, &fe_cfg.path);
     let addr: std::net::SocketAddr = fe_cfg.bind_addr.parse()
         .with_context(|| format!("Invalid bind address: {}", fe_cfg.bind_addr))?;
 
