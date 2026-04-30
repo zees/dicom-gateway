@@ -1,0 +1,556 @@
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use dicom_broker::config::{self, BackendMode, FrontendMode, FrontendTlsVersionMode, RetrieveMethod};
+use toml_edit::{value, Array, DocumentMut, Item, Table};
+use super::models::*;
+use super::utils::{
+    set_optional_str, extract_host_from_bind_addr, merge_csv_values,
+    create_self_signed_cert_and_key, normalize_dicomweb_endpoint, compose_dicomweb_base_url,
+    split_dicomweb_base_url,
+};
+use super::cert_retrieve::{retrieve_dimse_server_cert, retrieve_dicomweb_server_cert};
+use super::echo::{dimse_echo_from_edit, dicomweb_echo_from_edit};
+
+impl ConfigApp {
+    pub fn load(path: PathBuf) -> Self {
+        let mut app = Self {
+            config_path: path.clone(),
+            scp: ScpEdit::default(),
+            frontend: FrontendEdit::default(),
+            backend: BackendEdit::default(),
+            dw_backend: DicomWebBackendEdit::default(),
+            archive: ArchiveEdit { accept_any_aet: true, ..Default::default() },
+            dimse_client: DimseClientEdit { max_connections: "10".into(), ..Default::default() },
+            move_destinations: vec![],
+            log: LogEdit { level: 2, ..Default::default() },
+            cert_dialog: None,
+            backend_cert_prompt: None,
+            status: String::new(),
+            status_error: false,
+            dimse_echo_status: String::new(),
+            dimse_echo_details: String::new(),
+            dicomweb_echo_status: String::new(),
+            dicomweb_echo_details: String::new(),
+        };
+        app.reload();
+        app
+    }
+
+    pub fn reload(&mut self) {
+        match config::load(&self.config_path) {
+            Ok(cfg) => {
+                // SCP (nested under frontend)
+                self.scp.ae_title = cfg.frontend.scp.ae_title.clone();
+                self.scp.host = cfg.frontend.scp.host.clone();
+                self.scp.port = cfg.frontend.scp.port.to_string();
+                self.scp.max_pdu = cfg.frontend.scp.max_pdu_length.to_string();
+                self.scp.max_assoc = cfg.frontend.scp.max_associations.to_string();
+
+                // Frontend
+                self.frontend.mode = match cfg.frontend.mode {
+                    FrontendMode::Dimse => 0,
+                    FrontendMode::DicomWeb => 1,
+                    FrontendMode::Both => 2,
+                };
+                self.frontend.bind_addr = cfg.frontend.dicomweb
+                    .as_ref().map(|c| c.bind_addr.clone()).unwrap_or_default();
+                self.frontend.path = cfg.frontend.dicomweb
+                    .as_ref().map(|c| c.path.clone()).unwrap_or_else(|| "/dicomweb".to_string());
+                self.frontend.tls_version_mode = match cfg.frontend.tls_version_mode {
+                    FrontendTlsVersionMode::Tls13 => 0,
+                    FrontendTlsVersionMode::Tls13WithFallback12 => 1,
+                    FrontendTlsVersionMode::Tls12 => 2,
+                };
+                self.frontend.tls_dimse_enabled = cfg.frontend.dimse_tls_enabled();
+                self.frontend.tls_dicomweb_enabled = cfg.frontend.dicomweb_tls_enabled();
+                self.frontend.tls_cert = cfg.frontend.tls_cert
+                    .as_ref().map(|p| p.display().to_string()).unwrap_or_default();
+                self.frontend.tls_key = cfg.frontend.tls_key
+                    .as_ref().map(|p| p.display().to_string()).unwrap_or_default();
+
+                // Backend
+                self.backend.mode = match cfg.backend.mode {
+                    BackendMode::Archive => 0,
+                    BackendMode::DicomWeb => 1,
+                    BackendMode::Dimse => 2,
+                };
+
+                // DICOMWeb backend
+                let (dw_endpoint, dw_path) = cfg
+                    .dicomweb
+                    .as_ref()
+                    .map(|c| split_dicomweb_base_url(&c.base_url))
+                    .unwrap_or_else(|| (String::new(), String::new()));
+                self.dw_backend.endpoint = dw_endpoint;
+                self.dw_backend.path = dw_path;
+                self.dw_backend.use_tls = cfg
+                    .dicomweb
+                    .as_ref()
+                    .map(|c| c.use_tls_enabled())
+                    .unwrap_or(false);
+                self.dw_backend.tls_server_name = cfg
+                    .dicomweb
+                    .as_ref()
+                    .and_then(|c| c.tls_server_name.clone())
+                    .unwrap_or_default();
+                self.dw_backend.tls_ca_cert = cfg
+                    .dicomweb
+                    .as_ref()
+                    .and_then(|c| c.tls_ca_cert.as_ref().map(|p| p.display().to_string()))
+                    .unwrap_or_default();
+                self.dw_backend.tls_client_cert = cfg
+                    .dicomweb
+                    .as_ref()
+                    .and_then(|c| c.tls_client_cert.as_ref().map(|p| p.display().to_string()))
+                    .unwrap_or_default();
+                self.dw_backend.tls_client_key = cfg
+                    .dicomweb
+                    .as_ref()
+                    .and_then(|c| c.tls_client_key.as_ref().map(|p| p.display().to_string()))
+                    .unwrap_or_default();
+
+                // Archive backend
+                if let Some(arc) = &cfg.archive {
+                    self.archive.dir = arc.dir.display().to_string();
+                    self.archive.accept_any_aet = arc.accept_any_aet;
+                    self.archive.allowed_callers = arc.allowed_callers.iter().map(|c| AllowedCallerEdit {
+                        ip: c.ip.clone().unwrap_or_default(),
+                        aet: c.aet.clone().unwrap_or_default(),
+                    }).collect();
+                }
+
+                // DIMSE client backend
+                if let Some(dc) = &cfg.dimse_client {
+                    self.dimse_client.host = dc.host.clone();
+                    self.dimse_client.port = dc.port.to_string();
+                    self.dimse_client.calling_aet = dc.calling_ae_title.clone();
+                    self.dimse_client.called_aet = dc.called_ae_title.clone();
+                    self.dimse_client.max_connections = dc.max_connections.to_string();
+                    self.dimse_client.retrieve_method = match dc.retrieve_method {
+                        RetrieveMethod::CGet => 0,
+                        RetrieveMethod::CMove => 1,
+                    };
+                    self.dimse_client.move_aet = dc.move_aet.clone().unwrap_or_default();
+                    self.dimse_client.move_port = dc.move_port.map(|p| p.to_string()).unwrap_or_default();
+                    self.dimse_client.use_tls = dc.use_tls_enabled();
+                    self.dimse_client.tls_server_name = dc.tls_server_name.clone().unwrap_or_default();
+                    self.dimse_client.tls_ca_cert = dc.tls_ca_cert.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
+                    self.dimse_client.tls_client_cert = dc.tls_client_cert.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
+                    self.dimse_client.tls_client_key = dc.tls_client_key.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
+                }
+
+                // Move destinations
+                self.move_destinations = cfg.move_destinations.iter().map(|m| MoveDestEdit {
+                    ae_title: m.ae_title.clone(),
+                    host: m.host.clone(),
+                    port: m.port.to_string(),
+                    tls_server_name: m.tls_server_name.clone().unwrap_or_default(),
+                    tls_ca_cert: m.tls_ca_cert.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
+                    tls_client_cert: m.tls_client_cert.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
+                    tls_client_key: m.tls_client_key.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
+                }).collect();
+
+                // Log
+                self.log.level = LOG_LEVELS.iter().position(|&l| l == cfg.log.level.as_str()).unwrap_or(2);
+                self.log.file = cfg.log.file.clone().unwrap_or_default();
+
+                self.status = format!("Loaded {}", self.config_path.display());
+                self.status_error = false;
+                self.dimse_echo_status.clear();
+                self.dimse_echo_details.clear();
+                self.dicomweb_echo_status.clear();
+                self.dicomweb_echo_details.clear();
+            }
+            Err(e) => {
+                self.status = format!("Load error: {e}");
+                self.status_error = true;
+            }
+        }
+    }
+
+    pub fn save(&mut self) {
+        // Read original document for round-trip preservation
+        let original_text = match std::fs::read_to_string(&self.config_path) {
+            Ok(t) => t,
+            Err(e) => {
+                self.status = format!("Cannot read file: {e}");
+                self.status_error = true;
+                return;
+            }
+        };
+
+        let mut doc: DocumentMut = match original_text.parse() {
+            Ok(d) => d,
+            Err(e) => {
+                self.status = format!("Cannot parse TOML: {e}");
+                self.status_error = true;
+                return;
+            }
+        };
+
+        // Remove legacy top-level [scp] if present
+        doc.remove("scp");
+
+        // [frontend]
+        {
+            let fe = doc["frontend"].or_insert(Item::Table(Table::new()));
+            let t = fe.as_table_mut().unwrap();
+            t["mode"] = value(FRONTEND_MODES[self.frontend.mode]);
+
+            // [frontend.scp]
+            {
+                let scp = t["scp"].or_insert(Item::Table(Table::new()));
+                let st = scp.as_table_mut().unwrap();
+                st["ae_title"] = value(self.scp.ae_title.trim());
+                st["host"] = value(self.scp.host.trim());
+                if let Ok(p) = self.scp.port.trim().parse::<i64>() { st["port"] = value(p); }
+                if let Ok(p) = self.scp.max_pdu.trim().parse::<i64>() { st["max_pdu_length"] = value(p); }
+                if let Ok(p) = self.scp.max_assoc.trim().parse::<i64>() { st["max_associations"] = value(p); }
+            }
+
+            let has_dw = self.frontend.mode == 1 || self.frontend.mode == 2;
+            if has_dw {
+                let dw = t["dicom_web"].or_insert(Item::Table(Table::new()));
+                let dt = dw.as_table_mut().unwrap();
+                dt["bind_addr"] = value(self.frontend.bind_addr.trim());
+                let dicomweb_path = {
+                    let trimmed = self.frontend.path.trim();
+                    if trimmed.is_empty() { "/dicomweb" } else { trimmed }
+                };
+                dt["path"] = value(dicomweb_path);
+            } else {
+                t.remove("dicom_web");
+            }
+            set_optional_str(t, "tls_cert", &self.frontend.tls_cert);
+            set_optional_str(t, "tls_key", &self.frontend.tls_key);
+            t["tls_version_mode"] = value(match self.frontend.tls_version_mode {
+                0 => FrontendTlsVersionMode::Tls13.as_str(),
+                1 => FrontendTlsVersionMode::Tls13WithFallback12.as_str(),
+                2 => FrontendTlsVersionMode::Tls12.as_str(),
+                _ => FrontendTlsVersionMode::Tls13.as_str(),
+            });
+            t["tls_dimse_enabled"] = value(self.frontend.tls_dimse_enabled);
+            t["tls_dicomweb_enabled"] = value(self.frontend.tls_dicomweb_enabled);
+        }
+
+        // [backend]
+        {
+            let be = doc["backend"].or_insert(Item::Table(Table::new()));
+            let t = be.as_table_mut().unwrap();
+            t["mode"] = value(BACKEND_MODES[self.backend.mode]);
+        }
+
+        // [dicomweb] (backend)
+        match self.backend.mode {
+            1 => {
+                let dw = doc["dicom_web"].or_insert(Item::Table(Table::new()));
+                let t = dw.as_table_mut().unwrap();
+                let normalized_endpoint = match normalize_dicomweb_endpoint(&self.dw_backend) {
+                    Ok(v) => v,
+                    Err(_) => self.dw_backend.endpoint.trim().to_string(),
+                };
+                let base_url = compose_dicomweb_base_url(&normalized_endpoint, &self.dw_backend.path);
+                t["base_url"] = value(base_url);
+                t["use_tls"] = value(self.dw_backend.use_tls);
+                if self.dw_backend.use_tls {
+                    set_optional_str(t, "tls_server_name", &self.dw_backend.tls_server_name);
+                    set_optional_str(t, "tls_ca_cert", &self.dw_backend.tls_ca_cert);
+                    set_optional_str(t, "tls_client_cert", &self.dw_backend.tls_client_cert);
+                    set_optional_str(t, "tls_client_key", &self.dw_backend.tls_client_key);
+                } else {
+                    t.remove("tls_server_name");
+                    t.remove("tls_ca_cert");
+                    t.remove("tls_client_cert");
+                    t.remove("tls_client_key");
+                }
+            }
+            _ => { doc.remove("dicom_web"); }
+        }
+
+        // [archive]
+        match self.backend.mode {
+            0 => {
+                let arc = doc["archive"].or_insert(Item::Table(Table::new()));
+                let t = arc.as_table_mut().unwrap();
+                t["dir"] = value(self.archive.dir.trim());
+                t["accept_any_aet"] = value(self.archive.accept_any_aet);
+                // allowed_callers
+                if self.archive.allowed_callers.is_empty() {
+                    t.remove("allowed_callers");
+                } else {
+                    let mut arr = Array::new();
+                    for c in &self.archive.allowed_callers {
+                        let mut inner = toml_edit::InlineTable::new();
+                        if !c.ip.trim().is_empty() {
+                            inner.insert("ip", c.ip.trim().into());
+                        }
+                        if !c.aet.trim().is_empty() {
+                            inner.insert("aet", c.aet.trim().into());
+                        }
+                        arr.push(toml_edit::Value::InlineTable(inner));
+                    }
+                    t["allowed_callers"] = Item::Value(toml_edit::Value::Array(arr));
+                }
+            }
+            _ => {
+                // Only remove if backend is NOT archive AND not "both" frontend (which always needs archive)
+                if self.frontend.mode != 2 {
+                    doc.remove("archive");
+                }
+            }
+        }
+
+        // [dimse_client]
+        match self.backend.mode {
+            2 => {
+                let dc = doc["dimse_client"].or_insert(Item::Table(Table::new()));
+                let t = dc.as_table_mut().unwrap();
+                t["host"] = value(self.dimse_client.host.trim());
+                if let Ok(p) = self.dimse_client.port.trim().parse::<i64>() { t["port"] = value(p); }
+                t["calling_ae_title"] = value(self.dimse_client.calling_aet.trim());
+                t["called_ae_title"] = value(self.dimse_client.called_aet.trim());
+                if let Ok(p) = self.dimse_client.max_connections.trim().parse::<i64>() { t["max_connections"] = value(p); }
+                t["retrieve_method"] = value(RETRIEVE_METHODS[self.dimse_client.retrieve_method]);
+                t["use_tls"] = value(self.dimse_client.use_tls);
+                set_optional_str(t, "move_aet", &self.dimse_client.move_aet);
+                if let Ok(p) = self.dimse_client.move_port.trim().parse::<i64>() {
+                    t["move_port"] = value(p);
+                } else {
+                    t.remove("move_port");
+                }
+                if self.dimse_client.use_tls {
+                    let tls_server_name = if self.dimse_client.tls_server_name.trim().is_empty() {
+                        self.dimse_client.host.trim()
+                    } else {
+                        self.dimse_client.tls_server_name.trim()
+                    };
+                    set_optional_str(t, "tls_server_name", tls_server_name);
+                    set_optional_str(t, "tls_ca_cert", &self.dimse_client.tls_ca_cert);
+                    set_optional_str(t, "tls_client_cert", &self.dimse_client.tls_client_cert);
+                    set_optional_str(t, "tls_client_key", &self.dimse_client.tls_client_key);
+                } else {
+                    t.remove("tls_server_name");
+                    t.remove("tls_ca_cert");
+                    t.remove("tls_client_cert");
+                    t.remove("tls_client_key");
+                }
+            }
+            _ => { doc.remove("dimse_client"); }
+        }
+
+        // [[move_destinations]]
+        if self.move_destinations.is_empty() {
+            doc.remove("move_destinations");
+        } else {
+            let mut arr = toml_edit::ArrayOfTables::new();
+            for dest in &self.move_destinations {
+                let mut t = Table::new();
+                t["ae_title"] = value(dest.ae_title.trim());
+                t["host"] = value(dest.host.trim());
+                if let Ok(p) = dest.port.trim().parse::<i64>() { t["port"] = value(p); }
+                set_optional_str(&mut t, "tls_server_name", &dest.tls_server_name);
+                set_optional_str(&mut t, "tls_ca_cert", &dest.tls_ca_cert);
+                set_optional_str(&mut t, "tls_client_cert", &dest.tls_client_cert);
+                set_optional_str(&mut t, "tls_client_key", &dest.tls_client_key);
+                arr.push(t);
+            }
+            doc["move_destinations"] = Item::ArrayOfTables(arr);
+        }
+
+        // [log]
+        {
+            let log = doc["log"].or_insert(Item::Table(Table::new()));
+            let t = log.as_table_mut().unwrap();
+            t["level"] = value(LOG_LEVELS[self.log.level]);
+            set_optional_str(t, "file", &self.log.file);
+        }
+
+        let warnings = self.frontend_tls_config_warnings();
+
+        match std::fs::write(&self.config_path, doc.to_string()) {
+            Ok(_) => {
+                if warnings.is_empty() {
+                    self.status = format!("Saved {}", self.config_path.display());
+                    self.status_error = false;
+                } else {
+                    self.status = format!(
+                        "Saved {} (Warning: {})",
+                        self.config_path.display(),
+                        warnings.join("; ")
+                    );
+                    self.status_error = true;
+                }
+            }
+            Err(e) => {
+                self.status = format!("Save error: {e}");
+                self.status_error = true;
+            }
+        }
+    }
+
+    pub(super) fn frontend_tls_prefix_and_host_hint(
+        &self,
+        target: FrontendTlsTarget,
+    ) -> (&'static str, Option<String>) {
+        match target {
+            FrontendTlsTarget::Dimse => ("dimse-frontend", Some(self.scp.host.trim().to_string())),
+            FrontendTlsTarget::DicomWeb => (
+                "dicomweb-frontend",
+                extract_host_from_bind_addr(self.frontend.bind_addr.trim()),
+            ),
+        }
+    }
+
+    pub(super) fn run_dimse_echo(&mut self) {
+        self.backend_cert_prompt = None;
+        match dimse_echo_from_edit(&self.dimse_client) {
+            Ok(()) => {
+                self.dimse_echo_status = "DIMSE echo succeeded".to_string();
+                self.dimse_echo_details = "C-ECHO-RSP status: 0x0000".to_string();
+                self.status = self.dimse_echo_status.clone();
+                self.status_error = false;
+            }
+            Err(e) => {
+                self.dimse_echo_status = "DIMSE echo failed".to_string();
+                self.dimse_echo_details = e.to_string();
+                self.status = format!("DIMSE echo failed: {e}");
+                self.status_error = true;
+                if self.dimse_client.use_tls && self.dimse_client.tls_ca_cert.trim().is_empty() {
+                    if let Ok(cert) = retrieve_dimse_server_cert(&self.dimse_client) {
+                        self.backend_cert_prompt = Some(BackendCertPromptState {
+                            target: BackendTlsTarget::Dimse,
+                            title: "Untrusted DIMSE TLS certificate".to_string(),
+                            error: e,
+                            cert,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn run_dicomweb_echo(&mut self) {
+        self.backend_cert_prompt = None;
+        match dicomweb_echo_from_edit(&self.dw_backend) {
+            Ok((endpoint, status, used_fallback)) => {
+                self.dicomweb_echo_status = "DICOMWeb echo succeeded".to_string();
+                self.dicomweb_echo_details = if used_fallback {
+                    format!("Fallback HEAD succeeded: endpoint={endpoint}, status={status}")
+                } else {
+                    format!("/health succeeded: endpoint={endpoint}, status={status}")
+                };
+                self.status = self.dicomweb_echo_status.clone();
+                self.status_error = false;
+            }
+            Err(e) => {
+                self.dicomweb_echo_status = "DICOMWeb echo failed".to_string();
+                self.dicomweb_echo_details = e.to_string();
+                self.status = format!("DICOMWeb echo failed: {e}");
+                self.status_error = true;
+                if self.dw_backend.use_tls && self.dw_backend.tls_ca_cert.trim().is_empty() {
+                    if let Ok(cert) = retrieve_dicomweb_server_cert(&self.dw_backend) {
+                        self.backend_cert_prompt = Some(BackendCertPromptState {
+                            target: BackendTlsTarget::DicomWeb,
+                            title: "Untrusted DICOMWeb TLS certificate".to_string(),
+                            error: e,
+                            cert,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn open_cert_dialog(&mut self, target: FrontendTlsTarget) {
+        let (prefix, host_hint) = self.frontend_tls_prefix_and_host_hint(target);
+        let mut details = CertDetailsEdit {
+            common_name: prefix.to_string(),
+            organization: "dicom-broker".to_string(),
+            san_dns_csv: "localhost".to_string(),
+            san_ip_csv: "127.0.0.1,::1".to_string(),
+            valid_from_ymd: "2026-01-01".to_string(),
+            valid_to_ymd: "2036-01-01".to_string(),
+            ..Default::default()
+        };
+
+        if let Some(host) = host_hint.map(|h| h.trim().to_string()) {
+            if !host.is_empty() && host != "0.0.0.0" && host != "::" {
+                if host.parse::<IpAddr>().is_ok() {
+                    details.san_ip_csv = merge_csv_values(&details.san_ip_csv, &host);
+                } else {
+                    details.san_dns_csv = merge_csv_values(&details.san_dns_csv, &host);
+                }
+            }
+        }
+
+        self.cert_dialog = Some(CertDialogState { target, details });
+    }
+
+    pub(super) fn generate_self_signed_frontend_tls(
+        &mut self,
+        target: FrontendTlsTarget,
+        details: &CertDetailsEdit,
+    ) {
+        let (prefix, _) = self.frontend_tls_prefix_and_host_hint(target);
+
+        let base_dir = self
+            .config_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        let cert_path = base_dir.join(format!("{prefix}-selfsigned-cert.pem"));
+        let key_path = base_dir.join(format!("{prefix}-selfsigned-key.pem"));
+
+        match create_self_signed_cert_and_key(details) {
+            Ok((cert_pem, key_pem)) => {
+                if let Err(e) = std::fs::write(&cert_path, cert_pem) {
+                    self.status = format!("Failed to write cert: {e}");
+                    self.status_error = true;
+                    return;
+                }
+                if let Err(e) = std::fs::write(&key_path, key_pem) {
+                    self.status = format!("Failed to write key: {e}");
+                    self.status_error = true;
+                    return;
+                }
+
+                // Frontend TLS paths are shared by DIMSE and DICOMWeb listeners.
+                self.frontend.tls_cert = cert_path.display().to_string();
+                self.frontend.tls_key = key_path.display().to_string();
+                match target {
+                    FrontendTlsTarget::Dimse => self.frontend.tls_dimse_enabled = true,
+                    FrontendTlsTarget::DicomWeb => self.frontend.tls_dicomweb_enabled = true,
+                }
+                self.status = format!(
+                    "Created self-signed cert and key: {}, {}",
+                    cert_path.display(),
+                    key_path.display()
+                );
+                self.status_error = false;
+            }
+            Err(e) => {
+                self.status = format!("Certificate generation failed: {e}");
+                self.status_error = true;
+            }
+        }
+    }
+
+    pub(super) fn frontend_tls_config_warnings(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        let cert_missing = self.frontend.tls_cert.trim().is_empty();
+        let key_missing = self.frontend.tls_key.trim().is_empty();
+        let missing_material = cert_missing || key_missing;
+
+        let dimse_active = self.frontend.mode == 0 || self.frontend.mode == 2;
+        if dimse_active && self.frontend.tls_dimse_enabled && missing_material {
+            warnings.push("DIMSE frontend TLS is enabled but cert/key files are missing".to_string());
+        }
+
+        let dicomweb_active = self.frontend.mode == 1 || self.frontend.mode == 2;
+        if dicomweb_active && self.frontend.tls_dicomweb_enabled && missing_material {
+            warnings.push("DICOMWeb frontend TLS is enabled but cert/key files are missing".to_string());
+        }
+
+        warnings
+    }
+}
