@@ -10,7 +10,7 @@ path = "src/main.rs"
 
 [[bin]]
 name = "dicom-broker-config"
-path = "src/bin/config_gui.rs"
+path = "src/bin/config_gui/mod.rs"
 
 [dependencies]
 # DICOM Upper Layer (association / PDU)

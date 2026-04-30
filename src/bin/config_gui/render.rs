@@ -1,0 +1,324 @@
+use eframe::egui;
+use super::models::*;
+use super::components::{show_archive, show_allowed_callers, show_dw_backend, show_dimse_client};
+
+impl eframe::App for ConfigApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        // ── Top bar: file path ────────────────────────────────────────────────
+        egui::Panel::top("top_bar").show_inside(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Config file:");
+                ui.monospace(self.config_path.display().to_string());
+                if ui.button("Open…").clicked() {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("TOML", &["toml"])
+                        .pick_file()
+                    {
+                        self.config_path = path;
+                        self.reload();
+                    }
+                }
+            });
+        });
+
+        // ── Bottom bar: save / reload / status ────────────────────────────────
+        egui::Panel::bottom("bottom_bar").show_inside(ui, |ui| {
+            ui.horizontal(|ui| {
+                if ui.button("💾  Save").clicked() { self.save(); }
+                ui.separator();
+                if ui.button("↺  Reload").clicked() { self.reload(); }
+                ui.separator();
+                if !self.status.is_empty() {
+                    let color = if self.status_error { egui::Color32::RED } else { egui::Color32::GREEN };
+                    ui.colored_label(color, &self.status);
+                }
+            });
+        });
+
+        // ── Log panel: full-width strip above the save bar ────────────────────
+        egui::Panel::bottom("log_panel").show_inside(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.heading("Logging");
+                ui.separator();
+                ui.label("Level");
+                egui::ComboBox::from_id_salt("log_level")
+                    .selected_text(LOG_LEVELS[self.log.level])
+                    .show_ui(ui, |ui| {
+                        for (i, &l) in LOG_LEVELS.iter().enumerate() {
+                            ui.selectable_value(&mut self.log.level, i, l);
+                        }
+                    });
+                ui.separator();
+                ui.label("Log file");
+                ui.text_edit_singleline(&mut self.log.file);
+                if ui.small_button("…").clicked() {
+                    if let Some(p) = rfd::FileDialog::new().save_file() {
+                        self.log.file = p.display().to_string();
+                    }
+                }
+            });
+        });
+
+        // ── Left panel: Frontend ──────────────────────────────────────────────
+        egui::Panel::left("frontend_panel")
+            .resizable(true)
+            .default_size(ctx.content_rect().width() / 2.0)
+            .show_inside(ui, |ui| {
+                ui.heading("Frontend");
+                ui.separator();
+                egui::ScrollArea::vertical().id_salt("fe_scroll").show(ui, |ui| {
+                    egui::Grid::new("fe_mode_grid").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
+                        ui.label("Mode");
+                        egui::ComboBox::from_id_salt("fe_mode")
+                            .selected_text(FRONTEND_MODES[self.frontend.mode])
+                            .show_ui(ui, |ui| {
+                                for (i, &m) in FRONTEND_MODES.iter().enumerate() {
+                                    ui.selectable_value(&mut self.frontend.mode, i, m);
+                                }
+                            });
+                        ui.end_row();
+                    });
+
+                    // DIMSE SCP — shown when mode is dimse or both
+                    if self.frontend.mode == 0 || self.frontend.mode == 2 {
+                        ui.add_space(8.0);
+                        ui.label(egui::RichText::new("DIMSE SCP listener").strong());
+                        ui.separator();
+                        ui.checkbox(&mut self.frontend.tls_dimse_enabled, "Enable TLS for DIMSE frontend");
+                        egui::Grid::new("scp_grid").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
+                            ui.label("AE Title");
+                            ui.text_edit_singleline(&mut self.scp.ae_title);
+                            ui.end_row();
+                            ui.label("Host");
+                            ui.text_edit_singleline(&mut self.scp.host);
+                            ui.end_row();
+                            ui.label("Port");
+                            ui.text_edit_singleline(&mut self.scp.port);
+                            ui.end_row();
+                            ui.label("Max PDU length");
+                            ui.text_edit_singleline(&mut self.scp.max_pdu);
+                            ui.end_row();
+                            ui.label("Max associations");
+                            ui.text_edit_singleline(&mut self.scp.max_assoc);
+                            ui.end_row();
+                        });
+                        // Allowed callers live in [archive] in the TOML but are an SCP access-control concern
+                        if self.backend.mode == 0 {
+                            ui.add_space(4.0);
+                            show_allowed_callers(ui, &mut self.archive);
+                        }
+                    }
+
+                    // DICOMWeb HTTP — shown when mode is dicomweb or both
+                    if self.frontend.mode == 1 || self.frontend.mode == 2 {
+                        ui.add_space(8.0);
+                        ui.label(egui::RichText::new("DICOMWeb HTTP listener").strong());
+                        ui.separator();
+                        ui.checkbox(&mut self.frontend.tls_dicomweb_enabled, "Enable TLS for DICOMWeb frontend");
+                        egui::Grid::new("fe_dw_grid").num_columns(2).spacing([8.0, 8.0]).show(ui, |ui| {
+                            ui.label("Bind + path");
+                            ui.horizontal(|ui| {
+                                ui.text_edit_singleline(&mut self.frontend.bind_addr);
+                                ui.label("Path");
+                                ui.text_edit_singleline(&mut self.frontend.path);
+                            });
+                            ui.end_row();
+                        });
+                    }
+
+                    // TLS — always shown (shared between SCP and HTTP)
+                    ui.add_space(8.0);
+                    ui.label(egui::RichText::new("TLS settings (shared)").strong());
+                    ui.separator();
+                    egui::Grid::new("fe_tls_grid").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
+                        ui.label("Protocol versions");
+                        egui::ComboBox::from_id_salt("fe_tls_version_mode")
+                            .selected_text(
+                                FRONTEND_TLS_VERSION_MODE_LABELS
+                                    .get(self.frontend.tls_version_mode)
+                                    .copied()
+                                    .unwrap_or(FRONTEND_TLS_VERSION_MODE_LABELS[0]),
+                            )
+                            .show_ui(ui, |ui| {
+                                for (i, &m) in FRONTEND_TLS_VERSION_MODE_LABELS.iter().enumerate() {
+                                    ui.selectable_value(&mut self.frontend.tls_version_mode, i, m);
+                                }
+                            });
+                        ui.end_row();
+                        ui.label("Cert");
+                        ui.horizontal(|ui| {
+                            ui.text_edit_singleline(&mut self.frontend.tls_cert);
+                            if ui.small_button("…").clicked() {
+                                if let Some(p) = rfd::FileDialog::new().pick_file() {
+                                    self.frontend.tls_cert = p.display().to_string();
+                                }
+                            }
+                        });
+                        ui.end_row();
+                        ui.label("Key");
+                        ui.horizontal(|ui| {
+                            ui.text_edit_singleline(&mut self.frontend.tls_key);
+                            if ui.small_button("…").clicked() {
+                                if let Some(p) = rfd::FileDialog::new().pick_file() {
+                                    self.frontend.tls_key = p.display().to_string();
+                                }
+                            }
+                        });
+                        ui.end_row();
+                    });
+                    if ui.button("Create self-signed TLS cert (DICOMWeb)").clicked() {
+                        self.open_cert_dialog(FrontendTlsTarget::DicomWeb);
+                    }
+
+                    // Move destinations — only relevant for DIMSE frontend
+                    if self.frontend.mode == 0 || self.frontend.mode == 2 {
+                        ui.add_space(8.0);
+                        ui.label(egui::RichText::new("Move destinations").strong());
+                        ui.separator();
+                        let mut to_remove: Option<usize> = None;
+                        for (i, dest) in self.move_destinations.iter_mut().enumerate() {
+                            ui.push_id(i, |ui| {
+                                egui::Frame::group(ui.style()).show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.strong(format!("Destination {}", i + 1));
+                                        if ui.small_button("✕ Remove").clicked() {
+                                            to_remove = Some(i);
+                                        }
+                                    });
+                                    egui::Grid::new("dest_grid").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
+                                        ui.label("AE Title");
+                                        ui.text_edit_singleline(&mut dest.ae_title);
+                                        ui.end_row();
+                                        ui.label("Host");
+                                        ui.text_edit_singleline(&mut dest.host);
+                                        ui.end_row();
+                                        ui.label("Port");
+                                        ui.text_edit_singleline(&mut dest.port);
+                                        ui.end_row();
+                                        ui.label("TLS server name");
+                                        ui.text_edit_singleline(&mut dest.tls_server_name);
+                                        ui.end_row();
+                                        ui.label("TLS CA cert");
+                                        ui.horizontal(|ui| {
+                                            ui.text_edit_singleline(&mut dest.tls_ca_cert);
+                                            if ui.small_button("…").clicked() {
+                                                if let Some(p) = rfd::FileDialog::new().pick_file() {
+                                                    dest.tls_ca_cert = p.display().to_string();
+                                                }
+                                            }
+                                        });
+                                        ui.end_row();
+                                        ui.label("TLS client cert");
+                                        ui.horizontal(|ui| {
+                                            ui.text_edit_singleline(&mut dest.tls_client_cert);
+                                            if ui.small_button("…").clicked() {
+                                                if let Some(p) = rfd::FileDialog::new().pick_file() {
+                                                    dest.tls_client_cert = p.display().to_string();
+                                                }
+                                            }
+                                        });
+                                        ui.end_row();
+                                        ui.label("TLS client key");
+                                        ui.horizontal(|ui| {
+                                            ui.text_edit_singleline(&mut dest.tls_client_key);
+                                            if ui.small_button("…").clicked() {
+                                                if let Some(p) = rfd::FileDialog::new().pick_file() {
+                                                    dest.tls_client_key = p.display().to_string();
+                                                }
+                                            }
+                                        });
+                                        ui.end_row();
+                                    });
+                                });
+                            });
+                            ui.add_space(4.0);
+                        }
+                        if let Some(i) = to_remove {
+                            self.move_destinations.remove(i);
+                        }
+                        if ui.button("+ Add destination").clicked() {
+                            self.move_destinations.push(MoveDestEdit::default());
+                        }
+                    }
+                });
+            });
+
+        // ── Central panel: Backend + Move destinations + Logging ──────────────
+        egui::CentralPanel::default().show_inside(ui, |ui| {
+            ui.heading("Backend");
+            ui.separator();
+            egui::ScrollArea::vertical().id_salt("be_scroll").show(ui, |ui| {
+                egui::Grid::new("be_mode_grid").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
+                    ui.label("Mode");
+                    egui::ComboBox::from_id_salt("be_mode")
+                        .selected_text(BACKEND_MODES[self.backend.mode])
+                        .show_ui(ui, |ui| {
+                            for (i, &m) in BACKEND_MODES.iter().enumerate() {
+                                ui.selectable_value(&mut self.backend.mode, i, m);
+                            }
+                        });
+                    ui.end_row();
+                });
+
+                ui.add_space(8.0);
+                match self.backend.mode {
+                    0 => {
+                        ui.label(egui::RichText::new("Archive").strong());
+                        ui.separator();
+                        show_archive(ui, &mut self.archive);
+                    }
+                    1 => {
+                        ui.label(egui::RichText::new("DICOMWeb").strong());
+                        ui.separator();
+                        if show_dw_backend(ui, &mut self.dw_backend) {
+                            self.run_dicomweb_echo();
+                        }
+                        if !self.dicomweb_echo_status.is_empty() {
+                            let color = if self.dicomweb_echo_status.contains("failed") {
+                                egui::Color32::RED
+                            } else {
+                                egui::Color32::GREEN
+                            };
+                            ui.colored_label(color, &self.dicomweb_echo_status);
+                            if !self.dicomweb_echo_details.is_empty() {
+                                egui::CollapsingHeader::new("DICOMWeb echo details")
+                                    .default_open(false)
+                                    .show(ui, |ui| {
+                                        ui.label(&self.dicomweb_echo_details);
+                                    });
+                            }
+                        }
+                    }
+                    2 => {
+                        ui.label(egui::RichText::new("DIMSE SCU").strong());
+                        ui.separator();
+                        if show_dimse_client(ui, &mut self.dimse_client) {
+                            self.run_dimse_echo();
+                        }
+                        if !self.dimse_echo_status.is_empty() {
+                            let color = if self.dimse_echo_status.contains("failed") {
+                                egui::Color32::RED
+                            } else {
+                                egui::Color32::GREEN
+                            };
+                            ui.colored_label(color, &self.dimse_echo_status);
+                            if !self.dimse_echo_details.is_empty() {
+                                egui::CollapsingHeader::new("DIMSE echo details")
+                                    .default_open(false)
+                                    .show(ui, |ui| {
+                                        ui.label(&self.dimse_echo_details);
+                                    });
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+
+            });
+        });
+
+        self.show_cert_dialog(&ctx);
+        self.show_backend_cert_prompt_dialog(&ctx);
+    }
+}
