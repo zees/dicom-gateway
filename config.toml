@@ -16,6 +16,7 @@ mode = "both"
 
 [frontend.dicomweb]
 bind_addr = "0.0.0.0:5136"
+path = "/dicomweb"
 
 [backend]
 mode = "archive"

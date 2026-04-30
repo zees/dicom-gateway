@@ -1,0 +1,75 @@
+//! C-ECHO SCU implementation (DIMSE verification).
+//!
+//! This module is synchronous and must run on a blocking thread.
+
+use std::io::{Read, Write};
+
+use dicom_ul::{
+    association::CloseSocket,
+    pdu::{PDataValue, PDataValueType, Pdu},
+    ClientAssociation,
+};
+
+use crate::dimse::{build_cecho_rq_command, STATUS_SUCCESS, VERIFICATION_SOP_CLASS};
+use crate::error::{BrokerError, Result};
+
+fn find_verification_pc<S: Read + Write + CloseSocket>(assoc: &ClientAssociation<S>) -> Result<u8> {
+    assoc
+        .presentation_contexts()
+        .iter()
+        .find(|pc| pc.abstract_syntax == VERIFICATION_SOP_CLASS)
+        .map(|pc| pc.id)
+        .ok_or(BrokerError::NoPresentationContext(VERIFICATION_SOP_CLASS))
+}
+
+fn send<S: Read + Write + CloseSocket>(assoc: &mut ClientAssociation<S>, pdu: Pdu) -> Result<()> {
+    assoc.send(&pdu).map_err(|e| BrokerError::Dimse(e.to_string()))
+}
+
+fn collect_command<S: Read + Write + CloseSocket>(assoc: &mut ClientAssociation<S>) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    loop {
+        match assoc.receive().map_err(|e| BrokerError::Dimse(e.to_string()))? {
+            Pdu::PData { data } => {
+                for item in data {
+                    if item.value_type == PDataValueType::Command {
+                        buf.extend_from_slice(&item.data);
+                        if item.is_last {
+                            return Ok(buf);
+                        }
+                    }
+                }
+            }
+            _ => return Err(BrokerError::UnexpectedPdu),
+        }
+    }
+}
+
+pub fn execute_cecho<S: Read + Write + CloseSocket>(
+    assoc: &mut ClientAssociation<S>,
+    message_id: u16,
+) -> Result<()> {
+    let pc_id = find_verification_pc(assoc)?;
+    let cmd = build_cecho_rq_command(VERIFICATION_SOP_CLASS, message_id);
+
+    send(
+        assoc,
+        Pdu::PData {
+            data: vec![PDataValue {
+                presentation_context_id: pc_id,
+                value_type: PDataValueType::Command,
+                is_last: true,
+                data: cmd,
+            }],
+        },
+    )?;
+
+    let rsp = collect_command(assoc)?;
+    let parsed = crate::dimse::DimseCommand::parse(&rsp)
+        .map_err(|e| BrokerError::DicomParse(e.to_string()))?;
+    if parsed.status != STATUS_SUCCESS {
+        return Err(BrokerError::DimseStatus(parsed.status));
+    }
+
+    Ok(())
+}

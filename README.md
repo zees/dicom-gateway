@@ -156,6 +156,7 @@ mode = "dimse"
 
 [frontend.dicomweb]
 bind_addr = "0.0.0.0:8080"
+path = "/dicomweb"
 
 [dimse_client]
 host = "pacs.example.org"
@@ -198,6 +199,7 @@ mode = "dimse"
 
 [frontend.dicomweb]
 bind_addr = "0.0.0.0:8443"
+path = "/dicomweb"
 
 [dimse_client]
 host = "pacs.example.org"
@@ -254,6 +256,7 @@ port = 2762              # or 11112 for plain DIMSE
 
 [frontend.dicomweb]
 bind_addr = "0.0.0.0:8443"   # or 8080 for plain HTTP
+path = "/dicomweb"
 
 [archive]
 dir = "/var/lib/dicom-broker/store"
@@ -303,6 +306,7 @@ mode = "dicomweb"
 
 [frontend.dicomweb]
 bind_addr = "0.0.0.0:8443"
+path = "/dicomweb"
 
 [dicomweb]
 base_url = "https://upstream-pacs.example.org/wado"

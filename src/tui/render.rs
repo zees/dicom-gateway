@@ -141,9 +141,14 @@ fn render_dw_server_compact(frame: &mut Frame, state: &BrokerState, area: Rect) 
 
     let active = state.http_active.load(Ordering::Relaxed);
     let lines: Vec<Line> = if let Some(addr) = &state.cfg.dicomweb_frontend {
+        let path = state
+            .cfg
+            .dicomweb_frontend_path
+            .as_deref()
+            .unwrap_or("/dicomweb");
         vec![
             Line::from(format!(" {addr}")),
-            Line::from(format!(" {active} req")),
+            Line::from(format!(" {path} | {active} req")),
         ]
     } else {
         vec![
@@ -297,8 +302,8 @@ fn render_transfer_panel(
         sel - visible_height + 1
     };
 
-    // seq: 4 digits + 2 leading spaces + 2 trailing spaces = 8 overhead
-    let uid_width = inner.width.saturating_sub(8) as usize;
+    // prefix is " HH:MM:SS.mmm " => 14 columns
+    let uid_width = inner.width.saturating_sub(14) as usize;
 
     let lines: Vec<Line> = entries
         .iter()
@@ -306,8 +311,9 @@ fn render_transfer_panel(
         .skip(scroll_offset)
         .take(visible_height)
         .map(|(i, e)| {
+            let time_str = fmt_system_time(e.time);
             let uid = shorten_uid(&e.sop_instance_uid, uid_width);
-            let text = format!(" {:>4}  {uid}", e.seq);
+            let text = format!(" {time_str} {uid}");
             let style = if focused && i == sel {
                 Style::default().add_modifier(Modifier::REVERSED)
             } else {
@@ -612,8 +618,9 @@ fn fmt_system_time(t: std::time::SystemTime) -> String {
             let h = (secs / 3600) % 24;
             let m = (secs / 60) % 60;
             let s = secs % 60;
-            format!("{h:02}:{m:02}:{s:02}")
+            let ms = d.subsec_millis();
+            format!("{h:02}:{m:02}:{s:02}.{ms:03}")
         }
-        Err(_) => "??:??:??".to_string(),
+        Err(_) => "??:??:??.???".to_string(),
     }
 }

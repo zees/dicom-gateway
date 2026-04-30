@@ -9,12 +9,13 @@ use std::net::TcpStream;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::Context;
-use dicom_ul::{association::client::TlsStream, ClientAssociation, ClientAssociationOptions};
+use dicom_ul::{association::client::TlsStream, ClientAssociationOptions};
 use tracing::debug;
 
+use crate::backend::tls::{self, OutboundTlsPaths};
 use crate::config::DimseClientConfig;
 use crate::error::{BrokerError, Result};
+use crate::dimse::VERIFICATION_SOP_CLASS;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
@@ -281,42 +282,60 @@ pub fn establish_association_cstore_tls(
 // ─── TLS config builder ───────────────────────────────────────────────────────
 
 fn build_client_tls(cfg: &DimseClientConfig) -> anyhow::Result<Arc<rustls::ClientConfig>> {
-    let mut root_store = rustls::RootCertStore::empty();
+    tls::build_rustls_client_config(OutboundTlsPaths {
+        ca_cert: cfg.tls_ca_cert.as_deref(),
+        client_cert: cfg.tls_client_cert.as_deref(),
+        client_key: cfg.tls_client_key.as_deref(),
+    })
+}
 
-    if let Some(ca_path) = &cfg.tls_ca_cert {
-        let pem = std::fs::read(ca_path)
-            .with_context(|| format!("Cannot read CA cert {}", ca_path.display()))?;
-        let mut cursor = std::io::Cursor::new(pem);
-        for cert in rustls_pemfile::certs(&mut cursor) {
-            root_store.add(cert.with_context(|| "Invalid CA certificate")?)?;
-        }
-    } else {
-        for cert in rustls_native_certs::load_native_certs().certs {
-            root_store.add(cert).ok();
-        }
-    }
+/// Open a DIMSE association negotiating Verification SOP Class for C-ECHO.
+pub fn establish_association_echo(
+    cfg: &DimseClientConfig,
+) -> Result<dicom_ul::ClientAssociation<TcpStream>> {
+    let addr = format!("{}:{}", cfg.host, cfg.port);
+    debug!(
+        calling = %cfg.calling_ae_title,
+        called  = %cfg.called_ae_title,
+        addr    = %addr,
+        "Opening DIMSE association (C-ECHO)"
+    );
 
-    let builder = rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-        .with_root_certificates(root_store);
+    ClientAssociationOptions::new()
+        .calling_ae_title(&cfg.calling_ae_title)
+        .called_ae_title(&cfg.called_ae_title)
+        .connection_timeout(CONNECT_TIMEOUT)
+        .read_timeout(READ_TIMEOUT)
+        .with_presentation_context(VERIFICATION_SOP_CLASS, vec![IMPLICIT_VR_LE, EXPLICIT_VR_LE])
+        .establish(addr)
+        .map_err(|e| BrokerError::Dimse(e.to_string()))
+}
 
-    let config = match (&cfg.tls_client_cert, &cfg.tls_client_key) {
-        (Some(cert_path), Some(key_path)) => {
-            let pem = std::fs::read(cert_path)
-                .with_context(|| format!("Cannot read client cert {}", cert_path.display()))?;
-            let certs: Vec<_> = rustls_pemfile::certs(&mut std::io::Cursor::new(pem))
-                .collect::<std::result::Result<_, _>>()
-                .context("Invalid client certificate")?;
-            let key_pem = std::fs::read(key_path)
-                .with_context(|| format!("Cannot read client key {}", key_path.display()))?;
-            let key = rustls_pemfile::private_key(&mut std::io::Cursor::new(key_pem))
-                .context("Cannot parse private key")?
-                .context("No private key found")?;
-            builder.with_client_auth_cert(certs, key).context("Invalid client cert/key")?
-        }
-        _ => builder.with_no_client_auth(),
-    };
+/// Open a DIMSE-TLS association negotiating Verification SOP Class for C-ECHO.
+pub fn establish_association_echo_tls(
+    cfg: &DimseClientConfig,
+) -> Result<dicom_ul::ClientAssociation<TlsStream>> {
+    let addr = format!("{}:{}", cfg.host, cfg.port);
+    let tls = build_client_tls(cfg).map_err(|e| BrokerError::Dimse(e.to_string()))?;
+    let server_name = cfg.tls_server_name.as_deref().unwrap_or(cfg.host.as_str());
+    debug!(
+        calling = %cfg.calling_ae_title,
+        called  = %cfg.called_ae_title,
+        addr    = %addr,
+        sni     = %server_name,
+        "Opening DIMSE-TLS association (C-ECHO)"
+    );
 
-    Ok(Arc::new(config))
+    ClientAssociationOptions::new()
+        .calling_ae_title(&cfg.calling_ae_title)
+        .called_ae_title(&cfg.called_ae_title)
+        .connection_timeout(CONNECT_TIMEOUT)
+        .read_timeout(READ_TIMEOUT)
+        .with_presentation_context(VERIFICATION_SOP_CLASS, vec![IMPLICIT_VR_LE, EXPLICIT_VR_LE])
+        .tls_config(tls)
+        .server_name(server_name)
+        .establish_tls(addr)
+        .map_err(|e| BrokerError::Dimse(e.to_string()))
 }
 
 /// Open a DIMSE association negotiating the given `(abstract_syntax, transfer_syntax)`

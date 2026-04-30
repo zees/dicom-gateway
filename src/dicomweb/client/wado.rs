@@ -12,6 +12,7 @@ use futures_util::StreamExt;
 use tokio::sync::mpsc;
 use tracing::info;
 
+use crate::backend::tls::{self, OutboundTlsPaths};
 use crate::config::DicomWebConfig;
 
 // ── Public types ──────────────────────────────────────────────────────────────
@@ -35,10 +36,12 @@ pub struct WadoClient {
 
 impl WadoClient {
     pub fn new(cfg: &DicomWebConfig) -> Self {
-        let client = reqwest::ClientBuilder::new()
-            .use_rustls_tls()
-            .build()
-            .expect("Failed to build WADO-RS HTTP client");
+        let client = tls::build_reqwest_client(OutboundTlsPaths {
+            ca_cert: cfg.tls_ca_cert.as_deref(),
+            client_cert: cfg.tls_client_cert.as_deref(),
+            client_key: cfg.tls_client_key.as_deref(),
+        })
+        .expect("Failed to build WADO-RS HTTP client");
         Self {
             base_url: cfg.base_url.trim_end_matches('/').to_string(),
             client,

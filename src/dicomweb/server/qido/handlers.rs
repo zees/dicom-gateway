@@ -83,7 +83,7 @@ async fn run_cfind(
             tokio::task::spawn_blocking(move || {
                 let _permit = permit;
                 debug!("Establishing DIMSE association");
-                if config.tls_server_name.is_some() {
+                if config.use_tls_enabled() {
                     run_cfind_inner(establish_association_tls(&config)?, identifier_bytes)
                 } else {
                     run_cfind_inner(establish_association(&config)?, identifier_bytes)

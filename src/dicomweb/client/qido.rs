@@ -1,28 +1,35 @@
-//! QIDO-RS async client, backed by `dicom-web`.
+//! QIDO-RS async client, backed by `reqwest`.
 //!
 //! Called with `.await` from the async `handle_connection` task;
 //! blocking dicom-ul calls in that same task use `block_in_place`.
 
-use anyhow::Result;
-use dicom_core::{ops::AttributeSelector, Tag};
+use anyhow::{anyhow, Result};
+use dicom_core::Tag;
+use dicom_json::from_value;
 use dicom_object::InMemDicomObject;
-use dicom_web::DicomWebClient;
 use tracing::{debug, info};
 
+use crate::backend::tls::{self, OutboundTlsPaths};
 use crate::config::DicomWebConfig;
 
 /// Async QIDO-RS client wrapping [`DicomWebClient`].
 #[derive(Clone)]
 pub struct QidoClient {
     base_url: String,
-    client: DicomWebClient,
+    client: reqwest::Client,
 }
 
 impl QidoClient {
     pub fn new(cfg: &DicomWebConfig) -> Self {
         let base_url = cfg.base_url.trim_end_matches('/').to_string();
+        let client = tls::build_reqwest_client(OutboundTlsPaths {
+            ca_cert: cfg.tls_ca_cert.as_deref(),
+            client_cert: cfg.tls_client_cert.as_deref(),
+            client_key: cfg.tls_client_key.as_deref(),
+        })
+        .expect("Failed to build QIDO-RS HTTP client");
         Self {
-            client: DicomWebClient::with_single_url(&base_url),
+            client,
             base_url,
         }
     }
@@ -35,15 +42,10 @@ impl QidoClient {
     ) -> Result<Vec<InMemDicomObject>> {
         let url = format!("{}/studies", self.base_url);
         self.log_request(&url, filters);
-        let req = filters
-            .iter()
-            .fold(self.client.query_studies(), |r, (tag, value)| {
-                r.with_filter(AttributeSelector::from(*tag), value.clone())
-            });
-        let matches = req
-            .run()
+        let matches = self
+            .get_qido_results(&url, qido_filters(filters))
             .await
-            .map_err(|e| anyhow::anyhow!("QIDO-RS studies query failed: {}", e))?;
+            .map_err(|e| anyhow!("QIDO-RS studies query failed: {}", e))?;
         self.log_response(&url, matches.len());
         Ok(matches)
     }
@@ -64,33 +66,29 @@ impl QidoClient {
             .find(|(tag, _)| *tag == STUDY_INSTANCE_UID)
             .map(|(_, v)| v.as_str());
 
-        let (url, base_req) = if let Some(uid) = study_uid {
+        let (url, request_filters) = if let Some(uid) = study_uid {
             (
                 format!("{}/studies/{}/series", self.base_url, uid),
-                self.client.query_series_in_study(uid),
+                qido_filters(
+                    &filters
+                        .iter()
+                        .filter(|(tag, _)| *tag != STUDY_INSTANCE_UID)
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                ),
             )
         } else {
             (
                 format!("{}/series", self.base_url),
-                self.client.query_series(),
+                qido_filters(filters),
             )
         };
 
         self.log_request(&url, filters);
-
-        // StudyInstanceUID is already encoded in the URL path; omit it from the
-        // query parameters to avoid sending it twice.
-        let req = filters
-            .iter()
-            .filter(|(tag, _)| *tag != STUDY_INSTANCE_UID)
-            .fold(base_req, |r, (tag, value)| {
-                r.with_filter(AttributeSelector::from(*tag), value.clone())
-            });
-
-        let matches = req
-            .run()
+        let matches = self
+            .get_qido_results(&url, request_filters)
             .await
-            .map_err(|e| anyhow::anyhow!("QIDO-RS series query failed: {}", e))?;
+            .map_err(|e| anyhow!("QIDO-RS series query failed: {}", e))?;
         self.log_response(&url, matches.len());
         Ok(matches)
     }
@@ -113,33 +111,62 @@ impl QidoClient {
             .find(|(tag, _)| *tag == SERIES_INSTANCE_UID)
             .map(|(_, v)| v.as_str());
 
-        let (url, base_req) = match (study_uid, series_uid) {
+        let (url, request_filters) = match (study_uid, series_uid) {
             (Some(s), Some(se)) => (
                 format!("{}/studies/{}/series/{}/instances", self.base_url, s, se),
-                self.client.query_instances_in_series(s, se),
+                qido_filters(
+                    &filters
+                        .iter()
+                        .filter(|(tag, _)| *tag != STUDY_INSTANCE_UID && *tag != SERIES_INSTANCE_UID)
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                ),
             ),
             _ => (
                 format!("{}/instances", self.base_url),
-                self.client.query_instances(),
+                qido_filters(filters),
             ),
         };
 
         self.log_request(&url, filters);
-
-        // UIDs encoded in the path are excluded from query parameters.
-        let req = filters
-            .iter()
-            .filter(|(tag, _)| *tag != STUDY_INSTANCE_UID && *tag != SERIES_INSTANCE_UID)
-            .fold(base_req, |r, (tag, value)| {
-                r.with_filter(AttributeSelector::from(*tag), value.clone())
-            });
-
-        let matches = req
-            .run()
+        let matches = self
+            .get_qido_results(&url, request_filters)
             .await
-            .map_err(|e| anyhow::anyhow!("QIDO-RS instances query failed: {}", e))?;
+            .map_err(|e| anyhow!("QIDO-RS instances query failed: {}", e))?;
         self.log_response(&url, matches.len());
         Ok(matches)
+    }
+
+    async fn get_qido_results(
+        &self,
+        url: &str,
+        filters: Vec<(String, String)>,
+    ) -> Result<Vec<InMemDicomObject>> {
+        let resp = self
+            .client
+            .get(url)
+            .header(reqwest::header::ACCEPT, "application/dicom+json")
+            .query(&filters)
+            .send()
+            .await
+            .map_err(|e| anyhow!("QIDO-RS request failed: {}", e))?;
+
+        if !resp.status().is_success() {
+            return Err(anyhow!("QIDO-RS returned status {}", resp.status()));
+        }
+
+        let payload = resp
+            .json::<Vec<serde_json::Value>>()
+            .await
+            .map_err(|e| anyhow!("Invalid QIDO-RS JSON response: {}", e))?;
+
+        payload
+            .into_iter()
+            .map(|value| {
+                from_value::<InMemDicomObject>(value)
+                    .map_err(|e| anyhow!("Invalid DICOM JSON object: {}", e))
+            })
+            .collect()
     }
 
     // ── Logging helpers ───────────────────────────────────────────────────────
@@ -166,4 +193,11 @@ impl QidoClient {
             count
         );
     }
+}
+
+fn qido_filters(filters: &[(Tag, String)]) -> Vec<(String, String)> {
+    filters
+        .iter()
+        .map(|(tag, value)| (format!("{:04X}{:04X}", tag.group(), tag.element()), value.clone()))
+        .collect()
 }
