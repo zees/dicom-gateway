@@ -2080,7 +2080,6 @@ fn dicomweb_echo_from_edit(
 
 fn build_gui_dicomweb_client(dw: &DicomWebBackendEdit) -> std::result::Result<reqwest::Client, String> {
     let mut builder = reqwest::ClientBuilder::new()
-        .tls_backend_native()
         .timeout(Duration::from_secs(15));
 
     if dw.use_tls {
