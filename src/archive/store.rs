@@ -253,6 +253,12 @@ impl ArchiveStore {
         Ok(Self { db: Mutex::new(conn), dir })
     }
 
+    pub fn ping(&self) -> Result<()> {
+        let conn = self.db.lock().map_err(|_| anyhow!("archive DB mutex poisoned"))?;
+        conn.execute("SELECT 1", [])?;
+        Ok(())
+    }
+
     pub fn store_instance(
         &self,
         raw_bytes: &[u8],

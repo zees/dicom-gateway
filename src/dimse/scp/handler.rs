@@ -26,7 +26,7 @@ use crate::{
         cfind_to_archive_filters, extract_instance_metadata, instance_row_to_cfind_dataset,
         requested_tags, series_row_to_cfind_dataset, study_row_to_cfind_dataset,
     },
-    backend::Backend,
+    backend::{Backend, BackendTrait},
     config::{Config, DimseClientConfig},
     dicomweb::client::qido::QidoClient,
     dimse::scu::{
@@ -42,7 +42,7 @@ use crate::dimse::{
     C_FIND_RQ, C_GET_RQ, C_MOVE_RQ, C_STORE_RQ, C_ECHO_RQ,
     DimseCommand, EXPLICIT_VR_LE, IMPLICIT_VR_LE,
     PATIENT_ROOT_FIND, PATIENT_ROOT_GET, PATIENT_ROOT_MOVE,
-    STATUS_FAILURE_CANNOT_UNDERSTAND, STATUS_PENDING, STATUS_SUCCESS,
+    STATUS_FAILURE, STATUS_FAILURE_CANNOT_UNDERSTAND, STATUS_PENDING, STATUS_SUCCESS,
     STATUS_WARNING_SUBOP_INCOMPLETE, STORAGE_SOP_CLASSES,
     STUDY_ROOT_FIND, STUDY_ROOT_GET, STUDY_ROOT_MOVE,
     VERIFICATION_SOP_CLASS,
@@ -255,7 +255,7 @@ where
             AssocMessage::CEcho { cmd, ctx_id } => {
                 debug!(msg_id = cmd.message_id, "C-ECHO-RQ received");
                 guard.set_op(ScpOp::CEcho);
-                if let Err(e) = handle_cecho(&mut assoc, &cmd, ctx_id) {
+                if let Err(e) = handle_cecho(&mut assoc, &cmd, ctx_id, backend).await {
                     error!(error = %e, "C-ECHO processing error");
                 }
                 guard.set_op(ScpOp::Idle);
@@ -405,14 +405,26 @@ fn dispatch(cmd: DimseCommand, data_bytes: Vec<u8>, ctx_id: u8, ts_uid: String) 
 
 // ── C-ECHO ────────────────────────────────────────────────────────────────────
 
-fn handle_cecho<S>(assoc: &mut ServerAssociation<S>, cmd: &DimseCommand, ctx_id: u8) -> Result<()>
+async fn handle_cecho<S>(
+    assoc: &mut ServerAssociation<S>,
+    cmd: &DimseCommand,
+    ctx_id: u8,
+    backend: &Backend,
+) -> Result<()>
 where
     S: Read + Write + CloseSocket,
     ServerAssociation<S>: SyncAssociation<S>,
 {
-    let rsp = build_cecho_rsp_command(&cmd.affected_sop_class, cmd.message_id);
+    let status = match backend.echo().await {
+        Ok(_) => STATUS_SUCCESS,
+        Err(e) => {
+            warn!(error = %e, "Backend echo failed for C-ECHO");
+            STATUS_FAILURE
+        }
+    };
+    let rsp = build_cecho_rsp_command(&cmd.affected_sop_class, cmd.message_id, status);
     send_command(assoc, ctx_id, rsp)?;
-    info!(msg_id = cmd.message_id, "C-ECHO-RSP sent");
+    info!(msg_id = cmd.message_id, status, "C-ECHO-RSP sent");
     Ok(())
 }
 

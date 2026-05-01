@@ -303,6 +303,7 @@ fn build_scp_backend(config: &config::Config) -> Result<Backend> {
                 .ok_or_else(|| anyhow!("[dicomweb] section missing"))?;
             info!("Backend: DICOMWeb — {}", dw.base_url);
             Ok(Backend::DicomWeb {
+                config: Arc::new(dw.clone()),
                 qido: Arc::new(QidoClient::new(dw)),
                 wado: Arc::new(WadoClient::new(dw)),
                 stow: Arc::new(StowClient::new(dw)),
