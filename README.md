@@ -30,6 +30,7 @@ For the "Local Archive" backend, both frontends can run simultaneously (`fronten
 | C-GET | WADO-RS retrieve / Local Archive read |
 | C-MOVE | WADO-RS / Local Archive read → C-STORE SCU to move destination |
 | C-STORE | STOW-RS store / Local Archive write |
+| C-ECHO | http /health or HEAD |
 | QIDO-RS | C-FIND / Local Archive lookup |
 | WADO-RS | C-GET / Local Archive read |
 | STOW-RS | C-STORE / Local Archive write |
@@ -48,20 +49,18 @@ Run with `--config /path/to/config.toml`.
 A legacy DICOM application (modality, PACS, workstation) sends DIMSE requests to the broker,
 which translates and forwards them to a DICOMWeb server.
 
-```
-  ┌─────────────────────┐          ┌───────────────────────┐          ┌─────────────────────┐
-  │   Legacy DICOM App  │          │     dicom-broker      │          │   DICOMWeb Server   │
-  │  (modality / PACS)  │          │                       │          │  (VNA / cloud PACS) │
-  │                     │  DIMSE   │  ┌─────────────────┐  │  HTTPS   │                     │
-  │                     │─────────▶│  │  DIMSE SCP      │  │─────────▶│  QIDO-RS / WADO-RS  │
-  │  C-FIND / C-GET /   │  TCP     │  │  frontend       │  │          │  STOW-RS            │
-  │  C-STORE            │◀─────────│  └────────┬────────┘  │◀─────────│                     │
-  │                     │          │           │           │          │                     │
-  └─────────────────────┘          │  ┌────────▼────────┐  │          └─────────────────────┘
-                                   │  │  DICOMWeb       │  │
-                                   │  │  backend        │  │
-                                   │  └─────────────────┘  │
-                                   └───────────────────────┘
+```mermaid
+flowchart LR
+    client["Legacy DICOM App\n(modality / PACS)"]
+    subgraph broker["dicom-broker"]
+        fe["DIMSE SCP\nfrontend"]
+        be["DICOMWeb\nbackend"]
+        fe --> be
+    end
+    server["DICOMWeb Server\n(VNA / cloud PACS)"]
+
+    client <-->|"DIMSE / TCP"| fe
+    be <-->|"HTTPS"| server
 ```
 
 ```toml
@@ -69,9 +68,9 @@ which translates and forwards them to a DICOMWeb server.
 mode = "dimse"
 
 [backend]
-mode = "dicomweb"
+mode = "dicom_web"
 
-[scp]
+[frontend.scp]
 ae_title = "BROKER"
 host = "0.0.0.0"
 port = 11112
@@ -90,20 +89,18 @@ level = "info"
 Same as Scenario 1, but the broker accepts DICOM-TLS connections so the network path
 from the calling AE to the broker is encrypted.
 
-```
-  ┌─────────────────────┐          ┌───────────────────────┐          ┌─────────────────────┐
-  │   Legacy DICOM App  │          │     dicom-broker      │          │   DICOMWeb Server   │
-  │  (TLS-capable)      │          │                       │          │  (VNA / cloud PACS) │
-  │                     │ DICOM-   │  ┌─────────────────┐  │  HTTPS   │                     │
-  │                     │ TLS ─────▶  │  DIMSE SCP      │  │─────────▶│  QIDO-RS / WADO-RS  │
-  │  C-FIND / C-GET /   │  TCP/TLS │  │  frontend (TLS) │  │          │  STOW-RS            │
-  │  C-STORE            │◀─────────│  └────────┬────────┘  │◀─────────│                     │
-  │                     │          │           │           │          │                     │
-  └─────────────────────┘          │  ┌────────▼────────┐  │          └─────────────────────┘
-                                   │  │  DICOMWeb       │  │
-                                   │  │  backend        │  │
-                                   │  └─────────────────┘  │
-                                   └───────────────────────┘
+```mermaid
+flowchart LR
+    client["Legacy DICOM App\n(TLS-capable)"]
+    subgraph broker["dicom-broker"]
+        fe["DIMSE SCP\nfrontend (TLS)"]
+        be["DICOMWeb\nbackend"]
+        fe --> be
+    end
+    server["DICOMWeb Server\n(VNA / cloud PACS)"]
+
+    client <-->|"DICOM-TLS / TCP"| fe
+    be <-->|"HTTPS"| server
 ```
 
 ```toml
@@ -113,9 +110,9 @@ tls_cert = "/etc/dicom-broker/cert.pem"
 tls_key  = "/etc/dicom-broker/key.pem"
 
 [backend]
-mode = "dicomweb"
+mode = "dicom_web"
 
-[scp]
+[frontend.scp]
 ae_title = "BROKER"
 host = "0.0.0.0"
 port = 2762          # IANA well-known port for DICOM-TLS
@@ -131,25 +128,23 @@ base_url = "https://pacs.example.org/wado"
 A DICOMWeb-capable client (viewer, AI application, web frontend) queries the broker via
 REST; the broker translates and forwards to a legacy DIMSE-only PACS.
 
-```
-  ┌─────────────────────┐          ┌───────────────────────┐          ┌─────────────────────┐
-  │   DICOMWeb Client   │          │     dicom-broker      │          │    Legacy PACS      │
-  │  (viewer / AI app)  │          │                       │          │  (DIMSE only)       │
-  │                     │  HTTP    │  ┌─────────────────┐  │  DIMSE   │                     │
-  │  QIDO-RS / WADO-RS  │─────────▶│  │  DICOMWeb HTTP  │  │─────────▶│  C-FIND / C-GET /   │
-  │  STOW-RS            │          │  │  frontend       │  │  TCP     │  C-STORE            │
-  │                     │◀─────────│  └────────┬────────┘  │◀─────────│                     │
-  │                     │          │           │           │          │                     │
-  └─────────────────────┘          │  ┌────────▼────────┐  │          └─────────────────────┘
-                                   │  │  DIMSE SCU      │  │
-                                   │  │  backend        │  │
-                                   │  └─────────────────┘  │
-                                   └───────────────────────┘
+```mermaid
+flowchart LR
+    client["DICOMWeb Client\n(viewer / AI app)"]
+    subgraph broker["dicom-broker"]
+        fe["DICOMWeb HTTP\nfrontend"]
+        be["DIMSE SCU\nbackend"]
+        fe --> be
+    end
+    server["Legacy PACS\n(DIMSE only)"]
+
+    client <-->|"HTTP"| fe
+    be <-->|"DIMSE / TCP"| server
 ```
 
 ```toml
 [frontend]
-mode = "dicomweb"
+mode = "dicom_web"
 
 [backend]
 mode = "dimse"
@@ -172,25 +167,23 @@ max_connections  = 10
 
 Fully encrypted end-to-end: HTTPS inbound from the client, DICOM-TLS outbound to the PACS.
 
-```
-  ┌─────────────────────┐          ┌───────────────────────┐          ┌─────────────────────┐
-  │   DICOMWeb Client   │          │     dicom-broker      │          │    Legacy PACS      │
-  │  (viewer / AI app)  │          │                       │          │  (DICOM-TLS)        │
-  │                     │  HTTPS   │  ┌─────────────────┐  │ DICOM-   │                     │
-  │  QIDO-RS / WADO-RS  │─────────▶│  │  DICOMWeb HTTPS │  │ TLS ────▶│  C-FIND / C-GET /   │
-  │  STOW-RS            │  TLS     │  │  frontend       │  │  TCP/TLS │  C-STORE            │
-  │                     │◀─────────│  └────────┬────────┘  │◀─────────│                     │
-  │                     │          │           │           │          │                     │
-  └─────────────────────┘          │  ┌────────▼────────┐  │          └─────────────────────┘
-                                   │  │  DIMSE-TLS SCU  │  │
-                                   │  │  backend        │  │
-                                   │  └─────────────────┘  │
-                                   └───────────────────────┘
+```mermaid
+flowchart LR
+    client["DICOMWeb Client\n(viewer / AI app)"]
+    subgraph broker["dicom-broker"]
+        fe["DICOMWeb HTTPS\nfrontend"]
+        be["DIMSE-TLS SCU\nbackend"]
+        fe --> be
+    end
+    server["Legacy PACS\n(DICOM-TLS)"]
+
+    client <-->|"HTTPS / TLS"| fe
+    be <-->|"DICOM-TLS / TCP"| server
 ```
 
 ```toml
 [frontend]
-mode = "dicomweb"
+mode = "dicom_web"
 tls_cert = "/etc/dicom-broker/cert.pem"
 tls_key  = "/etc/dicom-broker/key.pem"
 
@@ -220,24 +213,23 @@ The broker stores and serves DICOM instances from a local file archive backed by
 Both a DIMSE SCP and a DICOMWeb HTTP server run side-by-side, sharing the same archive.
 Modalities store via DIMSE; viewers retrieve via DICOMWeb (or vice versa).
 
-```
-  ┌─────────────────────┐          ┌─────────────────────────────────┐
-  │    DICOM Modality   │ DICOM-   │           dicom-broker          │
-  │   (C-STORE sender)  │ TLS ─────▶  ┌──────────────────────────┐   │
-  └─────────────────────┘          │  │      DIMSE SCP           │   │
-                                   │  │      frontend (TLS)      │   │
-  ┌─────────────────────┐          │  └────────────┬─────────────┘   │
-  │    Legacy DICOM AE  │  DIMSE   │               │                 │
-  │  (C-FIND / C-GET)   │─────────▶│  ┌────────────▼─────────────┐   │
-  └─────────────────────┘          │  │      Local Archive       │   │
-                                   │  │  (SQLite + filesystem)   │   │
-  ┌─────────────────────┐          │  └────────────▲─────────────┘   │
-  │   DICOMWeb Client   │  HTTPS   │               │                 │
-  │  (viewer / AI app)  │─────────▶│  ┌────────────┴─────────────┐   │
-  └─────────────────────┘          │  │   DICOMWeb HTTP(S)       │   │
-                                   │  │   frontend               │   │
-                                   │  └──────────────────────────┘   │
-                                   └─────────────────────────────────┘
+```mermaid
+flowchart LR
+    modality["DICOM Modality\n(C-STORE sender)"]
+    ae["Legacy DICOM AE\n(C-FIND / C-GET)"]
+    viewer["DICOMWeb Client\n(viewer / AI app)"]
+
+    subgraph broker["dicom-broker"]
+        scp["DIMSE SCP\nfrontend (TLS)"]
+        archive["Local Archive\n(SQLite + filesystem)"]
+        web["DICOMWeb HTTP(S)\nfrontend"]
+        scp <--> archive
+        web <--> archive
+    end
+
+    modality <-->|"DICOM-TLS"| scp
+    ae <-->|"DIMSE"| scp
+    viewer <-->|"HTTPS"| web
 ```
 
 ```toml
@@ -249,7 +241,7 @@ tls_key  = "/etc/dicom-broker/key.pem"
 [backend]
 mode = "archive"
 
-[scp]
+[frontend.scp]
 ae_title = "BROKER"
 host = "0.0.0.0"
 port = 2762              # or 11112 for plain DIMSE
@@ -279,30 +271,28 @@ level = "info"
 The broker acts as a transparent DICOMWeb gateway, e.g. to add TLS termination,
 authentication, or routing in front of a DICOMWeb server.
 
-```
-  ┌─────────────────────┐          ┌───────────────────────┐          ┌─────────────────────┐
-  │   DICOMWeb Client   │          │     dicom-broker      │          │   DICOMWeb Server   │
-  │  (viewer / AI app)  │          │                       │          │  (VNA / cloud PACS) │
-  │                     │  HTTPS   │  ┌─────────────────┐  │  HTTPS   │                     │
-  │  QIDO-RS / WADO-RS  │─────────▶│  │  DICOMWeb HTTPS │  │─────────▶│  QIDO-RS / WADO-RS  │
-  │  STOW-RS            │  TLS     │  │  frontend       │  │          │  STOW-RS            │
-  │                     │◀─────────│  └────────┬────────┘  │◀─────────│                     │
-  │                     │          │           │           │          │                     │
-  └─────────────────────┘          │  ┌────────▼────────┐  │          └─────────────────────┘
-                                   │  │  DICOMWeb       │  │
-                                   │  │  backend        │  │
-                                   │  └─────────────────┘  │
-                                   └───────────────────────┘
+```mermaid
+flowchart LR
+    client["DICOMWeb Client\n(viewer / AI app)"]
+    subgraph broker["dicom-broker"]
+        fe["DICOMWeb HTTPS\nfrontend"]
+        be["DICOMWeb\nbackend"]
+        fe --> be
+    end
+    server["DICOMWeb Server\n(VNA / cloud PACS)"]
+
+    client <-->|"HTTPS / TLS"| fe
+    be <-->|"HTTPS"| server
 ```
 
 ```toml
 [frontend]
-mode = "dicomweb"
+mode = "dicom_web"
 tls_cert = "/etc/dicom-broker/cert.pem"
 tls_key  = "/etc/dicom-broker/key.pem"
 
 [backend]
-mode = "dicomweb"
+mode = "dicom_web"
 
 [frontend.dicomweb]
 bind_addr = "0.0.0.0:8443"
@@ -311,6 +301,119 @@ path = "/dicomweb"
 [dicomweb]
 base_url = "https://upstream-pacs.example.org/wado"
 ```
+
+---
+
+## Configuration reference
+
+### `[frontend.scp]` — DIMSE SCP listener
+
+Used when `frontend.mode = "dimse"` or `"both"`.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `ae_title` | string | `"DICOM-BROKER"` | AE title the broker advertises |
+| `host` | string | `"0.0.0.0"` | Listener bind address |
+| `port` | integer | `11112` | Listener TCP port |
+| `max_pdu_length` | integer | `65535` | Maximum PDU size in bytes |
+| `max_associations` | integer | `10` | Maximum concurrent associations |
+
+### `[frontend]` — Frontend settings
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `mode` | string | `"dimse"` | `"dimse"`, `"dicom_web"`, or `"both"` (archive backend only) |
+| `tls_cert` | path | — | PEM certificate chain; enables TLS on both frontends when combined with `tls_key` |
+| `tls_key` | path | — | PEM private key matching `tls_cert` |
+| `tls_version_mode` | string | `"tls_1_3"` | `"tls_1_3"`, `"tls_1_3_with_fallback_1_2"`, or `"tls_1_2"` |
+| `tls_dimse_enabled` | bool | auto | Explicitly enable/disable TLS on the DIMSE frontend (default: enabled when `tls_cert` + `tls_key` are set) |
+| `tls_dicomweb_enabled` | bool | auto | Explicitly enable/disable TLS on the DICOMWeb frontend (default: enabled when `tls_cert` + `tls_key` are set) |
+
+### `[frontend.dicomweb]` — DICOMWeb HTTP frontend
+
+Required when `frontend.mode = "dicom_web"` or `"both"`.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `bind_addr` | string | `"0.0.0.0:8080"` | Bind address and port |
+| `path` | string | `"/dicomweb"` | URL path prefix |
+
+### `[backend]` — Backend selection
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `mode` | string | `"archive"` | `"archive"`, `"dicom_web"`, or `"dimse"` |
+
+### `[dicomweb]` — DICOMWeb backend
+
+Required when `backend.mode = "dicom_web"`.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `base_url` | string | — | Base URL of the DICOMWeb server (no trailing slash) |
+| `use_tls` | bool | auto | Explicitly enable/disable TLS (default: inferred from `https://` prefix or presence of TLS fields) |
+| `tls_server_name` | string | — | SNI hostname override for TLS verification |
+| `tls_ca_cert` | path | — | Custom CA certificate (default: OS trust store) |
+| `tls_client_cert` | path | — | Client certificate for mutual TLS |
+| `tls_client_key` | path | — | Private key for the client certificate |
+
+### `[dimse_client]` — DIMSE SCU backend
+
+Required when `backend.mode = "dimse"` or `frontend.mode = "dicom_web"`.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `host` | string | — | Target PACS hostname or IP |
+| `port` | integer | — | Target PACS TCP port |
+| `calling_ae_title` | string | — | Local AE title for outbound connections |
+| `called_ae_title` | string | — | Remote PACS AE title |
+| `max_connections` | integer | `10` | Maximum concurrent connections |
+| `use_tls` | bool | auto | Explicitly enable/disable TLS (default: inferred from presence of TLS fields) |
+| `tls_server_name` | string | — | SNI hostname; presence enables DICOM-TLS |
+| `tls_ca_cert` | path | — | Custom CA certificate (default: OS trust store) |
+| `tls_client_cert` | path | — | Client certificate for mutual TLS |
+| `tls_client_key` | path | — | Private key for the client certificate |
+| `retrieve_method` | string | `"c_get"` | `"c_get"` or `"c_move"` |
+| `move_aet` | string | — | Local AE title for the C-MOVE listener; required when `retrieve_method = "c_move"`. Accepts `RET<port>` convention. |
+| `move_port` | integer | — | TCP port for the local C-MOVE listener; optional when encoded in `move_aet` via `RET<port>` |
+
+### `[archive]` — Local archive backend
+
+Required when `backend.mode = "archive"`.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `dir` | path | — | Directory for the DICOM file store |
+| `accept_any_aet` | bool | `true` | Accept requests from any calling AE title |
+| `allowed_callers` | array | `[]` | Whitelist of allowed callers (see `[[archive.allowed_callers]]`) |
+
+#### `[[archive.allowed_callers]]`
+
+| Key | Type | Description |
+|---|---|---|
+| `aet` | string | Allowed calling AE title |
+| `ip` | string | Allowed calling IP address |
+
+### `[[move_destinations]]` — C-MOVE routing
+
+One block per named destination. The AE title is matched case-insensitively against the MoveDestination field of incoming C-MOVE-RQ.
+
+| Key | Type | Description |
+|---|---|---|
+| `ae_title` | string | Destination AE title |
+| `host` | string | Target hostname or IP |
+| `port` | integer | Target TCP port |
+| `tls_server_name` | string | SNI hostname; presence enables DICOM-TLS |
+| `tls_ca_cert` | path | Custom CA certificate (default: OS trust store) |
+| `tls_client_cert` | path | Client certificate for mutual TLS |
+| `tls_client_key` | path | Private key for the client certificate |
+
+### `[log]` — Logging
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `level` | string | `"info"` | `"trace"`, `"debug"`, `"info"`, `"warn"`, or `"error"` |
+| `file` | string | — | Log file path; omit to log to stdout only |
 
 ---
 
@@ -362,12 +465,14 @@ like `RET104`, without any broker-side configuration change.
 
 ```toml
 [frontend]
-tls_cert = "/path/to/cert.pem"   # PEM certificate chain
-tls_key  = "/path/to/key.pem"    # PEM private key
+tls_cert         = "/path/to/cert.pem"   # PEM certificate chain
+tls_key          = "/path/to/key.pem"    # PEM private key
+tls_version_mode = "tls_1_3"            # tls_1_3 (default) | tls_1_3_with_fallback_1_2 | tls_1_2
 ```
 
 When set, both the DIMSE SCP and the DICOMWeb HTTP server use this certificate.
-Omit both to run without TLS.
+Omit both to run without TLS. Use `tls_dimse_enabled` / `tls_dicomweb_enabled` to
+enable TLS on only one of the two frontends independently.
 
 ### Backend DICOMWeb TLS
 
