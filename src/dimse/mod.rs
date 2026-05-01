@@ -37,6 +37,8 @@ pub const STATUS_REFUSED_OOR: u16 = 0xA700;
 pub const STATUS_ID_NO_MATCH: u16 = 0xA900;
 /// Failure – unable to process (generic).
 pub const STATUS_FAILURE_CANNOT_UNDERSTAND: u16 = 0xC000;
+/// Failure – processing failure (generic).
+pub const STATUS_FAILURE: u16 = 0x0110;
 /// Warning – sub-operations complete, one or more failures or warnings.
 pub const STATUS_WARNING_SUBOP_INCOMPLETE: u16 = 0xB000;
 
@@ -312,13 +314,13 @@ pub fn build_cmove_rsp_command(
 }
 
 /// Build a C-ECHO-RSP command set.
-pub fn build_cecho_rsp_command(sop_class: &str, msg_id: u16) -> Vec<u8> {
+pub fn build_cecho_rsp_command(sop_class: &str, msg_id: u16, status: u16) -> Vec<u8> {
     let mut tail: Vec<u8> = Vec::new();
     tail.extend(encode_ui_elem(0x0000, 0x0002, sop_class)); // AffectedSOPClassUID
     tail.extend(encode_us_elem(0x0000, 0x0100, C_ECHO_RSP)); // CommandField
     tail.extend(encode_us_elem(0x0000, 0x0120, msg_id));     // MessageIDBeingRespondedTo
     tail.extend(encode_us_elem(0x0000, 0x0800, DATASET_NONE)); // CommandDataSetType
-    tail.extend(encode_us_elem(0x0000, 0x0900, STATUS_SUCCESS)); // Status
+    tail.extend(encode_us_elem(0x0000, 0x0900, status));     // Status
 
     let mut buf = encode_ul_elem(0x0000, 0x0000, tail.len() as u32);
     buf.extend(tail);

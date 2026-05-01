@@ -3,13 +3,7 @@ use anyhow::{anyhow, Result};
 use crate::backend::tls::{self, OutboundTlsPaths};
 use crate::config::DicomWebConfig;
 
-pub struct DicomWebEchoResult {
-    pub endpoint: String,
-    pub status: reqwest::StatusCode,
-    pub used_fallback_head: bool,
-}
-
-pub async fn echo_dicomweb(cfg: &DicomWebConfig) -> Result<DicomWebEchoResult> {
+pub async fn echo_dicomweb(cfg: &DicomWebConfig) -> Result<()> {
     let client = tls::build_reqwest_client(OutboundTlsPaths {
         ca_cert: cfg.tls_ca_cert.as_deref(),
         client_cert: cfg.tls_client_cert.as_deref(),
@@ -26,11 +20,7 @@ pub async fn echo_dicomweb(cfg: &DicomWebConfig) -> Result<DicomWebEchoResult> {
         .map_err(|e| anyhow!("DICOMWeb /health request failed: {}", e))?;
 
     if health_resp.status().is_success() {
-        return Ok(DicomWebEchoResult {
-            endpoint: health_url,
-            status: health_resp.status(),
-            used_fallback_head: false,
-        });
+        return Ok(());
     }
 
     let head_url = base.to_string();
@@ -48,9 +38,5 @@ pub async fn echo_dicomweb(cfg: &DicomWebConfig) -> Result<DicomWebEchoResult> {
         ));
     }
 
-    Ok(DicomWebEchoResult {
-        endpoint: head_url,
-        status: head_resp.status(),
-        used_fallback_head: true,
-    })
+    Ok(())
 }

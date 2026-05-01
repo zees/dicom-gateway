@@ -1,29 +1,450 @@
 //! Backend abstraction: DICOMWeb forwarding, DIMSE SCU, or local file archive.
 
+use std::io::{Read, Write};
 use std::sync::Arc;
 
+use anyhow::{anyhow, Result};
+use dicom_object::InMemDicomObject;
+use dicom_transfer_syntax_registry::entries::{EXPLICIT_VR_LITTLE_ENDIAN, IMPLICIT_VR_LITTLE_ENDIAN};
+use dicom_transfer_syntax_registry::TransferSyntaxIndex;
+use dicom_ul::association::{CloseSocket, SyncAssociation};
+use dicom_ul::ClientAssociation;
 use tokio::sync::Semaphore;
+use tracing::warn;
 
 pub mod tls;
 
 use crate::{
     archive::store::ArchiveStore,
-    config::DimseClientConfig,
-    dicomweb::client::{qido::QidoClient, stow::StowClient, wado::WadoClient},
+    config::{aet_implied_port, DicomWebConfig, DimseClientConfig, RetrieveMethod},
+    dicomweb::client::{
+        echo::echo_dicomweb, qido::QidoClient, stow::StowClient, wado::WadoClient,
+    },
+    dimse::scp::mapping::{cfind_to_qido_params, qido_match_to_cfind_dataset},
+    dimse::scu::{
+        cfind::{execute_cfind, find_study_root_pc},
+        cget::{execute_cget, find_study_root_get_pc, CGetResult},
+        client::{
+            establish_association, establish_association_cget, establish_association_cget_tls,
+            establish_association_cmove, establish_association_cmove_tls,
+            establish_association_cstore, establish_association_cstore_tls,
+            establish_association_echo, establish_association_echo_tls, establish_association_tls,
+        },
+        cmove::{execute_cmove, find_study_root_move_pc},
+        cstore::{execute_cstore, find_pc_for_abstract_syntax},
+        echo::execute_cecho,
+        encode::{encode_identifier_dataset, encode_str, encode_uid},
+    },
 };
+
+// ── Shared data types ──────────────────────────────────────────────────────────
+
+/// Protocol-neutral query for a find/search operation.
+pub struct FindQuery {
+    pub level: String,
+    pub identifier: InMemDicomObject,
+}
+
+/// Hierarchical scope for a retrieve operation.
+pub enum InstanceId {
+    Study   { study_uid: String },
+    Series  { study_uid: String, series_uid: String },
+    Instance { study_uid: String, series_uid: String, sop_uid: String },
+}
+
+/// A single DICOM instance as raw bytes with its key identifiers.
+pub struct InstanceData {
+    pub sop_class_uid: String,
+    pub sop_instance_uid: String,
+    pub transfer_syntax: String,
+    pub bytes: Vec<u8>,
+}
+
+impl From<CGetResult> for InstanceData {
+    fn from(r: CGetResult) -> Self {
+        Self {
+            sop_class_uid: r.sop_class_uid,
+            sop_instance_uid: r.sop_instance_uid,
+            transfer_syntax: r.transfer_syntax_uid,
+            bytes: r.dataset_bytes,
+        }
+    }
+}
+
+// ── Backend enum ───────────────────────────────────────────────────────────────
 
 pub enum Backend {
     /// Forward to a DICOMWeb server (used by DIMSE SCP frontend).
     DicomWeb {
+        config: Arc<DicomWebConfig>,
         qido: Arc<QidoClient>,
         wado: Arc<WadoClient>,
         stow: Arc<StowClient>,
     },
-    /// Reach a PACS via DIMSE SCU (used by DICOMWeb HTTP frontend).
+    /// Reach a PACS via DIMSE SCU (used by DICOMWeb HTTP frontend or DIMSE SCP proxy).
     Dimse {
         config: Arc<DimseClientConfig>,
         semaphore: Arc<Semaphore>,
     },
     /// Local file archive backed by SQLite (used by both frontends).
     LocalArchive(Arc<ArchiveStore>),
+}
+
+// ── BackendTrait ───────────────────────────────────────────────────────────────
+
+pub trait BackendTrait: Send + Sync {
+    async fn echo(&self) -> Result<()>;
+    async fn find(&self, query: &FindQuery) -> Result<Vec<InMemDicomObject>>;
+    async fn retrieve(&self, id: &InstanceId) -> Result<Vec<InstanceData>>;
+    async fn store(&self, instance: &InstanceData) -> Result<()>;
+}
+
+// ── impl BackendTrait for Backend ──────────────────────────────────────────────
+
+impl BackendTrait for Backend {
+    // ── echo ──────────────────────────────────────────────────────────────────
+
+    async fn echo(&self) -> Result<()> {
+        match self {
+            Backend::DicomWeb { config, .. } => {
+                echo_dicomweb(config).await?;
+                Ok(())
+            }
+            Backend::Dimse { config, semaphore } => {
+                let _permit = semaphore.acquire().await?;
+                let cfg = Arc::clone(config);
+                tokio::task::spawn_blocking(move || -> Result<()> {
+                    if cfg.use_tls_enabled() {
+                        do_echo(establish_association_echo_tls(&cfg)?)
+                    } else {
+                        do_echo(establish_association_echo(&cfg)?)
+                    }
+                })
+                .await??;
+                Ok(())
+            }
+            Backend::LocalArchive(store) => {
+                let store = Arc::clone(store);
+                tokio::task::spawn_blocking(move || store.ping()).await??;
+                Ok(())
+            }
+        }
+    }
+
+    // ── find ──────────────────────────────────────────────────────────────────
+
+    async fn find(&self, query: &FindQuery) -> Result<Vec<InMemDicomObject>> {
+        match self {
+            Backend::DicomWeb { qido, .. } => {
+                let filters = cfind_to_qido_params(&query.identifier);
+                let level = query.level.as_str();
+                let resp_level = match level {
+                    "PATIENT" => "STUDY",
+                    "IMAGE"   => "IMAGE",
+                    other     => other,
+                };
+                let matches = match level {
+                    "STUDY" | "PATIENT" => qido.query_studies(&filters).await?,
+                    "SERIES"            => qido.query_series(&filters).await?,
+                    "IMAGE"             => qido.query_instances(&filters).await?,
+                    other => {
+                        warn!(level = other, "Unknown QR level; defaulting to STUDY");
+                        qido.query_studies(&filters).await?
+                    }
+                };
+                matches
+                    .iter()
+                    .map(|m| qido_match_to_cfind_dataset(m, resp_level))
+                    .collect()
+            }
+
+            Backend::Dimse { config, semaphore } => {
+                let permit = Arc::clone(semaphore).acquire_owned().await?;
+                let cfg = Arc::clone(config);
+                // Re-encode identifier to IMPLICIT_VR_LE bytes for execute_cfind.
+                let mut id_bytes = Vec::new();
+                let ts = IMPLICIT_VR_LITTLE_ENDIAN.erased();
+                query.identifier.write_dataset_with_ts(&mut id_bytes, &ts)
+                    .map_err(|e| anyhow!("Failed to encode C-FIND identifier: {e}"))?;
+                tokio::task::spawn_blocking(move || -> Result<Vec<InMemDicomObject>> {
+                    let _permit = permit;
+                    if cfg.use_tls_enabled() {
+                        do_cfind(establish_association_tls(&cfg)?, id_bytes)
+                    } else {
+                        do_cfind(establish_association(&cfg)?, id_bytes)
+                    }
+                })
+                .await?
+            }
+
+            Backend::LocalArchive(store) => {
+                use crate::archive::store::{
+                    cfind_to_archive_filters, instance_row_to_cfind_dataset,
+                    requested_tags, series_row_to_cfind_dataset, study_row_to_cfind_dataset,
+                };
+                let store = Arc::clone(store);
+                let filters = cfind_to_archive_filters(&query.identifier);
+                let req = requested_tags(&query.identifier);
+                let level = query.level.clone();
+                tokio::task::spawn_blocking(move || -> Result<Vec<InMemDicomObject>> {
+                    let rows: Vec<InMemDicomObject> = match level.as_str() {
+                        "SERIES" => store
+                            .find_series(&filters)?
+                            .iter()
+                            .filter_map(|r| series_row_to_cfind_dataset(r, &req).ok())
+                            .collect(),
+                        "IMAGE" | "INSTANCE" => store
+                            .find_instances(&filters)?
+                            .iter()
+                            .filter_map(|r| instance_row_to_cfind_dataset(r, &req).ok())
+                            .collect(),
+                        _ => store
+                            .find_studies(&filters)?
+                            .iter()
+                            .filter_map(|r| study_row_to_cfind_dataset(r, &req).ok())
+                            .collect(),
+                    };
+                    Ok(rows)
+                })
+                .await?
+            }
+        }
+    }
+
+    // ── retrieve ──────────────────────────────────────────────────────────────
+
+    async fn retrieve(&self, id: &InstanceId) -> Result<Vec<InstanceData>> {
+        match self {
+            Backend::DicomWeb { wado, .. } => {
+                let mut rx = match id {
+                    InstanceId::Study { study_uid } =>
+                        wado.retrieve_study(study_uid).await?,
+                    InstanceId::Series { study_uid, series_uid } =>
+                        wado.retrieve_series(study_uid, series_uid).await?,
+                    InstanceId::Instance { study_uid, series_uid, sop_uid } =>
+                        wado.retrieve_instance(study_uid, series_uid, sop_uid).await?,
+                };
+                let ts = EXPLICIT_VR_LITTLE_ENDIAN.erased();
+                let mut results = Vec::new();
+                while let Some(item) = rx.recv().await {
+                    match item {
+                        Err(e) => warn!(error = %e, "WADO-RS instance error during retrieve"),
+                        Ok(wi) => {
+                            let mut bytes = Vec::new();
+                            wi.object
+                                .write_dataset_with_ts(&mut bytes, &ts)
+                                .map_err(|e| anyhow!("Failed to encode WADO-RS instance: {e}"))?;
+                            results.push(InstanceData {
+                                sop_class_uid: wi.sop_class_uid,
+                                sop_instance_uid: wi.sop_instance_uid,
+                                transfer_syntax: EXPLICIT_VR_LITTLE_ENDIAN.uid().to_string(),
+                                bytes,
+                            });
+                        }
+                    }
+                }
+                Ok(results)
+            }
+
+            Backend::Dimse { config, semaphore } => {
+                let permit = Arc::clone(semaphore).acquire_owned().await?;
+                let cfg = Arc::clone(config);
+                let id_bytes = instance_id_to_bytes(id);
+                tokio::task::spawn_blocking(move || -> Result<Vec<InstanceData>> {
+                    let _permit = permit;
+                    let results: Vec<CGetResult> = match &cfg.retrieve_method {
+                        RetrieveMethod::CGet => {
+                            if cfg.use_tls_enabled() {
+                                do_cget(establish_association_cget_tls(&cfg)?, id_bytes)
+                            } else {
+                                do_cget(establish_association_cget(&cfg)?, id_bytes)
+                            }?
+                        }
+                        RetrieveMethod::CMove => {
+                            let move_aet = cfg.move_aet.clone().ok_or_else(|| {
+                                anyhow!("retrieve_method = \"c_move\" requires move_aet")
+                            })?;
+                            let move_port = cfg.move_port
+                                .or_else(|| aet_implied_port(&move_aet))
+                                .ok_or_else(|| anyhow!(
+                                    "C-MOVE: move_port not set and move_aet does not encode a port"
+                                ))?;
+                            if cfg.use_tls_enabled() {
+                                do_cmove(establish_association_cmove_tls(&cfg)?, id_bytes, &move_aet, move_port)
+                            } else {
+                                do_cmove(establish_association_cmove(&cfg)?, id_bytes, &move_aet, move_port)
+                            }?
+                        }
+                    };
+                    Ok(results.into_iter().map(InstanceData::from).collect())
+                })
+                .await?
+            }
+
+            Backend::LocalArchive(store) => {
+                let store = Arc::clone(store);
+                let id = match id {
+                    InstanceId::Study   { study_uid }                      => ("study",    study_uid.clone(),  String::new(), String::new()),
+                    InstanceId::Series  { series_uid, .. }                 => ("series",   series_uid.clone(), String::new(), String::new()),
+                    InstanceId::Instance { sop_uid, .. }                   => ("instance", sop_uid.clone(),    String::new(), String::new()),
+                };
+                tokio::task::spawn_blocking(move || -> Result<Vec<InstanceData>> {
+                    let stored = match id.0 {
+                        "study"    => store.get_instances_for_study(&id.1)?,
+                        "series"   => store.get_instances_for_series(&id.1)?,
+                        _          => store.get_instance(&id.1)?,
+                    };
+                    stored
+                        .into_iter()
+                        .map(|si| {
+                            let bytes = std::fs::read(&si.file_path)
+                                .map_err(|e| anyhow!("Cannot read archive file: {e}"))?;
+                            Ok(InstanceData {
+                                sop_class_uid: si.sop_class_uid,
+                                sop_instance_uid: si.sop_instance_uid,
+                                transfer_syntax: si.transfer_syntax,
+                                bytes,
+                            })
+                        })
+                        .collect()
+                })
+                .await?
+            }
+        }
+    }
+
+    // ── store ─────────────────────────────────────────────────────────────────
+
+    async fn store(&self, instance: &InstanceData) -> Result<()> {
+        match self {
+            Backend::DicomWeb { stow, .. } => {
+                stow.store_instance(&instance.bytes).await?;
+                Ok(())
+            }
+
+            Backend::Dimse { config, semaphore } => {
+                let _permit = semaphore.acquire().await?;
+                let cfg = Arc::clone(config);
+                let sop_classes = vec![(
+                    instance.sop_class_uid.clone(),
+                    instance.transfer_syntax.clone(),
+                )];
+                let bytes = instance.bytes.clone();
+                let sop_class = instance.sop_class_uid.clone();
+                let sop_instance = instance.sop_instance_uid.clone();
+                tokio::task::spawn_blocking(move || -> Result<()> {
+                    if cfg.use_tls_enabled() {
+                        do_cstore_single(establish_association_cstore_tls(&cfg, &sop_classes)?, &sop_class, &sop_instance, bytes)
+                    } else {
+                        do_cstore_single(establish_association_cstore(&cfg, &sop_classes)?, &sop_class, &sop_instance, bytes)
+                    }
+                })
+                .await??;
+                Ok(())
+            }
+
+            Backend::LocalArchive(store) => {
+                use crate::archive::store::extract_instance_metadata;
+                let store = Arc::clone(store);
+                let bytes = instance.bytes.clone();
+                let ts = instance.transfer_syntax.clone();
+                tokio::task::spawn_blocking(move || -> Result<()> {
+                    let obj = {
+                        let ts_entry = IMPLICIT_VR_LITTLE_ENDIAN.erased();
+                        let ts_obj = dicom_transfer_syntax_registry::TransferSyntaxRegistry
+                            .get(&ts)
+                            .unwrap_or(&ts_entry);
+                        InMemDicomObject::read_dataset_with_ts(
+                            std::io::Cursor::new(&bytes),
+                            ts_obj,
+                        )
+                        .map_err(|e| anyhow!("Failed to decode dataset: {e}"))?
+                    };
+                    let meta = extract_instance_metadata(&obj)?;
+                    store.store_instance(&bytes, &ts, &meta)?;
+                    Ok(())
+                })
+                .await??;
+                Ok(())
+            }
+        }
+    }
+}
+
+// ── Helpers ────────────────────────────────────────────────────────────────────
+
+fn do_echo<S>(mut assoc: ClientAssociation<S>) -> Result<()>
+where S: Read + Write + CloseSocket, ClientAssociation<S>: SyncAssociation<S>
+{
+    execute_cecho(&mut assoc, 1)?;
+    let _ = assoc.abort();
+    Ok(())
+}
+
+fn do_cfind<S>(mut assoc: ClientAssociation<S>, id_bytes: Vec<u8>) -> Result<Vec<InMemDicomObject>>
+where S: Read + Write + CloseSocket, ClientAssociation<S>: SyncAssociation<S>
+{
+    let pc_id = find_study_root_pc(&assoc)?;
+    let results = execute_cfind(&mut assoc, pc_id, 1, id_bytes)?;
+    let _ = assoc.release();
+    Ok(results)
+}
+
+fn do_cget<S>(mut assoc: ClientAssociation<S>, id_bytes: Vec<u8>) -> Result<Vec<CGetResult>>
+where S: Read + Write + CloseSocket, ClientAssociation<S>: SyncAssociation<S>
+{
+    let pc_id = find_study_root_get_pc(&assoc)?;
+    let results = execute_cget(&mut assoc, pc_id, 1, id_bytes)?;
+    let _ = assoc.release();
+    Ok(results)
+}
+
+fn do_cmove<S>(
+    mut assoc: ClientAssociation<S>,
+    id_bytes: Vec<u8>,
+    move_aet: &str,
+    move_port: u16,
+) -> Result<Vec<CGetResult>>
+where S: Read + Write + CloseSocket, ClientAssociation<S>: SyncAssociation<S>
+{
+    let pc_id = find_study_root_move_pc(&assoc)?;
+    let results = execute_cmove(&mut assoc, pc_id, 1, id_bytes, move_aet, move_port)?;
+    let _ = assoc.release();
+    Ok(results)
+}
+
+fn do_cstore_single<S>(
+    mut assoc: ClientAssociation<S>,
+    sop_class: &str,
+    sop_instance: &str,
+    bytes: Vec<u8>,
+) -> Result<()>
+where S: Read + Write + CloseSocket, ClientAssociation<S>: SyncAssociation<S>
+{
+    let pc_id = find_pc_for_abstract_syntax(&assoc, sop_class)
+        .ok_or_else(|| anyhow!("No presentation context for {sop_class}"))?;
+    execute_cstore(&mut assoc, pc_id, sop_class, sop_instance, bytes, 1, None)?;
+    let _ = assoc.release();
+    Ok(())
+}
+
+/// Build DIMSE identifier bytes (IMPLICIT_VR_LE) from a retrieve scope.
+fn instance_id_to_bytes(id: &InstanceId) -> Vec<u8> {
+    match id {
+        InstanceId::Study { study_uid } => encode_identifier_dataset(&[
+            (0x0008, 0x0052, encode_str("STUDY")),
+            (0x0020, 0x000D, encode_uid(study_uid)),
+        ]),
+        InstanceId::Series { study_uid, series_uid } => encode_identifier_dataset(&[
+            (0x0008, 0x0052, encode_str("SERIES")),
+            (0x0020, 0x000D, encode_uid(study_uid)),
+            (0x0020, 0x000E, encode_uid(series_uid)),
+        ]),
+        InstanceId::Instance { study_uid, series_uid, sop_uid } => encode_identifier_dataset(&[
+            (0x0008, 0x0052, encode_str("IMAGE")),
+            (0x0020, 0x000D, encode_uid(study_uid)),
+            (0x0020, 0x000E, encode_uid(series_uid)),
+            (0x0008, 0x0018, encode_uid(sop_uid)),
+        ]),
+    }
 }

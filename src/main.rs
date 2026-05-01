@@ -303,13 +303,20 @@ fn build_scp_backend(config: &config::Config) -> Result<Backend> {
                 .ok_or_else(|| anyhow!("[dicomweb] section missing"))?;
             info!("Backend: DICOMWeb — {}", dw.base_url);
             Ok(Backend::DicomWeb {
+                config: Arc::new(dw.clone()),
                 qido: Arc::new(QidoClient::new(dw)),
                 wado: Arc::new(WadoClient::new(dw)),
                 stow: Arc::new(StowClient::new(dw)),
             })
         }
         BackendMode::Dimse => {
-            Err(anyhow!("backend.mode = \"dimse\" is not supported with the DIMSE SCP frontend"))
+            let dmc = config.dimse_client.as_ref()
+                .ok_or_else(|| anyhow!("[dimse_client] section missing for DIMSE backend"))?;
+            info!(host = %dmc.host, port = dmc.port, ae = %dmc.called_ae_title, "Backend: DIMSE SCU");
+            Ok(Backend::Dimse {
+                config: Arc::new(dmc.clone()),
+                semaphore: Arc::new(tokio::sync::Semaphore::new(dmc.max_connections)),
+            })
         }
         BackendMode::Archive => {
             let arc_cfg = config.archive.as_ref()

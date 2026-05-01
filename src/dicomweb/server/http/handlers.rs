@@ -10,17 +10,23 @@ use axum::{
 };
 use tracing::info;
 
-use crate::AppState;
+use crate::{backend::BackendTrait, AppState};
 
 /// `GET /health`
-pub async fn get_health(
-    State(_state): State<Arc<AppState>>,
-) -> Response {
+pub async fn get_health(State(state): State<Arc<AppState>>) -> Response {
     info!("Health: Get health state");
-    (
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, "application/dicom+json")],
-        Json("{ \"status\": \"ok\" }"),
-    )
-        .into_response()
+    match state.backend.echo().await {
+        Ok(_) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/dicom+json")],
+            Json(serde_json::json!({ "status": "ok" })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::CONTENT_TYPE, "application/dicom+json")],
+            Json(serde_json::json!({ "status": "error", "detail": e.to_string() })),
+        )
+            .into_response(),
+    }
 }
