@@ -51,13 +51,13 @@ which translates and forwards them to a DICOMWeb server.
 
 ```mermaid
 flowchart LR
-    client["Legacy DICOM App\n(modality / PACS)"]
+    client["Legacy DICOM App<br/>(modality / PACS)"]
     subgraph broker["dicom-broker"]
-        fe["DIMSE SCP\nfrontend"]
-        be["DICOMWeb\nbackend"]
+        fe["DIMSE SCP<br/>frontend"]
+        be["DICOMWeb<br/>backend"]
         fe --> be
     end
-    server["DICOMWeb Server\n(VNA / cloud PACS)"]
+    server["DICOMWeb Server<br/>(VNA / cloud PACS)"]
 
     client <-->|"DIMSE / TCP"| fe
     be <-->|"HTTPS"| server
@@ -91,13 +91,13 @@ from the calling AE to the broker is encrypted.
 
 ```mermaid
 flowchart LR
-    client["Legacy DICOM App\n(TLS-capable)"]
+    client["Legacy DICOM App<br/>(TLS-capable)"]
     subgraph broker["dicom-broker"]
-        fe["DIMSE SCP\nfrontend (TLS)"]
-        be["DICOMWeb\nbackend"]
+        fe["DIMSE SCP<br/>frontend (TLS)"]
+        be["DICOMWeb<br/>backend"]
         fe --> be
     end
-    server["DICOMWeb Server\n(VNA / cloud PACS)"]
+    server["DICOMWeb Server<br/>(VNA / cloud PACS)"]
 
     client <-->|"DICOM-TLS / TCP"| fe
     be <-->|"HTTPS"| server
@@ -130,13 +130,13 @@ REST; the broker translates and forwards to a legacy DIMSE-only PACS.
 
 ```mermaid
 flowchart LR
-    client["DICOMWeb Client\n(viewer / AI app)"]
+    client["DICOMWeb Client<br/>(viewer / AI app)"]
     subgraph broker["dicom-broker"]
-        fe["DICOMWeb HTTP\nfrontend"]
-        be["DIMSE SCU\nbackend"]
+        fe["DICOMWeb HTTP<br/>frontend"]
+        be["DIMSE SCU<br/>backend"]
         fe --> be
     end
-    server["Legacy PACS\n(DIMSE only)"]
+    server["Legacy PACS<br/>(DIMSE only)"]
 
     client <-->|"HTTP"| fe
     be <-->|"DIMSE / TCP"| server
@@ -169,13 +169,13 @@ Fully encrypted end-to-end: HTTPS inbound from the client, DICOM-TLS outbound to
 
 ```mermaid
 flowchart LR
-    client["DICOMWeb Client\n(viewer / AI app)"]
+    client["DICOMWeb Client<br/>(viewer / AI app)"]
     subgraph broker["dicom-broker"]
-        fe["DICOMWeb HTTPS\nfrontend"]
-        be["DIMSE-TLS SCU\nbackend"]
+        fe["DICOMWeb HTTPS<br/>frontend"]
+        be["DIMSE-TLS SCU<br/>backend"]
         fe --> be
     end
-    server["Legacy PACS\n(DICOM-TLS)"]
+    server["Legacy PACS<br/>(DICOM-TLS)"]
 
     client <-->|"HTTPS / TLS"| fe
     be <-->|"DICOM-TLS / TCP"| server
@@ -215,14 +215,14 @@ Modalities store via DIMSE; viewers retrieve via DICOMWeb (or vice versa).
 
 ```mermaid
 flowchart LR
-    modality["DICOM Modality\n(C-STORE sender)"]
-    ae["Legacy DICOM AE\n(C-FIND / C-GET)"]
-    viewer["DICOMWeb Client\n(viewer / AI app)"]
+    modality["DICOM Modality<br/>(C-STORE sender)"]
+    ae["Legacy DICOM AE<br/>(C-FIND / C-GET)"]
+    viewer["DICOMWeb Client<br/>(viewer / AI app)"]
 
     subgraph broker["dicom-broker"]
-        scp["DIMSE SCP\nfrontend (TLS)"]
-        archive["Local Archive\n(SQLite + filesystem)"]
-        web["DICOMWeb HTTP(S)\nfrontend"]
+        scp["DIMSE SCP<br/>frontend (TLS)"]
+        archive["Local Archive<br/>(SQLite + filesystem)"]
+        web["DICOMWeb HTTP(S)<br/>frontend"]
         scp <--> archive
         web <--> archive
     end
@@ -273,13 +273,13 @@ authentication, or routing in front of a DICOMWeb server.
 
 ```mermaid
 flowchart LR
-    client["DICOMWeb Client\n(viewer / AI app)"]
+    client["DICOMWeb Client<br/>(viewer / AI app)"]
     subgraph broker["dicom-broker"]
-        fe["DICOMWeb HTTPS\nfrontend"]
-        be["DICOMWeb\nbackend"]
+        fe["DICOMWeb HTTPS<br/>frontend"]
+        be["DICOMWeb<br/>backend"]
         fe --> be
     end
-    server["DICOMWeb Server\n(VNA / cloud PACS)"]
+    server["DICOMWeb Server<br/>(VNA / cloud PACS)"]
 
     client <-->|"HTTPS / TLS"| fe
     be <-->|"HTTPS"| server
