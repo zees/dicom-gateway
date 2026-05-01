@@ -30,9 +30,9 @@ For the "Local Archive" backend, both frontends can run simultaneously (`fronten
 | C-GET | WADO-RS retrieve / Local Archive read |
 | C-MOVE | WADO-RS / Local Archive read → C-STORE SCU to move destination |
 | C-STORE | STOW-RS store / Local Archive write |
-| C-ECHO | http /health or HEAD |
+| C-ECHO | Check /health endpoint (fallback: make HEAD request) |
 | QIDO-RS | C-FIND / Local Archive lookup |
-| WADO-RS | C-GET / Local Archive read |
+| WADO-RS | C-GET or C-MOVE / Local Archive read |
 | STOW-RS | C-STORE / Local Archive write |
 
 ---
