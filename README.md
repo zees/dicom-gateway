@@ -43,6 +43,7 @@ For the "Local Archive" backend, both frontends can run simultaneously (`fronten
 - [arc42 documentation](architecture/arc42/index.md) — goals, constraints, building blocks, decisions, risks, glossary
 - [Use cases](architecture/usecases.md) — six annotated deployment scenarios with config examples
 - [Configuration reference](architecture/configuration.md) — all TOML keys, TLS options, C-MOVE destinations
+- [OpenAPI specification](openapi.yaml) — DICOMweb HTTP frontend (QIDO-RS, WADO-RS, STOW-RS)
 
 ---
 
