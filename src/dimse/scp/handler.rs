@@ -4,7 +4,7 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::sync::Arc;
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, Result};
 use dicom_encoding::transfer_syntax::TransferSyntaxIndex;
 use dicom_object::InMemDicomObject;
 use dicom_transfer_syntax_registry::TransferSyntaxRegistry;
@@ -22,13 +22,8 @@ use dicom_ul::{
 use tracing::{debug, error, info, warn};
 
 use crate::{
-    archive::store::{
-        cfind_to_archive_filters, extract_instance_metadata, instance_row_to_cfind_dataset,
-        requested_tags, series_row_to_cfind_dataset, study_row_to_cfind_dataset,
-    },
-    backend::{Backend, BackendTrait},
+    backend::{Backend, BackendTrait, FindQuery, InstanceData, InstanceId},
     config::{Config, DimseClientConfig},
-    dicomweb::client::qido::QidoClient,
     dimse::scu::{
         client::{establish_association_cstore, establish_association_cstore_tls},
         cstore::{execute_cstore, find_pc_for_abstract_syntax},
@@ -47,15 +42,9 @@ use crate::dimse::{
     STUDY_ROOT_FIND, STUDY_ROOT_GET, STUDY_ROOT_MOVE,
     VERIFICATION_SOP_CLASS,
 };
-use super::mapping::{cget_uids, cfind_to_qido_params, qido_match_to_cfind_dataset, query_level};
+use super::mapping::{cget_uids, query_level};
 
 // ── Sub-op instances ──────────────────────────────────────────────────────────
-
-struct SubopInstance {
-    sop_class_uid: String,
-    sop_instance_uid: String,
-    object: InMemDicomObject,
-}
 
 /// A fully-encoded instance ready to be forwarded via C-STORE to a move destination.
 struct CmoveItem {
@@ -430,31 +419,22 @@ where
 
 // ── C-STORE ───────────────────────────────────────────────────────────────────
 
-/// Returns `(study_uid, series_uid)` when available from an already-decoded object
-/// (LocalArchive path), or empty strings when the raw bytes were forwarded as-is.
 async fn handle_cstore(
     cmd: &DimseCommand,
     data_bytes: &[u8],
     ts_uid: &str,
     backend: &Backend,
 ) -> Result<(String, String)> {
-    match backend {
-        Backend::DicomWeb { stow, .. } => {
-            stow.store_instance(data_bytes).await?;
-            info!(msg_id = cmd.message_id, "C-STORE forwarded to STOW-RS");
-            Ok((String::new(), String::new()))
-        }
-        Backend::Dimse { .. } => {
-            Err(anyhow!("DIMSE SCU backend is not supported for DIMSE SCP frontend"))
-        }
-        Backend::LocalArchive(store) => {
-            let obj = tokio::task::block_in_place(|| decode_dataset(data_bytes, ts_uid))?;
-            let meta = extract_instance_metadata(&obj)?;
-            tokio::task::block_in_place(|| store.store_instance(data_bytes, ts_uid, &meta))?;
-            info!(msg_id = cmd.message_id, sop = %meta.sop_instance_uid, "C-STORE archived");
-            Ok((meta.study_instance_uid.clone(), meta.series_instance_uid.clone()))
-        }
-    }
+    let instance = InstanceData {
+        sop_class_uid: cmd.affected_sop_class.clone(),
+        sop_instance_uid: cmd.affected_sop_instance.clone(),
+        transfer_syntax: ts_uid.to_string(),
+        bytes: data_bytes.to_vec(),
+    };
+    backend.store(&instance).await
+        .map_err(|e| anyhow!("C-STORE backend error: {e}"))?;
+    info!(msg_id = cmd.message_id, sop = %cmd.affected_sop_instance, "C-STORE stored via backend");
+    Ok((String::new(), String::new()))
 }
 
 // ── C-FIND ────────────────────────────────────────────────────────────────────
@@ -486,35 +466,9 @@ where
         }
     }
 
-    let matches: Vec<InMemDicomObject> = match backend {
-        Backend::DicomWeb { qido, .. } => cfind_dicomweb(&identifier, &level, qido).await?,
-        Backend::Dimse { .. } => {
-            return Err(anyhow!("DIMSE SCU backend is not supported for DIMSE SCP frontend"));
-        }
-        Backend::LocalArchive(store) => {
-            let filters = cfind_to_archive_filters(&identifier);
-            let req = requested_tags(&identifier);
-            tokio::task::block_in_place(|| {
-                match level.as_str() {
-                    "STUDY" | "PATIENT" => store
-                        .find_studies(&filters)
-                        .and_then(|rows| rows.iter().map(|r| study_row_to_cfind_dataset(r, &req)).collect()),
-                    "SERIES" => store
-                        .find_series(&filters)
-                        .and_then(|rows| rows.iter().map(|r| series_row_to_cfind_dataset(r, &req)).collect()),
-                    "IMAGE" => store
-                        .find_instances(&filters)
-                        .and_then(|rows| rows.iter().map(|r| instance_row_to_cfind_dataset(r, &req)).collect()),
-                    other => {
-                        warn!(level = other, "Unknown QR level; defaulting to STUDY");
-                        store
-                            .find_studies(&filters)
-                            .and_then(|rows| rows.iter().map(|r| study_row_to_cfind_dataset(r, &req)).collect())
-                    }
-                }
-            })?
-        }
-    };
+    let query = FindQuery { level: level.clone(), identifier };
+    let matches = backend.find(&query).await
+        .map_err(|e| anyhow!("C-FIND backend error: {e}"))?;
 
     let total = matches.len();
     for (i, dataset) in matches.iter().enumerate() {
@@ -538,25 +492,6 @@ where
     );
     tokio::task::block_in_place(|| send_command(assoc, ctx_id, cmd_bytes))?;
     Ok(())
-}
-
-async fn cfind_dicomweb(
-    identifier: &InMemDicomObject,
-    level: &str,
-    qido: &QidoClient,
-) -> Result<Vec<InMemDicomObject>> {
-    let filters = cfind_to_qido_params(identifier);
-    let resp_level = match level { "PATIENT" => "STUDY", "IMAGE" => "IMAGE", other => other };
-    let qido_matches = match level {
-        "STUDY" | "PATIENT" => qido.query_studies(&filters).await?,
-        "SERIES"            => qido.query_series(&filters).await?,
-        "IMAGE"             => qido.query_instances(&filters).await?,
-        other => {
-            warn!(level = other, "Unknown QR level; defaulting to STUDY");
-            qido.query_studies(&filters).await?
-        }
-    };
-    qido_matches.iter().map(|m| qido_match_to_cfind_dataset(m, resp_level)).collect()
 }
 
 // ── C-GET ─────────────────────────────────────────────────────────────────────
@@ -583,143 +518,68 @@ where
     let (study_uid, series_uid, sop_uid) = cget_uids(&identifier);
     let study_uid = study_uid.ok_or_else(|| anyhow!("C-GET-RQ missing StudyInstanceUID"))?;
 
+    let id = match level.as_str() {
+        "SERIES" => InstanceId::Series {
+            study_uid,
+            series_uid: series_uid.ok_or_else(|| anyhow!("C-GET SERIES missing SeriesInstanceUID"))?,
+        },
+        "IMAGE" => InstanceId::Instance {
+            study_uid,
+            series_uid: series_uid.ok_or_else(|| anyhow!("C-GET IMAGE missing SeriesInstanceUID"))?,
+            sop_uid: sop_uid.ok_or_else(|| anyhow!("C-GET IMAGE missing SOPInstanceUID"))?,
+        },
+        other => {
+            if other != "STUDY" && other != "PATIENT" {
+                warn!(level = other, "Unknown QR level for C-GET; defaulting to STUDY");
+            }
+            InstanceId::Study { study_uid }
+        }
+    };
+
+    let instances = backend.retrieve(&id).await
+        .map_err(|e| anyhow!("C-GET backend retrieve error: {e}"))?;
+
     let mut completed: u16 = 0;
     let mut failed: u16 = 0;
     let mut warnings: u16 = 0;
     let mut next_msg_id: u16 = cmd.message_id.wrapping_add(1);
 
-    match backend {
-        Backend::Dimse { .. } => {
-            return Err(anyhow!("DIMSE SCU backend is not supported for DIMSE SCP frontend"));
-        }
-        Backend::DicomWeb { wado, .. } => {
-            let mut rx = match level.as_str() {
-                "STUDY" | "PATIENT" => wado.retrieve_study(&study_uid).await?,
-                "SERIES" => {
-                    let s = series_uid.ok_or_else(|| anyhow!("C-GET SERIES missing SeriesInstanceUID"))?;
-                    wado.retrieve_series(&study_uid, &s).await?
+    for instance in &instances {
+        let (study_uid, series_uid) = extract_transfer_uids(&instance.bytes, &instance.transfer_syntax);
+        match tokio::task::block_in_place(|| {
+            do_cstore_subop_raw(
+                assoc,
+                &instance.sop_class_uid,
+                &instance.sop_instance_uid,
+                instance.bytes.clone(),
+                &instance.transfer_syntax,
+                &mut next_msg_id,
+            )
+        }) {
+            Ok(status) => {
+                update_counters(status, &mut completed, &mut failed, &mut warnings);
+                if status == 0x0000 || status & 0xF000 == 0xB000 {
+                    broker.push_outgoing(TransferEntry {
+                        seq: broker.next_seq(),
+                        sop_instance_uid: instance.sop_instance_uid.clone(),
+                        sop_class_uid: instance.sop_class_uid.clone(),
+                        study_instance_uid: study_uid,
+                        series_instance_uid: series_uid,
+                        peer_aet: dest_aet.to_string(),
+                        peer_addr: dest_addr.to_string(),
+                        incoming: false,
+                        time: std::time::SystemTime::now(),
+                    });
                 }
-                "IMAGE" => {
-                    let s = series_uid.ok_or_else(|| anyhow!("C-GET IMAGE missing SeriesInstanceUID"))?;
-                    let i = sop_uid.ok_or_else(|| anyhow!("C-GET IMAGE missing SOPInstanceUID"))?;
-                    wado.retrieve_instance(&study_uid, &s, &i).await?
-                }
-                other => {
-                    warn!(level = other, "Unknown QR level for C-GET; defaulting to STUDY");
-                    wado.retrieve_study(&study_uid).await?
-                }
-            };
-
-            while let Some(result) = rx.recv().await {
-                let subop_opt = match result {
-                    Err(e) => { error!(error = %e, "WADO-RS instance error"); failed += 1; None }
-                    Ok(wi) => {
-                        use dicom_core::Tag;
-                        const STUDY_UID:  Tag = Tag(0x0020, 0x000D);
-                        const SERIES_UID: Tag = Tag(0x0020, 0x000E);
-                        let study = wi.object.element_opt(STUDY_UID)
-                            .ok().flatten().and_then(|e| e.to_str().ok().map(|s| s.trim().to_string()))
-                            .unwrap_or_default();
-                        let series = wi.object.element_opt(SERIES_UID)
-                            .ok().flatten().and_then(|e| e.to_str().ok().map(|s| s.trim().to_string()))
-                            .unwrap_or_default();
-                        Some((SubopInstance {
-                            sop_class_uid: wi.sop_class_uid,
-                            sop_instance_uid: wi.sop_instance_uid,
-                            object: wi.object,
-                        }, study, series))
-                    }
-                };
-                if let Some((subop, study_uid, series_uid)) = subop_opt {
-                    match tokio::task::block_in_place(|| do_cstore_subop(assoc, &subop, &mut next_msg_id)) {
-                        Ok(status) => {
-                            update_counters(status, &mut completed, &mut failed, &mut warnings);
-                            if status == 0x0000 || status & 0xF000 == 0xB000 {
-                                broker.push_outgoing(TransferEntry {
-                                    seq: broker.next_seq(),
-                                    sop_instance_uid: subop.sop_instance_uid.clone(),
-                                    sop_class_uid: subop.sop_class_uid.clone(),
-                                    study_instance_uid: study_uid,
-                                    series_instance_uid: series_uid,
-                                    peer_aet: dest_aet.to_string(),
-                                    peer_addr: dest_addr.to_string(),
-                                    incoming: false,
-                                    time: std::time::SystemTime::now(),
-                                });
-                            }
-                        }
-                        Err(e) => { error!(error = %e, "C-STORE sub-op failed"); failed += 1; }
-                    }
-                }
-                let rsp = build_cget_rsp_command(
-                    &cmd.affected_sop_class, cmd.message_id, STATUS_PENDING,
-                    0, completed, failed, warnings,
-                );
-                tokio::task::block_in_place(|| send_command(assoc, ctx_id, rsp))?;
             }
+            Err(e) => { error!(error = %e, "C-STORE sub-op failed"); failed += 1; }
         }
 
-        Backend::LocalArchive(store) => {
-            let stored = tokio::task::block_in_place(|| {
-                match level.as_str() {
-                    "STUDY" | "PATIENT" => store.get_instances_for_study(&study_uid),
-                    "SERIES" => {
-                        let s = series_uid.ok_or_else(|| anyhow!("C-GET SERIES missing SeriesInstanceUID"))?;
-                        store.get_instances_for_series(&s)
-                    }
-                    "IMAGE" => {
-                        let s = sop_uid.ok_or_else(|| anyhow!("C-GET IMAGE missing SOPInstanceUID"))?;
-                        store.get_instance(&s)
-                    }
-                    other => {
-                        warn!(level = other, "Unknown QR level for archive C-GET; defaulting to STUDY");
-                        store.get_instances_for_study(&study_uid)
-                    }
-                }
-            })?;
-
-            for si in &stored {
-                let subop_result = tokio::task::block_in_place(|| {
-                    let raw = std::fs::read(&si.file_path)
-                        .with_context(|| format!("Cannot read {}", si.file_path.display()))?;
-                    Ok::<(Vec<u8>, String), anyhow::Error>((raw, si.transfer_syntax.clone()))
-                });
-
-                match subop_result {
-                    Err(e) => { error!(error = %e, "Failed to load archived instance"); failed += 1; }
-                    Ok((raw, stored_ts)) => {
-                        let (study_uid, series_uid) = extract_transfer_uids(&raw, &stored_ts);
-                        match tokio::task::block_in_place(|| {
-                            do_cstore_subop_raw(assoc, &si.sop_class_uid, &si.sop_instance_uid, raw, &stored_ts, &mut next_msg_id)
-                        }) {
-                            Ok(status) => {
-                                update_counters(status, &mut completed, &mut failed, &mut warnings);
-                                if status == 0x0000 || status & 0xF000 == 0xB000 {
-                                    broker.push_outgoing(TransferEntry {
-                                        seq: broker.next_seq(),
-                                        sop_instance_uid: si.sop_instance_uid.clone(),
-                                        sop_class_uid: si.sop_class_uid.clone(),
-                                        study_instance_uid: study_uid,
-                                        series_instance_uid: series_uid,
-                                        peer_aet: dest_aet.to_string(),
-                                        peer_addr: dest_addr.to_string(),
-                                        incoming: false,
-                                        time: std::time::SystemTime::now(),
-                                    });
-                                }
-                            }
-                            Err(e) => { error!(error = %e, "C-STORE sub-op failed"); failed += 1; }
-                        }
-                    }
-                }
-
-                let rsp = build_cget_rsp_command(
-                    &cmd.affected_sop_class, cmd.message_id, STATUS_PENDING,
-                    0, completed, failed, warnings,
-                );
-                tokio::task::block_in_place(|| send_command(assoc, ctx_id, rsp))?;
-            }
-        }
+        let rsp = build_cget_rsp_command(
+            &cmd.affected_sop_class, cmd.message_id, STATUS_PENDING,
+            0, completed, failed, warnings,
+        );
+        tokio::task::block_in_place(|| send_command(assoc, ctx_id, rsp))?;
     }
 
     let final_status = if failed == 0 && warnings == 0 {
@@ -857,114 +717,47 @@ where
     let (study_uid, series_uid, sop_uid) = cget_uids(&identifier);
     let study_uid = study_uid.ok_or_else(|| anyhow!("C-MOVE missing StudyInstanceUID"))?;
 
+    let id = match level.as_str() {
+        "SERIES" => InstanceId::Series {
+            study_uid,
+            series_uid: series_uid.ok_or_else(|| anyhow!("C-MOVE SERIES missing SeriesInstanceUID"))?,
+        },
+        "IMAGE" => InstanceId::Instance {
+            study_uid,
+            series_uid: series_uid.ok_or_else(|| anyhow!("C-MOVE IMAGE missing SeriesInstanceUID"))?,
+            sop_uid: sop_uid.ok_or_else(|| anyhow!("C-MOVE IMAGE missing SOPInstanceUID"))?,
+        },
+        other => {
+            if other != "STUDY" && other != "PATIENT" {
+                warn!(level = other, "Unknown QR level for C-MOVE; defaulting to STUDY");
+            }
+            InstanceId::Study { study_uid }
+        }
+    };
+
+    let raw_instances = backend.retrieve(&id).await
+        .map_err(|e| anyhow!("C-MOVE backend retrieve error: {e}"))?;
+
     // ── Collect instances from the backend ────────────────────────────────────
     let mut items: Vec<CmoveItem> = Vec::new();
-    let mut prefetch_failed: u16 = 0;
+    let prefetch_failed: u16 = 0;
 
-    match backend {
-        Backend::DicomWeb { wado, .. } => {
-            let mut rx = match level.as_str() {
-                "STUDY" | "PATIENT" => wado.retrieve_study(&study_uid).await?,
-                "SERIES" => {
-                    let s = series_uid
-                        .ok_or_else(|| anyhow!("C-MOVE SERIES missing SeriesInstanceUID"))?;
-                    wado.retrieve_series(&study_uid, &s).await?
-                }
-                "IMAGE" => {
-                    let s = series_uid
-                        .ok_or_else(|| anyhow!("C-MOVE IMAGE missing SeriesInstanceUID"))?;
-                    let i = sop_uid
-                        .ok_or_else(|| anyhow!("C-MOVE IMAGE missing SOPInstanceUID"))?;
-                    wado.retrieve_instance(&study_uid, &s, &i).await?
-                }
-                other => {
-                    warn!(level = other, "Unknown QR level for C-MOVE; defaulting to STUDY");
-                    wado.retrieve_study(&study_uid).await?
-                }
-            };
-            while let Some(result) = rx.recv().await {
-                match result {
-                    Err(e) => {
-                        error!(error = %e, "WADO-RS error during C-MOVE prefetch");
-                        prefetch_failed += 1;
-                    }
-                    Ok(wi) => {
-                        use dicom_core::Tag;
-                        const STUDY_UID:  Tag = Tag(0x0020, 0x000D);
-                        const SERIES_UID: Tag = Tag(0x0020, 0x000E);
-                        let study = wi.object.element_opt(STUDY_UID)
-                            .ok().flatten().and_then(|e| e.to_str().ok().map(|s| s.trim().to_string()))
-                            .unwrap_or_default();
-                        let series = wi.object.element_opt(SERIES_UID)
-                            .ok().flatten().and_then(|e| e.to_str().ok().map(|s| s.trim().to_string()))
-                            .unwrap_or_default();
-                        match tokio::task::block_in_place(|| encode_dataset(&wi.object, EXPLICIT_VR_LE)) {
-                            Ok(bytes) => items.push(CmoveItem {
-                                sop_class_uid: wi.sop_class_uid,
-                                sop_instance_uid: wi.sop_instance_uid,
-                                study_instance_uid: study,
-                                series_instance_uid: series,
-                                dataset_bytes: bytes,
-                                transfer_syntax: EXPLICIT_VR_LE.to_string(),
-                            }),
-                            Err(e) => {
-                                error!(error = %e, "Failed to encode WADO-RS instance for C-MOVE");
-                                prefetch_failed += 1;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        Backend::LocalArchive(store) => {
-            let stored = tokio::task::block_in_place(|| {
-                match level.as_str() {
-                    "STUDY" | "PATIENT" => store.get_instances_for_study(&study_uid),
-                    "SERIES" => {
-                        let s = series_uid
-                            .ok_or_else(|| anyhow!("C-MOVE SERIES missing SeriesInstanceUID"))?;
-                        store.get_instances_for_series(&s)
-                    }
-                    "IMAGE" => {
-                        let i = sop_uid
-                            .ok_or_else(|| anyhow!("C-MOVE IMAGE missing SOPInstanceUID"))?;
-                        store.get_instance(&i)
-                    }
-                    other => {
-                        warn!(level = other, "Unknown QR level for C-MOVE; defaulting to STUDY");
-                        store.get_instances_for_study(&study_uid)
-                    }
-                }
-            })?;
-            for si in &stored {
-                match std::fs::read(&si.file_path) {
-                    Err(e) => {
-                        error!(error = %e, path = %si.file_path.display(), "Cannot read archive file for C-MOVE");
-                        prefetch_failed += 1;
-                    }
-                    Ok(bytes) => {
-                        let (study_uid, series_uid) = extract_transfer_uids(&bytes, &si.transfer_syntax);
-                        items.push(CmoveItem {
-                            sop_class_uid: si.sop_class_uid.clone(),
-                            sop_instance_uid: si.sop_instance_uid.clone(),
-                            study_instance_uid: study_uid,
-                            series_instance_uid: series_uid,
-                            dataset_bytes: bytes,
-                            transfer_syntax: si.transfer_syntax.clone(),
-                        });
-                    }
-                }
-            }
-        }
-        Backend::Dimse { .. } => {
-            return Err(anyhow!("DIMSE SCU backend is not supported for C-MOVE"));
-        }
+    for instance in raw_instances {
+        let (study_uid, series_uid) = extract_transfer_uids(&instance.bytes, &instance.transfer_syntax);
+        items.push(CmoveItem {
+            sop_class_uid: instance.sop_class_uid,
+            sop_instance_uid: instance.sop_instance_uid,
+            study_instance_uid: study_uid,
+            series_instance_uid: series_uid,
+            dataset_bytes: instance.bytes,
+            transfer_syntax: instance.transfer_syntax,
+        });
     }
 
     info!(instances = items.len(), prefetch_failed, "C-MOVE: collected instances");
 
     // ── Forward to destination via C-STORE SCU ────────────────────────────────
-    let (mut completed, mut failed, warnings) = if items.is_empty() {
+    let (completed, mut failed, warnings) = if items.is_empty() {
         (0u16, 0u16, 0u16)
     } else {
         let mut sop_classes: Vec<(String, String)> = items
@@ -1044,38 +837,6 @@ where
     );
     tokio::task::block_in_place(|| send_command(assoc, ctx_id, rsp))?;
     Ok(())
-}
-
-/// Send one C-STORE sub-op command+data, receive C-STORE-RSP.
-/// Must be called inside block_in_place.
-fn do_cstore_subop<S>(
-    assoc: &mut ServerAssociation<S>,
-    subop: &SubopInstance,
-    next_msg_id: &mut u16,
-) -> Result<u16>
-where
-    S: Read + Write + CloseSocket,
-    ServerAssociation<S>: SyncAssociation<S>,
-{
-    let (store_ctx_id, store_ts) = find_presentation_context(assoc, &subop.sop_class_uid)
-        .ok_or_else(|| anyhow!("No presentation context for SOP class {}", subop.sop_class_uid))?;
-
-    let dataset_bytes = encode_dataset(&subop.object, &store_ts)?;
-    let msg_id = *next_msg_id;
-    *next_msg_id = next_msg_id.wrapping_add(1);
-
-    let store_cmd = build_cstore_rq_command(&subop.sop_class_uid, msg_id, &subop.sop_instance_uid);
-    let send_max_pdu = assoc.requestor_max_pdu_length();
-
-    debug!(sop_instance = %subop.sop_instance_uid, ctx_id = store_ctx_id,
-           ts = %store_ts, bytes = dataset_bytes.len(), "Sending C-STORE-RQ");
-
-    send_command(assoc, store_ctx_id, store_cmd)?;
-    send_data_chunked(assoc, store_ctx_id, dataset_bytes, send_max_pdu as usize)?;
-
-    let status = receive_cstore_rsp(assoc)?;
-    debug!(status, "C-STORE-RSP received");
-    Ok(status)
 }
 
 /// Send one C-STORE sub-op using raw bytes, transcoding only if the stored

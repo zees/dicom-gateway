@@ -310,7 +310,13 @@ fn build_scp_backend(config: &config::Config) -> Result<Backend> {
             })
         }
         BackendMode::Dimse => {
-            Err(anyhow!("backend.mode = \"dimse\" is not supported with the DIMSE SCP frontend"))
+            let dmc = config.dimse_client.as_ref()
+                .ok_or_else(|| anyhow!("[dimse_client] section missing for DIMSE backend"))?;
+            info!(host = %dmc.host, port = dmc.port, ae = %dmc.called_ae_title, "Backend: DIMSE SCU");
+            Ok(Backend::Dimse {
+                config: Arc::new(dmc.clone()),
+                semaphore: Arc::new(tokio::sync::Semaphore::new(dmc.max_connections)),
+            })
         }
         BackendMode::Archive => {
             let arc_cfg = config.archive.as_ref()
