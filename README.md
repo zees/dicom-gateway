@@ -40,6 +40,7 @@ For the "Local Archive" backend, both frontends can run simultaneously (`fronten
 ## Architecture
 
 - [Architecture overview](architecture/overview.md) — internal structure, BackendTrait, data flows, async/blocking boundary
+- [arc42 documentation](architecture/arc42/index.md) — goals, constraints, building blocks, decisions, risks, glossary
 - [Use cases](architecture/usecases.md) — six annotated deployment scenarios with config examples
 - [Configuration reference](architecture/configuration.md) — all TOML keys, TLS options, C-MOVE destinations
 
