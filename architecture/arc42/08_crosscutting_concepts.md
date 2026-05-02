@@ -40,4 +40,4 @@ Single TOML file, loaded once at startup. All config is strongly typed via `serd
 - TLS is opt-in per interface; plain connections are allowed by default for backward compatibility.
 - AE title / IP allowlisting available for the archive backend.
 - No credentials beyond TLS private keys; keys are read from the filesystem at startup.
-- `RET<port>` auto-routing never uses TLS, limiting blast radius to the local network segment.
+- `RET<port>` auto-routing never uses TLS; the destination is always the IP of the calling AE, so data cannot be redirected to an arbitrary third party.

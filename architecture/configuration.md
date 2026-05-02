@@ -192,3 +192,24 @@ tls_ca_cert      = "/path/to/ca.pem"    # optional: custom CA (default: OS trust
 tls_client_cert  = "/path/to/cert.pem"  # optional: mutual TLS client certificate
 tls_client_key   = "/path/to/key.pem"   # optional: mutual TLS private key
 ```
+
+## Config GUI
+
+The configuration can also changed with the Config GUI application.
+
+### Building
+
+```bash
+cargo build --release --bin=dicom-broker-config
+```
+
+The resulting binary is at `target/release/dicom-broker-config` (Linux) or
+`target\release\dicom-broker-config.exe` (Windows).
+
+### Broker Configuration
+
+![Broker Configuration](images/config_broker.png)
+
+### Archive Configuration
+
+![Archive Configuration](images/config_archive.png)

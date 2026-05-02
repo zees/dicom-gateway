@@ -3,6 +3,8 @@
 A configurable DICOM broker written in Rust, bridging DIMSE and DICOMWeb transports.
 Designed to run as a Windows Service or a Linux systemd service.
 
+![DICOM Broker TUI](architecture/images/broker_tui.png)
+
 ## Features
 
 ### Frontends (inbound)
@@ -59,6 +61,12 @@ See [architecture/configuration.md](architecture/configuration.md) for the full 
 ## Building & Installation
 
 See [INSTALL.md](INSTALL.md) for build instructions, systemd and Windows Service setup, and how to run interactively.
+
+## Authors
+
+Original Author:
+
+Christof Schadt (christof dot schadt at mailbox dot org)
 
 ## Icon
 
