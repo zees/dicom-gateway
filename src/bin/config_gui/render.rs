@@ -182,7 +182,7 @@ impl eframe::App for ConfigApp {
                                 egui::Frame::group(ui.style()).show(ui, |ui| {
                                     ui.horizontal(|ui| {
                                         ui.strong(format!("Destination {}", i + 1));
-                                        if ui.small_button("✕ Remove").clicked() {
+                                        if ui.small_button("X Remove").clicked() {
                                             to_remove = Some(i);
                                         }
                                     });

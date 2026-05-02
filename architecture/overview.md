@@ -1,5 +1,7 @@
 # DICOM Broker — Architecture Overview
 
+For detailed architecture documentation see the [arc42 documentation](arc42/index.md).
+
 ## System Context
 
 The broker sits between DICOM clients (PACS workstations, viewers, modalities) and one of three backend targets. A client can speak either the DIMSE wire protocol or the DICOMWeb REST API; the broker translates on the fly regardless of which backend is configured.

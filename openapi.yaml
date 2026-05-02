@@ -1,0 +1,457 @@
+openapi: "3.0.0"
+
+info:
+  title: DICOM Broker DICOMweb API
+  version: "1.0"
+  description: >
+    DICOMweb facade (QIDO-RS, WADO-RS, STOW-RS) that proxies requests to a
+    DICOM archive via DIMSE. Implements a subset of DICOM PS3.18.
+  license:
+    name: MIT
+
+servers:
+  - url: /dicomweb
+    description: Default mount path (configurable)
+
+tags:
+  - name: QIDO-RS
+    description: Query Based on ID for DICOM Objects (PS3.18 §6.7)
+  - name: WADO-RS
+    description: Web Access to DICOM Objects (PS3.18 §6.5)
+  - name: STOW-RS
+    description: Store Over the Web (PS3.18 §6.6)
+  - name: Health
+
+paths:
+  /health:
+    get:
+      summary: Health check
+      tags: [Health]
+      responses:
+        "200":
+          description: Backend reachable
+          content:
+            application/dicom+json:
+              schema:
+                $ref: "#/components/schemas/HealthOk"
+        "503":
+          description: Backend unreachable
+          content:
+            application/dicom+json:
+              schema:
+                $ref: "#/components/schemas/HealthError"
+
+  /studies:
+    get:
+      summary: Search for studies
+      tags: [QIDO-RS]
+      parameters:
+        - $ref: "#/components/parameters/StudyDate"
+        - $ref: "#/components/parameters/StudyTime"
+        - $ref: "#/components/parameters/AccessionNumber"
+        - $ref: "#/components/parameters/ModalitiesInStudy"
+        - $ref: "#/components/parameters/ReferringPhysicianName"
+        - $ref: "#/components/parameters/PatientName"
+        - $ref: "#/components/parameters/PatientID"
+        - $ref: "#/components/parameters/StudyInstanceUID"
+        - $ref: "#/components/parameters/StudyID"
+        - $ref: "#/components/parameters/StudyDescription"
+      responses:
+        "200":
+          description: Matching studies (empty array if none found)
+          content:
+            application/dicom+json:
+              schema:
+                $ref: "#/components/schemas/DicomDatasetArray"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+    post:
+      summary: Store DICOM instances
+      tags: [STOW-RS]
+      requestBody:
+        required: true
+        content:
+          multipart/related:
+            schema:
+              type: object
+              description: >
+                Multipart body where each part is a DICOM file.
+                The Content-Type header must include
+                `type="application/dicom"` and a `boundary` parameter.
+            encoding:
+              part:
+                contentType: application/dicom
+      responses:
+        "200":
+          description: All instances stored successfully
+          content:
+            application/dicom+json:
+              schema:
+                $ref: "#/components/schemas/StowResponse"
+        "202":
+          description: Some instances stored, some failed
+          content:
+            application/dicom+json:
+              schema:
+                $ref: "#/components/schemas/StowResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "409":
+          description: All instances failed to store
+          content:
+            application/dicom+json:
+              schema:
+                $ref: "#/components/schemas/StowResponse"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+
+  /studies/{studyInstanceUID}/series:
+    get:
+      summary: Search for series within a study
+      tags: [QIDO-RS]
+      parameters:
+        - $ref: "#/components/parameters/StudyInstanceUIDPath"
+        - $ref: "#/components/parameters/Modality"
+        - $ref: "#/components/parameters/SeriesInstanceUID"
+        - $ref: "#/components/parameters/SeriesNumber"
+        - $ref: "#/components/parameters/SeriesDescription"
+        - $ref: "#/components/parameters/PerformedProcedureStepStartDate"
+      responses:
+        "200":
+          description: Matching series (empty array if none found)
+          content:
+            application/dicom+json:
+              schema:
+                $ref: "#/components/schemas/DicomDatasetArray"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+  /studies/{studyInstanceUID}:
+    get:
+      summary: Retrieve all instances in a study
+      tags: [WADO-RS]
+      parameters:
+        - $ref: "#/components/parameters/StudyInstanceUIDPath"
+      responses:
+        "200":
+          description: Multipart response containing DICOM instances
+          content:
+            multipart/related:
+              schema:
+                $ref: "#/components/schemas/MultipartDicom"
+        "204":
+          description: Study found but contains no instances
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+  /studies/{studyInstanceUID}/series/{seriesInstanceUID}:
+    get:
+      summary: Retrieve all instances in a series
+      tags: [WADO-RS]
+      parameters:
+        - $ref: "#/components/parameters/StudyInstanceUIDPath"
+        - $ref: "#/components/parameters/SeriesInstanceUIDPath"
+      responses:
+        "200":
+          description: Multipart response containing DICOM instances
+          content:
+            multipart/related:
+              schema:
+                $ref: "#/components/schemas/MultipartDicom"
+        "204":
+          description: Series found but contains no instances
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+  /studies/{studyInstanceUID}/series/{seriesInstanceUID}/instances:
+    get:
+      summary: Search for instances within a series
+      tags: [QIDO-RS]
+      parameters:
+        - $ref: "#/components/parameters/StudyInstanceUIDPath"
+        - $ref: "#/components/parameters/SeriesInstanceUIDPath"
+        - $ref: "#/components/parameters/SOPClassUID"
+        - $ref: "#/components/parameters/SOPInstanceUID"
+        - $ref: "#/components/parameters/InstanceNumber"
+      responses:
+        "200":
+          description: Matching instances (empty array if none found)
+          content:
+            application/dicom+json:
+              schema:
+                $ref: "#/components/schemas/DicomDatasetArray"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+  /studies/{studyInstanceUID}/series/{seriesInstanceUID}/instances/{sopInstanceUID}:
+    get:
+      summary: Retrieve a single DICOM instance
+      tags: [WADO-RS]
+      parameters:
+        - $ref: "#/components/parameters/StudyInstanceUIDPath"
+        - $ref: "#/components/parameters/SeriesInstanceUIDPath"
+        - $ref: "#/components/parameters/SOPInstanceUIDPath"
+      responses:
+        "200":
+          description: Multipart response containing the DICOM instance
+          content:
+            multipart/related:
+              schema:
+                $ref: "#/components/schemas/MultipartDicom"
+        "204":
+          description: Instance not found
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+components:
+  parameters:
+    # --- Path parameters ---
+    StudyInstanceUIDPath:
+      name: studyInstanceUID
+      in: path
+      required: true
+      schema:
+        type: string
+      description: DICOM Study Instance UID
+
+    SeriesInstanceUIDPath:
+      name: seriesInstanceUID
+      in: path
+      required: true
+      schema:
+        type: string
+      description: DICOM Series Instance UID
+
+    SOPInstanceUIDPath:
+      name: sopInstanceUID
+      in: path
+      required: true
+      schema:
+        type: string
+      description: DICOM SOP Instance UID
+
+    # --- QIDO study-level query parameters ---
+    StudyDate:
+      name: StudyDate
+      in: query
+      schema:
+        type: string
+      description: "DICOM date (YYYYMMDD) or range (YYYYMMDD-YYYYMMDD)"
+
+    StudyTime:
+      name: StudyTime
+      in: query
+      schema:
+        type: string
+
+    AccessionNumber:
+      name: AccessionNumber
+      in: query
+      schema:
+        type: string
+
+    ModalitiesInStudy:
+      name: ModalitiesInStudy
+      in: query
+      schema:
+        type: string
+
+    ReferringPhysicianName:
+      name: ReferringPhysicianName
+      in: query
+      schema:
+        type: string
+
+    PatientName:
+      name: PatientName
+      in: query
+      schema:
+        type: string
+      description: Supports wildcard matching with `*` and `?`
+
+    PatientID:
+      name: PatientID
+      in: query
+      schema:
+        type: string
+
+    StudyInstanceUID:
+      name: StudyInstanceUID
+      in: query
+      schema:
+        type: string
+
+    StudyID:
+      name: StudyID
+      in: query
+      schema:
+        type: string
+
+    StudyDescription:
+      name: StudyDescription
+      in: query
+      schema:
+        type: string
+
+    # --- QIDO series-level query parameters ---
+    Modality:
+      name: Modality
+      in: query
+      schema:
+        type: string
+
+    SeriesInstanceUID:
+      name: SeriesInstanceUID
+      in: query
+      schema:
+        type: string
+
+    SeriesNumber:
+      name: SeriesNumber
+      in: query
+      schema:
+        type: string
+
+    SeriesDescription:
+      name: SeriesDescription
+      in: query
+      schema:
+        type: string
+
+    PerformedProcedureStepStartDate:
+      name: PerformedProcedureStepStartDate
+      in: query
+      schema:
+        type: string
+
+    # --- QIDO instance-level query parameters ---
+    SOPClassUID:
+      name: SOPClassUID
+      in: query
+      schema:
+        type: string
+
+    SOPInstanceUID:
+      name: SOPInstanceUID
+      in: query
+      schema:
+        type: string
+
+    InstanceNumber:
+      name: InstanceNumber
+      in: query
+      schema:
+        type: string
+
+  schemas:
+    DicomDatasetArray:
+      type: array
+      items:
+        type: object
+        description: DICOM dataset in JSON encoding (PS3.18 §F)
+        additionalProperties:
+          type: object
+          properties:
+            vr:
+              type: string
+              description: DICOM Value Representation
+            Value:
+              type: array
+            BulkDataURI:
+              type: string
+
+    MultipartDicom:
+      type: string
+      format: binary
+      description: >
+        `multipart/related; type="application/dicom"; boundary="DICOMwebBrokerBoundary"`.
+        Each part contains one DICOM file preceded by
+        `Content-Type: application/dicom` and `Content-Length` headers.
+
+    StowResponse:
+      type: object
+      description: STOW-RS response dataset (PS3.18 §6.6.1.3)
+      properties:
+        "00081190":
+          description: Retrieve URL
+          type: object
+        "00081198":
+          description: Failed SOP Sequence
+          type: object
+        "00081199":
+          description: Referenced SOP Sequence
+          type: object
+
+    HealthOk:
+      type: object
+      properties:
+        status:
+          type: string
+          enum: [ok]
+      required: [status]
+
+    HealthError:
+      type: object
+      properties:
+        status:
+          type: string
+          enum: [error]
+        detail:
+          type: string
+      required: [status, detail]
+
+  responses:
+    BadRequest:
+      description: Malformed request or invalid DICOM data
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              error:
+                type: string
+
+    InternalServerError:
+      description: Internal broker or configuration error
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              error:
+                type: string
+
+    ServiceUnavailable:
+      description: DICOM backend unreachable or no suitable presentation context
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              error:
+                type: string

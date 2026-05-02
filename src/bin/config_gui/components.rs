@@ -32,7 +32,7 @@ pub(super) fn show_allowed_callers(ui: &mut egui::Ui, arc: &mut ArchiveEdit) {
                 ui.add(egui::TextEdit::singleline(&mut caller.ip).desired_width(120.0));
                 ui.label("AET:");
                 ui.add(egui::TextEdit::singleline(&mut caller.aet).desired_width(120.0));
-                if ui.small_button("✕").clicked() {
+                if ui.small_button("X").clicked() {
                     to_remove = Some(i);
                 }
             });
