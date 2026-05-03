@@ -105,25 +105,21 @@ fn run_tui_loop(
                             FocusPanel::Outgoing => FocusPanel::None,
                         };
                     }
-                    KeyCode::Enter => {
-                        if detail_entry.is_none() {
-                            detail_entry = match focus {
-                                FocusPanel::Incoming => {
-                                    let q = state.incoming.lock().unwrap_or_else(|e| e.into_inner());
-                                    q.iter().nth(incoming_sel).cloned()
-                                }
-                                FocusPanel::Outgoing => {
-                                    let q = state.outgoing.lock().unwrap_or_else(|e| e.into_inner());
-                                    q.iter().nth(outgoing_sel).cloned()
-                                }
-                                FocusPanel::None => None,
-                            };
-                        }
+                    KeyCode::Enter if detail_entry.is_none() => {
+                        detail_entry = match focus {
+                            FocusPanel::Incoming => {
+                                let q = state.incoming.lock().unwrap_or_else(|e| e.into_inner());
+                                q.iter().nth(incoming_sel).cloned()
+                            }
+                            FocusPanel::Outgoing => {
+                                let q = state.outgoing.lock().unwrap_or_else(|e| e.into_inner());
+                                q.iter().nth(outgoing_sel).cloned()
+                            }
+                            FocusPanel::None => None,
+                        };
                     }
-                    KeyCode::Char('c') | KeyCode::Char('C') => {
-                        if state.cfg.frontend_tls {
-                            show_cert_dialog = !show_cert_dialog;
-                        }
+                    KeyCode::Char('c') | KeyCode::Char('C') if state.cfg.frontend_tls => {
+                        show_cert_dialog = !show_cert_dialog;
                     }
                     KeyCode::Esc => {
                         if detail_entry.is_some() {
@@ -161,20 +157,16 @@ fn run_tui_loop(
                             log_scroll = if next >= log_max_scroll { u16::MAX } else { next };
                         }
                     }
-                    KeyCode::PageUp => {
-                        if detail_entry.is_none() {
-                            log_scroll = if log_scroll == u16::MAX {
-                                log_max_scroll.saturating_sub(10)
-                            } else {
-                                log_scroll.saturating_sub(10)
-                            };
-                        }
+                    KeyCode::PageUp if detail_entry.is_none() => {
+                        log_scroll = if log_scroll == u16::MAX {
+                            log_max_scroll.saturating_sub(10)
+                        } else {
+                            log_scroll.saturating_sub(10)
+                        };
                     }
-                    KeyCode::PageDown => {
-                        if detail_entry.is_none() && log_scroll != u16::MAX {
-                            let next = log_scroll.saturating_add(10);
-                            log_scroll = if next >= log_max_scroll { u16::MAX } else { next };
-                        }
+                    KeyCode::PageDown if detail_entry.is_none() && log_scroll != u16::MAX => {
+                        let next = log_scroll.saturating_add(10);
+                        log_scroll = if next >= log_max_scroll { u16::MAX } else { next };
                     }
                     KeyCode::End  => { log_scroll = u16::MAX; }
                     KeyCode::Home => { log_scroll = 0; }
