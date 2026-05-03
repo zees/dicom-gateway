@@ -161,13 +161,13 @@ where
     }
 
     // ── AET / IP filtering (archive mode only) ────────────────────────────────
-    if let Backend::LocalArchive(_) = backend {
-        if let Some(arc_cfg) = &config.archive {
-            if !arc_cfg.accept_any_aet {
+    if let Backend::LocalArchive(_) = backend
+        && let Some(arc_cfg) = &config.archive
+            && !arc_cfg.accept_any_aet {
                 let peer_aet = assoc.peer_ae_title().trim().to_string();
                 let allowed = arc_cfg.allowed_callers.iter().any(|c| {
-                    let aet_ok = c.aet.as_deref().map_or(true, |a| a.trim() == peer_aet.as_str());
-                    let ip_ok  = c.ip.as_deref().map_or(true, |i| i.trim() == peer_ip.as_str());
+                    let aet_ok = c.aet.as_deref().is_none_or(|a| a.trim() == peer_aet.as_str());
+                    let ip_ok  = c.ip.as_deref().is_none_or(|i| i.trim() == peer_ip.as_str());
                     aet_ok && ip_ok
                 });
                 if !allowed {
@@ -177,8 +177,6 @@ where
                     return Ok(());
                 }
             }
-        }
-    }
 
     // ── Main receive loop ─────────────────────────────────────────────────────
     loop {
@@ -496,6 +494,7 @@ where
 
 // ── C-GET ─────────────────────────────────────────────────────────────────────
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_cget<S>(
     assoc: &mut ServerAssociation<S>,
     cmd: &DimseCommand,
@@ -664,6 +663,7 @@ fn run_cmove_inner<S: Read + Write + CloseSocket>(
     Ok((completed, failed, warnings))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_cmove<S>(
     assoc: &mut ServerAssociation<S>,
     cmd: &DimseCommand,

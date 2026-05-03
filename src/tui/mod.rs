@@ -87,8 +87,8 @@ fn run_tui_loop(
             log_max_scroll = render::render(frame, &state, &ui, log_scroll, show_cert_dialog);
         })?;
 
-        if event::poll(Duration::from_millis(100))? {
-            if let Event::Key(key) = event::read()? {
+        if event::poll(Duration::from_millis(100))?
+            && let Event::Key(key) = event::read()? {
                 if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
                     continue;
                 }
@@ -181,7 +181,6 @@ fn run_tui_loop(
                     _ => {}
                 }
             }
-        }
 
         if *stop_rx.borrow() {
             break;

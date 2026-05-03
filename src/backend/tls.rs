@@ -39,19 +39,16 @@ pub fn build_reqwest_client(paths: OutboundTlsPaths<'_>) -> Result<reqwest::Clie
         }
     }
 
-    match (paths.client_cert, paths.client_key) {
-        (Some(cert_path), Some(key_path)) => {
-            let mut pem = std::fs::read(cert_path)
-                .with_context(|| format!("Cannot read client cert {}", cert_path.display()))?;
-            pem.extend_from_slice(
-                &std::fs::read(key_path)
-                    .with_context(|| format!("Cannot read client key {}", key_path.display()))?,
-            );
-            let identity = reqwest::Identity::from_pem(&pem)
-                .with_context(|| "Invalid client cert/key PEM for reqwest identity")?;
-            builder = builder.identity(identity);
-        }
-        _ => {}
+    if let (Some(cert_path), Some(key_path)) = (paths.client_cert, paths.client_key) {
+        let mut pem = std::fs::read(cert_path)
+            .with_context(|| format!("Cannot read client cert {}", cert_path.display()))?;
+        pem.extend_from_slice(
+            &std::fs::read(key_path)
+                .with_context(|| format!("Cannot read client key {}", key_path.display()))?,
+        );
+        let identity = reqwest::Identity::from_pem(&pem)
+            .with_context(|| "Invalid client cert/key PEM for reqwest identity")?;
+        builder = builder.identity(identity);
     }
 
     builder.build().context("Failed to build TLS-enabled HTTP client")

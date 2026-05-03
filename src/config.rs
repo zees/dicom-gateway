@@ -4,9 +4,10 @@ use std::path::{Path, PathBuf};
 
 // ── Frontend ──────────────────────────────────────────────────────────────────
 
-#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum FrontendMode {
+    #[default]
     Dimse,
     DicomWeb,
     /// Run both DIMSE SCP and DICOMWeb HTTP frontends simultaneously.
@@ -14,23 +15,16 @@ pub enum FrontendMode {
     Both,
 }
 
-impl Default for FrontendMode {
-    fn default() -> Self { FrontendMode::Dimse }
-}
-
-#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum FrontendTlsVersionMode {
     #[serde(rename = "tls_1_3")]
+    #[default]
     Tls13,
     #[serde(rename = "tls_1_3_with_fallback_1_2")]
     Tls13WithFallback12,
     #[serde(rename = "tls_1_2")]
     Tls12,
-}
-
-impl Default for FrontendTlsVersionMode {
-    fn default() -> Self { FrontendTlsVersionMode::Tls13 }
 }
 
 static FRONTEND_TLS_PROTOCOLS_TLS13: [&rustls::SupportedProtocolVersion; 1] =
@@ -121,16 +115,13 @@ pub struct DicomWebFrontendConfig {
 
 // ── Backend ───────────────────────────────────────────────────────────────────
 
-#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum BackendMode {
     DicomWeb,
+    #[default]
     Archive,
     Dimse,
-}
-
-impl Default for BackendMode {
-    fn default() -> Self { BackendMode::Archive }
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]

@@ -157,7 +157,7 @@ fn encode_ul_elem(group: u16, element: u16, value: u32) -> Vec<u8> {
 
 fn encode_ui_elem(group: u16, element: u16, value: &str) -> Vec<u8> {
     let mut bytes = value.as_bytes().to_vec();
-    if bytes.len() % 2 != 0 {
+    if !bytes.len().is_multiple_of(2) {
         bytes.push(0);
     }
     let mut buf = Vec::with_capacity(8 + bytes.len());

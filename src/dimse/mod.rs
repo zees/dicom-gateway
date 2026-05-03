@@ -398,7 +398,7 @@ fn encode_ul_elem(group: u16, element: u16, value: u32) -> Vec<u8> {
 /// Encode a UI element (null-padded to even length).
 fn encode_ui_elem(group: u16, element: u16, value: &str) -> Vec<u8> {
     let mut bytes = value.as_bytes().to_vec();
-    if bytes.len() % 2 != 0 {
+    if !bytes.len().is_multiple_of(2) {
         bytes.push(0x00); // null padding for UI
     }
     let mut buf = Vec::with_capacity(8 + bytes.len());

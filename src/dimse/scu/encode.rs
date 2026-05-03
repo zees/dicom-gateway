@@ -16,7 +16,7 @@ use std::io::{Cursor, Read};
 /// binary/UI VRs, but 0x00 is always accepted by real-world PACS).
 pub fn encode_element(group: u16, elem: u16, value: &[u8]) -> Vec<u8> {
     let mut padded = value.to_vec();
-    if padded.len() % 2 != 0 {
+    if !padded.len().is_multiple_of(2) {
         padded.push(0x00);
     }
     let len = padded.len() as u32;
@@ -65,7 +65,7 @@ pub fn encode_identifier_dataset(elements: &[(u16, u16, Vec<u8>)]) -> Vec<u8> {
 /// Encode a string VR (CS, LO, SH, PN, …). Space-padded to even length.
 pub fn encode_str(s: &str) -> Vec<u8> {
     let mut bytes = s.as_bytes().to_vec();
-    if bytes.len() % 2 != 0 {
+    if !bytes.len().is_multiple_of(2) {
         bytes.push(b' ');
     }
     bytes
@@ -74,7 +74,7 @@ pub fn encode_str(s: &str) -> Vec<u8> {
 /// Encode a UI VR (UID). Null-padded to even length per PS3.5 §6.2.
 pub fn encode_uid(s: &str) -> Vec<u8> {
     let mut bytes = s.as_bytes().to_vec();
-    if bytes.len() % 2 != 0 {
+    if !bytes.len().is_multiple_of(2) {
         bytes.push(0x00);
     }
     bytes

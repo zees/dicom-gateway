@@ -17,17 +17,15 @@ pub(super) fn extract_host_from_bind_addr(bind_addr: &str) -> Option<String> {
         return None;
     }
 
-    if let Some(stripped) = trimmed.strip_prefix('[') {
-        if let Some(end) = stripped.find(']') {
+    if let Some(stripped) = trimmed.strip_prefix('[')
+        && let Some(end) = stripped.find(']') {
             return Some(stripped[..end].to_string());
         }
-    }
 
-    if let Some((host, _)) = trimmed.rsplit_once(':') {
-        if !host.is_empty() {
+    if let Some((host, _)) = trimmed.rsplit_once(':')
+        && !host.is_empty() {
             return Some(host.to_string());
         }
-    }
 
     Some(trimmed.to_string())
 }

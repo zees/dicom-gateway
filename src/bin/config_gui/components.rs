@@ -6,11 +6,10 @@ pub(super) fn show_archive(ui: &mut egui::Ui, arc: &mut ArchiveEdit) {
         ui.label("Directory");
         ui.horizontal(|ui| {
             ui.text_edit_singleline(&mut arc.dir);
-            if ui.small_button("…").clicked() {
-                if let Some(p) = rfd::FileDialog::new().pick_folder() {
+            if ui.small_button("…").clicked()
+                && let Some(p) = rfd::FileDialog::new().pick_folder() {
                     arc.dir = p.display().to_string();
                 }
-            }
         });
         ui.end_row();
     });
@@ -74,31 +73,28 @@ pub(super) fn show_dw_backend(ui: &mut egui::Ui, dw: &mut DicomWebBackendEdit) -
             ui.label("TLS CA cert");
             ui.horizontal(|ui| {
                 ui.text_edit_singleline(&mut dw.tls_ca_cert);
-                if ui.small_button("...").clicked() {
-                    if let Some(p) = rfd::FileDialog::new().pick_file() {
+                if ui.small_button("...").clicked()
+                    && let Some(p) = rfd::FileDialog::new().pick_file() {
                         dw.tls_ca_cert = p.display().to_string();
                     }
-                }
             });
             ui.end_row();
             ui.label("TLS client cert");
             ui.horizontal(|ui| {
                 ui.text_edit_singleline(&mut dw.tls_client_cert);
-                if ui.small_button("...").clicked() {
-                    if let Some(p) = rfd::FileDialog::new().pick_file() {
+                if ui.small_button("...").clicked()
+                    && let Some(p) = rfd::FileDialog::new().pick_file() {
                         dw.tls_client_cert = p.display().to_string();
                     }
-                }
             });
             ui.end_row();
             ui.label("TLS client key");
             ui.horizontal(|ui| {
                 ui.text_edit_singleline(&mut dw.tls_client_key);
-                if ui.small_button("...").clicked() {
-                    if let Some(p) = rfd::FileDialog::new().pick_file() {
+                if ui.small_button("...").clicked()
+                    && let Some(p) = rfd::FileDialog::new().pick_file() {
                         dw.tls_client_key = p.display().to_string();
                     }
-                }
             });
             ui.end_row();
         }
@@ -156,31 +152,28 @@ pub(super) fn show_dimse_client(ui: &mut egui::Ui, dc: &mut DimseClientEdit) -> 
             ui.label("TLS CA cert");
             ui.horizontal(|ui| {
                 ui.text_edit_singleline(&mut dc.tls_ca_cert);
-                if ui.small_button("…").clicked() {
-                    if let Some(p) = rfd::FileDialog::new().pick_file() {
+                if ui.small_button("…").clicked()
+                    && let Some(p) = rfd::FileDialog::new().pick_file() {
                         dc.tls_ca_cert = p.display().to_string();
                     }
-                }
             });
             ui.end_row();
             ui.label("TLS client cert");
             ui.horizontal(|ui| {
                 ui.text_edit_singleline(&mut dc.tls_client_cert);
-                if ui.small_button("…").clicked() {
-                    if let Some(p) = rfd::FileDialog::new().pick_file() {
+                if ui.small_button("…").clicked()
+                    && let Some(p) = rfd::FileDialog::new().pick_file() {
                         dc.tls_client_cert = p.display().to_string();
                     }
-                }
             });
             ui.end_row();
             ui.label("TLS client key");
             ui.horizontal(|ui| {
                 ui.text_edit_singleline(&mut dc.tls_client_key);
-                if ui.small_button("…").clicked() {
-                    if let Some(p) = rfd::FileDialog::new().pick_file() {
+                if ui.small_button("…").clicked()
+                    && let Some(p) = rfd::FileDialog::new().pick_file() {
                         dc.tls_client_key = p.display().to_string();
                     }
-                }
             });
             ui.end_row();
         }

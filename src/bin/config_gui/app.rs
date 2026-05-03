@@ -415,8 +415,8 @@ impl ConfigApp {
                 self.dimse_echo_details = e.to_string();
                 self.status = format!("DIMSE echo failed: {e}");
                 self.status_error = true;
-                if self.dimse_client.use_tls && self.dimse_client.tls_ca_cert.trim().is_empty() {
-                    if let Ok(cert) = retrieve_dimse_server_cert(&self.dimse_client) {
+                if self.dimse_client.use_tls && self.dimse_client.tls_ca_cert.trim().is_empty()
+                    && let Ok(cert) = retrieve_dimse_server_cert(&self.dimse_client) {
                         self.backend_cert_prompt = Some(BackendCertPromptState {
                             target: BackendTlsTarget::Dimse,
                             title: "Untrusted DIMSE TLS certificate".to_string(),
@@ -424,7 +424,6 @@ impl ConfigApp {
                             cert,
                         });
                     }
-                }
             }
         }
     }
@@ -447,8 +446,8 @@ impl ConfigApp {
                 self.dicomweb_echo_details = e.to_string();
                 self.status = format!("DICOMWeb echo failed: {e}");
                 self.status_error = true;
-                if self.dw_backend.use_tls && self.dw_backend.tls_ca_cert.trim().is_empty() {
-                    if let Ok(cert) = retrieve_dicomweb_server_cert(&self.dw_backend) {
+                if self.dw_backend.use_tls && self.dw_backend.tls_ca_cert.trim().is_empty()
+                    && let Ok(cert) = retrieve_dicomweb_server_cert(&self.dw_backend) {
                         self.backend_cert_prompt = Some(BackendCertPromptState {
                             target: BackendTlsTarget::DicomWeb,
                             title: "Untrusted DICOMWeb TLS certificate".to_string(),
@@ -456,7 +455,6 @@ impl ConfigApp {
                             cert,
                         });
                     }
-                }
             }
         }
     }
@@ -473,15 +471,14 @@ impl ConfigApp {
             ..Default::default()
         };
 
-        if let Some(host) = host_hint.map(|h| h.trim().to_string()) {
-            if !host.is_empty() && host != "0.0.0.0" && host != "::" {
+        if let Some(host) = host_hint.map(|h| h.trim().to_string())
+            && !host.is_empty() && host != "0.0.0.0" && host != "::" {
                 if host.parse::<IpAddr>().is_ok() {
                     details.san_ip_csv = merge_csv_values(&details.san_ip_csv, &host);
                 } else {
                     details.san_dns_csv = merge_csv_values(&details.san_dns_csv, &host);
                 }
             }
-        }
 
         self.cert_dialog = Some(CertDialogState { target, details });
     }

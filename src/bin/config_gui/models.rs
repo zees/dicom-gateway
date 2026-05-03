@@ -120,6 +120,7 @@ pub const LOG_LEVELS: &[&str] = &["trace", "debug", "info", "warn", "error"];
 
 #[derive(Clone, Copy)]
 pub enum FrontendTlsTarget {
+    #[allow(dead_code)]
     Dimse,
     DicomWeb,
 }

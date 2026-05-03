@@ -79,6 +79,9 @@ rfd = "0.17"
 rcgen = "0.14"
 time = "0.3"
 
+[dev-dependencies]
+tempfile = "3"
+
 [target.'cfg(windows)'.dependencies]
 windows-service = "0.8"
 

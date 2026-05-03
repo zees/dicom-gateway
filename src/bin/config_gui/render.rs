@@ -10,15 +10,14 @@ impl eframe::App for ConfigApp {
             ui.horizontal(|ui| {
                 ui.label("Config file:");
                 ui.monospace(self.config_path.display().to_string());
-                if ui.button("Open…").clicked() {
-                    if let Some(path) = rfd::FileDialog::new()
+                if ui.button("Open…").clicked()
+                    && let Some(path) = rfd::FileDialog::new()
                         .add_filter("TOML", &["toml"])
                         .pick_file()
                     {
                         self.config_path = path;
                         self.reload();
                     }
-                }
             });
         });
 
@@ -52,11 +51,10 @@ impl eframe::App for ConfigApp {
                 ui.separator();
                 ui.label("Log file");
                 ui.text_edit_singleline(&mut self.log.file);
-                if ui.small_button("…").clicked() {
-                    if let Some(p) = rfd::FileDialog::new().save_file() {
+                if ui.small_button("…").clicked()
+                    && let Some(p) = rfd::FileDialog::new().save_file() {
                         self.log.file = p.display().to_string();
                     }
-                }
             });
         });
 
@@ -149,21 +147,19 @@ impl eframe::App for ConfigApp {
                         ui.label("Cert");
                         ui.horizontal(|ui| {
                             ui.text_edit_singleline(&mut self.frontend.tls_cert);
-                            if ui.small_button("…").clicked() {
-                                if let Some(p) = rfd::FileDialog::new().pick_file() {
+                            if ui.small_button("…").clicked()
+                                && let Some(p) = rfd::FileDialog::new().pick_file() {
                                     self.frontend.tls_cert = p.display().to_string();
                                 }
-                            }
                         });
                         ui.end_row();
                         ui.label("Key");
                         ui.horizontal(|ui| {
                             ui.text_edit_singleline(&mut self.frontend.tls_key);
-                            if ui.small_button("…").clicked() {
-                                if let Some(p) = rfd::FileDialog::new().pick_file() {
+                            if ui.small_button("…").clicked()
+                                && let Some(p) = rfd::FileDialog::new().pick_file() {
                                     self.frontend.tls_key = p.display().to_string();
                                 }
-                            }
                         });
                         ui.end_row();
                     });
@@ -202,31 +198,28 @@ impl eframe::App for ConfigApp {
                                         ui.label("TLS CA cert");
                                         ui.horizontal(|ui| {
                                             ui.text_edit_singleline(&mut dest.tls_ca_cert);
-                                            if ui.small_button("…").clicked() {
-                                                if let Some(p) = rfd::FileDialog::new().pick_file() {
+                                            if ui.small_button("…").clicked()
+                                                && let Some(p) = rfd::FileDialog::new().pick_file() {
                                                     dest.tls_ca_cert = p.display().to_string();
                                                 }
-                                            }
                                         });
                                         ui.end_row();
                                         ui.label("TLS client cert");
                                         ui.horizontal(|ui| {
                                             ui.text_edit_singleline(&mut dest.tls_client_cert);
-                                            if ui.small_button("…").clicked() {
-                                                if let Some(p) = rfd::FileDialog::new().pick_file() {
+                                            if ui.small_button("…").clicked()
+                                                && let Some(p) = rfd::FileDialog::new().pick_file() {
                                                     dest.tls_client_cert = p.display().to_string();
                                                 }
-                                            }
                                         });
                                         ui.end_row();
                                         ui.label("TLS client key");
                                         ui.horizontal(|ui| {
                                             ui.text_edit_singleline(&mut dest.tls_client_key);
-                                            if ui.small_button("…").clicked() {
-                                                if let Some(p) = rfd::FileDialog::new().pick_file() {
+                                            if ui.small_button("…").clicked()
+                                                && let Some(p) = rfd::FileDialog::new().pick_file() {
                                                     dest.tls_client_key = p.display().to_string();
                                                 }
-                                            }
                                         });
                                         ui.end_row();
                                     });

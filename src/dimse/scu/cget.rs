@@ -53,6 +53,7 @@ pub fn find_study_root_get_pc<S: Read + Write + CloseSocket>(assoc: &ClientAssoc
 
 // ─── PDU helpers ─────────────────────────────────────────────────────────────
 
+#[allow(unused_assignments)]
 fn collect_pdata<S: Read + Write + CloseSocket>(
     assoc: &mut ClientAssociation<S>,
     want: PDataValueType,

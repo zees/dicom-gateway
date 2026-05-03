@@ -276,10 +276,8 @@ fn handle_store_association(
                 };
 
                 // If dataset didn't arrive in the same PDU, collect remaining fragments.
-                let last_data_pdv_was_last = data.iter()
-                    .filter(|p| p.value_type == PDataValueType::Data)
-                    .last()
-                    .map_or(false, |p| p.is_last);
+                let last_data_pdv_was_last = data.iter().rfind(|p| p.value_type == PDataValueType::Data)
+                    .is_some_and(|p| p.is_last);
 
                 if !last_data_pdv_was_last {
                     match collect_data_pdus(assoc) {
@@ -328,7 +326,7 @@ fn handle_store_association(
 fn collect_data_pdus(assoc: &mut ServerAssociation<TcpStream>) -> std::io::Result<Vec<u8>> {
     let mut buf = Vec::new();
     loop {
-        match assoc.receive().map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))? {
+        match assoc.receive().map_err(|e| std::io::Error::other(e.to_string()))? {
             Pdu::PData { data } => {
                 for pdv in data {
                     if pdv.value_type == PDataValueType::Data {
@@ -339,7 +337,7 @@ fn collect_data_pdus(assoc: &mut ServerAssociation<TcpStream>) -> std::io::Resul
                     }
                 }
             }
-            _ => return Err(std::io::Error::new(std::io::ErrorKind::Other, "expected P-DATA for dataset fragment")),
+            _ => return Err(std::io::Error::other("expected P-DATA for dataset fragment")),
         }
     }
 }

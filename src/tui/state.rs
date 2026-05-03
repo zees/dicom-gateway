@@ -215,28 +215,25 @@ impl ScpAssocGuard {
 
     /// Returns `(peer_addr, peer_aet)` for the association this guard tracks.
     pub fn peer_info(&self) -> (String, String) {
-        if let Ok(g) = self.state.scp_assocs.lock() {
-            if let Some(e) = g.iter().find(|e| e.id == self.id) {
+        if let Ok(g) = self.state.scp_assocs.lock()
+            && let Some(e) = g.iter().find(|e| e.id == self.id) {
                 return (e.peer_addr.clone(), e.peer_aet.clone());
             }
-        }
         (String::new(), String::new())
     }
 
     pub fn set_aet(&self, aet: impl Into<String>) {
-        if let Ok(mut g) = self.state.scp_assocs.lock() {
-            if let Some(e) = g.iter_mut().find(|e| e.id == self.id) {
+        if let Ok(mut g) = self.state.scp_assocs.lock()
+            && let Some(e) = g.iter_mut().find(|e| e.id == self.id) {
                 e.peer_aet = aet.into();
             }
-        }
     }
 
     pub fn set_op(&self, op: ScpOp) {
-        if let Ok(mut g) = self.state.scp_assocs.lock() {
-            if let Some(e) = g.iter_mut().find(|e| e.id == self.id) {
+        if let Ok(mut g) = self.state.scp_assocs.lock()
+            && let Some(e) = g.iter_mut().find(|e| e.id == self.id) {
                 e.op = op;
             }
-        }
     }
 }
 
