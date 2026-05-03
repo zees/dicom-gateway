@@ -38,6 +38,9 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-
 
+      - name: Install clippy
+        run: rustup component add clippy
+
       - name: Test
         run: cargo test
 
