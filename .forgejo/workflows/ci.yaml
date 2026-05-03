@@ -7,7 +7,7 @@ on:
 
 jobs:
   build-and-test:
-    runs-on: forgejo-runner
+    runs-on: linux-amd64
     container:
       image: rust:latest
 
