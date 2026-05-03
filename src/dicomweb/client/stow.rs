@@ -45,3 +45,48 @@ impl StowClient {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn test_cfg(base_url: String) -> crate::config::DicomWebConfig {
+        crate::config::DicomWebConfig {
+            base_url,
+            use_tls: Some(false),
+            tls_server_name: None,
+            tls_ca_cert: None,
+            tls_client_cert: None,
+            tls_client_key: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn store_instance_posts_to_studies_with_dicom_content_type() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/studies"))
+            .and(header("content-type", "application/dicom"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+
+        let client = StowClient::new(&test_cfg(server.uri()));
+        client.store_instance(b"fake_dicom_bytes").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn store_server_error_returns_err() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/studies"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+
+        let client = StowClient::new(&test_cfg(server.uri()));
+        assert!(client.store_instance(b"fake_dicom_bytes").await.is_err());
+    }
+}

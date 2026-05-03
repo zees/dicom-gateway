@@ -201,3 +201,121 @@ fn qido_filters(filters: &[(Tag, String)]) -> Vec<(String, String)> {
         .map(|(tag, value)| (format!("{:04X}{:04X}", tag.group(), tag.element()), value.clone()))
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dicom_core::Tag;
+    use serde_json::json;
+    use wiremock::matchers::{header, method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn test_cfg(base_url: String) -> DicomWebConfig {
+        DicomWebConfig {
+            base_url,
+            use_tls: Some(false),
+            tls_server_name: None,
+            tls_ca_cert: None,
+            tls_client_cert: None,
+            tls_client_key: None,
+        }
+    }
+
+    fn one_study_json() -> serde_json::Value {
+        json!([{
+            "00100010": {"vr": "PN", "Value": [{"Alphabetic": "Doe^John"}]},
+            "0020000D": {"vr": "UI", "Value": ["1.2.840.99999.1"]}
+        }])
+    }
+
+    #[tokio::test]
+    async fn query_studies_returns_parsed_dicom_objects() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/studies"))
+            .and(header("accept", "application/dicom+json"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(one_study_json()))
+            .mount(&server)
+            .await;
+
+        let client = QidoClient::new(&test_cfg(server.uri()));
+        let results = client.query_studies(&[]).await.unwrap();
+        assert_eq!(results.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn query_studies_passes_filter_as_query_param() {
+        let server = MockServer::start().await;
+        // PatientID = Tag(0x0010, 0x0020) → "00100020"
+        Mock::given(method("GET"))
+            .and(path("/studies"))
+            .and(query_param("00100020", "P001"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .mount(&server)
+            .await;
+
+        let client = QidoClient::new(&test_cfg(server.uri()));
+        let filters = [(Tag(0x0010, 0x0020), "P001".to_string())];
+        client.query_studies(&filters).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn query_series_uses_study_uid_in_url() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/studies/1.2.3/series"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .mount(&server)
+            .await;
+
+        let client = QidoClient::new(&test_cfg(server.uri()));
+        // StudyInstanceUID = Tag(0x0020, 0x000D)
+        let filters = [(Tag(0x0020, 0x000D), "1.2.3".to_string())];
+        client.query_series(&filters).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn query_instances_uses_nested_study_series_url() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/studies/1.2.3/series/4.5.6/instances"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .mount(&server)
+            .await;
+
+        let client = QidoClient::new(&test_cfg(server.uri()));
+        let filters = [
+            (Tag(0x0020, 0x000D), "1.2.3".to_string()),
+            (Tag(0x0020, 0x000E), "4.5.6".to_string()),
+        ];
+        client.query_instances(&filters).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn non_success_status_returns_error() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/studies"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+
+        let client = QidoClient::new(&test_cfg(server.uri()));
+        assert!(client.query_studies(&[]).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn returned_object_has_expected_tag() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/studies"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(one_study_json()))
+            .mount(&server)
+            .await;
+
+        let client = QidoClient::new(&test_cfg(server.uri()));
+        let results = client.query_studies(&[]).await.unwrap();
+        // PatientName tag (0010,0010) must be present in the parsed result.
+        assert!(results[0].element(Tag(0x0010, 0x0010)).is_ok());
+    }
+}
