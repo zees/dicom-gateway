@@ -1,3 +1,15 @@
+/*
+ * DICOM Broker: A DICOM broker translating DIMSE <-> DICOMWeb
+ * Copyright (C) 2026 IHE-RO Tooling Group
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published by
+ * the Free Software Foundation, version 3.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY. See the GNU Affero General Public License
+ * for more details (https://www.gnu.org/licenses/).
+ */
 //! Maps C-FIND identifier attributes ↔ QIDO-RS query parameters.
 
 use anyhow::Result;
@@ -169,4 +181,161 @@ fn uid_value(obj: &InMemDicomObject, tag: Tag) -> Option<String> {
         .ok()
         .map(|s| s.trim().trim_end_matches('\0').to_string())
         .filter(|s| !s.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dicom_core::{DataElement, PrimitiveValue, VR};
+    use dicom_object::InMemDicomObject;
+
+    fn obj_with(pairs: &[(Tag, VR, &str)]) -> InMemDicomObject {
+        let mut obj = InMemDicomObject::new_empty();
+        for (tag, vr, val) in pairs {
+            obj.put(DataElement::new(*tag, *vr, PrimitiveValue::Str(val.to_string())));
+        }
+        obj
+    }
+
+    // ── cfind_to_qido_params ──────────────────────────────────────────────────
+
+    #[test]
+    fn cfind_to_qido_params_nonempty_values_included() {
+        let obj = obj_with(&[
+            (TAG_PATIENT_NAME, VR::PN, "Doe^John"),
+            (TAG_STUDY_DATE, VR::DA, "20240101"),
+        ]);
+        let params = cfind_to_qido_params(&obj);
+        assert!(params.iter().any(|(t, v)| *t == TAG_PATIENT_NAME && v == "Doe^John"));
+        assert!(params.iter().any(|(t, v)| *t == TAG_STUDY_DATE && v == "20240101"));
+    }
+
+    #[test]
+    fn cfind_to_qido_params_empty_and_wildcard_omitted() {
+        let obj = obj_with(&[
+            (TAG_PATIENT_NAME, VR::PN, ""),  // empty → omit
+            (TAG_PATIENT_ID, VR::LO, "*"),   // bare wildcard → omit
+            (TAG_STUDY_DATE, VR::DA, "20240101"),
+        ]);
+        let params = cfind_to_qido_params(&obj);
+        assert!(!params.iter().any(|(t, _)| *t == TAG_PATIENT_NAME));
+        assert!(!params.iter().any(|(t, _)| *t == TAG_PATIENT_ID));
+        assert!(params.iter().any(|(t, _)| *t == TAG_STUDY_DATE));
+    }
+
+    #[test]
+    fn cfind_to_qido_params_series_level_includes_study_and_series_uid() {
+        let obj = obj_with(&[
+            (TAG_STUDY_INSTANCE_UID, VR::UI, "1.2.3"),
+            (TAG_SERIES_INSTANCE_UID, VR::UI, "1.2.3.4"),
+            (TAG_MODALITY, VR::CS, "CT"),
+        ]);
+        let params = cfind_to_qido_params(&obj);
+        assert!(params.iter().any(|(t, v)| *t == TAG_STUDY_INSTANCE_UID && v == "1.2.3"));
+        assert!(params.iter().any(|(t, v)| *t == TAG_SERIES_INSTANCE_UID && v == "1.2.3.4"));
+        assert!(params.iter().any(|(t, v)| *t == TAG_MODALITY && v == "CT"));
+    }
+
+    #[test]
+    fn cfind_to_qido_params_absent_tag_not_in_output() {
+        let obj = InMemDicomObject::new_empty();
+        assert!(cfind_to_qido_params(&obj).is_empty());
+    }
+
+    // ── qido_match_to_cfind_dataset ───────────────────────────────────────────
+
+    #[test]
+    fn qido_match_to_cfind_dataset_adds_query_retrieve_level() {
+        let obj = obj_with(&[(TAG_STUDY_INSTANCE_UID, VR::UI, "1.2.3")]);
+        let result = qido_match_to_cfind_dataset(&obj, "STUDY").unwrap();
+        let level = result.element(TAG_QUERY_RETRIEVE_LEVEL).unwrap();
+        assert_eq!(level.value().to_str().unwrap().trim(), "STUDY");
+    }
+
+    #[test]
+    fn qido_match_to_cfind_dataset_preserves_existing_tags() {
+        let obj = obj_with(&[
+            (TAG_PATIENT_NAME, VR::PN, "Doe^John"),
+            (TAG_STUDY_INSTANCE_UID, VR::UI, "1.2.3"),
+        ]);
+        let result = qido_match_to_cfind_dataset(&obj, "STUDY").unwrap();
+        let name = result.element(TAG_PATIENT_NAME).unwrap();
+        assert_eq!(name.value().to_str().unwrap().trim(), "Doe^John");
+    }
+
+    #[test]
+    fn qido_match_to_cfind_dataset_does_not_mutate_source() {
+        let obj = obj_with(&[(TAG_STUDY_INSTANCE_UID, VR::UI, "1.2.3")]);
+        let _ = qido_match_to_cfind_dataset(&obj, "STUDY").unwrap();
+        // Source object must not have QueryRetrieveLevel inserted
+        assert!(obj.element(TAG_QUERY_RETRIEVE_LEVEL).is_err());
+    }
+
+    // ── query_level ───────────────────────────────────────────────────────────
+
+    #[test]
+    fn query_level_extracts_study() {
+        let obj = obj_with(&[(TAG_QUERY_RETRIEVE_LEVEL, VR::CS, "STUDY")]);
+        assert_eq!(query_level(&obj).as_deref(), Some("STUDY"));
+    }
+
+    #[test]
+    fn query_level_extracts_series() {
+        let obj = obj_with(&[(TAG_QUERY_RETRIEVE_LEVEL, VR::CS, "SERIES")]);
+        assert_eq!(query_level(&obj).as_deref(), Some("SERIES"));
+    }
+
+    #[test]
+    fn query_level_extracts_image() {
+        let obj = obj_with(&[(TAG_QUERY_RETRIEVE_LEVEL, VR::CS, "IMAGE")]);
+        assert_eq!(query_level(&obj).as_deref(), Some("IMAGE"));
+    }
+
+    #[test]
+    fn query_level_returns_none_when_absent() {
+        assert!(query_level(&InMemDicomObject::new_empty()).is_none());
+    }
+
+    // ── cget_uids ─────────────────────────────────────────────────────────────
+
+    #[test]
+    fn cget_uids_all_three_present() {
+        let obj = obj_with(&[
+            (TAG_STUDY_INSTANCE_UID, VR::UI, "1.2.3"),
+            (TAG_SERIES_INSTANCE_UID, VR::UI, "1.2.3.4"),
+            (TAG_SOP_INSTANCE_UID, VR::UI, "1.2.3.4.5"),
+        ]);
+        let (study, series, sop) = cget_uids(&obj);
+        assert_eq!(study.as_deref(), Some("1.2.3"));
+        assert_eq!(series.as_deref(), Some("1.2.3.4"));
+        assert_eq!(sop.as_deref(), Some("1.2.3.4.5"));
+    }
+
+    #[test]
+    fn cget_uids_study_only_others_none() {
+        let obj = obj_with(&[(TAG_STUDY_INSTANCE_UID, VR::UI, "1.2.3")]);
+        let (study, series, sop) = cget_uids(&obj);
+        assert_eq!(study.as_deref(), Some("1.2.3"));
+        assert!(series.is_none());
+        assert!(sop.is_none());
+    }
+
+    #[test]
+    fn cget_uids_empty_uid_treated_as_absent() {
+        let obj = obj_with(&[
+            (TAG_STUDY_INSTANCE_UID, VR::UI, "1.2.3"),
+            (TAG_SERIES_INSTANCE_UID, VR::UI, ""),
+        ]);
+        let (study, series, _) = cget_uids(&obj);
+        assert_eq!(study.as_deref(), Some("1.2.3"));
+        assert!(series.is_none());
+    }
+
+    #[test]
+    fn cget_uids_all_absent() {
+        let (study, series, sop) = cget_uids(&InMemDicomObject::new_empty());
+        assert!(study.is_none());
+        assert!(series.is_none());
+        assert!(sop.is_none());
+    }
 }

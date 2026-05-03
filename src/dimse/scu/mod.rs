@@ -1,3 +1,15 @@
+/*
+ * DICOM Broker: A DICOM broker translating DIMSE <-> DICOMWeb
+ * Copyright (C) 2026 IHE-RO Tooling Group
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published by
+ * the Free Software Foundation, version 3.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY. See the GNU Affero General Public License
+ * for more details (https://www.gnu.org/licenses/).
+ */
 pub mod client;
 pub mod cfind;
 pub mod cget;
@@ -5,3 +17,298 @@ pub mod cmove;
 pub mod cstore;
 pub mod echo;
 pub mod encode;
+
+#[cfg(test)]
+mod tests {
+    use std::net::TcpListener;
+
+    use dicom_ul::{
+        association::server::ServerAssociationOptions,
+        pdu::{PDataValue, PDataValueType, Pdu},
+    };
+
+    use crate::config::{DimseClientConfig, RetrieveMethod};
+    use crate::dimse::{
+        build_cecho_rsp_command, build_cfind_rsp_command, build_cget_rsp_command,
+        build_cstore_rq_command, build_cstore_rsp_command, DimseCommand,
+        STATUS_FAILURE_CANNOT_UNDERSTAND, STATUS_PENDING, STATUS_SUCCESS, VERIFICATION_SOP_CLASS,
+    };
+
+    use super::cfind::{execute_cfind, find_study_root_pc};
+    use super::cget::{execute_cget, find_study_root_get_pc};
+    use super::client::{
+        establish_association, establish_association_cget, establish_association_cstore,
+        establish_association_echo, STUDY_ROOT_FIND, STUDY_ROOT_GET,
+    };
+    use super::cstore::{execute_cstore, find_pc_for_abstract_syntax};
+    use super::echo::execute_cecho;
+
+    const CT_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.2";
+
+    fn mock_cfg(port: u16) -> DimseClientConfig {
+        DimseClientConfig {
+            host: "127.0.0.1".to_string(),
+            port,
+            calling_ae_title: "TEST-SCU".to_string(),
+            called_ae_title: "TEST-SCP".to_string(),
+            max_connections: 1,
+            use_tls: Some(false),
+            tls_server_name: None,
+            tls_ca_cert: None,
+            tls_client_cert: None,
+            tls_client_key: None,
+            retrieve_method: RetrieveMethod::CGet,
+            move_aet: None,
+            move_port: None,
+        }
+    }
+
+    fn cmd_pdu(pc_id: u8, data: Vec<u8>) -> Pdu {
+        Pdu::PData {
+            data: vec![PDataValue {
+                presentation_context_id: pc_id,
+                value_type: PDataValueType::Command,
+                is_last: true,
+                data,
+            }],
+        }
+    }
+
+    fn data_pdu(pc_id: u8, data: Vec<u8>) -> Pdu {
+        Pdu::PData {
+            data: vec![PDataValue {
+                presentation_context_id: pc_id,
+                value_type: PDataValueType::Data,
+                is_last: true,
+                data,
+            }],
+        }
+    }
+
+    // ── C-ECHO ───────────────────────────────────────────────────────────────────
+
+    #[test]
+    fn cecho_succeeds() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let scp = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut assoc = ServerAssociationOptions::new()
+                .accept_called_ae_title()
+                .ae_title("TEST-SCP")
+                .with_abstract_syntax(VERIFICATION_SOP_CLASS)
+                .establish(stream)
+                .expect("SCP establish");
+
+            let pdu = assoc.receive().expect("C-ECHO-RQ");
+            let (pc_id, cmd_bytes) = if let Pdu::PData { data } = pdu {
+                let v = data.into_iter().find(|v| v.value_type == PDataValueType::Command).unwrap();
+                (v.presentation_context_id, v.data)
+            } else {
+                panic!("expected PData");
+            };
+            let cmd = DimseCommand::parse(&cmd_bytes).unwrap();
+            let rsp = build_cecho_rsp_command(&cmd.affected_sop_class, cmd.message_id, STATUS_SUCCESS);
+            assoc.send(&cmd_pdu(pc_id, rsp)).expect("C-ECHO-RSP");
+
+            let _ = assoc.receive(); // ReleaseRQ
+            let _ = assoc.send(&Pdu::ReleaseRP);
+        });
+
+        let mut assoc = establish_association_echo(&mock_cfg(addr.port())).expect("SCU echo assoc");
+        execute_cecho(&mut assoc, 1).expect("C-ECHO");
+        assoc.release().expect("release");
+        scp.join().expect("SCP panic");
+    }
+
+    // ── C-FIND ───────────────────────────────────────────────────────────────────
+
+    #[test]
+    fn cfind_returns_two_pending_datasets() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let scp = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut assoc = ServerAssociationOptions::new()
+                .accept_called_ae_title()
+                .ae_title("TEST-SCP")
+                .with_abstract_syntax(STUDY_ROOT_FIND)
+                .establish(stream)
+                .expect("SCP establish");
+
+            // Receive C-FIND-RQ command and identifier (separate PDUs)
+            let pdu = assoc.receive().expect("C-FIND-RQ cmd");
+            let pc_id = if let Pdu::PData { ref data } = pdu {
+                data.first().map(|v| v.presentation_context_id).unwrap_or(1)
+            } else {
+                panic!("expected PData for C-FIND-RQ cmd");
+            };
+            let _ = assoc.receive().expect("C-FIND-RQ identifier");
+
+            // Two PENDING responses — command and data MUST be in separate PDUs
+            // because collect_pdata() returns on the first matching item and drops the rest.
+            for _ in 0..2 {
+                let cmd = build_cfind_rsp_command(STUDY_ROOT_FIND, 1, STATUS_PENDING, true);
+                assoc.send(&cmd_pdu(pc_id, cmd)).expect("PENDING cmd");
+                assoc.send(&data_pdu(pc_id, vec![])).expect("PENDING data");
+            }
+
+            let cmd = build_cfind_rsp_command(STUDY_ROOT_FIND, 1, STATUS_SUCCESS, false);
+            assoc.send(&cmd_pdu(pc_id, cmd)).expect("SUCCESS cmd");
+
+            let _ = assoc.receive(); // ReleaseRQ
+            let _ = assoc.send(&Pdu::ReleaseRP);
+        });
+
+        let mut assoc = establish_association(&mock_cfg(addr.port())).expect("SCU cfind assoc");
+        let pc_id = find_study_root_pc(&assoc).expect("C-FIND PC");
+        let results = execute_cfind(&mut assoc, pc_id, 1, vec![]).expect("C-FIND");
+        assert_eq!(results.len(), 2);
+        assoc.release().expect("release");
+        scp.join().expect("SCP panic");
+    }
+
+    #[test]
+    fn cfind_failure_propagated_as_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let scp = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut assoc = ServerAssociationOptions::new()
+                .accept_called_ae_title()
+                .ae_title("TEST-SCP")
+                .with_abstract_syntax(STUDY_ROOT_FIND)
+                .establish(stream)
+                .expect("SCP establish");
+
+            let pdu = assoc.receive().expect("C-FIND-RQ cmd");
+            let pc_id = if let Pdu::PData { ref data } = pdu {
+                data.first().map(|v| v.presentation_context_id).unwrap_or(1)
+            } else {
+                panic!("expected PData");
+            };
+            let _ = assoc.receive().expect("C-FIND-RQ identifier");
+
+            let cmd = build_cfind_rsp_command(STUDY_ROOT_FIND, 1, STATUS_FAILURE_CANNOT_UNDERSTAND, false);
+            assoc.send(&cmd_pdu(pc_id, cmd)).expect("FAILURE cmd");
+
+            let _ = assoc.receive(); // ReleaseRQ
+            let _ = assoc.send(&Pdu::ReleaseRP);
+        });
+
+        let mut assoc = establish_association(&mock_cfg(addr.port())).expect("SCU cfind assoc");
+        let pc_id = find_study_root_pc(&assoc).expect("C-FIND PC");
+        assert!(execute_cfind(&mut assoc, pc_id, 1, vec![]).is_err());
+        let _ = assoc.release();
+        scp.join().expect("SCP panic");
+    }
+
+    // ── C-GET ────────────────────────────────────────────────────────────────────
+
+    #[test]
+    fn cget_receives_cstore_sub_operations() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let scp = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut assoc = ServerAssociationOptions::new()
+                .accept_called_ae_title()
+                .ae_title("TEST-SCP")
+                .with_abstract_syntax(STUDY_ROOT_GET)
+                .with_abstract_syntax(CT_STORAGE)
+                .establish(stream)
+                .expect("SCP establish");
+
+            let ctxs = assoc.presentation_contexts().to_vec();
+            let get_pc_id = ctxs.iter()
+                .find(|pc| pc.abstract_syntax == STUDY_ROOT_GET)
+                .map(|pc| pc.id)
+                .expect("C-GET PC");
+            let ct_pc_id = ctxs.iter()
+                .find(|pc| pc.abstract_syntax == CT_STORAGE)
+                .map(|pc| pc.id)
+                .expect("CT storage PC");
+
+            // Receive C-GET-RQ (command + identifier in separate PDUs)
+            let _ = assoc.receive().expect("C-GET-RQ cmd");
+            let _ = assoc.receive().expect("C-GET-RQ identifier");
+
+            // Send 2 C-STORE-RQ sub-operations; command and data in separate PDUs
+            // so that execute_cget's collect_pdata(Command) / collect_pdata(Data) each get their own PDU.
+            for i in 0u16..2 {
+                let sop_uid = format!("1.2.3.{}", i);
+                let store_cmd = build_cstore_rq_command(CT_STORAGE, i + 10, &sop_uid);
+                assoc.send(&cmd_pdu(ct_pc_id, store_cmd)).expect("C-STORE-RQ cmd");
+                assoc.send(&data_pdu(ct_pc_id, vec![0u8; 4])).expect("C-STORE-RQ data");
+                let _ = assoc.receive().expect("C-STORE-RSP");
+            }
+
+            // Final C-GET-RSP SUCCESS
+            let get_rsp = build_cget_rsp_command(STUDY_ROOT_GET, 1, STATUS_SUCCESS, 0, 2, 0, 0);
+            assoc.send(&cmd_pdu(get_pc_id, get_rsp)).expect("C-GET-RSP");
+
+            let _ = assoc.receive(); // ReleaseRQ
+            let _ = assoc.send(&Pdu::ReleaseRP);
+        });
+
+        let mut assoc = establish_association_cget(&mock_cfg(addr.port())).expect("SCU cget assoc");
+        let pc_id = find_study_root_get_pc(&assoc).expect("C-GET PC");
+        let results = execute_cget(&mut assoc, pc_id, 1, vec![]).expect("C-GET");
+        assert_eq!(results.len(), 2);
+        assoc.release().expect("release");
+        scp.join().expect("SCP panic");
+    }
+
+    // ── C-STORE ──────────────────────────────────────────────────────────────────
+
+    #[test]
+    fn cstore_succeeds() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let scp = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut assoc = ServerAssociationOptions::new()
+                .accept_called_ae_title()
+                .ae_title("TEST-SCP")
+                .with_abstract_syntax(CT_STORAGE)
+                .establish(stream)
+                .expect("SCP establish");
+
+            // execute_cstore combines command + data in one PDU for small payloads
+            let pdu = assoc.receive().expect("C-STORE-RQ");
+            let (pc_id, cmd_bytes) = if let Pdu::PData { ref data } = pdu {
+                let v = data.iter().find(|v| v.value_type == PDataValueType::Command).unwrap();
+                (v.presentation_context_id, v.data.clone())
+            } else {
+                panic!("expected PData for C-STORE-RQ");
+            };
+            let cmd = DimseCommand::parse(&cmd_bytes).unwrap();
+            let rsp = build_cstore_rsp_command(
+                &cmd.affected_sop_class,
+                cmd.message_id,
+                STATUS_SUCCESS,
+                &cmd.affected_sop_instance,
+            );
+            assoc.send(&cmd_pdu(pc_id, rsp)).expect("C-STORE-RSP");
+
+            let _ = assoc.receive(); // ReleaseRQ
+            let _ = assoc.send(&Pdu::ReleaseRP);
+        });
+
+        let sop_class = CT_STORAGE.to_string();
+        let ts = "1.2.840.10008.1.2".to_string();
+        let sop_classes = vec![(sop_class.clone(), ts)];
+        let mut assoc = establish_association_cstore(&mock_cfg(addr.port()), &sop_classes)
+            .expect("SCU cstore assoc");
+        let pc_id = find_pc_for_abstract_syntax(&assoc, &sop_class).expect("CT storage PC");
+        execute_cstore(&mut assoc, pc_id, &sop_class, "1.2.3.4.5", vec![0u8; 4], 1, None)
+            .expect("C-STORE");
+        assoc.release().expect("release");
+        scp.join().expect("SCP panic");
+    }
+}

@@ -1,3 +1,15 @@
+/*
+ * DICOM Broker: A DICOM broker translating DIMSE <-> DICOMWeb
+ * Copyright (C) 2026 IHE-RO Tooling Group
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published by
+ * the Free Software Foundation, version 3.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY. See the GNU Affero General Public License
+ * for more details (https://www.gnu.org/licenses/).
+ */
 use anyhow::{anyhow, Result};
 
 use crate::backend::tls::{self, OutboundTlsPaths};
@@ -39,4 +51,68 @@ pub async fn echo_dicomweb(cfg: &DicomWebConfig) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn test_cfg(base_url: String) -> crate::config::DicomWebConfig {
+        crate::config::DicomWebConfig {
+            base_url,
+            use_tls: Some(false),
+            tls_server_name: None,
+            tls_ca_cert: None,
+            tls_client_cert: None,
+            tls_client_key: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn health_endpoint_success_returns_ok() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/health"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+
+        echo_dicomweb(&test_cfg(server.uri())).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn health_fails_falls_back_to_head_success() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/health"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+        Mock::given(method("HEAD"))
+            .and(path("/"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+
+        echo_dicomweb(&test_cfg(server.uri())).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn both_health_and_head_fail_returns_err() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/health"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+        Mock::given(method("HEAD"))
+            .and(path("/"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+
+        assert!(echo_dicomweb(&test_cfg(server.uri())).await.is_err());
+    }
 }

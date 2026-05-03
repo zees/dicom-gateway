@@ -1,6 +1,10 @@
 # dicom-broker
 
-A configurable DICOM broker written in Rust, bridging DIMSE and DICOMWeb transports.
+[![CI](https://git.christofschadt.de/IHE-RO-Tooling/dicom-broker/badges/workflows/ci.yaml/badge.svg)](https://git.christofschadt.de/IHE-RO-Tooling/dicom-broker/actions?workflow=ci.yaml)
+
+[![Release Build](https://git.christofschadt.de/IHE-RO-Tooling/dicom-broker/badges/workflows/release.yaml/badge.svg)](https://git.christofschadt.de/IHE-RO-Tooling/dicom-broker/actions?workflow=release.yaml)
+
+A configurable DICOM broker written in Rust, bridging DIMSE and DICOMWeb transports, including TLS handling.
 Designed to run as a Windows Service or a Linux systemd service.
 
 ![DICOM Broker TUI](architecture/images/broker_tui.png)

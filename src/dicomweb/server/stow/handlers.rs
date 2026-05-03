@@ -1,3 +1,15 @@
+/*
+ * DICOM Broker: A DICOM broker translating DIMSE <-> DICOMWeb
+ * Copyright (C) 2026 IHE-RO Tooling Group
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published by
+ * the Free Software Foundation, version 3.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY. See the GNU Affero General Public License
+ * for more details (https://www.gnu.org/licenses/).
+ */
 //! Axum route handler for STOW-RS (PS3.18 §6.6).
 
 use std::io::Cursor;
@@ -41,8 +53,16 @@ async fn parse_instances(
     const STUDY_UID:  Tag = Tag(0x0020, 0x000D);
     const SERIES_UID: Tag = Tag(0x0020, 0x000E);
 
-    let boundary = multer::parse_boundary(content_type)
-        .map_err(|e| BrokerError::Config(format!("Cannot parse multipart boundary: {e}")))?;
+    // multer::parse_boundary only accepts multipart/form-data; DICOM STOW-RS uses
+    // multipart/related, so extract the boundary parameter directly.
+    let boundary = content_type
+        .split(';')
+        .find_map(|part| {
+            let part = part.trim();
+            part.strip_prefix("boundary=")
+                .map(|b| b.trim_matches('"').to_string())
+        })
+        .ok_or_else(|| BrokerError::Config("Missing boundary in Content-Type".to_string()))?;
 
     let stream = once(async move { Ok::<Bytes, std::io::Error>(body) });
     let mut mp = multer::Multipart::new(stream, boundary);

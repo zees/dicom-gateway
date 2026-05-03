@@ -1,3 +1,15 @@
+/*
+ * DICOM Broker: A DICOM broker translating DIMSE <-> DICOMWeb
+ * Copyright (C) 2026 IHE-RO Tooling Group
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published by
+ * the Free Software Foundation, version 3.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY. See the GNU Affero General Public License
+ * for more details (https://www.gnu.org/licenses/).
+ */
 //! WADO-RS async client for retrieving DICOM instances.
 //!
 //! Used by the C-GET handler to fetch instances from the DICOMWeb server and
@@ -309,4 +321,117 @@ fn parse_dicom_part(data: &[u8]) -> Result<WadoInstance> {
         transfer_syntax_uid,
         object,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dicom_object::{FileDicomObject, FileMetaTableBuilder};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn test_cfg(base_url: String) -> crate::config::DicomWebConfig {
+        crate::config::DicomWebConfig {
+            base_url,
+            use_tls: Some(false),
+            tls_server_name: None,
+            tls_ca_cert: None,
+            tls_client_cert: None,
+            tls_client_key: None,
+        }
+    }
+
+    fn make_dicom_part(sop_class_uid: &str, sop_instance_uid: &str) -> Vec<u8> {
+        let meta = FileMetaTableBuilder::new()
+            .media_storage_sop_class_uid(sop_class_uid)
+            .media_storage_sop_instance_uid(sop_instance_uid)
+            .transfer_syntax("1.2.840.10008.1.2.1")
+            .build()
+            .expect("build file meta");
+        let file_obj = FileDicomObject::new_empty_with_meta(meta);
+        let mut bytes = Vec::new();
+        file_obj.write_all(&mut bytes).expect("write DICOM");
+        bytes
+    }
+
+    fn make_multipart_body(boundary: &str, parts: &[Vec<u8>]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for part in parts {
+            body.extend_from_slice(format!("--{}\r\n", boundary).as_bytes());
+            body.extend_from_slice(b"Content-Type: application/dicom\r\n\r\n");
+            body.extend_from_slice(part);
+            body.extend_from_slice(b"\r\n");
+        }
+        body.extend_from_slice(format!("--{}--\r\n", boundary).as_bytes());
+        body
+    }
+
+    #[tokio::test]
+    async fn retrieve_instance_parses_sop_uids() {
+        let server = MockServer::start().await;
+        let boundary = "dicom_test_boundary";
+        let sop_class = "1.2.840.10008.5.1.4.1.1.2";
+        let sop_uid = "1.2.840.99999.1.2.3.4";
+        let part = make_dicom_part(sop_class, sop_uid);
+        let body = make_multipart_body(boundary, &[part]);
+        let ct = format!(
+            "multipart/related; type=\"application/dicom\"; boundary={}",
+            boundary
+        );
+
+        Mock::given(method("GET"))
+            .and(path("/studies/S1/series/SE1/instances/I1"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(body, &ct))
+            .mount(&server)
+            .await;
+
+        let client = WadoClient::new(&test_cfg(server.uri()));
+        let mut rx = client.retrieve_instance("S1", "SE1", "I1").await.unwrap();
+        let instance = rx.recv().await.unwrap().unwrap();
+        assert_eq!(instance.sop_class_uid, sop_class);
+        assert_eq!(instance.sop_instance_uid, sop_uid);
+        assert_eq!(instance.transfer_syntax_uid, "1.2.840.10008.1.2.1");
+    }
+
+    #[tokio::test]
+    async fn retrieve_streams_multiple_parts() {
+        let server = MockServer::start().await;
+        let boundary = "multi_boundary";
+        let parts: Vec<Vec<u8>> = (0..3)
+            .map(|i| make_dicom_part("1.2.840.10008.5.1.4.1.1.2", &format!("1.2.3.{}", i)))
+            .collect();
+        let body = make_multipart_body(boundary, &parts);
+        let ct = format!(
+            "multipart/related; type=\"application/dicom\"; boundary={}",
+            boundary
+        );
+
+        Mock::given(method("GET"))
+            .and(path("/studies/S1/series/SE1/instances/ALL"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(body, &ct))
+            .mount(&server)
+            .await;
+
+        let client = WadoClient::new(&test_cfg(server.uri()));
+        let mut rx = client.retrieve_instance("S1", "SE1", "ALL").await.unwrap();
+        let mut count = 0usize;
+        while let Some(result) = rx.recv().await {
+            result.unwrap();
+            count += 1;
+        }
+        assert_eq!(count, 3);
+    }
+
+    #[tokio::test]
+    async fn retrieve_server_error_returns_err() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/studies/S1/series/SE1/instances/I1"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+
+        let client = WadoClient::new(&test_cfg(server.uri()));
+        assert!(client.retrieve_instance("S1", "SE1", "I1").await.is_err());
+    }
 }

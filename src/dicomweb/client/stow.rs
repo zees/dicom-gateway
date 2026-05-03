@@ -1,3 +1,15 @@
+/*
+ * DICOM Broker: A DICOM broker translating DIMSE <-> DICOMWeb
+ * Copyright (C) 2026 IHE-RO Tooling Group
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published by
+ * the Free Software Foundation, version 3.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY. See the GNU Affero General Public License
+ * for more details (https://www.gnu.org/licenses/).
+ */
 //! STOW-RS async client for storing DICOM instances via DICOMweb.
 
 use anyhow::{anyhow, Result};
@@ -43,5 +55,50 @@ impl StowClient {
             return Err(anyhow!("STOW-RS failed: HTTP {}", resp.status()));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn test_cfg(base_url: String) -> crate::config::DicomWebConfig {
+        crate::config::DicomWebConfig {
+            base_url,
+            use_tls: Some(false),
+            tls_server_name: None,
+            tls_ca_cert: None,
+            tls_client_cert: None,
+            tls_client_key: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn store_instance_posts_to_studies_with_dicom_content_type() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/studies"))
+            .and(header("content-type", "application/dicom"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+
+        let client = StowClient::new(&test_cfg(server.uri()));
+        client.store_instance(b"fake_dicom_bytes").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn store_server_error_returns_err() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/studies"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+
+        let client = StowClient::new(&test_cfg(server.uri()));
+        assert!(client.store_instance(b"fake_dicom_bytes").await.is_err());
     }
 }

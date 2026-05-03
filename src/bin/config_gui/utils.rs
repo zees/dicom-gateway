@@ -1,3 +1,15 @@
+/*
+ * DICOM Broker: A DICOM broker translating DIMSE <-> DICOMWeb
+ * Copyright (C) 2026 IHE-RO Tooling Group
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published by
+ * the Free Software Foundation, version 3.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY. See the GNU Affero General Public License
+ * for more details (https://www.gnu.org/licenses/).
+ */
 use std::net::IpAddr;
 use toml_edit::{value, Table};
 use super::models::{CertDetailsEdit, DicomWebBackendEdit};
@@ -17,17 +29,15 @@ pub(super) fn extract_host_from_bind_addr(bind_addr: &str) -> Option<String> {
         return None;
     }
 
-    if let Some(stripped) = trimmed.strip_prefix('[') {
-        if let Some(end) = stripped.find(']') {
+    if let Some(stripped) = trimmed.strip_prefix('[')
+        && let Some(end) = stripped.find(']') {
             return Some(stripped[..end].to_string());
         }
-    }
 
-    if let Some((host, _)) = trimmed.rsplit_once(':') {
-        if !host.is_empty() {
+    if let Some((host, _)) = trimmed.rsplit_once(':')
+        && !host.is_empty() {
             return Some(host.to_string());
         }
-    }
 
     Some(trimmed.to_string())
 }
