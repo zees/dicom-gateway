@@ -189,7 +189,7 @@ pub fn build_c_store_rsp(
 ) -> Vec<u8> {
     encode_command_dataset(&[
         (0x0000, 0x0002, encode_uid(sop_class)),    // AffectedSOPClassUID
-        (0x0000, 0x0100, encode_us(0x8120)),         // CommandField: C-STORE-RSP
+        (0x0000, 0x0100, encode_us(0x8001)),         // CommandField: C-STORE-RSP
         (0x0000, 0x0110, encode_us(message_id)),     // MessageIDBeingRespondedTo
         (0x0000, 0x0800, encode_us(0x0101)),         // CommandDataSetType: no dataset
         (0x0000, 0x0900, encode_us(status)),         // Status
@@ -258,4 +258,182 @@ fn read_u32_le(cur: &mut Cursor<&[u8]>) -> std::io::Result<u32> {
     let mut buf = [0u8; 4];
     cur.read_exact(&mut buf)?;
     Ok(u32::from_le_bytes(buf))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ── encode_str ────────────────────────────────────────────────────────────
+
+    #[test]
+    fn encode_str_odd_padded_with_space() {
+        assert_eq!(encode_str("ABC"), b"ABC ");
+    }
+
+    #[test]
+    fn encode_str_even_unchanged() {
+        assert_eq!(encode_str("CT"), b"CT");
+    }
+
+    #[test]
+    fn encode_str_empty() {
+        assert_eq!(encode_str(""), b"");
+    }
+
+    // ── encode_uid ────────────────────────────────────────────────────────────
+
+    #[test]
+    fn encode_uid_odd_padded_with_null() {
+        let r = encode_uid("1.2.3"); // 5 bytes → 6
+        assert_eq!(r.len(), 6);
+        assert_eq!(r[5], 0x00);
+    }
+
+    #[test]
+    fn encode_uid_even_unchanged() {
+        assert_eq!(encode_uid("1.2.34"), b"1.2.34"); // 6 bytes → unchanged
+    }
+
+    // ── encode_element ────────────────────────────────────────────────────────
+
+    #[test]
+    fn encode_element_tag_length_value() {
+        let bytes = encode_element(0x0008, 0x0060, b"CT");
+        assert_eq!(bytes.len(), 10); // 4 tag + 4 len + 2 value
+        assert_eq!(&bytes[0..2], &0x0008u16.to_le_bytes());
+        assert_eq!(&bytes[2..4], &0x0060u16.to_le_bytes());
+        assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 2);
+        assert_eq!(&bytes[8..10], b"CT");
+    }
+
+    #[test]
+    fn encode_element_pads_odd_value_to_even() {
+        let bytes = encode_element(0x0010, 0x0010, b"DOE"); // 3 bytes → 4
+        assert_eq!(bytes.len(), 12); // 8 + 4
+        assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 4);
+        assert_eq!(&bytes[8..11], b"DOE");
+        assert_eq!(bytes[11], 0x00);
+    }
+
+    // ── encode_identifier_dataset ─────────────────────────────────────────────
+
+    #[test]
+    fn encode_identifier_dataset_sorted_by_tag() {
+        let elems = vec![
+            (0x0020u16, 0x000Du16, encode_str("1.2.3")), // StudyInstanceUID — larger tag
+            (0x0008u16, 0x0060u16, encode_str("CT")),     // Modality — smaller tag first
+        ];
+        let bytes = encode_identifier_dataset(&elems);
+        let first_group = u16::from_le_bytes(bytes[0..2].try_into().unwrap());
+        let first_elem  = u16::from_le_bytes(bytes[2..4].try_into().unwrap());
+        assert_eq!((first_group, first_elem), (0x0008, 0x0060));
+    }
+
+    #[test]
+    fn encode_identifier_dataset_empty() {
+        assert_eq!(encode_identifier_dataset(&[]).len(), 0);
+    }
+
+    // ── encode_command_dataset ────────────────────────────────────────────────
+
+    #[test]
+    fn encode_command_dataset_first_element_is_group_length() {
+        let elems = vec![
+            (0x0000u16, 0x0100u16, encode_us(0x0030)),
+            (0x0000u16, 0x0800u16, encode_us(0x0101)),
+        ];
+        let bytes = encode_command_dataset(&elems);
+        let group = u16::from_le_bytes(bytes[0..2].try_into().unwrap());
+        let elem  = u16::from_le_bytes(bytes[2..4].try_into().unwrap());
+        assert_eq!((group, elem), (0x0000, 0x0000)); // CommandGroupLength tag
+        // The value encodes the byte count of all elements after the group-length element.
+        let gl = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+        assert_eq!(gl, bytes.len() - 12);
+    }
+
+    // ── parse_command_response ────────────────────────────────────────────────
+
+    #[test]
+    fn parse_command_response_pending_with_dataset() {
+        let mut buf = Vec::new();
+        // (0000,0800) CommandDataSetType = 0x0000 (dataset present)
+        buf.extend_from_slice(&0x0000u16.to_le_bytes());
+        buf.extend_from_slice(&0x0800u16.to_le_bytes());
+        buf.extend_from_slice(&2u32.to_le_bytes());
+        buf.extend_from_slice(&0x0000u16.to_le_bytes());
+        // (0000,0900) Status = 0xFF00 (PENDING)
+        buf.extend_from_slice(&0x0000u16.to_le_bytes());
+        buf.extend_from_slice(&0x0900u16.to_le_bytes());
+        buf.extend_from_slice(&2u32.to_le_bytes());
+        buf.extend_from_slice(&0xFF00u16.to_le_bytes());
+        let (status, has_dataset) = parse_command_response(&buf).unwrap();
+        assert_eq!(status, 0xFF00);
+        assert!(has_dataset);
+    }
+
+    #[test]
+    fn parse_command_response_success_no_dataset() {
+        let mut buf = Vec::new();
+        // (0000,0800) CommandDataSetType = 0x0101 (no dataset)
+        buf.extend_from_slice(&0x0000u16.to_le_bytes());
+        buf.extend_from_slice(&0x0800u16.to_le_bytes());
+        buf.extend_from_slice(&2u32.to_le_bytes());
+        buf.extend_from_slice(&0x0101u16.to_le_bytes());
+        // (0000,0900) Status = 0x0000 (SUCCESS)
+        buf.extend_from_slice(&0x0000u16.to_le_bytes());
+        buf.extend_from_slice(&0x0900u16.to_le_bytes());
+        buf.extend_from_slice(&2u32.to_le_bytes());
+        buf.extend_from_slice(&0x0000u16.to_le_bytes());
+        let (status, has_dataset) = parse_command_response(&buf).unwrap();
+        assert_eq!(status, 0x0000);
+        assert!(!has_dataset);
+    }
+
+    // ── builder round-trips ───────────────────────────────────────────────────
+
+    #[test]
+    fn build_c_get_rq_command_field() {
+        let bytes = build_c_get_rq("1.2.840.10008.5.1.4.1.2.2.3", 1);
+        assert_eq!(parse_command_field(&bytes).unwrap(), 0x0010); // C-GET-RQ
+    }
+
+    #[test]
+    fn build_c_move_rq_command_field() {
+        let bytes = build_c_move_rq("1.2.840.10008.5.1.4.1.2.2.2", "DESTAE", 2);
+        assert_eq!(parse_command_field(&bytes).unwrap(), 0x0021); // C-MOVE-RQ
+    }
+
+    #[test]
+    fn build_c_store_rq_round_trip() {
+        let sop_class    = "1.2.840.10008.5.1.4.1.1.2";
+        let sop_instance = "1.2.3.4.5.6.7";
+        let bytes = build_c_store_rq(sop_class, sop_instance, 3, None);
+        let (cls, inst, msg) = parse_c_store_rq_command(&bytes).unwrap();
+        assert_eq!(cls, sop_class);
+        assert_eq!(inst, sop_instance);
+        assert_eq!(msg, 3);
+    }
+
+    #[test]
+    fn build_c_store_rq_move_originator_tag_present() {
+        let bytes = build_c_store_rq("1.2.3", "4.5.6", 4, Some(("ORIGIN_AE", 99)));
+        // (0000,1030) MoveOriginatorAET in little-endian encoding
+        let tag_bytes = [0x00u8, 0x00, 0x30, 0x10];
+        assert!(bytes.windows(4).any(|w| w == tag_bytes));
+    }
+
+    #[test]
+    fn build_c_store_rsp_command_field_is_c_store_rsp() {
+        let bytes = build_c_store_rsp("1.2.3", "4.5.6", 5, 0x0000);
+        // C-STORE-RSP command field per DICOM PS3.7 = 0x8001
+        assert_eq!(parse_command_field(&bytes).unwrap(), 0x8001);
+    }
+
+    // ── parse_command_field edge cases ────────────────────────────────────────
+
+    #[test]
+    fn parse_command_field_empty_returns_sentinel() {
+        assert_eq!(parse_command_field(&[]).unwrap(), 0xFFFF);
+    }
 }

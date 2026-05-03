@@ -422,3 +422,112 @@ fn decode_ui(bytes: &[u8]) -> String {
         .trim()
         .to_string()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cfind_rsp_round_trip() {
+        let bytes = build_cfind_rsp_command(STUDY_ROOT_FIND, 1, STATUS_SUCCESS, false);
+        let cmd = DimseCommand::parse(&bytes).unwrap();
+        assert_eq!(cmd.command_field, C_FIND_RSP);
+        assert_eq!(cmd.affected_sop_class, STUDY_ROOT_FIND);
+        assert_eq!(cmd.message_id_resp, 1);
+        assert_eq!(cmd.status, STATUS_SUCCESS);
+        assert!(!cmd.has_dataset());
+    }
+
+    #[test]
+    fn cfind_rsp_pending_with_dataset() {
+        let bytes = build_cfind_rsp_command(STUDY_ROOT_FIND, 2, STATUS_PENDING, true);
+        let cmd = DimseCommand::parse(&bytes).unwrap();
+        assert_eq!(cmd.status, STATUS_PENDING);
+        assert!(cmd.has_dataset());
+    }
+
+    #[test]
+    fn cget_rsp_round_trip() {
+        let bytes = build_cget_rsp_command(STUDY_ROOT_GET, 3, STATUS_SUCCESS, 0, 2, 0, 0);
+        let cmd = DimseCommand::parse(&bytes).unwrap();
+        assert_eq!(cmd.command_field, C_GET_RSP);
+        assert_eq!(cmd.status, STATUS_SUCCESS);
+        assert!(!cmd.has_dataset());
+    }
+
+    #[test]
+    fn cmove_rsp_round_trip() {
+        let bytes = build_cmove_rsp_command(STUDY_ROOT_MOVE, 4, STATUS_SUCCESS, 0, 1, 0, 0);
+        let cmd = DimseCommand::parse(&bytes).unwrap();
+        assert_eq!(cmd.command_field, C_MOVE_RSP);
+        assert_eq!(cmd.status, STATUS_SUCCESS);
+    }
+
+    #[test]
+    fn cecho_rsp_round_trip() {
+        let bytes = build_cecho_rsp_command(VERIFICATION_SOP_CLASS, 5, STATUS_SUCCESS);
+        let cmd = DimseCommand::parse(&bytes).unwrap();
+        assert_eq!(cmd.command_field, C_ECHO_RSP);
+        assert_eq!(cmd.affected_sop_class, VERIFICATION_SOP_CLASS);
+        assert_eq!(cmd.message_id_resp, 5);
+        assert_eq!(cmd.status, STATUS_SUCCESS);
+    }
+
+    #[test]
+    fn cecho_rq_round_trip() {
+        let bytes = build_cecho_rq_command(VERIFICATION_SOP_CLASS, 6);
+        let cmd = DimseCommand::parse(&bytes).unwrap();
+        assert_eq!(cmd.command_field, C_ECHO_RQ);
+        assert_eq!(cmd.message_id, 6);
+        assert!(!cmd.has_dataset());
+    }
+
+    #[test]
+    fn cstore_rsp_round_trip() {
+        let sop_instance = "1.2.3.4.5";
+        let bytes = build_cstore_rsp_command(STORAGE_SOP_CLASSES[1], 7, STATUS_SUCCESS, sop_instance);
+        let cmd = DimseCommand::parse(&bytes).unwrap();
+        assert_eq!(cmd.command_field, C_STORE_RSP);
+        assert_eq!(cmd.status, STATUS_SUCCESS);
+        assert_eq!(cmd.affected_sop_instance, sop_instance);
+        assert_eq!(cmd.message_id_resp, 7);
+    }
+
+    #[test]
+    fn cstore_rq_round_trip() {
+        let sop_instance = "1.2.3.4.5";
+        let bytes = build_cstore_rq_command(STORAGE_SOP_CLASSES[0], 8, sop_instance);
+        let cmd = DimseCommand::parse(&bytes).unwrap();
+        assert_eq!(cmd.command_field, C_STORE_RQ);
+        assert_eq!(cmd.message_id, 8);
+        assert_eq!(cmd.affected_sop_instance, sop_instance);
+        assert!(cmd.has_dataset());
+    }
+
+    #[test]
+    fn parse_move_destination_trimmed() {
+        let mut buf = Vec::new();
+        let dest = b"ARCHIVE "; // space-padded AE title
+        buf.extend_from_slice(&0x0000u16.to_le_bytes());
+        buf.extend_from_slice(&0x0600u16.to_le_bytes());
+        buf.extend_from_slice(&(dest.len() as u32).to_le_bytes());
+        buf.extend_from_slice(dest);
+        let cmd = DimseCommand::parse(&buf).unwrap();
+        assert_eq!(cmd.move_destination, "ARCHIVE");
+    }
+
+    #[test]
+    fn parse_element_beyond_buffer_returns_error() {
+        // Header claims length=100 but only 8 bytes in buffer.
+        let mut buf = vec![0u8; 8];
+        buf[4] = 100; // length field (low byte)
+        assert!(DimseCommand::parse(&buf).is_err());
+    }
+
+    #[test]
+    fn parse_empty_returns_defaults() {
+        let cmd = DimseCommand::parse(&[]).unwrap();
+        assert_eq!(cmd.command_field, 0);
+        assert!(!cmd.has_dataset());
+    }
+}
