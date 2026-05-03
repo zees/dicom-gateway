@@ -4,6 +4,8 @@ on:
   push:
     branches:
       - main
+    paths-ignore:
+      - '.forgejo/workflows/**'
   release:
     types:
       - published
