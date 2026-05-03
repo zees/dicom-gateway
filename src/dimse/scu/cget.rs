@@ -1,3 +1,15 @@
+/*
+ * DICOM Broker: A DICOM broker translating DIMSE <-> DICOMWeb
+ * Copyright (C) 2026 IHE-RO Tooling Group
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published by
+ * the Free Software Foundation, version 3.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY. See the GNU Affero General Public License
+ * for more details (https://www.gnu.org/licenses/).
+ */
 //! C-GET SCU implementation (DIMSE PS3.4 §C.4.3).
 //!
 //! The PACS responds to a C-GET-RQ by sending C-STORE-RQ sub-operations back
