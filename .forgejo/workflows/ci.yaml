@@ -12,8 +12,11 @@ jobs:
       image: rust:latest
 
     steps:
-      - uses: actions/checkout@v4
+      - name: Install Node.js
+        run: apt-get update -q && apt-get install -y --no-install-recommends nodejs
 
+      - uses: actions/checkout@v4
+      
       - name: Install system libraries
         run: |
           apt-get update -q
