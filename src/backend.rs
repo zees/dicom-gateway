@@ -53,6 +53,7 @@ pub enum InstanceId {
 }
 
 /// A single DICOM instance as raw bytes with its key identifiers.
+#[derive(Clone)]
 pub struct InstanceData {
     pub sop_class_uid: String,
     pub sop_instance_uid: String,
@@ -88,6 +89,15 @@ pub enum Backend {
     },
     /// Local file archive backed by SQLite (used by both frontends).
     LocalArchive(Arc<ArchiveStore>),
+    /// Controllable stub used only in tests — never compiled into production binaries.
+    #[cfg(test)]
+    Test {
+        echo_ok:         bool,
+        find_result:     Arc<std::sync::Mutex<Vec<InMemDicomObject>>>,
+        find_fail:       bool,
+        retrieve_result: Arc<std::sync::Mutex<Vec<InstanceData>>>,
+        store_calls:     Arc<std::sync::Mutex<Vec<InstanceData>>>,
+    },
 }
 
 // ── BackendTrait ───────────────────────────────────────────────────────────────
@@ -127,6 +137,10 @@ impl BackendTrait for Backend {
                 let store = Arc::clone(store);
                 tokio::task::spawn_blocking(move || store.ping()).await??;
                 Ok(())
+            }
+            #[cfg(test)]
+            Backend::Test { echo_ok, .. } => {
+                if *echo_ok { Ok(()) } else { Err(anyhow!("test echo failure")) }
             }
         }
     }
@@ -207,6 +221,14 @@ impl BackendTrait for Backend {
                     Ok(rows)
                 })
                 .await?
+            }
+            #[cfg(test)]
+            Backend::Test { find_result, find_fail, .. } => {
+                if *find_fail {
+                    Err(anyhow!("test find error"))
+                } else {
+                    Ok(find_result.lock().unwrap().clone())
+                }
             }
         }
     }
@@ -310,6 +332,10 @@ impl BackendTrait for Backend {
                 })
                 .await?
             }
+            #[cfg(test)]
+            Backend::Test { retrieve_result, .. } => {
+                Ok(retrieve_result.lock().unwrap().clone())
+            }
         }
     }
 
@@ -343,6 +369,11 @@ impl BackendTrait for Backend {
                 Ok(())
             }
 
+            #[cfg(test)]
+            Backend::Test { store_calls, .. } => {
+                store_calls.lock().unwrap().push(instance.clone());
+                Ok(())
+            }
             Backend::LocalArchive(store) => {
                 use crate::archive::store::extract_instance_metadata;
                 let store = Arc::clone(store);

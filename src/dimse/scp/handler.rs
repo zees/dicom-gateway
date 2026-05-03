@@ -1043,3 +1043,274 @@ fn encode_dataset(obj: &InMemDicomObject, ts_uid: &str) -> Result<Vec<u8>> {
     }
     Ok(buf)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    use dicom_object::InMemDicomObject;
+    use dicom_ul::ClientAssociationOptions;
+    use dicom_ul::pdu::{PDataValue, PDataValueType, Pdu};
+
+    use crate::backend::{Backend, InstanceData};
+    use crate::config::Config;
+    use crate::dimse::{
+        DimseCommand,
+        STATUS_SUCCESS,
+        STUDY_ROOT_FIND,
+    };
+    use crate::dimse::scu::cfind::{execute_cfind, find_study_root_pc};
+    use crate::dimse::scu::cget::{execute_cget, find_study_root_get_pc};
+    use crate::dimse::scu::client::{
+        establish_association, establish_association_cget, establish_association_echo,
+        establish_association_cstore, IMPLICIT_VR_LE,
+    };
+    use crate::dimse::scu::cstore::{execute_cstore, find_pc_for_abstract_syntax};
+    use crate::dimse::scu::echo::execute_cecho;
+    use crate::tui::state::{BrokerConfig, BrokerState};
+    use crate::config::{DimseClientConfig, RetrieveMethod};
+
+    use super::handle_connection;
+
+    const CT_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.2";
+
+    fn test_backend(
+        echo_ok: bool,
+        find_result: Vec<InMemDicomObject>,
+        find_fail: bool,
+        retrieve_result: Vec<InstanceData>,
+    ) -> (Backend, Arc<Mutex<Vec<InstanceData>>>) {
+        let store_calls = Arc::new(Mutex::new(Vec::new()));
+        let backend = Backend::Test {
+            echo_ok,
+            find_result: Arc::new(Mutex::new(find_result)),
+            find_fail,
+            retrieve_result: Arc::new(Mutex::new(retrieve_result)),
+            store_calls: Arc::clone(&store_calls),
+        };
+        (backend, store_calls)
+    }
+
+    fn test_config() -> Config {
+        toml::from_str("").expect("empty TOML → default Config")
+    }
+
+    fn test_broker() -> Arc<BrokerState> {
+        BrokerState::new(BrokerConfig {
+            dimse_scp: None,
+            dicomweb_frontend: None,
+            dicomweb_frontend_path: None,
+            frontend_tls: false,
+            frontend_tls_cert: None,
+            dimse_scu: None,
+            dicomweb_backend: None,
+            archive: None,
+        })
+    }
+
+    fn scu_cfg(port: u16) -> DimseClientConfig {
+        DimseClientConfig {
+            host: "127.0.0.1".to_string(),
+            port,
+            calling_ae_title: "TEST-SCU".to_string(),
+            called_ae_title: "BROKER".to_string(),
+            max_connections: 1,
+            use_tls: Some(false),
+            tls_server_name: None,
+            tls_ca_cert: None,
+            tls_client_cert: None,
+            tls_client_key: None,
+            retrieve_method: RetrieveMethod::CGet,
+            move_aet: None,
+            move_port: None,
+        }
+    }
+
+    // ── C-ECHO ───────────────────────────────────────────────────────────────────
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cecho_handler_responds_success() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let scu = std::thread::spawn(move || {
+            let mut assoc = establish_association_echo(&scu_cfg(addr.port())).unwrap();
+            execute_cecho(&mut assoc, 1).unwrap(); // asserts STATUS_SUCCESS
+            assoc.release().unwrap();
+        });
+
+        let stream = tokio::task::spawn_blocking(move || listener.accept().unwrap().0)
+            .await.unwrap();
+        let (backend, _) = test_backend(true, vec![], false, vec![]);
+        let broker = test_broker();
+        let guard = broker.register_scp_assoc("127.0.0.1:0".to_string());
+        handle_connection(stream, &test_config(), &backend, None, guard).await.unwrap();
+        scu.join().unwrap();
+    }
+
+    // ── C-FIND ───────────────────────────────────────────────────────────────────
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cfind_handler_sends_pending_then_success() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let scu = std::thread::spawn(move || {
+            let mut assoc = establish_association(&scu_cfg(addr.port())).unwrap();
+            let pc_id = find_study_root_pc(&assoc).unwrap();
+            let results = execute_cfind(&mut assoc, pc_id, 1, vec![]).unwrap();
+            assert_eq!(results.len(), 2);
+            assoc.release().unwrap();
+        });
+
+        let stream = tokio::task::spawn_blocking(move || listener.accept().unwrap().0)
+            .await.unwrap();
+        let (backend, _) = test_backend(
+            true,
+            vec![InMemDicomObject::new_empty(), InMemDicomObject::new_empty()],
+            false,
+            vec![],
+        );
+        let broker = test_broker();
+        let guard = broker.register_scp_assoc("127.0.0.1:0".to_string());
+        handle_connection(stream, &test_config(), &backend, None, guard).await.unwrap();
+        scu.join().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cfind_handler_backend_error_sends_failure() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let scu = std::thread::spawn(move || {
+            // Connect using raw dicom-ul so we can inspect the response status directly.
+            let mut assoc = ClientAssociationOptions::new()
+                .calling_ae_title("TEST-SCU")
+                .called_ae_title("BROKER")
+                .with_presentation_context(STUDY_ROOT_FIND, vec![IMPLICIT_VR_LE])
+                .establish(format!("127.0.0.1:{}", addr.port()))
+                .unwrap();
+
+            let pc_id = assoc.presentation_contexts()
+                .iter()
+                .find(|pc| pc.abstract_syntax == STUDY_ROOT_FIND)
+                .map(|pc| pc.id)
+                .unwrap();
+
+            // Send C-FIND-RQ command + empty identifier
+            assoc.send(&Pdu::PData { data: vec![PDataValue {
+                presentation_context_id: pc_id,
+                value_type: PDataValueType::Command,
+                is_last: true,
+                data: crate::dimse::scu::encode::build_c_get_rq(STUDY_ROOT_FIND, 1), // reuse any cmd builder
+            }]}).unwrap();
+            assoc.send(&Pdu::PData { data: vec![PDataValue {
+                presentation_context_id: pc_id,
+                value_type: PDataValueType::Data,
+                is_last: true,
+                data: vec![],
+            }]}).unwrap();
+
+            // Receive C-FIND-RSP — expect FAILURE
+            let pdu = assoc.receive().unwrap();
+            if let Pdu::PData { data } = pdu {
+                let cmd_bytes = data.into_iter()
+                    .find(|v| v.value_type == PDataValueType::Command)
+                    .map(|v| v.data)
+                    .unwrap();
+                let cmd = DimseCommand::parse(&cmd_bytes).unwrap();
+                assert_ne!(cmd.status, STATUS_SUCCESS, "expected non-success status");
+            } else {
+                panic!("expected PData");
+            }
+
+            let _ = assoc.release();
+        });
+
+        let stream = tokio::task::spawn_blocking(move || listener.accept().unwrap().0)
+            .await.unwrap();
+        let (backend, _) = test_backend(true, vec![], true, vec![]); // find_fail = true
+        let broker = test_broker();
+        let guard = broker.register_scp_assoc("127.0.0.1:0".to_string());
+        handle_connection(stream, &test_config(), &backend, None, guard).await.unwrap();
+        scu.join().unwrap();
+    }
+
+    // ── C-STORE ──────────────────────────────────────────────────────────────────
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cstore_handler_records_instance() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let scu = std::thread::spawn(move || {
+            let sop_class = CT_STORAGE.to_string();
+            let ts = IMPLICIT_VR_LE.to_string();
+            let mut assoc = establish_association_cstore(
+                &scu_cfg(addr.port()),
+                &[(sop_class.clone(), ts)],
+            ).unwrap();
+            let pc_id = find_pc_for_abstract_syntax(&assoc, &sop_class).unwrap();
+            execute_cstore(&mut assoc, pc_id, &sop_class, "1.2.3.4.5", vec![0u8; 4], 1, None)
+                .unwrap();
+            assoc.release().unwrap();
+        });
+
+        let stream = tokio::task::spawn_blocking(move || listener.accept().unwrap().0)
+            .await.unwrap();
+        let (backend, store_calls) = test_backend(true, vec![], false, vec![]);
+        let broker = test_broker();
+        let guard = broker.register_scp_assoc("127.0.0.1:0".to_string());
+        handle_connection(stream, &test_config(), &backend, None, guard).await.unwrap();
+        scu.join().unwrap();
+
+        let calls = store_calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].sop_instance_uid, "1.2.3.4.5");
+        assert_eq!(calls[0].sop_class_uid, CT_STORAGE);
+    }
+
+    // ── C-GET ────────────────────────────────────────────────────────────────────
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cget_handler_sends_cstore_sub_operations() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let scu = std::thread::spawn(move || {
+            let mut assoc = establish_association_cget(&scu_cfg(addr.port())).unwrap();
+            let pc_id = find_study_root_get_pc(&assoc).unwrap();
+            // Identifier: STUDY level with a StudyInstanceUID
+            let id = crate::dimse::scu::encode::encode_identifier_dataset(&[
+                (0x0008, 0x0052, crate::dimse::scu::encode::encode_str("STUDY")),
+                (0x0020, 0x000D, crate::dimse::scu::encode::encode_uid("1.2.3")),
+            ]);
+            let results = execute_cget(&mut assoc, pc_id, 1, id).unwrap();
+            assert_eq!(results.len(), 2);
+            assoc.release().unwrap();
+        });
+
+        let stream = tokio::task::spawn_blocking(move || listener.accept().unwrap().0)
+            .await.unwrap();
+        let instances = vec![
+            InstanceData {
+                sop_class_uid: CT_STORAGE.to_string(),
+                sop_instance_uid: "1.2.3.4.100".to_string(),
+                transfer_syntax: IMPLICIT_VR_LE.to_string(),
+                bytes: vec![], // empty dataset — handler passes raw bytes when TS matches
+            },
+            InstanceData {
+                sop_class_uid: CT_STORAGE.to_string(),
+                sop_instance_uid: "1.2.3.4.101".to_string(),
+                transfer_syntax: IMPLICIT_VR_LE.to_string(),
+                bytes: vec![],
+            },
+        ];
+        let (backend, _) = test_backend(true, vec![], false, instances);
+        let broker = test_broker();
+        let guard = broker.register_scp_assoc("127.0.0.1:0".to_string());
+        handle_connection(stream, &test_config(), &backend, None, guard).await.unwrap();
+        scu.join().unwrap();
+    }
+}

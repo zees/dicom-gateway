@@ -1,6 +1,8 @@
 # dicom-broker
 
-![CI](https://git.christofschadt.de/IHE-RO-Tooling/dicom-broker/badges/workflows/ci.yaml/badge.svg)
+[![CI](https://git.christofschadt.de/IHE-RO-Tooling/dicom-broker/badges/workflows/ci.yaml/badge.svg)](https://git.christofschadt.de/IHE-RO-Tooling/dicom-broker/actions?workflow=ci.yaml)
+
+[![CI](https://git.christofschadt.de/IHE-RO-Tooling/dicom-broker/badges/workflows/ci.yaml/badge.svg)](https://git.christofschadt.de/IHE-RO-Tooling/dicom-broker/actions?workflow=ci.yaml)
 
 A configurable DICOM broker written in Rust, bridging DIMSE and DICOMWeb transports.
 Designed to run as a Windows Service or a Linux systemd service.

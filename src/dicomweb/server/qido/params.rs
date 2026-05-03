@@ -143,3 +143,110 @@ fn push_uid(out: &mut Vec<(u16, u16, Vec<u8>)>, g: u16, e: u16, value: Option<&s
         None    => encode_empty(),
     }));
 }
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use dicom_core::Tag;
+    use dicom_object::InMemDicomObject;
+    use dicom_transfer_syntax_registry::entries::IMPLICIT_VR_LITTLE_ENDIAN;
+
+    use super::*;
+
+    fn decode(bytes: &[u8]) -> InMemDicomObject {
+        InMemDicomObject::read_dataset_with_ts(
+            Cursor::new(bytes),
+            &IMPLICIT_VR_LITTLE_ENDIAN.erased(),
+        )
+        .unwrap()
+    }
+
+    fn tag_str(obj: &InMemDicomObject, tag: Tag) -> String {
+        obj.element(tag)
+            .unwrap()
+            .value()
+            .to_str()
+            .unwrap()
+            .trim()
+            .trim_end_matches('\0')
+            .to_string()
+    }
+
+    #[test]
+    fn study_identifier_query_level_is_study() {
+        let bytes = build_study_identifier(&StudyQueryParams::default());
+        assert_eq!(tag_str(&decode(&bytes), Tag(0x0008, 0x0052)), "STUDY");
+    }
+
+    #[test]
+    fn study_identifier_patient_id_param_sets_tag() {
+        let params = StudyQueryParams {
+            patient_id: Some("P001".to_string()),
+            ..Default::default()
+        };
+        let bytes = build_study_identifier(&params);
+        assert_eq!(tag_str(&decode(&bytes), Tag(0x0010, 0x0020)), "P001");
+    }
+
+    #[test]
+    fn study_identifier_study_date_param_sets_tag() {
+        let params = StudyQueryParams {
+            study_date: Some("20240101".to_string()),
+            ..Default::default()
+        };
+        let bytes = build_study_identifier(&params);
+        assert_eq!(tag_str(&decode(&bytes), Tag(0x0008, 0x0020)), "20240101");
+    }
+
+    #[test]
+    fn series_identifier_query_level_is_series() {
+        let bytes = build_series_identifier("1.2.3", &SeriesQueryParams::default());
+        assert_eq!(tag_str(&decode(&bytes), Tag(0x0008, 0x0052)), "SERIES");
+    }
+
+    #[test]
+    fn series_identifier_includes_study_uid() {
+        let bytes = build_series_identifier("1.2.3", &SeriesQueryParams::default());
+        assert_eq!(tag_str(&decode(&bytes), Tag(0x0020, 0x000D)), "1.2.3");
+    }
+
+    #[test]
+    fn series_identifier_modality_param_sets_tag() {
+        let params = SeriesQueryParams {
+            modality: Some("CT".to_string()),
+            ..Default::default()
+        };
+        let bytes = build_series_identifier("1.2.3", &params);
+        assert_eq!(tag_str(&decode(&bytes), Tag(0x0008, 0x0060)), "CT");
+    }
+
+    #[test]
+    fn instance_identifier_query_level_is_image() {
+        let bytes =
+            build_instance_identifier("1.2.3", "1.2.3.4", &InstanceQueryParams::default());
+        assert_eq!(tag_str(&decode(&bytes), Tag(0x0008, 0x0052)), "IMAGE");
+    }
+
+    #[test]
+    fn instance_identifier_includes_study_and_series_uid() {
+        let bytes =
+            build_instance_identifier("1.2.3", "1.2.3.4", &InstanceQueryParams::default());
+        let obj = decode(&bytes);
+        assert_eq!(tag_str(&obj, Tag(0x0020, 0x000D)), "1.2.3");
+        assert_eq!(tag_str(&obj, Tag(0x0020, 0x000E)), "1.2.3.4");
+    }
+
+    #[test]
+    fn instance_identifier_sop_class_param_sets_tag() {
+        let params = InstanceQueryParams {
+            sop_class_uid: Some("1.2.840.10008.5.1.4.1.1.2".to_string()),
+            ..Default::default()
+        };
+        let bytes = build_instance_identifier("1.2.3", "1.2.3.4", &params);
+        assert_eq!(
+            tag_str(&decode(&bytes), Tag(0x0008, 0x0016)),
+            "1.2.840.10008.5.1.4.1.1.2"
+        );
+    }
+}

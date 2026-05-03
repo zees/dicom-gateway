@@ -195,3 +195,259 @@ fn build_https_tls_config(
         .with_single_cert(certs, key)
         .context("Invalid TLS certificate or key")
 }
+
+#[cfg(test)]
+mod tests {
+    use std::net::SocketAddr;
+    use std::sync::{Arc, Mutex};
+
+    use dicom_object::InMemDicomObject;
+    use dicom_transfer_syntax_registry::entries::IMPLICIT_VR_LITTLE_ENDIAN;
+
+    use crate::app_state::AppState;
+    use crate::backend::{Backend, InstanceData};
+    use crate::tui::state::{BrokerConfig, BrokerState};
+
+    use super::build_router;
+
+    const CT_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.2";
+    const IMPLICIT_VR_LE: &str = "1.2.840.10008.1.2";
+
+    async fn start_test_server(
+        echo_ok: bool,
+        find_result: Vec<InMemDicomObject>,
+        retrieve_result: Vec<InstanceData>,
+    ) -> (String, tokio::task::JoinHandle<()>, Arc<Mutex<Vec<InstanceData>>>) {
+        let store_calls: Arc<Mutex<Vec<InstanceData>>> = Arc::new(Mutex::new(Vec::new()));
+        let backend = Backend::Test {
+            echo_ok,
+            find_result: Arc::new(Mutex::new(find_result)),
+            find_fail: false,
+            retrieve_result: Arc::new(Mutex::new(retrieve_result)),
+            store_calls: Arc::clone(&store_calls),
+        };
+        let broker = BrokerState::new(BrokerConfig {
+            dimse_scp: None,
+            dicomweb_frontend: None,
+            dicomweb_frontend_path: None,
+            frontend_tls: false,
+            frontend_tls_cert: None,
+            dimse_scu: None,
+            dicomweb_backend: None,
+            archive: None,
+        });
+        let state = Arc::new(AppState::new(backend, broker));
+        let router = build_router(state, "/dicomweb");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://127.0.0.1:{}", addr.port());
+
+        let handle = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        (base_url, handle, store_calls)
+    }
+
+    fn client() -> reqwest::Client {
+        reqwest::Client::new()
+    }
+
+    fn empty_dataset_bytes() -> Vec<u8> {
+        let ts = IMPLICIT_VR_LITTLE_ENDIAN.erased();
+        let mut bytes = Vec::new();
+        InMemDicomObject::new_empty()
+            .write_dataset_with_ts(&mut bytes, &ts)
+            .unwrap();
+        bytes
+    }
+
+    // ── Health ───────────────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn health_ok_when_backend_healthy() {
+        let (base, handle, _) = start_test_server(true, vec![], vec![]).await;
+        let resp = client().get(format!("{base}/health")).send().await.unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn health_service_unavailable_when_backend_failing() {
+        let (base, handle, _) = start_test_server(false, vec![], vec![]).await;
+        let resp = client().get(format!("{base}/health")).send().await.unwrap();
+        assert_eq!(resp.status().as_u16(), 503);
+        handle.abort();
+    }
+
+    // ── QIDO ─────────────────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn qido_studies_returns_json_array_with_results() {
+        let (base, handle, _) = start_test_server(
+            true,
+            vec![InMemDicomObject::new_empty(), InMemDicomObject::new_empty()],
+            vec![],
+        )
+        .await;
+        let resp = client()
+            .get(format!("{base}/dicomweb/studies"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body.as_array().unwrap().len(), 2);
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn qido_studies_empty_backend_returns_empty_array() {
+        let (base, handle, _) = start_test_server(true, vec![], vec![]).await;
+        let resp = client()
+            .get(format!("{base}/dicomweb/studies"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert!(body.as_array().unwrap().is_empty());
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn qido_series_endpoint_returns_results() {
+        let (base, handle, _) =
+            start_test_server(true, vec![InMemDicomObject::new_empty()], vec![]).await;
+        let resp = client()
+            .get(format!("{base}/dicomweb/studies/1.2.3/series"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body.as_array().unwrap().len(), 1);
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn qido_instances_endpoint_returns_results() {
+        let (base, handle, _) =
+            start_test_server(true, vec![InMemDicomObject::new_empty()], vec![]).await;
+        let resp = client()
+            .get(format!("{base}/dicomweb/studies/1.2.3/series/1.2.3.4/instances"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body.as_array().unwrap().len(), 1);
+        handle.abort();
+    }
+
+    // ── WADO ─────────────────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn wado_retrieve_study_empty_returns_no_content() {
+        let (base, handle, _) = start_test_server(true, vec![], vec![]).await;
+        let resp = client()
+            .get(format!("{base}/dicomweb/studies/1.2.3"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 204);
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn wado_retrieve_instance_returns_multipart_response() {
+        let instances = vec![InstanceData {
+            sop_class_uid: CT_STORAGE.to_string(),
+            sop_instance_uid: "1.2.3.4.5".to_string(),
+            transfer_syntax: IMPLICIT_VR_LE.to_string(),
+            bytes: empty_dataset_bytes(),
+        }];
+        let (base, handle, _) = start_test_server(true, vec![], instances).await;
+        let resp = client()
+            .get(format!(
+                "{base}/dicomweb/studies/1.2.3/series/1.2.3.4/instances/1.2.3.4.5"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let ct = resp
+            .headers()
+            .get("content-type")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(ct.contains("multipart/related"), "expected multipart/related, got: {ct}");
+        handle.abort();
+    }
+
+    // ── STOW ─────────────────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn stow_missing_content_type_returns_400() {
+        let (base, handle, _) = start_test_server(true, vec![], vec![]).await;
+        let resp = client()
+            .post(format!("{base}/dicomweb/studies"))
+            .body("data")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 400);
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn stow_valid_dicom_instance_stored_successfully() {
+        use dicom_object::meta::FileMetaTableBuilder;
+
+        let file_obj = InMemDicomObject::new_empty()
+            .with_meta(
+                FileMetaTableBuilder::new()
+                    .media_storage_sop_class_uid(CT_STORAGE)
+                    .media_storage_sop_instance_uid("1.2.3.4.5")
+                    .transfer_syntax(IMPLICIT_VR_LE),
+            )
+            .unwrap();
+        let mut dicom_bytes = Vec::new();
+        file_obj.write_all(&mut dicom_bytes).unwrap();
+
+        let boundary = "DICOMTestBoundary";
+        let mut body = Vec::new();
+        body.extend_from_slice(
+            format!("--{boundary}\r\nContent-Type: application/dicom\r\n\r\n").as_bytes(),
+        );
+        body.extend_from_slice(&dicom_bytes);
+        body.extend_from_slice(b"\r\n");
+        body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+
+        let ct = format!(
+            "multipart/related; type=\"application/dicom\"; boundary=\"{boundary}\""
+        );
+
+        let (base, handle, store_calls) = start_test_server(true, vec![], vec![]).await;
+        let resp = client()
+            .post(format!("{base}/dicomweb/studies"))
+            .header("Content-Type", ct)
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+
+        let calls = store_calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].sop_instance_uid, "1.2.3.4.5");
+        handle.abort();
+    }
+}

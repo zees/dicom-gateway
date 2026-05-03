@@ -55,6 +55,11 @@ pub fn encode_command_dataset(elements: &[(u16, u16, Vec<u8>)]) -> Vec<u8> {
 pub fn encode_identifier_dataset(elements: &[(u16, u16, Vec<u8>)]) -> Vec<u8> {
     let mut sorted = elements.to_vec();
     sorted.sort_by_key(|(g, e, _)| (*g as u32) << 16 | (*e as u32));
+    // Stable sort preserves insertion order for equal keys, so the first
+    // occurrence of a tag wins (caller-supplied filter values come before
+    // empty return-attribute placeholders).
+    let mut seen = std::collections::HashSet::new();
+    sorted.retain(|(g, e, _)| seen.insert((*g as u32) << 16 | (*e as u32)));
     sorted.iter()
         .flat_map(|(g, e, v)| encode_element(*g, *e, v))
         .collect()
