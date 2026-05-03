@@ -4,6 +4,8 @@ on:
   push:
     branches:
       - main
+    paths-ignore:
+      - '.forgejo/workflows/**'
   release:
     types:
       - published
@@ -15,6 +17,9 @@ jobs:
       image: rust:latest
 
     steps:
+      - name: Install Node.js
+        run: apt-get update -q && apt-get install -y --no-install-recommends nodejs
+
       - uses: actions/checkout@v4
 
       - name: Install system libraries
