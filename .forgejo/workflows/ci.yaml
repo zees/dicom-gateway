@@ -7,8 +7,8 @@ on:
       - '**'
     paths-ignore:
       - '.forgejo/workflows/**'
-      - 'architecture'
-      - 'doc'
+      - 'architecture/**'
+      - 'doc/**'
       - 'README.md'
       - '.gitignore'
       - 'build_all.sh'
