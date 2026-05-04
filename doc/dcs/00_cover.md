@@ -9,8 +9,8 @@
 | **Product Version** | 0.5.0 |
 | **Internal Version Number** | 0.5.0 |
 | **Release Date of Conformance Statement** | 2026-05-04 |
-| **Contact** | christof.schadt@mailbox.org |
-| **Source Repository** | https://codeberg.org/IHE-RO-Tooling/dicom-broker |
+| **Contact** | Christof Schadt |
+| **Source Repository** | https://git.christofschadt.de/IHE-RO-Tooling/dicom-broker |
 | **License** | GNU Affero General Public License v3 (AGPLv3) |
 
 ## Disclaimer
