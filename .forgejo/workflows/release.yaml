@@ -48,7 +48,8 @@ jobs:
         run: cargo build --release
 
       - name: Upload workflow artifact
-        uses: actions/upload-artifact@v4
+        if: github.event_name == 'release'
+        uses: forgejo/upload-artifact@v4
         with:
           name: dicom-broker-linux-amd64
           path: target/release/dicom-broker

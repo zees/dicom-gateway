@@ -421,3 +421,204 @@ pub fn validate(config: &Config) -> Result<()> {
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(toml: &str) -> Config {
+        toml::from_str(toml).expect("TOML parse failed")
+    }
+
+    // ── Defaults ──────────────────────────────────────────────────────────────
+
+    #[test]
+    fn empty_toml_parses_to_defaults() {
+        let cfg = parse("");
+        assert_eq!(cfg.frontend.mode, FrontendMode::Dimse);
+        assert_eq!(cfg.backend.mode, BackendMode::Archive);
+        assert_eq!(cfg.frontend.scp.ae_title, "DICOM-BROKER");
+        assert_eq!(cfg.frontend.scp.port, 11112);
+        assert_eq!(cfg.frontend.scp.max_pdu_length, 65535);
+        assert_eq!(cfg.frontend.scp.max_associations, 10);
+        assert!(cfg.dicomweb.is_none());
+        assert!(cfg.archive.is_none());
+        assert!(cfg.dimse_client.is_none());
+    }
+
+    #[test]
+    fn default_config_fails_validate_missing_archive() {
+        // Default: backend.mode = archive but no [archive] section.
+        assert!(validate(&parse("")).is_err());
+    }
+
+    // ── backend.mode = "archive" ──────────────────────────────────────────────
+
+    #[test]
+    fn dimse_frontend_archive_backend_validates_ok() {
+        let cfg = parse(
+            r#"
+            [archive]
+            dir = "/tmp/dicom"
+            "#,
+        );
+        assert!(validate(&cfg).is_ok());
+    }
+
+    // ── backend.mode = "dicom_web" ─────────────────────────────────────────────
+
+    #[test]
+    fn dimse_frontend_dicomweb_backend_validates_ok() {
+        let cfg = parse(
+            r#"
+            [backend]
+            mode = "dicom_web"
+            [dicomweb]
+            base_url = "http://localhost:8080"
+            "#,
+        );
+        assert_eq!(cfg.backend.mode, BackendMode::DicomWeb);
+        assert!(validate(&cfg).is_ok());
+    }
+
+    #[test]
+    fn dicomweb_backend_without_section_fails_validate() {
+        let cfg = parse(
+            r#"
+            [backend]
+            mode = "dicom_web"
+            "#,
+        );
+        assert!(validate(&cfg).is_err());
+    }
+
+    // ── frontend.mode = "both" ────────────────────────────────────────────────
+
+    #[test]
+    fn both_mode_without_archive_fails_validate() {
+        let cfg = parse(
+            r#"
+            [frontend]
+            mode = "both"
+            [frontend.dicomweb]
+            "#,
+        );
+        assert!(validate(&cfg).is_err());
+    }
+
+    #[test]
+    fn both_mode_with_archive_and_dicomweb_validates_ok() {
+        let cfg = parse(
+            r#"
+            [frontend]
+            mode = "both"
+            [frontend.dicomweb]
+            [backend]
+            mode = "archive"
+            [archive]
+            dir = "/tmp/dicom"
+            "#,
+        );
+        assert!(validate(&cfg).is_ok());
+    }
+
+    #[test]
+    fn both_mode_with_non_archive_backend_fails_validate() {
+        let cfg = parse(
+            r#"
+            [frontend]
+            mode = "both"
+            [frontend.dicomweb]
+            [backend]
+            mode = "dicom_web"
+            [dicomweb]
+            base_url = "http://localhost:8080"
+            "#,
+        );
+        assert!(validate(&cfg).is_err());
+    }
+
+    // ── frontend.mode = "dicom_web" ────────────────────────────────────────────
+
+    #[test]
+    fn dicomweb_frontend_without_dicomweb_section_fails_validate() {
+        let cfg = parse(
+            r#"
+            [frontend]
+            mode = "dicom_web"
+            [backend]
+            mode = "archive"
+            [archive]
+            dir = "/tmp/dicom"
+            "#,
+        );
+        assert!(validate(&cfg).is_err());
+    }
+
+    // ── Invalid TOML ──────────────────────────────────────────────────────────
+
+    #[test]
+    fn invalid_frontend_mode_string_returns_parse_error() {
+        assert!(toml::from_str::<Config>(r#"[frontend]
+mode = "foobar""#).is_err());
+    }
+
+    #[test]
+    fn invalid_backend_mode_string_returns_parse_error() {
+        assert!(toml::from_str::<Config>(r#"[backend]
+mode = "foobar""#).is_err());
+    }
+
+    // ── DicomWebConfig TLS inference ──────────────────────────────────────────
+
+    #[test]
+    fn dicomweb_config_https_url_implies_tls() {
+        let cfg = DicomWebConfig {
+            base_url: "https://server.example.com/wado".to_string(),
+            use_tls: None,
+            tls_server_name: None,
+            tls_ca_cert: None,
+            tls_client_cert: None,
+            tls_client_key: None,
+        };
+        assert!(cfg.use_tls_enabled());
+    }
+
+    #[test]
+    fn dicomweb_config_http_url_does_not_imply_tls() {
+        let cfg = DicomWebConfig {
+            base_url: "http://server.example.com/wado".to_string(),
+            use_tls: None,
+            tls_server_name: None,
+            tls_ca_cert: None,
+            tls_client_cert: None,
+            tls_client_key: None,
+        };
+        assert!(!cfg.use_tls_enabled());
+    }
+
+    #[test]
+    fn dicomweb_config_use_tls_true_overrides_http_url() {
+        let cfg = DicomWebConfig {
+            base_url: "http://server.example.com".to_string(),
+            use_tls: Some(true),
+            tls_server_name: None,
+            tls_ca_cert: None,
+            tls_client_cert: None,
+            tls_client_key: None,
+        };
+        assert!(cfg.use_tls_enabled());
+    }
+
+    // ── SCP defaults ──────────────────────────────────────────────────────────
+
+    #[test]
+    fn scp_config_defaults_match_spec() {
+        let scp = ScpConfig::default();
+        assert_eq!(scp.ae_title, "DICOM-BROKER");
+        assert_eq!(scp.host, "0.0.0.0");
+        assert_eq!(scp.port, 11112);
+        assert_eq!(scp.max_pdu_length, 65535);
+        assert_eq!(scp.max_associations, 10);
+    }
+}
