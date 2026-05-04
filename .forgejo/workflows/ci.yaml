@@ -10,6 +10,9 @@ on:
       - 'architecture'
       - 'doc'
       - 'README.md'
+      - '.gitignore'
+      - 'build_all.sh'
+      - 'LICENSE'
 
 jobs:
   build-and-test:
