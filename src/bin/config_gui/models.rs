@@ -49,6 +49,9 @@ pub struct DicomWebBackendEdit {
     pub tls_ca_cert: String,
     pub tls_client_cert: String,
     pub tls_client_key: String,
+    /// Empty string = disabled; a number enables parallel retrieval above that threshold.
+    pub parallel_retrieve_threshold: String,
+    pub max_parallel_connections: String,
 }
 
 #[derive(Default)]

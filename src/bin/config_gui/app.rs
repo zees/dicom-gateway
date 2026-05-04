@@ -120,6 +120,16 @@ impl ConfigApp {
                     .as_ref()
                     .and_then(|c| c.tls_client_key.as_ref().map(|p| p.display().to_string()))
                     .unwrap_or_default();
+                self.dw_backend.parallel_retrieve_threshold = cfg
+                    .dicomweb
+                    .as_ref()
+                    .and_then(|c| c.parallel_retrieve_threshold.map(|n| n.to_string()))
+                    .unwrap_or_default();
+                self.dw_backend.max_parallel_connections = cfg
+                    .dicomweb
+                    .as_ref()
+                    .map(|c| c.max_parallel_connections.to_string())
+                    .unwrap_or_else(|| "20".to_string());
 
                 // Archive backend
                 if let Some(arc) = &cfg.archive {
@@ -222,7 +232,7 @@ impl ConfigApp {
 
             let has_dw = self.frontend.mode == 1 || self.frontend.mode == 2;
             if has_dw {
-                let dw = t["dicom_web"].or_insert(Item::Table(Table::new()));
+                let dw = t["dicomweb"].or_insert(Item::Table(Table::new()));
                 let dt = dw.as_table_mut().unwrap();
                 dt["bind_addr"] = value(self.frontend.bind_addr.trim());
                 let dicomweb_path = {
@@ -231,7 +241,7 @@ impl ConfigApp {
                 };
                 dt["path"] = value(dicomweb_path);
             } else {
-                t.remove("dicom_web");
+                t.remove("dicomweb");
             }
             set_optional_str(t, "tls_cert", &self.frontend.tls_cert);
             set_optional_str(t, "tls_key", &self.frontend.tls_key);
@@ -255,7 +265,7 @@ impl ConfigApp {
         // [dicomweb] (backend)
         match self.backend.mode {
             1 => {
-                let dw = doc["dicom_web"].or_insert(Item::Table(Table::new()));
+                let dw = doc["dicomweb"].or_insert(Item::Table(Table::new()));
                 let t = dw.as_table_mut().unwrap();
                 let normalized_endpoint = match normalize_dicomweb_endpoint(&self.dw_backend) {
                     Ok(v) => v,
@@ -275,8 +285,19 @@ impl ConfigApp {
                     t.remove("tls_client_cert");
                     t.remove("tls_client_key");
                 }
+                if let Ok(n) = self.dw_backend.parallel_retrieve_threshold.trim().parse::<i64>() {
+                    t["parallel_retrieve_threshold"] = value(n);
+                    if let Ok(m) = self.dw_backend.max_parallel_connections.trim().parse::<i64>() {
+                        t["max_parallel_connections"] = value(m);
+                    } else {
+                        t.remove("max_parallel_connections");
+                    }
+                } else {
+                    t.remove("parallel_retrieve_threshold");
+                    t.remove("max_parallel_connections");
+                }
             }
-            _ => { doc.remove("dicom_web"); }
+            _ => { doc.remove("dicomweb"); }
         }
 
         // [archive]

@@ -207,6 +207,18 @@ pub struct DicomWebConfig {
     pub tls_client_cert: Option<PathBuf>,
     /// Private key (PEM) for the client certificate.
     pub tls_client_key: Option<PathBuf>,
+    /// Minimum number of instances in a series to trigger parallel WADO-RS retrieval.
+    /// When absent (default), the single-request series-level GET is always used.
+    #[serde(default)]
+    pub parallel_retrieve_threshold: Option<usize>,
+    /// Maximum concurrent WADO-RS instance-level connections when parallel retrieval
+    /// is active. Ignored when `parallel_retrieve_threshold` is absent.
+    #[serde(default = "default_max_parallel_connections")]
+    pub max_parallel_connections: usize,
+}
+
+fn default_max_parallel_connections() -> usize {
+    20
 }
 
 impl DicomWebConfig {
@@ -580,6 +592,8 @@ mode = "foobar""#).is_err());
             tls_ca_cert: None,
             tls_client_cert: None,
             tls_client_key: None,
+            parallel_retrieve_threshold: None,
+            max_parallel_connections: 20,
         };
         assert!(cfg.use_tls_enabled());
     }
@@ -593,6 +607,8 @@ mode = "foobar""#).is_err());
             tls_ca_cert: None,
             tls_client_cert: None,
             tls_client_key: None,
+            parallel_retrieve_threshold: None,
+            max_parallel_connections: 20,
         };
         assert!(!cfg.use_tls_enabled());
     }
@@ -606,6 +622,8 @@ mode = "foobar""#).is_err());
             tls_ca_cert: None,
             tls_client_cert: None,
             tls_client_key: None,
+            parallel_retrieve_threshold: None,
+            max_parallel_connections: 20,
         };
         assert!(cfg.use_tls_enabled());
     }

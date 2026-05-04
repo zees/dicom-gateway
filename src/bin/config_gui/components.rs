@@ -110,6 +110,21 @@ pub(super) fn show_dw_backend(ui: &mut egui::Ui, dw: &mut DicomWebBackendEdit) -
             });
             ui.end_row();
         }
+        ui.label("Parallel retrieve threshold");
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut dw.parallel_retrieve_threshold)
+                    .desired_width(70.0)
+                    .hint_text("disabled"),
+            );
+            ui.label("instances   Max connections");
+            ui.add(
+                egui::TextEdit::singleline(&mut dw.max_parallel_connections)
+                    .desired_width(50.0)
+                    .hint_text("20"),
+            );
+        });
+        ui.end_row();
         ui.label("");
         if ui.button("Echo").clicked() {
             echo_clicked = true;
