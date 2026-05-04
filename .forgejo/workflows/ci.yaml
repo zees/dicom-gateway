@@ -9,6 +9,7 @@ on:
       - '.forgejo/workflows/**'
       - 'architecture'
       - 'doc'
+      - 'README.md'
 
 jobs:
   build-and-test:
