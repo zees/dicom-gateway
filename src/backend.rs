@@ -258,8 +258,8 @@ impl BackendTrait for Backend {
 
                 // Parallel path: for large series, pre-fetch instance UIDs via QIDO
                 // and issue concurrent instance-level WADO-RS GETs.
-                if let InstanceId::Series { study_uid, series_uid } = id {
-                    if let Some(threshold) = config.parallel_retrieve_threshold {
+                if let InstanceId::Series { study_uid, series_uid } = id
+                    && let Some(threshold) = config.parallel_retrieve_threshold {
                         let max_conn = config.max_parallel_connections;
                         match qido.query_instances(&[
                             (STUDY_UID_TAG, study_uid.clone()),
@@ -286,7 +286,6 @@ impl BackendTrait for Backend {
                             Ok(_) => {} // below threshold — fall through to serial path
                         }
                     }
-                }
 
                 // Serial path: single WADO-RS request returning a multipart stream.
                 let mut rx = match id {

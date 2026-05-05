@@ -20,7 +20,7 @@ pub mod wado;
 use std::{io::BufReader, net::SocketAddr, sync::{Arc, atomic::{AtomicBool, Ordering}}};
 
 use anyhow::{Context, Result};
-use axum::{extract::State, middleware, response::Response, routing::{get, options, post}, Router};
+use axum::{extract::State, middleware, response::Response, routing::{get, options}, Router};
 use axum_server::tls_rustls::RustlsConfig;
 use tokio::sync::watch;
 use tower_http::trace::TraceLayer;
