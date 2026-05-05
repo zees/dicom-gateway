@@ -72,6 +72,8 @@ mod tests {
             tls_ca_cert: None,
             tls_client_cert: None,
             tls_client_key: None,
+            parallel_retrieve_threshold: None,
+            max_parallel_connections: 20,
         }
     }
 
