@@ -20,7 +20,7 @@ pub mod wado;
 use std::{io::BufReader, net::SocketAddr, sync::{Arc, atomic::{AtomicBool, Ordering}}};
 
 use anyhow::{Context, Result};
-use axum::{extract::State, middleware, response::Response, routing::{get, post}, Router};
+use axum::{extract::State, middleware, response::Response, routing::{get, options, post}, Router};
 use axum_server::tls_rustls::RustlsConfig;
 use tokio::sync::watch;
 use tower_http::trace::TraceLayer;
@@ -85,23 +85,30 @@ pub fn build_router(state: Arc<AppState>, mount_path: &str) -> Router {
     let mount_path = normalize_mount_path(mount_path);
 
     let dicomweb_routes = Router::new()
-        // ── QIDO-RS (PS3.18 §6.7) ────────────────────────────────────────────
+        // ── Capabilities (PS3.18 §8.9) ───────────────────────────────────────
+        .route("/", options(http::handlers::options_service_root))
+        // ── QIDO-RS (PS3.18 §6.7) / STOW-RS (PS3.18 §6.6) ──────────────────
         .route("/studies",
-            get(qido::handlers::search_studies))
+            get(qido::handlers::search_studies)
+            .post(stow::handlers::store_instances)
+            .options(http::handlers::options_studies))
         .route("/studies/{study_uid}/series",
-            get(qido::handlers::search_series))
+            get(qido::handlers::search_series)
+            .options(http::handlers::options_series))
         .route("/studies/{study_uid}/series/{series_uid}/instances",
-            get(qido::handlers::search_instances))
+            get(qido::handlers::search_instances)
+            .options(http::handlers::options_instances))
         // ── WADO-RS (PS3.18 §6.5) ────────────────────────────────────────────
         .route("/studies/{study_uid}",
-            get(wado::handlers::retrieve_study))
+            get(wado::handlers::retrieve_study)
+            .options(http::handlers::options_study))
         .route("/studies/{study_uid}/series/{series_uid}",
-            get(wado::handlers::retrieve_series))
+            get(wado::handlers::retrieve_series)
+            .options(http::handlers::options_series_uid))
         .route("/studies/{study_uid}/series/{series_uid}/instances/{sop_uid}",
-            get(wado::handlers::retrieve_instance))
-        // ── STOW-RS (PS3.18 §6.6) ────────────────────────────────────────────
-        .route("/studies",
-            post(stow::handlers::store_instances))
+            get(wado::handlers::retrieve_instance)
+            .options(http::handlers::options_instance_uid))
+        // ── Health ────────────────────────────────────────────────────────────
         .route("/health", get(http::handlers::get_health));
 
     Router::new()
@@ -401,6 +408,69 @@ mod tests {
             .to_str()
             .unwrap();
         assert!(ct.contains("multipart/related"), "expected multipart/related, got: {ct}");
+        handle.abort();
+    }
+
+    // ── OPTIONS / Capabilities ────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn options_service_root_returns_200_with_allow_header() {
+        let (base, handle, _) = start_test_server(true, vec![], vec![]).await;
+        let resp = client()
+            .request(reqwest::Method::OPTIONS, format!("{base}/dicomweb"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let allow = resp.headers().get("allow").and_then(|v| v.to_str().ok()).unwrap_or("");
+        assert!(allow.contains("GET") && allow.contains("OPTIONS"), "bad Allow: {allow}");
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn options_service_root_with_accept_returns_capabilities_body() {
+        let (base, handle, _) = start_test_server(true, vec![], vec![]).await;
+        let resp = client()
+            .request(reqwest::Method::OPTIONS, format!("{base}/dicomweb"))
+            .header("Accept", "application/dicom+json")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert!(body.get("studies").is_some(), "Capabilities body must have 'studies' key");
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn options_studies_allows_get_post_options() {
+        let (base, handle, _) = start_test_server(true, vec![], vec![]).await;
+        let resp = client()
+            .request(reqwest::Method::OPTIONS, format!("{base}/dicomweb/studies"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let allow = resp.headers().get("allow").and_then(|v| v.to_str().ok()).unwrap_or("");
+        assert!(
+            allow.contains("GET") && allow.contains("POST") && allow.contains("OPTIONS"),
+            "bad Allow: {allow}"
+        );
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn options_study_uid_allows_get_options_only() {
+        let (base, handle, _) = start_test_server(true, vec![], vec![]).await;
+        let resp = client()
+            .request(reqwest::Method::OPTIONS, format!("{base}/dicomweb/studies/1.2.3"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let allow = resp.headers().get("allow").and_then(|v| v.to_str().ok()).unwrap_or("");
+        assert!(allow.contains("GET") && allow.contains("OPTIONS"), "bad Allow: {allow}");
+        assert!(!allow.contains("POST"), "POST must not appear for /{{uid}}: {allow}");
         handle.abort();
     }
 
