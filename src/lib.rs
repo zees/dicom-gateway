@@ -10,4 +10,5 @@
  * but WITHOUT ANY WARRANTY. See the GNU Affero General Public License
  * for more details (https://www.gnu.org/licenses/).
  */
+pub mod auth;
 pub mod config;

@@ -36,6 +36,7 @@ use tracing::{debug, error, info, warn};
 use crate::{
     backend::{Backend, BackendTrait, FindQuery, InstanceData, InstanceId},
     config::{Config, DimseClientConfig},
+    dimse::auth::BrokerAccessControl,
     dimse::scu::{
         client::{establish_association_cstore, establish_association_cstore_tls},
         cstore::{execute_cstore, find_pc_for_abstract_syntax},
@@ -108,7 +109,12 @@ pub async fn handle_connection(
 
     info!(peer = %peer, "Accepted DICOM connection");
 
+    let access_ctrl = BrokerAccessControl::new(
+        config.auth.as_ref().map(|a| Arc::new(a.clone()))
+    );
+
     let mut opts = ServerAssociationOptions::new()
+        .ae_access_control(access_ctrl)
         .ae_title(config.frontend.scp.ae_title.as_str())
         .with_abstract_syntax(STUDY_ROOT_FIND)
         .with_abstract_syntax(PATIENT_ROOT_FIND)

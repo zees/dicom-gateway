@@ -14,20 +14,23 @@
 
 use std::sync::Arc;
 
-use crate::{backend::Backend, tui::BrokerState};
+use crate::{backend::Backend, config::AuthConfig, tui::BrokerState};
 
 /// Per-request-accessible state for the DICOMWeb server frontend.
 #[derive(Clone)]
 pub struct AppState {
     pub backend: Arc<Backend>,
     pub broker:  Arc<BrokerState>,
+    /// Present when `[auth]` is configured; `None` means auth is disabled.
+    pub auth: Option<Arc<AuthConfig>>,
 }
 
 impl AppState {
-    pub fn new(backend: Backend, broker: Arc<BrokerState>) -> Self {
+    pub fn new(backend: Backend, broker: Arc<BrokerState>, auth: Option<AuthConfig>) -> Self {
         Self {
             backend: Arc::new(backend),
             broker,
+            auth: auth.map(Arc::new),
         }
     }
 }

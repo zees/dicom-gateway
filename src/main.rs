@@ -11,6 +11,7 @@
  * for more details (https://www.gnu.org/licenses/).
  */
 mod app_state;
+mod auth;
 mod config;
 mod error;
 mod dimse;
@@ -216,7 +217,7 @@ pub async fn run_frontend(
                 }
             };
             info!(addr = %fe_cfg.bind_addr, "Frontend: DICOMWeb HTTP server");
-            let state = Arc::new(AppState::new(backend, Arc::clone(&broker)));
+            let state = Arc::new(AppState::new(backend, Arc::clone(&broker), config.auth.clone()));
             dicomweb::server::run(fe_cfg, &config.frontend, state, stop_rx).await
         }
         FrontendMode::Both => {
@@ -232,6 +233,7 @@ pub async fn run_frontend(
             let http_state = Arc::new(AppState::new(
                 Backend::LocalArchive(Arc::clone(&store)),
                 Arc::clone(&broker),
+                config.auth.clone(),
             ));
 
             let fe_cfg = config.frontend.dicomweb.clone()

@@ -12,6 +12,7 @@
  */
 //! DICOMWeb server (HTTP frontend): axum router and run loop.
 
+pub mod auth;
 pub mod http;
 pub mod qido;
 pub mod stow;
@@ -110,6 +111,9 @@ pub fn build_router(state: Arc<AppState>, mount_path: &str) -> Router {
             .options(http::handlers::options_instance_uid))
         // ── Health ────────────────────────────────────────────────────────────
         .route("/health", get(http::handlers::get_health));
+
+    let dicomweb_routes = dicomweb_routes
+        .layer(middleware::from_fn_with_state(Arc::clone(&state), auth::require_auth));
 
     Router::new()
         .route("/health", get(http::handlers::get_health))
@@ -255,7 +259,7 @@ mod tests {
             dicomweb_backend: None,
             archive: None,
         });
-        let state = Arc::new(AppState::new(backend, broker));
+        let state = Arc::new(AppState::new(backend, broker, None));
         let router = build_router(state, "/dicomweb");
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

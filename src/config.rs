@@ -11,7 +11,7 @@
  * for more details (https://www.gnu.org/licenses/).
  */
 use anyhow::{anyhow, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 // ── Frontend ──────────────────────────────────────────────────────────────────
@@ -162,6 +162,7 @@ pub struct Config {
     pub move_destinations: Vec<MoveDestinationConfig>,
     #[serde(default)]
     pub log: LogConfig,
+    pub auth: Option<AuthConfig>,
 }
 
 // ── Section structs ───────────────────────────────────────────────────────────
@@ -332,6 +333,25 @@ impl DimseClientConfig {
 /// return the embedded number as the implied C-MOVE listener port.
 pub fn aet_implied_port(aet: &str) -> Option<u16> {
     aet.trim().strip_prefix("RET")?.parse().ok()
+}
+
+// ── Authentication ────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ClientAuthConfig {
+    pub ae_title: String,
+    #[serde(default)]
+    pub description: String,
+    /// hex(SHA-256(jwt_string)) — the plaintext token is never stored.
+    pub token_hash: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct AuthConfig {
+    /// 32-byte HMAC-SHA256 signing key, hex-encoded (64 hex chars).
+    pub secret_key: String,
+    #[serde(default)]
+    pub clients: Vec<ClientAuthConfig>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
