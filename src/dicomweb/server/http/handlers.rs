@@ -12,17 +12,101 @@
  */
 //! Axum route handlers for OPTIONS and health endpoints.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use axum::{
     extract::State,
-    http::{header, StatusCode},
+    http::{HeaderMap, header, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
 use tracing::info;
 
 use crate::{backend::BackendTrait, AppState};
+
+// PS3.18 Annex H — Capabilities Representation, returned for OPTIONS requests
+// when the client sends `Accept: application/dicom+json`.
+static CAPABILITIES: LazyLock<serde_json::Value> = LazyLock::new(|| {
+    serde_json::json!({
+        "studies": {
+            "QIDO-RS": {
+                "description": "Search for Studies, Series, and Instances",
+                "mimeTypes": ["application/dicom+json"],
+                "queryParameters": [
+                    "StudyDate", "StudyTime", "AccessionNumber", "ModalitiesInStudy",
+                    "ReferringPhysicianName", "StudyDescription", "PatientName", "PatientID",
+                    "StudyInstanceUID", "StudyID", "Modality", "SeriesInstanceUID",
+                    "SeriesNumber", "SeriesDescription", "PerformedProcedureStepStartDate",
+                    "SOPClassUID", "SOPInstanceUID", "InstanceNumber"
+                ]
+            },
+            "WADO-RS": {
+                "description": "Retrieve Studies, Series, and Instances",
+                "mimeTypes": ["multipart/related; type=\"application/dicom\""]
+            },
+            "STOW-RS": {
+                "description": "Store Instances",
+                "mimeTypes": ["multipart/related; type=\"application/dicom\""]
+            }
+        }
+    })
+});
+
+fn options_response(allow: &'static str, headers: &HeaderMap) -> Response {
+    let wants_json = headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.contains("application/dicom+json"));
+
+    if wants_json {
+        (
+            StatusCode::OK,
+            [
+                (header::ALLOW, allow),
+                (header::CONTENT_TYPE, "application/dicom+json"),
+            ],
+            Json(CAPABILITIES.clone()),
+        )
+            .into_response()
+    } else {
+        (StatusCode::OK, [(header::ALLOW, allow)]).into_response()
+    }
+}
+
+/// `OPTIONS /dicomweb` — service root (PS3.18 §8.9)
+pub async fn options_service_root(headers: HeaderMap) -> Response {
+    options_response("GET, OPTIONS", &headers)
+}
+
+/// `OPTIONS /dicomweb/studies`
+pub async fn options_studies(headers: HeaderMap) -> Response {
+    options_response("GET, POST, OPTIONS", &headers)
+}
+
+/// `OPTIONS /dicomweb/studies/{study_uid}`
+pub async fn options_study(headers: HeaderMap) -> Response {
+    options_response("GET, OPTIONS", &headers)
+}
+
+/// `OPTIONS /dicomweb/studies/{study_uid}/series`
+pub async fn options_series(headers: HeaderMap) -> Response {
+    options_response("GET, OPTIONS", &headers)
+}
+
+/// `OPTIONS /dicomweb/studies/{study_uid}/series/{series_uid}`
+pub async fn options_series_uid(headers: HeaderMap) -> Response {
+    options_response("GET, OPTIONS", &headers)
+}
+
+/// `OPTIONS /dicomweb/studies/{study_uid}/series/{series_uid}/instances`
+pub async fn options_instances(headers: HeaderMap) -> Response {
+    options_response("GET, OPTIONS", &headers)
+}
+
+/// `OPTIONS /dicomweb/studies/{study_uid}/series/{series_uid}/instances/{sop_uid}`
+pub async fn options_instance_uid(headers: HeaderMap) -> Response {
+    options_response("GET, OPTIONS", &headers)
+}
 
 /// `GET /health`
 pub async fn get_health(State(state): State<Arc<AppState>>) -> Response {

@@ -14,6 +14,8 @@ servers:
     description: Default mount path (configurable)
 
 tags:
+  - name: Capabilities
+    description: HTTP OPTIONS per PS3.18 §8.9 and Annex H
   - name: QIDO-RS
     description: Query Based on ID for DICOM Objects (PS3.18 §6.7)
   - name: WADO-RS
@@ -23,6 +25,21 @@ tags:
   - name: Health
 
 paths:
+  /:
+    options:
+      summary: Service capabilities (PS3.18 §8.9)
+      tags: [Capabilities]
+      parameters:
+        - $ref: "#/components/parameters/AcceptCapabilities"
+      responses:
+        "200":
+          $ref: "#/components/responses/CapabilitiesResponse"
+          headers:
+            Allow:
+              schema:
+                type: string
+                example: "GET, OPTIONS"
+
   /health:
     get:
       summary: Health check
@@ -42,6 +59,19 @@ paths:
                 $ref: "#/components/schemas/HealthError"
 
   /studies:
+    options:
+      summary: Capabilities for /studies
+      tags: [Capabilities]
+      parameters:
+        - $ref: "#/components/parameters/AcceptCapabilities"
+      responses:
+        "200":
+          $ref: "#/components/responses/CapabilitiesResponse"
+          headers:
+            Allow:
+              schema:
+                type: string
+                example: "GET, POST, OPTIONS"
     get:
       summary: Search for studies
       tags: [QIDO-RS]
@@ -111,6 +141,20 @@ paths:
           $ref: "#/components/responses/InternalServerError"
 
   /studies/{studyInstanceUID}/series:
+    options:
+      summary: Capabilities for /studies/{studyInstanceUID}/series
+      tags: [Capabilities]
+      parameters:
+        - $ref: "#/components/parameters/StudyInstanceUIDPath"
+        - $ref: "#/components/parameters/AcceptCapabilities"
+      responses:
+        "200":
+          $ref: "#/components/responses/CapabilitiesResponse"
+          headers:
+            Allow:
+              schema:
+                type: string
+                example: "GET, OPTIONS"
     get:
       summary: Search for series within a study
       tags: [QIDO-RS]
@@ -136,6 +180,20 @@ paths:
           $ref: "#/components/responses/ServiceUnavailable"
 
   /studies/{studyInstanceUID}:
+    options:
+      summary: Capabilities for /studies/{studyInstanceUID}
+      tags: [Capabilities]
+      parameters:
+        - $ref: "#/components/parameters/StudyInstanceUIDPath"
+        - $ref: "#/components/parameters/AcceptCapabilities"
+      responses:
+        "200":
+          $ref: "#/components/responses/CapabilitiesResponse"
+          headers:
+            Allow:
+              schema:
+                type: string
+                example: "GET, OPTIONS"
     get:
       summary: Retrieve all instances in a study
       tags: [WADO-RS]
@@ -158,6 +216,21 @@ paths:
           $ref: "#/components/responses/ServiceUnavailable"
 
   /studies/{studyInstanceUID}/series/{seriesInstanceUID}:
+    options:
+      summary: Capabilities for /studies/{studyInstanceUID}/series/{seriesInstanceUID}
+      tags: [Capabilities]
+      parameters:
+        - $ref: "#/components/parameters/StudyInstanceUIDPath"
+        - $ref: "#/components/parameters/SeriesInstanceUIDPath"
+        - $ref: "#/components/parameters/AcceptCapabilities"
+      responses:
+        "200":
+          $ref: "#/components/responses/CapabilitiesResponse"
+          headers:
+            Allow:
+              schema:
+                type: string
+                example: "GET, OPTIONS"
     get:
       summary: Retrieve all instances in a series
       tags: [WADO-RS]
@@ -181,6 +254,21 @@ paths:
           $ref: "#/components/responses/ServiceUnavailable"
 
   /studies/{studyInstanceUID}/series/{seriesInstanceUID}/instances:
+    options:
+      summary: Capabilities for .../instances
+      tags: [Capabilities]
+      parameters:
+        - $ref: "#/components/parameters/StudyInstanceUIDPath"
+        - $ref: "#/components/parameters/SeriesInstanceUIDPath"
+        - $ref: "#/components/parameters/AcceptCapabilities"
+      responses:
+        "200":
+          $ref: "#/components/responses/CapabilitiesResponse"
+          headers:
+            Allow:
+              schema:
+                type: string
+                example: "GET, OPTIONS"
     get:
       summary: Search for instances within a series
       tags: [QIDO-RS]
@@ -205,6 +293,22 @@ paths:
           $ref: "#/components/responses/ServiceUnavailable"
 
   /studies/{studyInstanceUID}/series/{seriesInstanceUID}/instances/{sopInstanceUID}:
+    options:
+      summary: Capabilities for .../instances/{sopInstanceUID}
+      tags: [Capabilities]
+      parameters:
+        - $ref: "#/components/parameters/StudyInstanceUIDPath"
+        - $ref: "#/components/parameters/SeriesInstanceUIDPath"
+        - $ref: "#/components/parameters/SOPInstanceUIDPath"
+        - $ref: "#/components/parameters/AcceptCapabilities"
+      responses:
+        "200":
+          $ref: "#/components/responses/CapabilitiesResponse"
+          headers:
+            Allow:
+              schema:
+                type: string
+                example: "GET, OPTIONS"
     get:
       summary: Retrieve a single DICOM instance
       tags: [WADO-RS]
@@ -230,6 +334,16 @@ paths:
 
 components:
   parameters:
+    AcceptCapabilities:
+      name: Accept
+      in: header
+      schema:
+        type: string
+        example: "application/dicom+json"
+      description: >
+        When set to `application/dicom+json`, the response body contains the
+        Capabilities Representation (PS3.18 Annex H).
+
     # --- Path parameters ---
     StudyInstanceUIDPath:
       name: studyInstanceUID
@@ -369,6 +483,34 @@ components:
         type: string
 
   schemas:
+    Capabilities:
+      type: object
+      description: DICOMweb Capabilities Representation (PS3.18 Annex H)
+      properties:
+        studies:
+          type: object
+          properties:
+            QIDO-RS:
+              $ref: "#/components/schemas/ServiceCapability"
+            WADO-RS:
+              $ref: "#/components/schemas/ServiceCapability"
+            STOW-RS:
+              $ref: "#/components/schemas/ServiceCapability"
+
+    ServiceCapability:
+      type: object
+      properties:
+        description:
+          type: string
+        mimeTypes:
+          type: array
+          items:
+            type: string
+        queryParameters:
+          type: array
+          items:
+            type: string
+
     DicomDatasetArray:
       type: array
       items:
@@ -426,6 +568,15 @@ components:
       required: [status, detail]
 
   responses:
+    CapabilitiesResponse:
+      description: >
+        Allowed methods in the `Allow` header; body present only when
+        `Accept: application/dicom+json` was requested.
+      content:
+        application/dicom+json:
+          schema:
+            $ref: "#/components/schemas/Capabilities"
+
     BadRequest:
       description: Malformed request or invalid DICOM data
       content:
