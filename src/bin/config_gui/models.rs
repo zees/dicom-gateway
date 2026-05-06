@@ -124,6 +124,8 @@ pub struct TokenDialogState {
 
 pub struct ConfigApp {
     pub config_path: PathBuf,
+    /// When `Some`, show the startup file-selection screen instead of the main UI.
+    pub startup_files: Option<Vec<PathBuf>>,
     pub scp: ScpEdit,
     pub frontend: FrontendEdit,
     pub backend: BackendEdit,

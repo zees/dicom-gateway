@@ -26,10 +26,32 @@ fn main() {
     use eframe::egui;
     use models::ConfigApp;
 
-    let path = std::env::args()
-        .nth(1)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("config.toml"));
+    let app = if let Some(arg) = std::env::args().nth(1) {
+        // Explicit path given on the command line — use it directly.
+        ConfigApp::load(PathBuf::from(arg))
+    } else {
+        // Scan the current directory for *.toml files.
+        let mut toml_files: Vec<PathBuf> = std::fs::read_dir(".")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                if p.is_file() && p.extension().map_or(false, |x| x == "toml") {
+                    Some(p)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        toml_files.sort();
+
+        match toml_files.len() {
+            0 => ConfigApp::load(PathBuf::from("config.toml")),
+            1 => ConfigApp::load(toml_files.remove(0)),
+            _ => ConfigApp::for_selection(toml_files),
+        }
+    };
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -41,7 +63,7 @@ fn main() {
     eframe::run_native(
         "dicom-broker config",
         options,
-        Box::new(move |_cc| Ok(Box::new(ConfigApp::load(path)))),
+        Box::new(move |_cc| Ok(Box::new(app))),
     )
     .expect("Failed to start GUI");
 }

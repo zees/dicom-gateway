@@ -27,6 +27,7 @@ impl ConfigApp {
     pub fn load(path: PathBuf) -> Self {
         let mut app = Self {
             config_path: path.clone(),
+            startup_files: None,
             scp: ScpEdit::default(),
             frontend: FrontendEdit::default(),
             backend: BackendEdit::default(),
@@ -48,6 +49,31 @@ impl ConfigApp {
         };
         app.reload();
         app
+    }
+
+    pub fn for_selection(files: Vec<PathBuf>) -> Self {
+        Self {
+            config_path: PathBuf::from("config.toml"),
+            startup_files: Some(files),
+            scp: ScpEdit::default(),
+            frontend: FrontendEdit::default(),
+            backend: BackendEdit::default(),
+            dw_backend: DicomWebBackendEdit::default(),
+            archive: ArchiveEdit { accept_any_aet: true, ..Default::default() },
+            dimse_client: DimseClientEdit { max_connections: "10".into(), ..Default::default() },
+            move_destinations: vec![],
+            log: LogEdit { level: 2, ..Default::default() },
+            auth: AuthEdit::default(),
+            token_dialog: None,
+            cert_dialog: None,
+            backend_cert_prompt: None,
+            status: String::new(),
+            status_error: false,
+            dimse_echo_status: String::new(),
+            dimse_echo_details: String::new(),
+            dicomweb_echo_status: String::new(),
+            dicomweb_echo_details: String::new(),
+        }
     }
 
     pub fn reload(&mut self) {

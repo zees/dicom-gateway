@@ -16,6 +16,42 @@ use super::components::{show_archive, show_allowed_callers, show_auth_panel, sho
 
 impl eframe::App for ConfigApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // ── Startup file selection screen ─────────────────────────────────────
+        if let Some(files) = self.startup_files.take() {
+            let mut chosen: Option<std::path::PathBuf> = None;
+            egui::CentralPanel::default().show_inside(ui, |ui| {
+                ui.add_space(40.0);
+                ui.vertical_centered(|ui| {
+                    ui.heading("Select configuration file");
+                    ui.add_space(16.0);
+                    ui.label("Multiple TOML files found in the current directory:");
+                    ui.add_space(12.0);
+                    for path in &files {
+                        let label = path.display().to_string();
+                        if ui.button(egui::RichText::new(&label).monospace().size(14.0)).clicked() {
+                            chosen = Some(path.clone());
+                        }
+                    }
+                    ui.add_space(16.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+                    if ui.button("Browse…").clicked() {
+                        if let Some(p) = rfd::FileDialog::new().add_filter("TOML", &["toml"]).pick_file() {
+                            chosen = Some(p);
+                        }
+                    }
+                });
+            });
+            if let Some(path) = chosen {
+                self.config_path = path;
+                self.startup_files = None;
+                self.reload();
+            } else {
+                self.startup_files = Some(files);
+            }
+            return;
+        }
+
         let ctx = ui.ctx().clone();
         // ── Top bar: file path ────────────────────────────────────────────────
         egui::Panel::top("top_bar").show_inside(ui, |ui| {
