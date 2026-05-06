@@ -58,29 +58,39 @@ pub struct SendResult {
 pub enum SendStatus { #[default] Pending, Success, Warning, Failure }
 ```
 
-### Step 2 — Extend `BackendTrait` with `send()`
+### Step 2 — `execute_send()` as a free function, not on `BackendTrait`
 
-In `src/backend.rs:119-124`:
+`BackendTrait` is **not** extended with a `send()` method. The reason: C-MOVE and SEND-RS are functionally equivalent at the protocol level but differ at the implementation level in one key way:
+
+- **C-MOVE-RQ** carries explicit UIDs — no `find()` step needed; `backend.retrieve()` is the entry point
+- **SEND-RS POST** carries search query params — needs `find()` first, then `retrieve()` per match
+
+Putting delivery inside `BackendTrait` would also leak STOW transport logic into the backend abstraction. Instead, SEND-RS orchestration lives as a free function in `src/dicomweb/server/send/`:
 
 ```rust
-pub trait BackendTrait: Send + Sync {
-    // existing: echo, find, retrieve, store …
-    async fn send(&self, req: &SendRequest, token: Option<&str>) -> Result<SendResult>;
+// src/dicomweb/server/send/execute.rs
+pub async fn execute_send(
+    backend: &dyn BackendTrait,
+    stow: &StowClient,        // constructed from destination_url by the handler
+    query: &FindQuery,
+    token: Option<&str>,
+) -> Result<SendResult> {
+    let matches = backend.find(query, token).await?;
+    // for each match: backend.retrieve() → stow.store_instance() → update counters
+    …
 }
 ```
 
-**Per-backend implementation strategy** (all three backends share the same structure):
-1. Call `self.find(&req.query, token)` to build the instance list
-2. For each match, call `self.retrieve(&scope, token)` to get bytes
-3. Create an ad-hoc `StowClient` pointed at `req.destination_url`
-4. STOW each instance; maintain completed/failed/warning counters per the C-MOVE counter rules (Annex @, Table @.1-1 + C.4.2.3.1.1.4)
-5. Return `SendResult`
+This keeps `BackendTrait` unchanged and makes the shared primitives explicit:
 
-For the `DicomWeb` backend, reuse the existing `StowClient` with a new `new_with_base_url(destination_url)` constructor (add this overload to `src/dicomweb/client/stow.rs`).
+| Path | Find | Retrieve | Deliver |
+|------|------|----------|---------|
+| C-MOVE current | — | `backend.retrieve()` | C-STORE (DIMSE) |
+| C-MOVE + Alt Sub-op (Prio 2) | — | `backend.retrieve()` | `StowClient` |
+| SEND-RS origin server (Prio 1) | `backend.find()` | `backend.retrieve()` | `StowClient` |
+| C-MOVE Proxy Option (Prio 3) | — | — (delegated) | HTTP SEND-RS POST |
 
-For `Dimse` and `LocalArchive` backends, the same STOW path applies — retrieve first (blocking-task wrapped), then STOW async to destination.
-
-Test stub: add `send_result` to `Backend::Test`.
+`StowClient` gains a `new_with_base_url(url: &str)` constructor (add to `src/dicomweb/client/stow.rs`) so both the SEND-RS handler and the C-MOVE Alternative Sub-op handler can point it at an arbitrary destination URL.
 
 ### Step 3 — Transaction state store
 
