@@ -250,6 +250,7 @@ mod tests {
             store_calls: Arc::clone(&store_calls),
         };
         let broker = BrokerState::new(BrokerConfig {
+            config_name: "test".to_string(),
             dimse_scp: None,
             dicomweb_frontend: None,
             dicomweb_frontend_path: None,
@@ -258,6 +259,7 @@ mod tests {
             dimse_scu: None,
             dicomweb_backend: None,
             archive: None,
+            auth_enabled: false,
         });
         let state = Arc::new(AppState::new(backend, broker, None));
         let router = build_router(state, "/dicomweb");

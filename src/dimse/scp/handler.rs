@@ -1133,6 +1133,7 @@ mod tests {
 
     fn test_broker() -> Arc<BrokerState> {
         BrokerState::new(BrokerConfig {
+            config_name: "test".to_string(),
             dimse_scp: None,
             dicomweb_frontend: None,
             dicomweb_frontend_path: None,
@@ -1141,6 +1142,7 @@ mod tests {
             dimse_scu: None,
             dicomweb_backend: None,
             archive: None,
+            auth_enabled: false,
         })
     }
 
