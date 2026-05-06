@@ -11,7 +11,7 @@
  * for more details (https://www.gnu.org/licenses/).
  */
 use eframe::egui;
-use super::models::{ArchiveEdit, AllowedCallerEdit, DicomWebBackendEdit, DimseClientEdit, RETRIEVE_METHODS};
+use super::models::{ArchiveEdit, AllowedCallerEdit, AuthEdit, ClientAuthEdit, DicomWebBackendEdit, DimseClientEdit, RETRIEVE_METHODS};
 
 pub(super) fn show_archive(ui: &mut egui::Ui, arc: &mut ArchiveEdit) {
     egui::Grid::new("arc_grid").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
@@ -132,6 +132,76 @@ pub(super) fn show_dw_backend(ui: &mut egui::Ui, dw: &mut DicomWebBackendEdit) -
         ui.end_row();
     });
     echo_clicked
+}
+
+/// Renders the Authentication panel.
+/// Returns `Some((client_index, generated_token))` when "Generate token" is clicked.
+pub(super) fn show_auth_panel(ui: &mut egui::Ui, auth: &mut AuthEdit) -> Option<(usize, String)> {
+    let mut result: Option<(usize, String)> = None;
+
+    ui.checkbox(&mut auth.enabled, "Enable JWT authentication");
+    if !auth.enabled {
+        return None;
+    }
+
+    ui.add_space(4.0);
+    egui::Grid::new("auth_key_grid").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
+        ui.label("Secret key (hex)");
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut auth.secret_key)
+                    .desired_width(400.0)
+                    .hint_text("(auto-generated on save if empty)"),
+            );
+            if ui.small_button("Regenerate").clicked() {
+                auth.secret_key = dicom_broker::auth::generate_secret_key();
+            }
+        });
+        ui.end_row();
+    });
+
+    ui.add_space(4.0);
+    ui.label(egui::RichText::new("Clients").strong());
+
+    let mut to_remove: Option<usize> = None;
+    for (i, client) in auth.clients.iter_mut().enumerate() {
+        ui.push_id(i + 90000, |ui| {
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut client.ae_title)
+                        .desired_width(100.0)
+                        .hint_text("AE Title"),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut client.description)
+                        .desired_width(160.0)
+                        .hint_text("Description"),
+                );
+                let hash_display = if client.token_hash.is_empty() {
+                    "(no token)".to_string()
+                } else {
+                    format!("sha256:{}", &client.token_hash[..8.min(client.token_hash.len())])
+                };
+                ui.monospace(hash_display);
+                if ui.small_button("Generate token").clicked() {
+                    if let Ok(token) = dicom_broker::auth::generate_token(&auth.secret_key, &client.ae_title) {
+                        result = Some((i, token));
+                    }
+                }
+                if ui.small_button("X").clicked() {
+                    to_remove = Some(i);
+                }
+            });
+        });
+    }
+    if let Some(i) = to_remove {
+        auth.clients.remove(i);
+    }
+    if ui.small_button("+ Add client").clicked() {
+        auth.clients.push(ClientAuthEdit::default());
+    }
+
+    result
 }
 
 pub(super) fn show_dimse_client(ui: &mut egui::Ui, dc: &mut DimseClientEdit) -> bool {

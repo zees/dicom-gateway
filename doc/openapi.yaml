@@ -6,6 +6,10 @@ info:
   description: >
     DICOMweb facade (QIDO-RS, WADO-RS, STOW-RS) that proxies requests to a
     DICOM archive via DIMSE. Implements a subset of DICOM PS3.18.
+    Authentication is optional: when the `[auth]` section is present in the
+    broker configuration, all DICOMWeb endpoints require an
+    `Authorization: Bearer <token>` header. When `[auth]` is absent, all
+    requests are accepted without a token.
   license:
     name: MIT
 
@@ -23,6 +27,9 @@ tags:
   - name: STOW-RS
     description: Store Over the Web (PS3.18 §6.6)
   - name: Health
+
+security:
+  - BearerAuth: []
 
 paths:
   /:
@@ -51,6 +58,8 @@ paths:
             application/dicom+json:
               schema:
                 $ref: "#/components/schemas/HealthOk"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
         "503":
           description: Backend unreachable
           content:
@@ -95,6 +104,8 @@ paths:
                 $ref: "#/components/schemas/DicomDatasetArray"
         "400":
           $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
         "500":
           $ref: "#/components/responses/InternalServerError"
         "503":
@@ -131,6 +142,8 @@ paths:
                 $ref: "#/components/schemas/StowResponse"
         "400":
           $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
         "409":
           description: All instances failed to store
           content:
@@ -174,6 +187,8 @@ paths:
                 $ref: "#/components/schemas/DicomDatasetArray"
         "400":
           $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
         "500":
           $ref: "#/components/responses/InternalServerError"
         "503":
@@ -210,6 +225,8 @@ paths:
           description: Study found but contains no instances
         "400":
           $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
         "500":
           $ref: "#/components/responses/InternalServerError"
         "503":
@@ -248,6 +265,8 @@ paths:
           description: Series found but contains no instances
         "400":
           $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
         "500":
           $ref: "#/components/responses/InternalServerError"
         "503":
@@ -287,6 +306,8 @@ paths:
                 $ref: "#/components/schemas/DicomDatasetArray"
         "400":
           $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
         "500":
           $ref: "#/components/responses/InternalServerError"
         "503":
@@ -327,6 +348,8 @@ paths:
           description: Instance not found
         "400":
           $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
         "500":
           $ref: "#/components/responses/InternalServerError"
         "503":
@@ -567,7 +590,30 @@ components:
           type: string
       required: [status, detail]
 
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: >
+        JWT issued by the dicom-broker-config GUI. Only enforced when the
+        `[auth]` section is present in the broker configuration. When auth
+        is not configured, all requests are accepted without a token.
+        When a DIMSE backend is active, the validated token is transparently
+        forwarded to the backend as a PS3.7 User Identity Negotiation sub-item
+        (IdentityType = 5, JWT).
+
   responses:
+    Unauthorized:
+      description: Missing or invalid Bearer token (only returned when [auth] is configured)
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              error:
+                type: string
+
     CapabilitiesResponse:
       description: >
         Allowed methods in the `Allow` header; body present only when

@@ -35,6 +35,8 @@ impl ConfigApp {
             dimse_client: DimseClientEdit { max_connections: "10".into(), ..Default::default() },
             move_destinations: vec![],
             log: LogEdit { level: 2, ..Default::default() },
+            auth: AuthEdit::default(),
+            token_dialog: None,
             cert_dialog: None,
             backend_cert_prompt: None,
             status: String::new(),
@@ -175,6 +177,19 @@ impl ConfigApp {
                 // Log
                 self.log.level = LOG_LEVELS.iter().position(|&l| l == cfg.log.level.as_str()).unwrap_or(2);
                 self.log.file = cfg.log.file.clone().unwrap_or_default();
+
+                // Auth
+                if let Some(auth_cfg) = &cfg.auth {
+                    self.auth.enabled = true;
+                    self.auth.secret_key = auth_cfg.secret_key.clone();
+                    self.auth.clients = auth_cfg.clients.iter().map(|c| ClientAuthEdit {
+                        ae_title: c.ae_title.clone(),
+                        description: c.description.clone(),
+                        token_hash: c.token_hash.clone(),
+                    }).collect();
+                } else {
+                    self.auth = AuthEdit::default();
+                }
 
                 self.status = format!("Loaded {}", self.config_path.display());
                 self.status_error = false;
@@ -396,6 +411,34 @@ impl ConfigApp {
             let t = log.as_table_mut().unwrap();
             t["level"] = value(LOG_LEVELS[self.log.level]);
             set_optional_str(t, "file", &self.log.file);
+        }
+
+        // [auth] + [[auth.clients]]
+        if self.auth.enabled {
+            if self.auth.secret_key.trim().is_empty() {
+                self.auth.secret_key = dicom_broker::auth::generate_secret_key();
+            }
+            let auth = doc["auth"].or_insert(Item::Table(Table::new()));
+            let t = auth.as_table_mut().unwrap();
+            t["secret_key"] = value(self.auth.secret_key.trim());
+            // Write clients as an array of inline tables
+            if self.auth.clients.is_empty() {
+                t.remove("clients");
+            } else {
+                let mut arr = Array::new();
+                for c in &self.auth.clients {
+                    let mut inner = toml_edit::InlineTable::new();
+                    inner.insert("ae_title", c.ae_title.trim().into());
+                    if !c.description.trim().is_empty() {
+                        inner.insert("description", c.description.trim().into());
+                    }
+                    inner.insert("token_hash", c.token_hash.trim().into());
+                    arr.push(toml_edit::Value::InlineTable(inner));
+                }
+                t["clients"] = Item::Value(toml_edit::Value::Array(arr));
+            }
+        } else {
+            doc.remove("auth");
         }
 
         let warnings = self.frontend_tls_config_warnings();
