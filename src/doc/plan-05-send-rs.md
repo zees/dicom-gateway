@@ -181,29 +181,58 @@ pub mod send;
 
 ### Step 6 — Config extension (`src/config.rs`)
 
-Add optional section for the C-MOVE Proxy Option (needed only for the proxy mode stretch goal; not required for pure SEND-RS origin server):
+Extend the existing `[[move_destinations]]` entries with an optional `send_rs_url` field. Presence of the URL selects the SEND-RS proxy path for that destination; absence keeps the current C-STORE behavior. No separate section is needed.
 
 ```toml
-# Optional: maps AE Titles to STOW-RS URLs for C-MOVE proxy mode
-[[send_destinations]]
-ae_title = "PACS_REMOTE"
-url = "https://remote.pacs.example.org/wado/studies"
+# Current behavior — C-STORE sub-ops (unchanged)
+[[move_destinations]]
+ae_title = "WORKSTATION"
+host = "192.168.1.20"
+port = 11112
+
+# New: SEND-RS proxy — broker delegates to a remote origin server
+[[move_destinations]]
+ae_title = "CLOUD_PACS"
+send_rs_url = "https://cloud.pacs.example.org/wado/studies"
+# no host/port required when send_rs_url is set
 ```
 
-New struct `SendDestinationConfig { ae_title: String, url: String }` in `src/config.rs`.
+Changes to `MoveDestinationConfig` in `src/config.rs`:
+- Add `send_rs_url: Option<String>`
+- Validation: require **at least one** of `(host + port)` or `send_rs_url` — both may be present simultaneously
+
+When both are configured the broker gains mixed-mechanism capability (Sup 248, C.4.2.3.1.1.5 and C.4.2.3.1.1.7):
+- prefer one transport (e.g. STOW, configurable)
+- retry a failed sub-operation with the other transport
+- maintain a single unified set of sub-op counters across both transports
 
 Also add optional `send_request_ttl_secs: u64` to `[frontend]` (default 3600).
 
+**RET\<port\> auto-routing** always uses the existing C-STORE path — there is no way to know whether the auto-detected IP:port speaks SEND-RS, so the proxy option is not applicable there.
+
 ### Step 7 — C-MOVE Proxy Option (stretch goal, not blocking)
 
-This implements PS3.4 Section C.4.2.3.1.2, enabling the broker's DIMSE SCP to proxy a C-MOVE-RQ to a DICOMweb SEND-RS origin server instead of executing C-STORE sub-ops itself.
+This implements PS3.4 Section C.4.2.3.1.2. Whether the broker handles C-MOVE itself or proxies via SEND-RS is controlled per-destination by the presence of `send_rs_url` in `[[move_destinations]]`.
 
-Requires:
-- AE Title → URL lookup via `[[send_destinations]]` config
-- New branch in `src/dimse/scp/handler.rs` C-MOVE handler: if a matching send destination URL is found, issue a SEND-RS POST to that origin server and poll for completion; translate polling results into C-MOVE-RSP Pending responses
-- Mapping Transaction UID: generate a DICOM UID for the SEND-RS transaction, derived from the incoming DIMSE message ID
+C-MOVE handler dispatch in `src/dimse/scp/handler.rs`:
 
-This is complex and can be deferred until the core SEND-RS origin server is working.
+```
+Incoming C-MOVE-RQ
+  │
+  ├─ move destination has send_rs_url?
+  │     YES → SEND-RS proxy path:
+  │             POST {send_rs_url}/send-requests/{generated_txUID}?destination={send_rs_url}&{scope}
+  │             poll GET until 200 OK or failure
+  │             translate each poll result → C-MOVE-RSP Pending
+  │             final poll → C-MOVE-RSP Success/Warning/Failure
+  │
+  └─ NO (or RET<port> auto-route) → existing C-STORE path (unchanged)
+```
+
+Additional requirements:
+- Transaction UID generation: derive a deterministic DICOM UID from the incoming DIMSE Message ID + association parameters, or generate a random one
+- The broker acts as both C-MOVE SCP (toward the SCU) and SEND-RS User Agent (toward the origin server)
+- Sub-operation counters reported back on the DIMSE association come directly from the SEND-RS polling responses (Annex @, Table @.1-1 maps directly to C-MOVE-RSP fields)
 
 ### Step 8 — DCS (Conformance Statement) updates
 
