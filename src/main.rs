@@ -105,7 +105,7 @@ fn main() -> Result<()> {
     let use_tui = tui::is_tty() && !cli.no_tui;
 
     // Build BrokerConfig from the loaded configuration.
-    let broker_cfg = build_broker_config(&config);
+    let broker_cfg = build_broker_config(&config, &cli.config);
     let broker = BrokerState::new(broker_cfg);
 
     init_logging(&config.log, &cli.config, use_tui, Arc::clone(&broker))?;
@@ -119,10 +119,20 @@ fn main() -> Result<()> {
             info!(version = env!("CARGO_PKG_VERSION"), "Starting DICOM Broker");
 
             let restart_requested = Arc::new(AtomicBool::new(false));
+
+            // Create channels before the runtime so the TUI thread can be
+            // joined after block_on returns (guaranteeing terminal cleanup).
+            let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+            let stop_tx = Arc::new(stop_tx);
+
+            let tui_handle = if use_tui {
+                Some(tui::start_tui(Arc::clone(&broker), stop_rx.clone(), Arc::clone(&stop_tx)))
+            } else {
+                None
+            };
+
             let rt = tokio::runtime::Runtime::new()?;
             let result = rt.block_on(async {
-                let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
-                let stop_tx = Arc::new(stop_tx);
                 let restart_requested_for_watcher = Arc::clone(&restart_requested);
 
                 let stop_tx_signal = Arc::clone(&stop_tx);
@@ -145,10 +155,6 @@ fn main() -> Result<()> {
                     stop_tx_signal.send(true).ok();
                 });
 
-                if use_tui {
-                    tui::start_tui(Arc::clone(&broker), stop_rx.clone(), Arc::clone(&stop_tx));
-                }
-
                 spawn_config_watcher(
                     cli.config.clone(),
                     Arc::clone(&stop_tx),
@@ -157,6 +163,11 @@ fn main() -> Result<()> {
 
                 run_frontend(config, stop_rx, broker).await
             });
+
+            // Wait for the TUI thread to finish terminal cleanup before exiting.
+            if let Some(handle) = tui_handle {
+                let _ = handle.join();
+            }
 
             if restart_requested.load(Ordering::SeqCst) {
                 info!("Restarting after graceful shutdown");
@@ -346,7 +357,11 @@ fn build_scp_backend(config: &config::Config) -> Result<Backend> {
 
 // ── BrokerConfig builder ──────────────────────────────────────────────────────
 
-fn build_broker_config(config: &config::Config) -> BrokerConfig {
+fn build_broker_config(config: &config::Config, config_path: &PathBuf) -> BrokerConfig {
+    let config_name = config_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "config.toml".to_string());
     let dimse_scp = match config.frontend.mode {
         FrontendMode::Dimse | FrontendMode::Both => Some(format!(
             "{}:{} ({})",
@@ -398,6 +413,7 @@ fn build_broker_config(config: &config::Config) -> BrokerConfig {
     let frontend_tls_cert = build_frontend_tls_cert_info(config);
 
     BrokerConfig {
+        config_name,
         dimse_scp,
         dicomweb_frontend,
         dicomweb_frontend_path,

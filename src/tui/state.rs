@@ -106,6 +106,8 @@ pub struct FrontendTlsCertInfo {
 
 /// Describes which components are configured, for display in the TUI.
 pub struct BrokerConfig {
+    /// e.g. "config.toml"
+    pub config_name: String,
     /// e.g. "0.0.0.0:11112 (BROKER)"
     pub dimse_scp: Option<String>,
     /// e.g. "0.0.0.0:8080"
