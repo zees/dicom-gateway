@@ -28,6 +28,8 @@ use dicom_transfer_syntax_registry::{
 };
 use tracing::{error, info};
 
+use tokio::sync::mpsc;
+
 use crate::{
     backend::{BackendTrait, InstanceData, InstanceId},
     dicomweb::server::auth::AuthToken,
@@ -37,6 +39,17 @@ use crate::{
 };
 
 const BOUNDARY: &str = "DICOMwebBrokerBoundary";
+
+async fn collect_retrieve(
+    retrieve: anyhow::Result<mpsc::Receiver<anyhow::Result<InstanceData>>>,
+) -> Result<Vec<InstanceData>, BrokerError> {
+    let mut rx = retrieve.map_err(|e| BrokerError::Config(e.to_string()))?;
+    let mut results = Vec::new();
+    while let Some(item) = rx.recv().await {
+        results.push(item.map_err(|e| BrokerError::Config(e.to_string()))?);
+    }
+    Ok(results)
+}
 
 // ─── Multipart response builder ───────────────────────────────────────────────
 
@@ -124,17 +137,16 @@ pub async fn retrieve_study(
     let peer_addr = addr.to_string();
     let token = auth.as_ref().map(|t| t.0.as_str());
     let id = InstanceId::Study { study_uid: study_uid.clone() };
-    match state.backend.retrieve(&id, token).await {
-        Err(e) => { error!(error = %e, "WADO-RS study retrieve failed"); BrokerError::Config(e.to_string()).into_response() }
-        Ok(results) if results.is_empty() => StatusCode::NO_CONTENT.into_response(),
-        Ok(results) => {
-            info!(count = results.len(), "WADO-RS study retrieve: {} instances", results.len());
-            record_wado_outgoing(&state, &results, &study_uid, "", &peer_addr);
-            match build_multipart_response(results) {
-                Ok(r) => r,
-                Err(e) => { error!(error = %e, "Failed to build WADO-RS response"); e.into_response() }
-            }
-        }
+    let results = match collect_retrieve(state.backend.retrieve(&id, token).await).await {
+        Err(e) => { error!(error = %e, "WADO-RS study retrieve failed"); return e.into_response(); }
+        Ok(r) => r,
+    };
+    if results.is_empty() { return StatusCode::NO_CONTENT.into_response(); }
+    info!(count = results.len(), "WADO-RS study retrieve: {} instances", results.len());
+    record_wado_outgoing(&state, &results, &study_uid, "", &peer_addr);
+    match build_multipart_response(results) {
+        Ok(r) => r,
+        Err(e) => { error!(error = %e, "Failed to build WADO-RS response"); e.into_response() }
     }
 }
 
@@ -148,17 +160,16 @@ pub async fn retrieve_series(
     let peer_addr = addr.to_string();
     let token = auth.as_ref().map(|t| t.0.as_str());
     let id = InstanceId::Series { study_uid: study_uid.clone(), series_uid: series_uid.clone() };
-    match state.backend.retrieve(&id, token).await {
-        Err(e) => { error!(error = %e, "WADO-RS series retrieve failed"); BrokerError::Config(e.to_string()).into_response() }
-        Ok(results) if results.is_empty() => StatusCode::NO_CONTENT.into_response(),
-        Ok(results) => {
-            info!(count = results.len(), "WADO-RS series retrieve: {} instances", results.len());
-            record_wado_outgoing(&state, &results, &study_uid, &series_uid, &peer_addr);
-            match build_multipart_response(results) {
-                Ok(r) => r,
-                Err(e) => { error!(error = %e, "Failed to build WADO-RS response"); e.into_response() }
-            }
-        }
+    let results = match collect_retrieve(state.backend.retrieve(&id, token).await).await {
+        Err(e) => { error!(error = %e, "WADO-RS series retrieve failed"); return e.into_response(); }
+        Ok(r) => r,
+    };
+    if results.is_empty() { return StatusCode::NO_CONTENT.into_response(); }
+    info!(count = results.len(), "WADO-RS series retrieve: {} instances", results.len());
+    record_wado_outgoing(&state, &results, &study_uid, &series_uid, &peer_addr);
+    match build_multipart_response(results) {
+        Ok(r) => r,
+        Err(e) => { error!(error = %e, "Failed to build WADO-RS response"); e.into_response() }
     }
 }
 
@@ -172,16 +183,15 @@ pub async fn retrieve_instance(
     let peer_addr = addr.to_string();
     let token = auth.as_ref().map(|t| t.0.as_str());
     let id = InstanceId::Instance { study_uid: study_uid.clone(), series_uid: series_uid.clone(), sop_uid };
-    match state.backend.retrieve(&id, token).await {
-        Err(e) => { error!(error = %e, "WADO-RS instance retrieve failed"); BrokerError::Config(e.to_string()).into_response() }
-        Ok(results) if results.is_empty() => StatusCode::NO_CONTENT.into_response(),
-        Ok(results) => {
-            info!(count = results.len(), "WADO-RS instance retrieve: {} instances", results.len());
-            record_wado_outgoing(&state, &results, &study_uid, &series_uid, &peer_addr);
-            match build_multipart_response(results) {
-                Ok(r) => r,
-                Err(e) => { error!(error = %e, "Failed to build WADO-RS response"); e.into_response() }
-            }
-        }
+    let results = match collect_retrieve(state.backend.retrieve(&id, token).await).await {
+        Err(e) => { error!(error = %e, "WADO-RS instance retrieve failed"); return e.into_response(); }
+        Ok(r) => r,
+    };
+    if results.is_empty() { return StatusCode::NO_CONTENT.into_response(); }
+    info!(count = results.len(), "WADO-RS instance retrieve: {} instances", results.len());
+    record_wado_outgoing(&state, &results, &study_uid, &series_uid, &peer_addr);
+    match build_multipart_response(results) {
+        Ok(r) => r,
+        Err(e) => { error!(error = %e, "Failed to build WADO-RS response"); e.into_response() }
     }
 }

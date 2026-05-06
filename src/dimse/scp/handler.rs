@@ -568,7 +568,7 @@ where
         }
     };
 
-    let instances = backend.retrieve(&id, token).await
+    let mut rx = backend.retrieve(&id, token).await
         .map_err(|e| anyhow!("C-GET backend retrieve error: {e}"))?;
 
     let mut completed: u16 = 0;
@@ -576,15 +576,21 @@ where
     let mut warnings: u16 = 0;
     let mut next_msg_id: u16 = cmd.message_id.wrapping_add(1);
 
-    for instance in &instances {
-        let (study_uid, series_uid) = extract_transfer_uids(&instance.bytes, &instance.transfer_syntax);
+    use crate::backend::InstanceData;
+    while let Some(result) = rx.recv().await {
+        let instance = match result {
+            Ok(i) => i,
+            Err(e) => { error!(error = %e, "C-GET retrieve error"); failed += 1; continue; }
+        };
+        let InstanceData { sop_class_uid, sop_instance_uid, transfer_syntax, bytes } = instance;
+        let (study_uid, series_uid) = extract_transfer_uids(&bytes, &transfer_syntax);
         match tokio::task::block_in_place(|| {
             do_cstore_subop_raw(
                 assoc,
-                &instance.sop_class_uid,
-                &instance.sop_instance_uid,
-                instance.bytes.clone(),
-                &instance.transfer_syntax,
+                &sop_class_uid,
+                &sop_instance_uid,
+                bytes,
+                &transfer_syntax,
                 &mut next_msg_id,
             )
         }) {
@@ -593,8 +599,8 @@ where
                 if status == 0x0000 || status & 0xF000 == 0xB000 {
                     broker.push_outgoing(TransferEntry {
                         seq: broker.next_seq(),
-                        sop_instance_uid: instance.sop_instance_uid.clone(),
-                        sop_class_uid: instance.sop_class_uid.clone(),
+                        sop_instance_uid,
+                        sop_class_uid,
                         study_instance_uid: study_uid,
                         series_instance_uid: series_uid,
                         peer_aet: dest_aet.to_string(),
@@ -769,23 +775,31 @@ where
         }
     };
 
-    let raw_instances = backend.retrieve(&id, token).await
+    let mut rx = backend.retrieve(&id, token).await
         .map_err(|e| anyhow!("C-MOVE backend retrieve error: {e}"))?;
 
     // ── Collect instances from the backend ────────────────────────────────────
+    // C-MOVE must establish the outbound C-STORE association before sending any
+    // data, and association negotiation requires the full SOP-class list upfront.
+    // We therefore drain the receiver completely before connecting to the destination.
     let mut items: Vec<CmoveItem> = Vec::new();
-    let prefetch_failed: u16 = 0;
+    let mut prefetch_failed: u16 = 0;
 
-    for instance in raw_instances {
-        let (study_uid, series_uid) = extract_transfer_uids(&instance.bytes, &instance.transfer_syntax);
-        items.push(CmoveItem {
-            sop_class_uid: instance.sop_class_uid,
-            sop_instance_uid: instance.sop_instance_uid,
-            study_instance_uid: study_uid,
-            series_instance_uid: series_uid,
-            dataset_bytes: instance.bytes,
-            transfer_syntax: instance.transfer_syntax,
-        });
+    while let Some(result) = rx.recv().await {
+        match result {
+            Err(e) => { warn!(error = %e, "C-MOVE: retrieve error for instance"); prefetch_failed += 1; }
+            Ok(instance) => {
+                let (study_uid, series_uid) = extract_transfer_uids(&instance.bytes, &instance.transfer_syntax);
+                items.push(CmoveItem {
+                    sop_class_uid: instance.sop_class_uid,
+                    sop_instance_uid: instance.sop_instance_uid,
+                    study_instance_uid: study_uid,
+                    series_instance_uid: series_uid,
+                    dataset_bytes: instance.bytes,
+                    transfer_syntax: instance.transfer_syntax,
+                });
+            }
+        }
     }
 
     info!(instances = items.len(), prefetch_failed, "C-MOVE: collected instances");
