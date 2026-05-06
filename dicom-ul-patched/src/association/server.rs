@@ -881,6 +881,14 @@ impl<S> ServerAssociation<S> {
     pub fn client_ae_title(&self) -> &str {
         &self.client_ae_title
     }
+
+    /// Return the User Identity sub-item presented by the peer, if any.
+    pub fn user_identity(&self) -> Option<&UserIdentity> {
+        self.user_variables.iter().find_map(|v| match v {
+            UserVariableItem::UserIdentityItem(id) => Some(id),
+            _ => None,
+        })
+    }
 }
 
 impl<S> ServerAssociation<S>

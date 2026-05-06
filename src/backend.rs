@@ -118,9 +118,9 @@ pub enum Backend {
 
 pub trait BackendTrait: Send + Sync {
     async fn echo(&self) -> Result<()>;
-    async fn find(&self, query: &FindQuery) -> Result<Vec<InMemDicomObject>>;
-    async fn retrieve(&self, id: &InstanceId) -> Result<Vec<InstanceData>>;
-    async fn store(&self, instance: &InstanceData) -> Result<()>;
+    async fn find(&self, query: &FindQuery, token: Option<&str>) -> Result<Vec<InMemDicomObject>>;
+    async fn retrieve(&self, id: &InstanceId, token: Option<&str>) -> Result<Vec<InstanceData>>;
+    async fn store(&self, instance: &InstanceData, token: Option<&str>) -> Result<()>;
 }
 
 // ── impl BackendTrait for Backend ──────────────────────────────────────────────
@@ -139,9 +139,9 @@ impl BackendTrait for Backend {
                 let cfg = Arc::clone(config);
                 tokio::task::spawn_blocking(move || -> Result<()> {
                     if cfg.use_tls_enabled() {
-                        do_echo(establish_association_echo_tls(&cfg)?)
+                        do_echo(establish_association_echo_tls(&cfg, None)?)
                     } else {
-                        do_echo(establish_association_echo(&cfg)?)
+                        do_echo(establish_association_echo(&cfg, None)?)
                     }
                 })
                 .await??;
@@ -161,7 +161,7 @@ impl BackendTrait for Backend {
 
     // ── find ──────────────────────────────────────────────────────────────────
 
-    async fn find(&self, query: &FindQuery) -> Result<Vec<InMemDicomObject>> {
+    async fn find(&self, query: &FindQuery, token: Option<&str>) -> Result<Vec<InMemDicomObject>> {
         match self {
             Backend::DicomWeb { qido, .. } => {
                 let filters = cfind_to_qido_params(&query.identifier);
@@ -172,12 +172,12 @@ impl BackendTrait for Backend {
                     other     => other,
                 };
                 let matches = match level {
-                    "STUDY" | "PATIENT" => qido.query_studies(&filters).await?,
-                    "SERIES"            => qido.query_series(&filters).await?,
-                    "IMAGE"             => qido.query_instances(&filters).await?,
+                    "STUDY" | "PATIENT" => qido.query_studies(&filters, token).await?,
+                    "SERIES"            => qido.query_series(&filters, token).await?,
+                    "IMAGE"             => qido.query_instances(&filters, token).await?,
                     other => {
                         warn!(level = other, "Unknown QR level; defaulting to STUDY");
-                        qido.query_studies(&filters).await?
+                        qido.query_studies(&filters, token).await?
                     }
                 };
                 matches
@@ -189,6 +189,7 @@ impl BackendTrait for Backend {
             Backend::Dimse { config, semaphore } => {
                 let permit = Arc::clone(semaphore).acquire_owned().await?;
                 let cfg = Arc::clone(config);
+                let tok = token.map(String::from);
                 // Re-encode identifier to IMPLICIT_VR_LE bytes for execute_cfind.
                 let mut id_bytes = Vec::new();
                 let ts = IMPLICIT_VR_LITTLE_ENDIAN.erased();
@@ -197,9 +198,9 @@ impl BackendTrait for Backend {
                 tokio::task::spawn_blocking(move || -> Result<Vec<InMemDicomObject>> {
                     let _permit = permit;
                     if cfg.use_tls_enabled() {
-                        do_cfind(establish_association_tls(&cfg)?, id_bytes)
+                        do_cfind(establish_association_tls(&cfg, tok.as_deref())?, id_bytes)
                     } else {
-                        do_cfind(establish_association(&cfg)?, id_bytes)
+                        do_cfind(establish_association(&cfg, tok.as_deref())?, id_bytes)
                     }
                 })
                 .await?
@@ -249,7 +250,7 @@ impl BackendTrait for Backend {
 
     // ── retrieve ──────────────────────────────────────────────────────────────
 
-    async fn retrieve(&self, id: &InstanceId) -> Result<Vec<InstanceData>> {
+    async fn retrieve(&self, id: &InstanceId, token: Option<&str>) -> Result<Vec<InstanceData>> {
         match self {
             Backend::DicomWeb { config, qido, wado, .. } => {
                 const STUDY_UID_TAG: Tag = Tag(0x0020, 0x000D);
@@ -264,7 +265,7 @@ impl BackendTrait for Backend {
                         match qido.query_instances(&[
                             (STUDY_UID_TAG, study_uid.clone()),
                             (SERIES_UID_TAG, series_uid.clone()),
-                        ]).await {
+                        ], token).await {
                             Err(e) => warn!(
                                 error = %e,
                                 "QIDO-RS instance pre-fetch failed, falling back to serial WADO-RS"
@@ -281,6 +282,7 @@ impl BackendTrait for Backend {
                                     series_uid.clone(),
                                     sop_uids,
                                     max_conn,
+                                    token.map(String::from),
                                 ).await;
                             }
                             Ok(_) => {} // below threshold — fall through to serial path
@@ -290,11 +292,11 @@ impl BackendTrait for Backend {
                 // Serial path: single WADO-RS request returning a multipart stream.
                 let mut rx = match id {
                     InstanceId::Study { study_uid } =>
-                        wado.retrieve_study(study_uid).await?,
+                        wado.retrieve_study(study_uid, token).await?,
                     InstanceId::Series { study_uid, series_uid } =>
-                        wado.retrieve_series(study_uid, series_uid).await?,
+                        wado.retrieve_series(study_uid, series_uid, token).await?,
                     InstanceId::Instance { study_uid, series_uid, sop_uid } =>
-                        wado.retrieve_instance(study_uid, series_uid, sop_uid).await?,
+                        wado.retrieve_instance(study_uid, series_uid, sop_uid, token).await?,
                 };
                 let ts = EXPLICIT_VR_LITTLE_ENDIAN.erased();
                 let mut results = Vec::new();
@@ -321,15 +323,16 @@ impl BackendTrait for Backend {
             Backend::Dimse { config, semaphore } => {
                 let permit = Arc::clone(semaphore).acquire_owned().await?;
                 let cfg = Arc::clone(config);
+                let tok = token.map(String::from);
                 let id_bytes = instance_id_to_bytes(id);
                 tokio::task::spawn_blocking(move || -> Result<Vec<InstanceData>> {
                     let _permit = permit;
                     let results: Vec<CGetResult> = match &cfg.retrieve_method {
                         RetrieveMethod::CGet => {
                             if cfg.use_tls_enabled() {
-                                do_cget(establish_association_cget_tls(&cfg)?, id_bytes)
+                                do_cget(establish_association_cget_tls(&cfg, tok.as_deref())?, id_bytes)
                             } else {
-                                do_cget(establish_association_cget(&cfg)?, id_bytes)
+                                do_cget(establish_association_cget(&cfg, tok.as_deref())?, id_bytes)
                             }?
                         }
                         RetrieveMethod::CMove => {
@@ -342,9 +345,9 @@ impl BackendTrait for Backend {
                                     "C-MOVE: move_port not set and move_aet does not encode a port"
                                 ))?;
                             if cfg.use_tls_enabled() {
-                                do_cmove(establish_association_cmove_tls(&cfg)?, id_bytes, &move_aet, move_port)
+                                do_cmove(establish_association_cmove_tls(&cfg, tok.as_deref())?, id_bytes, &move_aet, move_port)
                             } else {
-                                do_cmove(establish_association_cmove(&cfg)?, id_bytes, &move_aet, move_port)
+                                do_cmove(establish_association_cmove(&cfg, tok.as_deref())?, id_bytes, &move_aet, move_port)
                             }?
                         }
                     };
@@ -391,16 +394,17 @@ impl BackendTrait for Backend {
 
     // ── store ─────────────────────────────────────────────────────────────────
 
-    async fn store(&self, instance: &InstanceData) -> Result<()> {
+    async fn store(&self, instance: &InstanceData, token: Option<&str>) -> Result<()> {
         match self {
             Backend::DicomWeb { stow, .. } => {
-                stow.store_instance(&instance.bytes).await?;
+                stow.store_instance(&instance.bytes, token).await?;
                 Ok(())
             }
 
             Backend::Dimse { config, semaphore } => {
                 let _permit = semaphore.acquire().await?;
                 let cfg = Arc::clone(config);
+                let tok = token.map(String::from);
                 let sop_classes = vec![(
                     instance.sop_class_uid.clone(),
                     instance.transfer_syntax.clone(),
@@ -410,9 +414,9 @@ impl BackendTrait for Backend {
                 let sop_instance = instance.sop_instance_uid.clone();
                 tokio::task::spawn_blocking(move || -> Result<()> {
                     if cfg.use_tls_enabled() {
-                        do_cstore_single(establish_association_cstore_tls(&cfg, &sop_classes)?, &sop_class, &sop_instance, bytes)
+                        do_cstore_single(establish_association_cstore_tls(&cfg, &sop_classes, tok.as_deref())?, &sop_class, &sop_instance, bytes)
                     } else {
-                        do_cstore_single(establish_association_cstore(&cfg, &sop_classes)?, &sop_class, &sop_instance, bytes)
+                        do_cstore_single(establish_association_cstore(&cfg, &sop_classes, tok.as_deref())?, &sop_class, &sop_instance, bytes)
                     }
                 })
                 .await??;
@@ -519,6 +523,7 @@ async fn retrieve_series_parallel(
     series_uid: String,
     sop_uids: Vec<String>,
     max_connections: usize,
+    token: Option<String>,
 ) -> Result<Vec<InstanceData>> {
     let sem = Arc::new(Semaphore::new(max_connections));
 
@@ -527,10 +532,11 @@ async fn retrieve_series_parallel(
         let sem = Arc::clone(&sem);
         let study_uid = study_uid.clone();
         let series_uid = series_uid.clone();
+        let tok = token.clone();
         tokio::spawn(async move {
             let _permit = sem.acquire_owned().await
                 .map_err(|e| anyhow!("Parallel retrieve semaphore closed: {e}"))?;
-            let mut rx = wado.retrieve_instance(&study_uid, &series_uid, &sop_uid).await?;
+            let mut rx = wado.retrieve_instance(&study_uid, &series_uid, &sop_uid, tok.as_deref()).await?;
             let wi = rx.recv().await
                 .ok_or_else(|| anyhow!("WADO-RS returned no data for instance {sop_uid}"))??;
             let ts = EXPLICIT_VR_LITTLE_ENDIAN.erased();
@@ -669,10 +675,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let backend = archive_backend(dir.path()).await;
 
-        backend.store(&minimal_instance()).await.unwrap();
+        backend.store(&minimal_instance(), None).await.unwrap();
 
         let query = FindQuery { level: "STUDY".to_string(), identifier: minimal_obj() };
-        let results = backend.find(&query).await.unwrap();
+        let results = backend.find(&query, None).await.unwrap();
         assert_eq!(results.len(), 1);
     }
 
@@ -681,10 +687,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let backend = archive_backend(dir.path()).await;
 
-        backend.store(&minimal_instance()).await.unwrap();
+        backend.store(&minimal_instance(), None).await.unwrap();
 
         let id = InstanceId::Study { study_uid: "1.2.3".to_string() };
-        let results = backend.retrieve(&id).await.unwrap();
+        let results = backend.retrieve(&id, None).await.unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].sop_instance_uid, "1.2.3.4.5");
     }
@@ -718,7 +724,7 @@ mod tests {
 
         let backend = dicomweb_backend(&dw_cfg(server.uri()));
         let query = FindQuery { level: "STUDY".to_string(), identifier: minimal_obj() };
-        let results = backend.find(&query).await.unwrap();
+        let results = backend.find(&query, None).await.unwrap();
         assert_eq!(results.len(), 1);
     }
 
@@ -761,7 +767,7 @@ mod tests {
             series_uid: "1.2.3.4".to_string(),
             sop_uid: sop_uid.to_string(),
         };
-        let results = backend.retrieve(&id).await.unwrap();
+        let results = backend.retrieve(&id, None).await.unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].sop_instance_uid, sop_uid);
     }
@@ -777,7 +783,7 @@ mod tests {
             .await;
 
         dicomweb_backend(&dw_cfg(server.uri()))
-            .store(&minimal_instance())
+            .store(&minimal_instance(), None)
             .await
             .unwrap();
     }

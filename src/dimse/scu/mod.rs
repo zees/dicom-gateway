@@ -116,7 +116,7 @@ mod tests {
             let _ = assoc.send(&Pdu::ReleaseRP);
         });
 
-        let mut assoc = establish_association_echo(&mock_cfg(addr.port())).expect("SCU echo assoc");
+        let mut assoc = establish_association_echo(&mock_cfg(addr.port()), None).expect("SCU echo assoc");
         execute_cecho(&mut assoc, 1).expect("C-ECHO");
         assoc.release().expect("release");
         scp.join().expect("SCP panic");
@@ -162,7 +162,7 @@ mod tests {
             let _ = assoc.send(&Pdu::ReleaseRP);
         });
 
-        let mut assoc = establish_association(&mock_cfg(addr.port())).expect("SCU cfind assoc");
+        let mut assoc = establish_association(&mock_cfg(addr.port()), None).expect("SCU cfind assoc");
         let pc_id = find_study_root_pc(&assoc).expect("C-FIND PC");
         let results = execute_cfind(&mut assoc, pc_id, 1, vec![]).expect("C-FIND");
         assert_eq!(results.len(), 2);
@@ -199,7 +199,7 @@ mod tests {
             let _ = assoc.send(&Pdu::ReleaseRP);
         });
 
-        let mut assoc = establish_association(&mock_cfg(addr.port())).expect("SCU cfind assoc");
+        let mut assoc = establish_association(&mock_cfg(addr.port()), None).expect("SCU cfind assoc");
         let pc_id = find_study_root_pc(&assoc).expect("C-FIND PC");
         assert!(execute_cfind(&mut assoc, pc_id, 1, vec![]).is_err());
         let _ = assoc.release();
@@ -255,7 +255,7 @@ mod tests {
             let _ = assoc.send(&Pdu::ReleaseRP);
         });
 
-        let mut assoc = establish_association_cget(&mock_cfg(addr.port())).expect("SCU cget assoc");
+        let mut assoc = establish_association_cget(&mock_cfg(addr.port()), None).expect("SCU cget assoc");
         let pc_id = find_study_root_get_pc(&assoc).expect("C-GET PC");
         let results = execute_cget(&mut assoc, pc_id, 1, vec![]).expect("C-GET");
         assert_eq!(results.len(), 2);
@@ -303,7 +303,7 @@ mod tests {
         let sop_class = CT_STORAGE.to_string();
         let ts = "1.2.840.10008.1.2".to_string();
         let sop_classes = vec![(sop_class.clone(), ts)];
-        let mut assoc = establish_association_cstore(&mock_cfg(addr.port()), &sop_classes)
+        let mut assoc = establish_association_cstore(&mock_cfg(addr.port()), &sop_classes, None)
             .expect("SCU cstore assoc");
         let pc_id = find_pc_for_abstract_syntax(&assoc, &sop_class).expect("CT storage PC");
         execute_cstore(&mut assoc, pc_id, &sop_class, "1.2.3.4.5", vec![0u8; 4], 1, None)

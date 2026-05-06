@@ -40,14 +40,18 @@ impl StowClient {
     }
 
     /// Store a DICOM instance via STOW-RS.
-    pub async fn store_instance(&self, dicom_bytes: &[u8]) -> Result<()> {
+    pub async fn store_instance(&self, dicom_bytes: &[u8], token: Option<&str>) -> Result<()> {
         let url = format!("{}/studies", self.base_url);
         info!(method = "POST", url = %url, bytes = dicom_bytes.len(), "STOW-RS request");
-        let resp = self
+        let mut req = self
             .client
             .post(&url)
             .header("Content-Type", "application/dicom")
-            .body(dicom_bytes.to_vec())
+            .body(dicom_bytes.to_vec());
+        if let Some(tok) = token {
+            req = req.header(reqwest::header::AUTHORIZATION, format!("Bearer {tok}"));
+        }
+        let resp = req
             .send()
             .await
             .map_err(|e| anyhow!("STOW-RS request failed: {}", e))?;
@@ -88,7 +92,7 @@ mod tests {
             .await;
 
         let client = StowClient::new(&test_cfg(server.uri()));
-        client.store_instance(b"fake_dicom_bytes").await.unwrap();
+        client.store_instance(b"fake_dicom_bytes", None).await.unwrap();
     }
 
     #[tokio::test]
@@ -101,6 +105,6 @@ mod tests {
             .await;
 
         let client = StowClient::new(&test_cfg(server.uri()));
-        assert!(client.store_instance(b"fake_dicom_bytes").await.is_err());
+        assert!(client.store_instance(b"fake_dicom_bytes", None).await.is_err());
     }
 }

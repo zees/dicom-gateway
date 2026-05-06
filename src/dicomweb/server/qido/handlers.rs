@@ -16,7 +16,7 @@ use std::io::Cursor;
 use std::sync::Arc;
 
 use axum::{
-    extract::{Path, Query, State},
+    extract::{Extension, Path, Query, State},
     http::{header, StatusCode},
     response::{IntoResponse, Response},
     Json,
@@ -28,6 +28,7 @@ use tracing::{error, info};
 
 use crate::{
     backend::{BackendTrait, FindQuery},
+    dicomweb::server::auth::AuthToken,
     dimse::scp::mapping::query_level,
     error::{BrokerError, Result},
     AppState,
@@ -58,6 +59,7 @@ fn dicom_json_response(objects: Vec<InMemDicomObject>) -> Response {
 async fn run_cfind(
     state: Arc<AppState>,
     identifier_bytes: Vec<u8>,
+    token: Option<String>,
 ) -> Result<Vec<InMemDicomObject>> {
     let ts = IMPLICIT_VR_LITTLE_ENDIAN.erased();
     let identifier = InMemDicomObject::read_dataset_with_ts(Cursor::new(&identifier_bytes), &ts)
@@ -66,7 +68,7 @@ async fn run_cfind(
     let query = FindQuery { level, identifier };
     state
         .backend
-        .find(&query)
+        .find(&query, token.as_deref())
         .await
         .map_err(|e| BrokerError::Config(e.to_string()))
 }
@@ -75,11 +77,13 @@ async fn run_cfind(
 
 pub async fn search_studies(
     State(state): State<Arc<AppState>>,
+    Extension(auth): Extension<Option<AuthToken>>,
     Query(params): Query<StudyQueryParams>,
 ) -> Response {
     info!(params = ?params, "QIDO-RS: search studies");
+    let token = auth.map(|t| t.0);
     let identifier = build_study_identifier(&params);
-    match run_cfind(state, identifier).await {
+    match run_cfind(state, identifier, token).await {
         Ok(objects) => {
             info!(count = objects.len(), "QIDO study search: {} results", objects.len());
             dicom_json_response(objects)
@@ -90,12 +94,14 @@ pub async fn search_studies(
 
 pub async fn search_series(
     State(state): State<Arc<AppState>>,
+    Extension(auth): Extension<Option<AuthToken>>,
     Path(study_uid): Path<String>,
     Query(params): Query<SeriesQueryParams>,
 ) -> Response {
     info!(study_uid = %study_uid, params = ?params, "QIDO-RS: search series");
+    let token = auth.map(|t| t.0);
     let identifier = build_series_identifier(&study_uid, &params);
-    match run_cfind(state, identifier).await {
+    match run_cfind(state, identifier, token).await {
         Ok(objects) => {
             info!(count = objects.len(), "QIDO series search: {} results", objects.len());
             dicom_json_response(objects)
@@ -106,12 +112,14 @@ pub async fn search_series(
 
 pub async fn search_instances(
     State(state): State<Arc<AppState>>,
+    Extension(auth): Extension<Option<AuthToken>>,
     Path((study_uid, series_uid)): Path<(String, String)>,
     Query(params): Query<InstanceQueryParams>,
 ) -> Response {
     info!(study_uid = %study_uid, series_uid = %series_uid, "QIDO-RS: search instances");
+    let token = auth.map(|t| t.0);
     let identifier = build_instance_identifier(&study_uid, &series_uid, &params);
-    match run_cfind(state, identifier).await {
+    match run_cfind(state, identifier, token).await {
         Ok(objects) => {
             info!(count = objects.len(), "QIDO instance search: {} results", objects.len());
             dicom_json_response(objects)
