@@ -35,11 +35,10 @@ impl eframe::App for ConfigApp {
                     ui.add_space(16.0);
                     ui.separator();
                     ui.add_space(8.0);
-                    if ui.button("Browse…").clicked() {
-                        if let Some(p) = rfd::FileDialog::new().add_filter("TOML", &["toml"]).pick_file() {
+                    if ui.button("Browse…").clicked()
+                        && let Some(p) = rfd::FileDialog::new().add_filter("TOML", &["toml"]).pick_file() {
                             chosen = Some(p);
                         }
-                    }
                 });
             });
             if let Some(path) = chosen {

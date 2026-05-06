@@ -26,7 +26,7 @@ pub use app_state::AppState;
 
 use anyhow::{anyhow, Result};
 use clap::{Parser, Subcommand};
-use std::{path::PathBuf, sync::{atomic::{AtomicBool, Ordering}, Arc}};
+use std::{path::{Path, PathBuf}, sync::{atomic::{AtomicBool, Ordering}, Arc}};
 use tracing::info;
 use tracing_subscriber::{fmt, EnvFilter, Layer, layer::SubscriberExt, util::SubscriberInitExt};
 use x509_parser::{extensions::GeneralName, prelude::parse_x509_certificate};
@@ -357,7 +357,7 @@ fn build_scp_backend(config: &config::Config) -> Result<Backend> {
 
 // ── BrokerConfig builder ──────────────────────────────────────────────────────
 
-fn build_broker_config(config: &config::Config, config_path: &PathBuf) -> BrokerConfig {
+fn build_broker_config(config: &config::Config, config_path: &Path) -> BrokerConfig {
     let config_name = config_path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -520,7 +520,7 @@ fn build_frontend_tls_cert_info(config: &config::Config) -> Option<FrontendTlsCe
 
 // ── Logging initialisation ────────────────────────────────────────────────────
 
-fn make_log_path(config_path: &PathBuf) -> Result<(std::path::PathBuf, String)> {
+fn make_log_path(config_path: &Path) -> Result<(std::path::PathBuf, String)> {
     let config_stem = config_path
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
@@ -539,12 +539,12 @@ fn make_log_path(config_path: &PathBuf) -> Result<(std::path::PathBuf, String)> 
         let mut y = 1970u32;
         let mut rem = days;
         loop {
-            let leap = if y % 4 == 0 { 366 } else { 365 };
+            let leap = if y.is_multiple_of(4) { 366 } else { 365 };
             if rem < leap { break; }
             rem -= leap;
             y += 1;
         }
-        let leap_year = y % 4 == 0;
+        let leap_year = y.is_multiple_of(4);
         let month_days = [31u64,if leap_year{29}else{28},31,30,31,30,31,31,30,31,30,31];
         let mut mo = 1u32;
         for &md in &month_days {

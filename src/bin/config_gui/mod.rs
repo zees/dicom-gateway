@@ -37,7 +37,7 @@ fn main() {
             .flatten()
             .filter_map(|e| {
                 let p = e.path();
-                if p.is_file() && p.extension().map_or(false, |x| x == "toml") {
+                if p.is_file() && p.extension().is_some_and(|x| x == "toml") {
                     Some(p)
                 } else {
                     None
