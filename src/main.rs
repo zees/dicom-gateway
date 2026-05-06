@@ -422,6 +422,7 @@ fn build_broker_config(config: &config::Config, config_path: &PathBuf) -> Broker
         dimse_scu,
         dicomweb_backend,
         archive,
+        auth_enabled: config.auth.is_some(),
     }
 }
 

@@ -124,6 +124,8 @@ pub struct BrokerConfig {
     pub dicomweb_backend: Option<String>,
     /// e.g. "/var/lib/dicom-broker/archive"
     pub archive: Option<String>,
+    /// True when `[auth]` is configured (JWT authentication enforced).
+    pub auth_enabled: bool,
 }
 
 // ── Central observable state ──────────────────────────────────────────────────

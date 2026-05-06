@@ -253,8 +253,9 @@ fn render_dw_client_compact(frame: &mut Frame, state: &BrokerState, area: Rect) 
 
 fn render_archive_compact(frame: &mut Frame, state: &BrokerState, area: Rect) {
     let configured = state.cfg.archive.is_some();
+    let jwt_label = if state.cfg.auth_enabled { " JWT" } else { "" };
     let block = Block::default()
-        .title(" Archive ")
+        .title(format!(" Archive{jwt_label} "))
         .borders(Borders::ALL)
         .style(border_style(configured));
 
