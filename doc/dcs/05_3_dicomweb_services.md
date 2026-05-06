@@ -161,6 +161,85 @@ The broker exposes the following QIDO-RS search endpoints:
 
 **Limitations:** Pagination (`limit`, `offset`), `includefield`, and `fuzzymatching` query parameters are not implemented. All matches are returned in a single response.
 
+### 5.3.2.5 Send Transaction (SEND-RS)
+
+SEND-RS is defined in DICOM Supplement 248 (DICOMweb Send, April 2026 Public Comment). It is the DICOMweb equivalent of the DIMSE C-MOVE operation: a client asks an origin server to push matching instances to a third-party STOW-RS destination URL without any data flowing through the client.
+
+#### 5.3.2.5.1 Origin Server
+
+The broker implements the **Origin Server** role for SEND-RS. On receipt of a Send Transaction request the broker:
+
+1. Resolves the matching instances using the same QIDO-RS search logic (§5.3.2.4).
+2. Retrieves each instance from the active backend (§5.3.2.2).
+3. Delivers each instance to the caller-supplied destination URL via STOW-RS (§5.3.2.3).
+4. Returns 202 Accepted immediately; the transfer runs asynchronously in the background.
+5. Exposes a polling endpoint (GET) that returns running counters until the transaction completes.
+
+The three mandatory resource scopes from Supplement 248, Table 10.X.1-1 (Native column) are all supported:
+
+| Resource | POST (Send Transaction) | GET (Check Send Result) |
+|----------|------------------------|------------------------|
+| Studies  | `{path}/studies/send-requests/{tx_uid}` | same path |
+| Series in Study | `{path}/studies/{study}/series/send-requests/{tx_uid}` | same path |
+| Instances in Series | `{path}/studies/{study}/series/{series}/instances/send-requests/{tx_uid}` | same path |
+
+**POST — Send Transaction request parameters:**
+
+| Parameter | Location | Required | Description |
+|-----------|----------|----------|-------------|
+| `destination` | Query string | Yes | Percent-encoded absolute STOW-RS base URL of the delivery destination |
+| QIDO-RS filter params | Query string | No | Same filter parameters as the corresponding QIDO-RS scope (§5.3.2.4) |
+| `{tx_uid}` | Path | Yes | Client-supplied Transaction UID (DICOM UID format recommended) |
+
+**POST — Send Transaction status codes:**
+
+| HTTP Status | Condition |
+|-------------|-----------|
+| 202 Accepted | Transaction registered; delivery running asynchronously. `Retry-After: 30` header included. Body: initial `SendResult` with Status = 0xFF00 (Pending). |
+| 400 Bad Request | Missing or empty `destination` parameter, or identifier dataset could not be constructed. |
+| 409 Conflict | A non-expired transaction with the same `{tx_uid}` already exists. |
+
+**GET — Check Send Result status codes:**
+
+| HTTP Status | Condition |
+|-------------|-----------|
+| 202 Accepted | Transaction still running. `Retry-After: 30` header included. Body: current `SendResult` with Status = 0xFF00 (Pending). |
+| 200 OK | Transaction complete (terminal status). Body: final `SendResult`. |
+| 404 Not Found | No transaction with this `{tx_uid}` exists. |
+| 410 Gone | Transaction existed but has exceeded the configured TTL (`send_request_ttl_secs`). |
+
+**Response body — Send Request Response Module (Annex @, Table @.1-1):**
+
+All responses carry `Content-Type: application/dicom+json`. The JSON object contains the following Group 0000 attributes:
+
+| Tag | Keyword | VR | Condition |
+|-----|---------|----|-----------
+| (0000,0900) | Status | US | Always. Values: 0xFF00 = Pending, 0x0000 = Success, 0xB000 = Warning, 0xA702 = Failure. |
+| (0000,1020) | NumberOfRemainingSuboperations | US | When Pending or when remaining > 0. |
+| (0000,1021) | NumberOfCompletedSuboperations | US | Always. |
+| (0000,1022) | NumberOfFailedSuboperations | US | Always. |
+| (0000,1023) | NumberOfWarningSuboperations | US | Always. |
+| (0008,0058) | FailedSOPInstanceUIDList | UI | When terminal and failed > 0. |
+
+**Terminal status mapping:**
+
+| Condition | Status |
+|-----------|--------|
+| All instances delivered without error | 0x0000 Success |
+| At least one delivered, at least one failed or warning | 0xB000 Warning |
+| No instances delivered (all failed, or find returned no matches) | 0xA702 Failure |
+
+#### 5.3.2.5.2 User Agent
+
+Not implemented. The broker does not currently issue SEND-RS requests to remote origin servers. The C-MOVE Proxy Option (Supplement 248, §C.4.2.3.1.2) — which would translate an incoming C-MOVE-RQ into a SEND-RS POST — is deferred (see §5.2, C-MOVE Proxy Option).
+
+#### 5.3.2.5.3 Limitations
+
+- Cancellation of Send Transactions (Supplement 248, open issue 3) is not implemented.
+- The broker makes no attempt to resume a failed transaction; each POST creates a new send attempt.
+- Concurrent delivery is not implemented; instances are sent one at a time to the destination.
+- The `OPTIONS` capabilities response (§8.9 / Annex H) does not yet advertise SEND-RS support.
+
 ## 5.3.3 – 5.3.8
 
 Not implemented. (Worklist, Non-Patient Instance, Storage Commitment, Modality SPS/MPPS web services are not implemented.)

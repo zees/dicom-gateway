@@ -86,6 +86,29 @@ impl From<CGetResult> for InstanceData {
     }
 }
 
+// ── SEND-RS types ──────────────────────────────────────────────────────────────
+
+/// Terminal / intermediate status of a SEND-RS transaction (mirrors C-MOVE status codes).
+#[derive(Default, Clone, PartialEq)]
+pub enum SendStatus {
+    #[default]
+    Pending,
+    Success,
+    Warning,
+    Failure,
+}
+
+/// Running counters for a SEND-RS transaction (Annex @, Table @.1-1).
+#[derive(Default, Clone)]
+pub struct SendResult {
+    pub status:      SendStatus,
+    pub remaining:   u16,
+    pub completed:   u16,
+    pub failed:      u16,
+    pub warning:     u16,
+    pub failed_uids: Vec<String>,
+}
+
 // ── Backend enum ───────────────────────────────────────────────────────────────
 
 pub enum Backend {

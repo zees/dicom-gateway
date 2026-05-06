@@ -192,8 +192,8 @@ impl ConfigApp {
                 // Move destinations
                 self.move_destinations = cfg.move_destinations.iter().map(|m| MoveDestEdit {
                     ae_title: m.ae_title.clone(),
-                    host: m.host.clone(),
-                    port: m.port.to_string(),
+                    host: m.host.clone().unwrap_or_default(),
+                    port: m.port.map(|p| p.to_string()).unwrap_or_default(),
                     tls_server_name: m.tls_server_name.clone().unwrap_or_default(),
                     tls_ca_cert: m.tls_ca_cert.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
                     tls_client_cert: m.tls_client_cert.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),

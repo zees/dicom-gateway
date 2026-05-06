@@ -197,6 +197,10 @@ graph LR
         WADO_SE[GET /studies/:uid/series/:uid\nbackend.retrieve Series]
         WADO_IN[GET /studies/:uid/series/:uid/instances/:uid\nbackend.retrieve Instance]
         STOW[POST /studies\nbackend.store per instance]
+        SEND_ST[POST /studies/send-requests/:tx\nexecute_send async · study scope]
+        SEND_SE[POST /studies/:uid/series/send-requests/:tx\nexecute_send async · series scope]
+        SEND_IN[POST /studies/:uid/series/:uid/instances/send-requests/:tx\nexecute_send async · instance scope]
+        CHK[GET .../send-requests/:tx\npoll send_requests map]
     end
 
     subgraph Response format
@@ -204,6 +208,8 @@ graph LR
         QIDO_ST & QIDO_SE & QIDO_IN --> R2[application/dicom+json\narray]
         WADO_ST & WADO_SE & WADO_IN --> R3[multipart/related\napplication/dicom]
         STOW --> R4[JSON succeeded/failed\n200 · 202 · 409]
+        SEND_ST & SEND_SE & SEND_IN --> R5[application/dicom+json\nSendResult · 202 Accepted]
+        CHK --> R6[application/dicom+json\nSendResult · 200 OK or 202 Pending]
     end
 ```
 
@@ -349,6 +355,59 @@ sequenceDiagram
 
 ---
 
+## Data Flow: SEND-RS (Supplement 248)
+
+A client instructs the broker to push matching instances to a third-party STOW-RS destination. No instance data flows through the client.
+
+```mermaid
+sequenceDiagram
+    participant CL as Client
+    participant FE as DICOMWeb HTTP frontend
+    participant TX as send_requests<br/>RwLock&lt;HashMap&gt;
+    participant BG as tokio background task
+    participant BE as BackendTrait
+    participant DST as Destination<br/>STOW-RS server
+
+    CL->>FE: POST /studies/send-requests/{tx_uid}?destination=URL&filters
+    FE->>FE: validate destination URL (400 if missing)
+    FE->>TX: check for duplicate tx_uid (409 if non-expired)
+    FE->>TX: register_send(tx_uid, remaining=0, status=Pending)
+    FE->>BG: tokio::spawn execute_send(backend, stow_client, query)
+    FE-->>CL: 202 Accepted + Retry-After:30 + SendResult{Pending}
+
+    loop for each matching instance
+        BG->>BE: find(FindQuery)
+        BE-->>BG: Vec&lt;InMemDicomObject&gt;
+        BG->>BE: retrieve(InstanceId::Instance)
+        BE-->>BG: channel rx
+        BG->>DST: STOW-RS POST (store_instance)
+        DST-->>BG: 200 OK / error
+        BG->>TX: try_write → update counters
+    end
+
+    BG->>TX: update_send(tx_uid, terminal SendResult)
+
+    CL->>FE: GET /studies/send-requests/{tx_uid}
+    FE->>TX: read entry
+    alt still Pending
+        FE-->>CL: 202 Accepted + Retry-After:30 + SendResult{Pending}
+    else terminal
+        FE-->>CL: 200 OK + SendResult{Success|Warning|Failure}
+    else TTL expired
+        FE-->>CL: 410 Gone
+    end
+```
+
+**Terminal status mapping:**
+
+| Condition | Status code | Hex |
+|-----------|-------------|-----|
+| All delivered without error | Success | `0x0000` |
+| At least one delivered, at least one failed | Warning | `0xB000` |
+| None delivered (all failed or find returned nothing) | Failure | `0xA702` |
+
+---
+
 ## Local Archive — Internal Structure
 
 ```mermaid
@@ -393,12 +452,12 @@ graph TD
     CFG --> DWC[dicomweb\nDicomWebConfig]
     CFG --> DIM[dimse_client\nDimseClientConfig]
     CFG --> ARC[archive\nArchiveConfig]
-    CFG --> MV[move_destinations\nVec&lt;MoveDestinationConfig&gt;]
+    CFG --> MV[move_destinations\nVec&lt;MoveDestinationConfig&gt;\nae_title · host? · port? · send_rs_url?]
     CFG --> LOG[log\nLogConfig]
 
     FE --> FM[mode: Dimse · DicomWeb · Both]
     FE --> SCP[scp: ScpConfig\nae_title · host · port\nmax_pdu_length · max_associations]
-    FE --> FWEB[dicomweb: DicomWebFrontendConfig\nbind_addr · path]
+    FE --> FWEB[dicomweb: DicomWebFrontendConfig\nbind_addr · path · send_request_ttl_secs]
     FE --> FTLS[tls_cert · tls_key\ntls_version_mode\ntls_dimse_enabled\ntls_dicomweb_enabled]
 
     BE --> BM[mode: Archive · DicomWeb · Dimse]

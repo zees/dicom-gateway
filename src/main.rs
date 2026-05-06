@@ -228,7 +228,8 @@ pub async fn run_frontend(
                 }
             };
             info!(addr = %fe_cfg.bind_addr, "Frontend: DICOMWeb HTTP server");
-            let state = Arc::new(AppState::new(backend, Arc::clone(&broker), config.auth.clone()));
+            let ttl = fe_cfg.send_request_ttl_secs;
+            let state = Arc::new(AppState::new(backend, Arc::clone(&broker), config.auth.clone(), ttl));
             dicomweb::server::run(fe_cfg, &config.frontend, state, stop_rx).await
         }
         FrontendMode::Both => {
@@ -240,15 +241,16 @@ pub async fn run_frontend(
             })?);
             info!(dir = %arc_cfg.dir.display(), "Backend: local archive (shared)");
 
+            let fe_cfg = config.frontend.dicomweb.clone()
+                .ok_or_else(|| anyhow!("[frontend.dicomweb] section missing"))?;
+
             let scp_backend = Arc::new(Backend::LocalArchive(Arc::clone(&store)));
             let http_state = Arc::new(AppState::new(
                 Backend::LocalArchive(Arc::clone(&store)),
                 Arc::clone(&broker),
                 config.auth.clone(),
+                fe_cfg.send_request_ttl_secs,
             ));
-
-            let fe_cfg = config.frontend.dicomweb.clone()
-                .ok_or_else(|| anyhow!("[frontend.dicomweb] section missing"))?;
             let frontend_cfg = config.frontend.clone();
 
             info!(

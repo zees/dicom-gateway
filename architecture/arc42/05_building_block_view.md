@@ -36,13 +36,17 @@ The central abstraction. All frontends call only these four operations:
 | `retrieve(InstanceId)` | Fetch one or more instances |
 | `store(InstanceData)` | Persist one instance |
 
+SEND-RS delivery (`execute_send`) is intentionally outside `BackendTrait` — it composes `find` + `retrieve` with outbound STOW delivery, which is transport logic that does not belong in the backend abstraction.
+
 ### DIMSE SCP frontend (`src/scp/`)
 
 Accepts TCP connections, negotiates DICOM associations, dispatches C-FIND / C-GET / C-MOVE / C-STORE / C-ECHO to backend. Optional DICOM-TLS via `tokio-rustls`. AE title and IP filtering for the archive backend.
 
 ### DICOMWeb HTTP frontend (`src/dicomweb_server/`)
 
-`axum` router exposing QIDO-RS, WADO-RS, STOW-RS, and a `/health` endpoint. Optional HTTPS. Translates HTTP requests to `BackendTrait` calls and formats responses as `multipart/related` or `application/dicom+json`.
+`axum` router exposing QIDO-RS, WADO-RS, STOW-RS, SEND-RS, and a `/health` endpoint. Optional HTTPS. Translates HTTP requests to `BackendTrait` calls and formats responses as `multipart/related` or `application/dicom+json`.
+
+SEND-RS (Supplement 248) is handled by the `send` sub-module: POST registers a send transaction (stored in `AppState::send_requests`) and spawns a background `tokio` task that runs `execute_send()` — a find → retrieve → STOW-to-destination pipeline. GET polls the in-memory transaction map and returns the current `SendResult` (pending 202 or terminal 200/410). The `execute_send` function operates on the concrete `Backend` type directly (not through dyn) to avoid async-trait dyn-compatibility restrictions.
 
 ### DicomWeb backend (`src/backend/dicomweb/`)
 

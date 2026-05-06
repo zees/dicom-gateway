@@ -123,7 +123,13 @@ pub struct DicomWebFrontendConfig {
     pub bind_addr: String,
     #[serde(default = "default_dicomweb_path")]
     pub path: String,
+    /// How long to keep a completed SEND-RS transaction visible for polling (seconds).
+    /// After this TTL the GET endpoint returns 410 Gone.  Default: 3600.
+    #[serde(default = "default_send_request_ttl_secs")]
+    pub send_request_ttl_secs: u64,
 }
+
+fn default_send_request_ttl_secs() -> u64 { 3600 }
 
 // ── Backend ───────────────────────────────────────────────────────────────────
 
@@ -252,15 +258,26 @@ pub struct AllowedCaller {
     pub aet: Option<String>,
 }
 
-/// A named C-MOVE destination: maps an AE title to a host/port the broker will
-/// open an outbound C-STORE connection to when it receives a C-MOVE-RQ for that
-/// destination.
+/// A named C-MOVE destination: maps an AE title to the host/port the broker
+/// connects to for C-STORE sub-operations, and optionally to a STOW-RS URL for
+/// the Alternative Sub-operation Mechanism (Supplement 248, C.4.2.3.1.1).
+///
+/// At least one of (`host` + `port`) or `send_rs_url` must be present.
+/// When both are configured, the broker gains mixed-mechanism capability:
+/// it can deliver via C-STORE, via STOW-RS, or retry a failed sub-operation
+/// using the other transport.
 #[derive(Debug, Clone, Deserialize)]
 pub struct MoveDestinationConfig {
     /// AE title of the move destination (matched against the MoveDestination field of C-MOVE-RQ).
     pub ae_title: String,
-    pub host: String,
-    pub port: u16,
+    /// DIMSE host — required for C-STORE sub-operations.
+    pub host: Option<String>,
+    /// DIMSE port — required for C-STORE sub-operations.
+    pub port: Option<u16>,
+    /// STOW-RS base URL of the destination for the Alternative Sub-operation
+    /// Mechanism or C-MOVE Proxy Option (Supplement 248, C.4.2.3.1.1 / C.4.2.3.1.2).
+    /// When set, the broker may deliver via STOW-RS instead of (or in addition to) C-STORE.
+    pub send_rs_url: Option<String>,
     /// SNI hostname for DICOM-TLS. When set, an encrypted connection is used.
     pub tls_server_name: Option<String>,
     /// Custom CA certificate (PEM) to verify the destination. Defaults to OS trust store.

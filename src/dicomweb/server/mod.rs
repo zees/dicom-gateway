@@ -15,13 +15,14 @@
 pub mod auth;
 pub mod http;
 pub mod qido;
+pub mod send;
 pub mod stow;
 pub mod wado;
 
 use std::{io::BufReader, net::SocketAddr, sync::{Arc, atomic::{AtomicBool, Ordering}}};
 
 use anyhow::{Context, Result};
-use axum::{extract::State, middleware, response::Response, routing::{get, options}, Router};
+use axum::{extract::State, middleware, response::Response, routing::{get, options, post}, Router};
 use axum_server::tls_rustls::RustlsConfig;
 use tokio::sync::watch;
 use tower_http::trace::TraceLayer;
@@ -109,6 +110,16 @@ pub fn build_router(state: Arc<AppState>, mount_path: &str) -> Router {
         .route("/studies/{study_uid}/series/{series_uid}/instances/{sop_uid}",
             get(wado::handlers::retrieve_instance)
             .options(http::handlers::options_instance_uid))
+        // ── SEND-RS (Supplement 248) ──────────────────────────────────────────
+        .route("/studies/send-requests/{tx_uid}",
+            post(send::handlers::send_studies)
+            .get(send::handlers::check_send_studies))
+        .route("/studies/{study_uid}/series/send-requests/{tx_uid}",
+            post(send::handlers::send_series_in_study)
+            .get(send::handlers::check_send_series_in_study))
+        .route("/studies/{study_uid}/series/{series_uid}/instances/send-requests/{tx_uid}",
+            post(send::handlers::send_instances_in_series)
+            .get(send::handlers::check_send_instances_in_series))
         // ── Health ────────────────────────────────────────────────────────────
         .route("/health", get(http::handlers::get_health));
 
@@ -261,7 +272,7 @@ mod tests {
             archive: None,
             auth_enabled: false,
         });
-        let state = Arc::new(AppState::new(backend, broker, None));
+        let state = Arc::new(AppState::new(backend, broker, None, 3600));
         let router = build_router(state, "/dicomweb");
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

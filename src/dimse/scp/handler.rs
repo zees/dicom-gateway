@@ -738,8 +738,9 @@ where
         info!(destination = %destination, host = %peer_ip, port, "C-MOVE auto-route via RET<port>");
         MoveDestinationConfig {
             ae_title: destination.clone(),
-            host: peer_ip.to_string(),
-            port,
+            host: Some(peer_ip.to_string()),
+            port: Some(port),
+            send_rs_url: None,
             tls_server_name: None,
             tls_ca_cert: None,
             tls_client_cert: None,
@@ -821,13 +822,17 @@ where
         let originator_msg_id = cmd.message_id;
         let broker_clone = Arc::clone(broker);
         let dest_aet_str  = dest_cfg.ae_title.clone();
-        let dest_addr_str = format!("{}:{}", dest_cfg.host, dest_cfg.port);
+        let dest_host = dest_cfg.host.clone()
+            .ok_or_else(|| anyhow!("C-MOVE destination {:?} has no DIMSE host configured", dest_cfg.ae_title))?;
+        let dest_port = dest_cfg.port
+            .ok_or_else(|| anyhow!("C-MOVE destination {:?} has no DIMSE port configured", dest_cfg.ae_title))?;
+        let dest_addr_str = format!("{dest_host}:{dest_port}");
         let tok = token.map(String::from);
 
         tokio::task::spawn_blocking(move || {
             let cfg = DimseClientConfig {
-                host: dest.host.clone(),
-                port: dest.port,
+                host: dest.host.clone().unwrap_or_default(),
+                port: dest.port.unwrap_or(104),
                 calling_ae_title: calling_ae,
                 called_ae_title: dest.ae_title.clone(),
                 max_connections: 1,
