@@ -176,7 +176,7 @@ impl ConfigApp {
 
                 // Log
                 self.log.level = LOG_LEVELS.iter().position(|&l| l == cfg.log.level.as_str()).unwrap_or(2);
-                self.log.file = cfg.log.file.clone().unwrap_or_default();
+                self.log.file = cfg.log.file;
 
                 // Auth
                 if let Some(auth_cfg) = &cfg.auth {
@@ -410,7 +410,7 @@ impl ConfigApp {
             let log = doc["log"].or_insert(Item::Table(Table::new()));
             let t = log.as_table_mut().unwrap();
             t["level"] = value(LOG_LEVELS[self.log.level]);
-            set_optional_str(t, "file", &self.log.file);
+            t["file"] = toml_edit::value(self.log.file);
         }
 
         // [auth] + [[auth.clients]]

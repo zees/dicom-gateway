@@ -61,12 +61,7 @@ impl eframe::App for ConfigApp {
                         }
                     });
                 ui.separator();
-                ui.label("Log file");
-                ui.text_edit_singleline(&mut self.log.file);
-                if ui.small_button("…").clicked()
-                    && let Some(p) = rfd::FileDialog::new().save_file() {
-                        self.log.file = p.display().to_string();
-                    }
+                ui.checkbox(&mut self.log.file, "Write log file (logs/<date>_<time>_<config>.log)");
             });
         });
 

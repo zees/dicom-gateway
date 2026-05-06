@@ -358,7 +358,8 @@ pub struct AuthConfig {
 pub struct LogConfig {
     #[serde(default = "default_log_level")]
     pub level: String,
-    pub file: Option<String>,
+    #[serde(default)]
+    pub file: bool,
 }
 
 // ── Defaults ──────────────────────────────────────────────────────────────────

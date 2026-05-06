@@ -50,5 +50,5 @@ accept_any_aet = false
 [log]
 # Minimum log level: trace, debug, info, warn, error
 level = "info"
-# Log file path. Omit or leave empty to log to stdout only.
-file = "dicom-broker.log"
+# Set to true to write logs to logs/<date>_<time>_<config_name>.log on each startup.
+file = true

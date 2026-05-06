@@ -108,7 +108,7 @@ fn main() -> Result<()> {
     let broker_cfg = build_broker_config(&config);
     let broker = BrokerState::new(broker_cfg);
 
-    init_logging(&config.log, use_tui, Arc::clone(&broker))?;
+    init_logging(&config.log, &cli.config, use_tui, Arc::clone(&broker))?;
 
     match cli.command.unwrap_or(Command::Run) {
         Command::Run => {
@@ -503,71 +503,98 @@ fn build_frontend_tls_cert_info(config: &config::Config) -> Option<FrontendTlsCe
 
 // ── Logging initialisation ────────────────────────────────────────────────────
 
-fn init_logging(log: &config::LogConfig, use_tui: bool, broker: Arc<BrokerState>) -> Result<()> {
+fn make_log_path(config_path: &PathBuf) -> Result<(std::path::PathBuf, String)> {
+    let config_stem = config_path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "dicom-broker".to_string());
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?;
+    let secs = now.as_secs();
+    let (y, mo, d, h, mi, s) = {
+        let s = secs;
+        let sec  = s % 60;
+        let min  = (s / 60) % 60;
+        let hour = (s / 3600) % 24;
+        let days = s / 86400;
+        // Gregorian calendar computation (good for years 1970-2099).
+        let mut y = 1970u32;
+        let mut rem = days;
+        loop {
+            let leap = if y % 4 == 0 { 366 } else { 365 };
+            if rem < leap { break; }
+            rem -= leap;
+            y += 1;
+        }
+        let leap_year = y % 4 == 0;
+        let month_days = [31u64,if leap_year{29}else{28},31,30,31,30,31,31,30,31,30,31];
+        let mut mo = 1u32;
+        for &md in &month_days {
+            if rem < md { break; }
+            rem -= md;
+            mo += 1;
+        }
+        (y, mo, rem + 1, hour, min, sec)
+    };
+
+    let fname = format!("{y:04}{mo:02}{d:02}_{h:02}{mi:02}{s:02}_{config_stem}.log");
+    Ok((std::path::PathBuf::from("logs"), fname))
+}
+
+fn init_logging(log: &config::LogConfig, config_path: &PathBuf, use_tui: bool, broker: Arc<BrokerState>) -> Result<()> {
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new(&log.level));
 
     if use_tui {
-        // In TUI mode all log output goes into the ring buffer (+ optional file).
         let tui_layer = tui::log_layer::TuiLogLayer::new(Arc::clone(&broker))
             .with_filter(filter);
 
-        match &log.file {
-            Some(path) => {
-                let path = std::path::Path::new(path);
-                let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
-                let fname = path.file_name()
-                    .unwrap_or_else(|| std::ffi::OsStr::new("dicom-broker.log"));
-                let appender = tracing_appender::rolling::never(dir, fname);
-                let (non_blocking, guard) = tracing_appender::non_blocking(appender);
-                std::mem::forget(guard);
-                let file_layer = fmt::layer()
-                    .with_thread_ids(true)
-                    .with_target(true)
-                    .with_ansi(false)
-                    .with_writer(non_blocking);
-                tracing_subscriber::registry()
-                    .with(tui_layer)
-                    .with(file_layer)
-                    .init();
-            }
-            None => {
-                tracing_subscriber::registry().with(tui_layer).init();
-            }
+        if log.file {
+            let (dir, fname) = make_log_path(config_path)?;
+            std::fs::create_dir_all(&dir)?;
+            let appender = tracing_appender::rolling::never(&dir, &fname);
+            let (non_blocking, guard) = tracing_appender::non_blocking(appender);
+            std::mem::forget(guard);
+            let file_layer = fmt::layer()
+                .with_thread_ids(true)
+                .with_target(true)
+                .with_ansi(false)
+                .with_writer(non_blocking);
+            tracing_subscriber::registry()
+                .with(tui_layer)
+                .with(file_layer)
+                .init();
+        } else {
+            tracing_subscriber::registry().with(tui_layer).init();
         }
     } else {
-        // Plain mode: existing stdout (+ optional file) logging.
-        match &log.file {
-            Some(path) => {
-                let path = std::path::Path::new(path);
-                let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
-                let fname = path.file_name()
-                    .unwrap_or_else(|| std::ffi::OsStr::new("dicom-broker.log"));
-                let appender = tracing_appender::rolling::never(dir, fname);
-                let (non_blocking, guard) = tracing_appender::non_blocking(appender);
-                std::mem::forget(guard);
-                let file_layer = fmt::layer()
-                    .with_thread_ids(true)
-                    .with_target(true)
-                    .with_ansi(false)
-                    .with_writer(non_blocking)
-                    .with_filter(filter);
-                let stdout_layer = fmt::layer()
-                    .with_thread_ids(true)
-                    .with_target(true)
-                    .with_filter(EnvFilter::new("info"));
-                tracing_subscriber::registry()
-                    .with(file_layer)
-                    .with(stdout_layer)
-                    .init();
-            }
-            None => {
-                fmt()
-                    .with_env_filter(filter)
-                    .with_thread_ids(true)
-                    .with_target(true)
-                    .init();
-            }
+        if log.file {
+            let (dir, fname) = make_log_path(config_path)?;
+            std::fs::create_dir_all(&dir)?;
+            let appender = tracing_appender::rolling::never(&dir, &fname);
+            let (non_blocking, guard) = tracing_appender::non_blocking(appender);
+            std::mem::forget(guard);
+            let file_layer = fmt::layer()
+                .with_thread_ids(true)
+                .with_target(true)
+                .with_ansi(false)
+                .with_writer(non_blocking)
+                .with_filter(filter);
+            let stdout_layer = fmt::layer()
+                .with_thread_ids(true)
+                .with_target(true)
+                .with_filter(EnvFilter::new("info"));
+            tracing_subscriber::registry()
+                .with(file_layer)
+                .with(stdout_layer)
+                .init();
+        } else {
+            fmt()
+                .with_env_filter(filter)
+                .with_thread_ids(true)
+                .with_target(true)
+                .init();
         }
     }
 

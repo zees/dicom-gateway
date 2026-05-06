@@ -98,7 +98,7 @@ pub struct MoveDestEdit {
 #[derive(Default)]
 pub struct LogEdit {
     pub level: usize, // 0=trace 1=debug 2=info 3=warn 4=error
-    pub file: String,
+    pub file: bool,
 }
 
 #[derive(Default, Clone)]
