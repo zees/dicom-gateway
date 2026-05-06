@@ -23,7 +23,7 @@ use dicom_transfer_syntax_registry::TransferSyntaxIndex;
 use dicom_ul::association::{CloseSocket, SyncAssociation};
 use dicom_ul::ClientAssociation;
 use futures_util::future::join_all;
-use tokio::sync::Semaphore;
+use tokio::sync::{mpsc, Semaphore};
 use tracing::warn;
 
 pub mod tls;
@@ -119,7 +119,7 @@ pub enum Backend {
 pub trait BackendTrait: Send + Sync {
     async fn echo(&self) -> Result<()>;
     async fn find(&self, query: &FindQuery, token: Option<&str>) -> Result<Vec<InMemDicomObject>>;
-    async fn retrieve(&self, id: &InstanceId, token: Option<&str>) -> Result<Vec<InstanceData>>;
+    async fn retrieve(&self, id: &InstanceId, token: Option<&str>) -> Result<mpsc::Receiver<Result<InstanceData>>>;
     async fn store(&self, instance: &InstanceData, token: Option<&str>) -> Result<()>;
 }
 
@@ -250,7 +250,7 @@ impl BackendTrait for Backend {
 
     // ── retrieve ──────────────────────────────────────────────────────────────
 
-    async fn retrieve(&self, id: &InstanceId, token: Option<&str>) -> Result<Vec<InstanceData>> {
+    async fn retrieve(&self, id: &InstanceId, token: Option<&str>) -> Result<mpsc::Receiver<Result<InstanceData>>> {
         match self {
             Backend::DicomWeb { config, qido, wado, .. } => {
                 const STUDY_UID_TAG: Tag = Tag(0x0020, 0x000D);
@@ -283,7 +283,7 @@ impl BackendTrait for Backend {
                                     sop_uids,
                                     max_conn,
                                     token.map(String::from),
-                                ).await;
+                                ).await.map(vec_to_receiver);
                             }
                             Ok(_) => {} // below threshold — fall through to serial path
                         }
@@ -317,7 +317,7 @@ impl BackendTrait for Backend {
                         }
                     }
                 }
-                Ok(results)
+                Ok(vec_to_receiver(results))
             }
 
             Backend::Dimse { config, semaphore } => {
@@ -325,7 +325,7 @@ impl BackendTrait for Backend {
                 let cfg = Arc::clone(config);
                 let tok = token.map(String::from);
                 let id_bytes = instance_id_to_bytes(id);
-                tokio::task::spawn_blocking(move || -> Result<Vec<InstanceData>> {
+                tokio::task::spawn_blocking(move || {
                     let _permit = permit;
                     let results: Vec<CGetResult> = match &cfg.retrieve_method {
                         RetrieveMethod::CGet => {
@@ -351,7 +351,7 @@ impl BackendTrait for Backend {
                             }?
                         }
                     };
-                    Ok(results.into_iter().map(InstanceData::from).collect())
+                    Ok(vec_to_receiver(results.into_iter().map(InstanceData::from).collect()))
                 })
                 .await?
             }
@@ -359,35 +359,43 @@ impl BackendTrait for Backend {
             Backend::LocalArchive(store) => {
                 let store = Arc::clone(store);
                 let id = match id {
-                    InstanceId::Study   { study_uid }                      => ("study",    study_uid.clone(),  String::new(), String::new()),
-                    InstanceId::Series  { series_uid, .. }                 => ("series",   series_uid.clone(), String::new(), String::new()),
-                    InstanceId::Instance { sop_uid, .. }                   => ("instance", sop_uid.clone(),    String::new(), String::new()),
+                    InstanceId::Study   { study_uid }    => ("study",    study_uid.clone(),  String::new(), String::new()),
+                    InstanceId::Series  { series_uid, .. } => ("series",   series_uid.clone(), String::new(), String::new()),
+                    InstanceId::Instance { sop_uid, .. }  => ("instance", sop_uid.clone(),    String::new(), String::new()),
                 };
-                tokio::task::spawn_blocking(move || -> Result<Vec<InstanceData>> {
-                    let stored = match id.0 {
-                        "study"    => store.get_instances_for_study(&id.1)?,
-                        "series"   => store.get_instances_for_series(&id.1)?,
-                        _          => store.get_instance(&id.1)?,
-                    };
-                    stored
-                        .into_iter()
-                        .map(|si| {
-                            let bytes = std::fs::read(&si.file_path)
-                                .map_err(|e| anyhow!("Cannot read archive file: {e}"))?;
-                            Ok(InstanceData {
+                // Phase 1: DB query — returns only metadata (file paths), no file bytes.
+                let stored = tokio::task::spawn_blocking(move || {
+                    match id.0 {
+                        "study"    => store.get_instances_for_study(&id.1),
+                        "series"   => store.get_instances_for_series(&id.1),
+                        _          => store.get_instance(&id.1),
+                    }
+                })
+                .await??;
+                // Phase 2: Stream file reads over a bounded channel. The sender
+                // pauses when the receiver is not consuming, bounding peak memory
+                // to a small number of in-flight instances regardless of study size.
+                let (tx, rx) = mpsc::channel(4);
+                tokio::task::spawn_blocking(move || {
+                    for si in stored {
+                        let result = std::fs::read(&si.file_path)
+                            .map_err(|e| anyhow!("Cannot read archive file: {e}"))
+                            .map(|bytes| InstanceData {
                                 sop_class_uid: si.sop_class_uid,
                                 sop_instance_uid: si.sop_instance_uid,
                                 transfer_syntax: si.transfer_syntax,
                                 bytes,
-                            })
-                        })
-                        .collect()
-                })
-                .await?
+                            });
+                        if tx.blocking_send(result).is_err() {
+                            break; // receiver dropped; stop reading
+                        }
+                    }
+                });
+                Ok(rx)
             }
             #[cfg(test)]
             Backend::Test { retrieve_result, .. } => {
-                Ok(retrieve_result.lock().unwrap().clone())
+                Ok(vec_to_receiver(retrieve_result.lock().unwrap().clone()))
             }
         }
     }
@@ -511,6 +519,16 @@ where S: Read + Write + CloseSocket, ClientAssociation<S>: SyncAssociation<S>
     execute_cstore(&mut assoc, pc_id, sop_class, sop_instance, bytes, 1, None)?;
     let _ = assoc.release();
     Ok(())
+}
+
+/// Wrap a pre-collected `Vec<InstanceData>` in an already-filled channel so that
+/// backends which cannot stream (DicomWeb, Dimse) satisfy the `Receiver` return type.
+fn vec_to_receiver(items: Vec<InstanceData>) -> mpsc::Receiver<Result<InstanceData>> {
+    let (tx, rx) = mpsc::channel(items.len().max(1));
+    for item in items {
+        let _ = tx.try_send(Ok(item));
+    }
+    rx
 }
 
 /// Retrieve a set of instances in parallel, each via a dedicated WADO-RS instance-level GET.
@@ -690,9 +708,10 @@ mod tests {
         backend.store(&minimal_instance(), None).await.unwrap();
 
         let id = InstanceId::Study { study_uid: "1.2.3".to_string() };
-        let results = backend.retrieve(&id, None).await.unwrap();
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].sop_instance_uid, "1.2.3.4.5");
+        let mut rx = backend.retrieve(&id, None).await.unwrap();
+        let instance = rx.recv().await.unwrap().unwrap();
+        assert_eq!(instance.sop_instance_uid, "1.2.3.4.5");
+        assert!(rx.recv().await.is_none());
     }
 
     // ── DicomWeb backend ──────────────────────────────────────────────────────
@@ -767,9 +786,9 @@ mod tests {
             series_uid: "1.2.3.4".to_string(),
             sop_uid: sop_uid.to_string(),
         };
-        let results = backend.retrieve(&id, None).await.unwrap();
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].sop_instance_uid, sop_uid);
+        let mut rx = backend.retrieve(&id, None).await.unwrap();
+        let instance = rx.recv().await.unwrap().unwrap();
+        assert_eq!(instance.sop_instance_uid, sop_uid);
     }
 
     #[tokio::test]

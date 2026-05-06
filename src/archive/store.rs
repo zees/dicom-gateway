@@ -19,7 +19,11 @@ use anyhow::{anyhow, Context, Result};
 use dicom_core::{DataElement, PrimitiveValue, Tag, VR};
 use dicom_object::InMemDicomObject;
 use rusqlite::Connection;
-use std::{collections::HashSet, path::PathBuf, sync::Mutex};
+use std::{
+    collections::{HashSet, VecDeque},
+    path::PathBuf,
+    sync::{Condvar, Mutex},
+};
 use tracing::{debug, info};
 
 use crate::dimse::scp::mapping::{
@@ -108,6 +112,88 @@ const MIGRATE_ADD_COLUMNS: &[&str] = &[
     "ALTER TABLE instances ADD COLUMN plan_intent TEXT",
     "ALTER TABLE instances ADD COLUMN treatment_site TEXT",
 ];
+
+// ── Connection pool ───────────────────────────────────────────────────────────
+
+/// Maximum number of SQLite connections kept open simultaneously.
+/// SQLite WAL mode allows this many concurrent readers; writers still
+/// serialize at the SQLite level, but readers no longer block each other.
+const POOL_SIZE: usize = 8;
+
+struct PoolInner {
+    idle:     VecDeque<Connection>,
+    in_use:   usize,
+    max_size: usize,
+    db_path:  PathBuf,
+}
+
+struct ConnectionPool {
+    inner: Mutex<PoolInner>,
+    cond:  Condvar,
+}
+
+impl ConnectionPool {
+    fn new(first_conn: Connection, db_path: PathBuf) -> Self {
+        let mut idle = VecDeque::with_capacity(POOL_SIZE);
+        idle.push_back(first_conn);
+        Self {
+            inner: Mutex::new(PoolInner { idle, in_use: 0, max_size: POOL_SIZE, db_path }),
+            cond: Condvar::new(),
+        }
+    }
+
+    fn get(&self) -> Result<PooledConn<'_>> {
+        let mut inner = self.inner.lock().map_err(|_| anyhow!("pool mutex poisoned"))?;
+        loop {
+            if let Some(conn) = inner.idle.pop_front() {
+                inner.in_use += 1;
+                return Ok(PooledConn { conn: Some(conn), pool: self });
+            }
+            if inner.in_use < inner.max_size {
+                let conn = open_db_connection(&inner.db_path)?;
+                inner.in_use += 1;
+                return Ok(PooledConn { conn: Some(conn), pool: self });
+            }
+            inner = self.cond.wait(inner).map_err(|_| anyhow!("pool condvar poisoned"))?;
+        }
+    }
+
+    fn return_conn(&self, conn: Connection) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.idle.push_back(conn);
+            inner.in_use = inner.in_use.saturating_sub(1);
+        }
+        self.cond.notify_one();
+    }
+}
+
+struct PooledConn<'a> {
+    conn: Option<Connection>,
+    pool: &'a ConnectionPool,
+}
+
+impl std::ops::Deref for PooledConn<'_> {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        self.conn.as_ref().unwrap()
+    }
+}
+
+impl Drop for PooledConn<'_> {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            self.pool.return_conn(conn);
+        }
+    }
+}
+
+fn open_db_connection(path: &PathBuf) -> Result<Connection> {
+    let conn = Connection::open(path)
+        .with_context(|| format!("Cannot open archive DB: {}", path.display()))?;
+    conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")
+        .context("Failed to configure SQLite pragmas")?;
+    Ok(conn)
+}
 
 // ── Public row types ──────────────────────────────────────────────────────────
 
@@ -235,14 +321,9 @@ pub struct CfindFilters {
 // ── ArchiveStore ──────────────────────────────────────────────────────────────
 
 pub struct ArchiveStore {
-    db: Mutex<Connection>,
+    db: ConnectionPool,
     pub dir: PathBuf,
 }
-
-// rusqlite::Connection is Send since 0.25. Mutex<Connection> is Sync when
-// Connection: Send, but Connection is !Sync by design. We only ever access
-// the connection while holding the mutex, so this is safe.
-unsafe impl Sync for ArchiveStore {}
 
 impl ArchiveStore {
     pub fn open(dir: PathBuf) -> Result<Self> {
@@ -250,11 +331,8 @@ impl ArchiveStore {
             .with_context(|| format!("Cannot create archive directory: {}", dir.display()))?;
 
         let db_path = dir.join("archive.db");
-        let conn = Connection::open(&db_path)
-            .with_context(|| format!("Cannot open archive DB: {}", db_path.display()))?;
+        let conn = open_db_connection(&db_path)?;
 
-        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")
-            .context("Failed to configure SQLite pragmas")?;
         conn.execute_batch(CREATE_SCHEMA_SQL)
             .context("Failed to create archive schema")?;
         for stmt in MIGRATE_ADD_COLUMNS {
@@ -262,11 +340,11 @@ impl ArchiveStore {
         }
 
         info!(db = %db_path.display(), "Archive database opened");
-        Ok(Self { db: Mutex::new(conn), dir })
+        Ok(Self { db: ConnectionPool::new(conn, db_path), dir })
     }
 
     pub fn ping(&self) -> Result<()> {
-        let conn = self.db.lock().map_err(|_| anyhow!("archive DB mutex poisoned"))?;
+        let conn = self.db.get()?;
         conn.query_row("SELECT 1", [], |_| Ok(()))?;
         Ok(())
     }
@@ -289,7 +367,7 @@ impl ArchiveStore {
         debug!(path = %file_path.display(), "DICOM file written");
 
         let file_path_str = file_path.to_string_lossy().to_string();
-        let conn = self.db.lock().map_err(|_| anyhow!("Archive DB mutex poisoned"))?;
+        let conn = self.db.get()?;
         conn.execute(
             "INSERT OR REPLACE INTO instances (
                 sop_instance_uid, sop_class_uid, transfer_syntax, file_path,
@@ -354,7 +432,7 @@ impl ArchiveStore {
             where_str
         );
 
-        let conn = self.db.lock().map_err(|_| anyhow!("Archive DB mutex poisoned"))?;
+        let conn = self.db.get()?;
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), |row| {
             Ok(StudyRow {
@@ -392,7 +470,7 @@ impl ArchiveStore {
             where_str
         );
 
-        let conn = self.db.lock().map_err(|_| anyhow!("Archive DB mutex poisoned"))?;
+        let conn = self.db.get()?;
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), |row| {
             Ok(SeriesRow {
@@ -428,7 +506,7 @@ impl ArchiveStore {
             where_str
         );
 
-        let conn = self.db.lock().map_err(|_| anyhow!("Archive DB mutex poisoned"))?;
+        let conn = self.db.get()?;
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), |row| {
             Ok(InstanceRow {
@@ -488,7 +566,7 @@ impl ArchiveStore {
     }
 
     fn query_stored(&self, sql: &str, params: impl rusqlite::Params) -> Result<Vec<StoredInstance>> {
-        let conn = self.db.lock().map_err(|_| anyhow!("Archive DB mutex poisoned"))?;
+        let conn = self.db.get()?;
         let mut stmt = conn.prepare(sql)?;
         let rows = stmt.query_map(params, |row| {
             Ok(StoredInstance {
