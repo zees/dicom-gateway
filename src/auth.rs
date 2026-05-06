@@ -28,6 +28,8 @@ struct BrokerClaims {
 
 #[derive(Debug, thiserror::Error)]
 pub enum AuthError {
+    // Reserved for middleware use when no token is presented.
+    #[allow(dead_code)]
     #[error("missing or malformed token")]
     Missing,
     #[error("token not recognized")]
@@ -35,6 +37,8 @@ pub enum AuthError {
 }
 
 /// Generate a cryptographically random 32-byte secret key, returned as hex.
+// Called from dicom-broker-config GUI binary, not from the main binary.
+#[allow(dead_code)]
 pub fn generate_secret_key() -> String {
     let mut key = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut key);
@@ -44,6 +48,8 @@ pub fn generate_secret_key() -> String {
 /// Generate an HMAC-SHA256 signed JWT for the given AE title.
 ///
 /// `secret_key_hex` must be 64 hex characters (32 bytes).
+// Called from dicom-broker-config GUI binary, not from the main binary.
+#[allow(dead_code)]
 pub fn generate_token(secret_key_hex: &str, ae_title: &str) -> Result<String> {
     let key_bytes = hex::decode(secret_key_hex)
         .map_err(|e| anyhow::anyhow!("Invalid secret key hex: {e}"))?;

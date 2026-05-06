@@ -183,11 +183,10 @@ pub(super) fn show_auth_panel(ui: &mut egui::Ui, auth: &mut AuthEdit) -> Option<
                     format!("sha256:{}", &client.token_hash[..8.min(client.token_hash.len())])
                 };
                 ui.monospace(hash_display);
-                if ui.small_button("Generate token").clicked() {
-                    if let Ok(token) = dicom_broker::auth::generate_token(&auth.secret_key, &client.ae_title) {
+                if ui.small_button("Generate token").clicked()
+                    && let Ok(token) = dicom_broker::auth::generate_token(&auth.secret_key, &client.ae_title) {
                         result = Some((i, token));
                     }
-                }
                 if ui.small_button("X").clicked() {
                     to_remove = Some(i);
                 }
