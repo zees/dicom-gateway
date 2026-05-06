@@ -559,7 +559,7 @@ fn make_log_path(config_path: &Path) -> Result<(std::path::PathBuf, String)> {
     Ok((std::path::PathBuf::from("logs"), fname))
 }
 
-fn init_logging(log: &config::LogConfig, config_path: &PathBuf, use_tui: bool, broker: Arc<BrokerState>) -> Result<()> {
+fn init_logging(log: &config::LogConfig, config_path: &Path, use_tui: bool, broker: Arc<BrokerState>) -> Result<()> {
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new(&log.level));
 
