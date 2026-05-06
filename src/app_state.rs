@@ -59,8 +59,7 @@ impl AppState {
 
     /// Insert a new transaction as Pending with `remaining` set to the instance count.
     pub async fn register_send(&self, tx_uid: String, remaining: u16) {
-        let mut result = SendResult::default();
-        result.remaining = remaining;
+        let result = SendResult { remaining, ..Default::default() };
         self.send_requests.write().await.insert(tx_uid, SendState {
             result,
             created_at: Instant::now(),

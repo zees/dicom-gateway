@@ -15,6 +15,7 @@
 //! This is a free function rather than a method on `BackendTrait` because:
 //!   - C-MOVE already has UIDs; no `find()` step is needed there.
 //!   - SEND-RS needs `find()` + `retrieve()` + STOW delivery.
+//!
 //! Putting delivery inside `BackendTrait` would leak transport logic into the
 //! backend abstraction.
 
@@ -42,9 +43,7 @@ pub async fn execute_send(
         Ok(m) => m,
         Err(e) => {
             warn!(error = %e, "SEND-RS: find failed");
-            let mut r = SendResult::default();
-            r.status = SendStatus::Failure;
-            return r;
+            return SendResult { status: SendStatus::Failure, ..Default::default() };
         }
     };
 

@@ -160,13 +160,12 @@ async fn handle_post_send(
                 // Fire-and-forget update — we're inside a sync closure from execute_send.
                 // Use try_write so we don't block; if the lock is busy, the next update will
                 // carry the latest counters anyway.
-                if let Ok(mut map) = state.send_requests.try_write() {
-                    if let Some(entry) = map.get_mut(&uid) {
+                if let Ok(mut map) = state.send_requests.try_write()
+                    && let Some(entry) = map.get_mut(&uid) {
                         let finished = progress.status != SendStatus::Pending;
                         entry.result   = progress;
                         entry.finished = finished;
                     }
-                }
             },
         )
         .await;
