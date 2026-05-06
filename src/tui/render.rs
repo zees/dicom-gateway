@@ -50,13 +50,13 @@ pub fn render(
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(1),
-            Constraint::Length(4),
+            Constraint::Length(5),
             Constraint::Min(8),
             Constraint::Percentage(30),
         ])
         .areas(area);
 
-    render_title(frame, title_area);
+    render_title(frame, state, title_area);
     render_config_strip(frame, state, config_area);
     render_transfer_panels(frame, state, ui, transfers_area);
     let log_max_scroll = render_logs_panel(frame, state, logs_area, log_scroll);
@@ -70,10 +70,11 @@ pub fn render(
     log_max_scroll
 }
 
-fn render_title(frame: &mut Frame, area: Rect) {
+fn render_title(frame: &mut Frame, state: &BrokerState, area: Rect) {
     let text = format!(
-        " dicom-broker {}  │  Tab focus  ↑↓ select/scroll  Enter details  Esc close  q quit  c cert",
+        " dicom-broker {} · {}  │  Tab focus  ↑↓ select/scroll  Enter details  Esc close  q quit  c cert",
         env!("CARGO_PKG_VERSION"),
+        state.cfg.config_name,
     );
     frame.render_widget(
         Paragraph::new(text).style(Style::default().bg(Color::DarkGray).fg(Color::White)),
@@ -84,6 +85,22 @@ fn render_title(frame: &mut Frame, area: Rect) {
 // ── Compact config strip ──────────────────────────────────────────────────────
 
 fn render_config_strip(frame: &mut Frame, state: &BrokerState, area: Rect) {
+    // Split vertically: 1-row section labels + 4-row pane boxes.
+    let [label_row, panes_area] = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Length(4)])
+        .areas(area);
+
+    // Horizontal split: 40% frontend | 1px separator | 60% backend (same for both rows).
+    let [fe_label_a, sep_label_a, be_label_a] = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage(40),
+            Constraint::Length(1),
+            Constraint::Percentage(60),
+        ])
+        .areas(label_row);
+
     let [fe_area, sep_area, be_area] = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([
@@ -91,8 +108,24 @@ fn render_config_strip(frame: &mut Frame, state: &BrokerState, area: Rect) {
             Constraint::Length(1),
             Constraint::Percentage(60),
         ])
-        .areas(area);
+        .areas(panes_area);
 
+    // Section labels row.
+    let label_style = Style::default().fg(Color::White).add_modifier(Modifier::BOLD);
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(" Frontend", label_style))),
+        fe_label_a,
+    );
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled("│", Style::default().fg(Color::DarkGray)))),
+        sep_label_a,
+    );
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(" Backend", label_style))),
+        be_label_a,
+    );
+
+    // Vertical separator for the panes rows.
     let sep_lines: Vec<Line> = (0..sep_area.height as usize)
         .map(|_| Line::from(Span::styled("│", Style::default().fg(Color::DarkGray))))
         .collect();
@@ -220,8 +253,9 @@ fn render_dw_client_compact(frame: &mut Frame, state: &BrokerState, area: Rect) 
 
 fn render_archive_compact(frame: &mut Frame, state: &BrokerState, area: Rect) {
     let configured = state.cfg.archive.is_some();
+    let jwt_label = if state.cfg.auth_enabled { " JWT" } else { "" };
     let block = Block::default()
-        .title(" Archive ")
+        .title(format!(" Archive{jwt_label} "))
         .borders(Borders::ALL)
         .style(border_style(configured));
 

@@ -64,9 +64,10 @@ impl WadoClient {
     pub async fn retrieve_study(
         &self,
         study_uid: &str,
+        token: Option<&str>,
     ) -> Result<mpsc::Receiver<Result<WadoInstance>>> {
         let url = format!("{}/studies/{}", self.base_url, study_uid);
-        self.retrieve_stream(url).await
+        self.retrieve_stream(url, token).await
     }
 
     /// Retrieve all instances in a series, streamed as they arrive.
@@ -74,12 +75,13 @@ impl WadoClient {
         &self,
         study_uid: &str,
         series_uid: &str,
+        token: Option<&str>,
     ) -> Result<mpsc::Receiver<Result<WadoInstance>>> {
         let url = format!(
             "{}/studies/{}/series/{}",
             self.base_url, study_uid, series_uid
         );
-        self.retrieve_stream(url).await
+        self.retrieve_stream(url, token).await
     }
 
     /// Retrieve a single instance, streamed as it arrives.
@@ -88,26 +90,31 @@ impl WadoClient {
         study_uid: &str,
         series_uid: &str,
         sop_uid: &str,
+        token: Option<&str>,
     ) -> Result<mpsc::Receiver<Result<WadoInstance>>> {
         let url = format!(
             "{}/studies/{}/series/{}/instances/{}",
             self.base_url, study_uid, series_uid, sop_uid
         );
-        self.retrieve_stream(url).await
+        self.retrieve_stream(url, token).await
     }
 
     /// Start a WADO-RS request and spawn a background task that feeds parsed
     /// instances into the returned channel as multipart boundaries arrive.
-    async fn retrieve_stream(&self, url: String) -> Result<mpsc::Receiver<Result<WadoInstance>>> {
+    async fn retrieve_stream(&self, url: String, token: Option<&str>) -> Result<mpsc::Receiver<Result<WadoInstance>>> {
         info!(method = "GET", url = %url, "WADO-RS request");
 
-        let resp = self
+        let mut req = self
             .client
             .get(&url)
             .header(
                 reqwest::header::ACCEPT,
                 "multipart/related; type=\"application/dicom\"",
-            )
+            );
+        if let Some(tok) = token {
+            req = req.header(reqwest::header::AUTHORIZATION, format!("Bearer {tok}"));
+        }
+        let resp = req
             .send()
             .await
             .map_err(|e| anyhow!("WADO-RS request failed: {}", e))?;
@@ -388,7 +395,7 @@ mod tests {
             .await;
 
         let client = WadoClient::new(&test_cfg(server.uri()));
-        let mut rx = client.retrieve_instance("S1", "SE1", "I1").await.unwrap();
+        let mut rx = client.retrieve_instance("S1", "SE1", "I1", None).await.unwrap();
         let instance = rx.recv().await.unwrap().unwrap();
         assert_eq!(instance.sop_class_uid, sop_class);
         assert_eq!(instance.sop_instance_uid, sop_uid);
@@ -415,7 +422,7 @@ mod tests {
             .await;
 
         let client = WadoClient::new(&test_cfg(server.uri()));
-        let mut rx = client.retrieve_instance("S1", "SE1", "ALL").await.unwrap();
+        let mut rx = client.retrieve_instance("S1", "SE1", "ALL", None).await.unwrap();
         let mut count = 0usize;
         while let Some(result) = rx.recv().await {
             result.unwrap();
@@ -434,6 +441,6 @@ mod tests {
             .await;
 
         let client = WadoClient::new(&test_cfg(server.uri()));
-        assert!(client.retrieve_instance("S1", "SE1", "I1").await.is_err());
+        assert!(client.retrieve_instance("S1", "SE1", "I1", None).await.is_err());
     }
 }

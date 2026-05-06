@@ -45,18 +45,21 @@ pub fn is_tty() -> bool {
 /// The thread exits when `stop_rx` signals shutdown or when the user presses `q`.
 /// Pressing `q` also sends a shutdown signal via `stop_tx` so the rest of the
 /// application shuts down gracefully.
+///
+/// The caller must join the returned handle before exiting so that terminal
+/// cleanup (`disable_raw_mode`, `LeaveAlternateScreen`) runs to completion.
 pub fn start_tui(
     state: Arc<BrokerState>,
     mut stop_rx: watch::Receiver<bool>,
     stop_tx: Arc<watch::Sender<bool>>,
-) {
+) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         if let Err(e) = run_tui_loop(state, &mut stop_rx, &stop_tx) {
             let _ = disable_raw_mode();
             let _ = execute!(io::stdout(), LeaveAlternateScreen);
             eprintln!("TUI error: {e}");
         }
-    });
+    })
 }
 
 fn run_tui_loop(

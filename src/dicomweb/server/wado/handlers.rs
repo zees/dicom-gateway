@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use axum::{
-    extract::{ConnectInfo, Path, State},
+    extract::{ConnectInfo, Extension, Path, State},
     http::{header, StatusCode},
     response::{IntoResponse, Response},
 };
@@ -30,6 +30,7 @@ use tracing::{error, info};
 
 use crate::{
     backend::{BackendTrait, InstanceData, InstanceId},
+    dicomweb::server::auth::AuthToken,
     error::BrokerError,
     tui::state::TransferEntry,
     AppState,
@@ -116,12 +117,14 @@ fn record_wado_outgoing(
 pub async fn retrieve_study(
     State(state): State<Arc<AppState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Extension(auth): Extension<Option<AuthToken>>,
     Path(study_uid): Path<String>,
 ) -> Response {
     info!(study_uid = %study_uid, "WADO-RS: retrieve study");
     let peer_addr = addr.to_string();
+    let token = auth.as_ref().map(|t| t.0.as_str());
     let id = InstanceId::Study { study_uid: study_uid.clone() };
-    match state.backend.retrieve(&id).await {
+    match state.backend.retrieve(&id, token).await {
         Err(e) => { error!(error = %e, "WADO-RS study retrieve failed"); BrokerError::Config(e.to_string()).into_response() }
         Ok(results) if results.is_empty() => StatusCode::NO_CONTENT.into_response(),
         Ok(results) => {
@@ -138,12 +141,14 @@ pub async fn retrieve_study(
 pub async fn retrieve_series(
     State(state): State<Arc<AppState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Extension(auth): Extension<Option<AuthToken>>,
     Path((study_uid, series_uid)): Path<(String, String)>,
 ) -> Response {
     info!(study_uid = %study_uid, series_uid = %series_uid, "WADO-RS: retrieve series");
     let peer_addr = addr.to_string();
+    let token = auth.as_ref().map(|t| t.0.as_str());
     let id = InstanceId::Series { study_uid: study_uid.clone(), series_uid: series_uid.clone() };
-    match state.backend.retrieve(&id).await {
+    match state.backend.retrieve(&id, token).await {
         Err(e) => { error!(error = %e, "WADO-RS series retrieve failed"); BrokerError::Config(e.to_string()).into_response() }
         Ok(results) if results.is_empty() => StatusCode::NO_CONTENT.into_response(),
         Ok(results) => {
@@ -160,12 +165,14 @@ pub async fn retrieve_series(
 pub async fn retrieve_instance(
     State(state): State<Arc<AppState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Extension(auth): Extension<Option<AuthToken>>,
     Path((study_uid, series_uid, sop_uid)): Path<(String, String, String)>,
 ) -> Response {
     info!(study_uid = %study_uid, series_uid = %series_uid, sop_uid = %sop_uid, "WADO-RS: retrieve instance");
     let peer_addr = addr.to_string();
+    let token = auth.as_ref().map(|t| t.0.as_str());
     let id = InstanceId::Instance { study_uid: study_uid.clone(), series_uid: series_uid.clone(), sop_uid };
-    match state.backend.retrieve(&id).await {
+    match state.backend.retrieve(&id, token).await {
         Err(e) => { error!(error = %e, "WADO-RS instance retrieve failed"); BrokerError::Config(e.to_string()).into_response() }
         Ok(results) if results.is_empty() => StatusCode::NO_CONTENT.into_response(),
         Ok(results) => {

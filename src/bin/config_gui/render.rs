@@ -12,10 +12,45 @@
  */
 use eframe::egui;
 use super::models::*;
-use super::components::{show_archive, show_allowed_callers, show_dw_backend, show_dimse_client};
+use super::components::{show_archive, show_allowed_callers, show_auth_panel, show_dw_backend, show_dimse_client};
 
 impl eframe::App for ConfigApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // ── Startup file selection screen ─────────────────────────────────────
+        if let Some(files) = self.startup_files.take() {
+            let mut chosen: Option<std::path::PathBuf> = None;
+            egui::CentralPanel::default().show_inside(ui, |ui| {
+                ui.add_space(40.0);
+                ui.vertical_centered(|ui| {
+                    ui.heading("Select configuration file");
+                    ui.add_space(16.0);
+                    ui.label("Multiple TOML files found in the current directory:");
+                    ui.add_space(12.0);
+                    for path in &files {
+                        let label = path.display().to_string();
+                        if ui.button(egui::RichText::new(&label).monospace().size(14.0)).clicked() {
+                            chosen = Some(path.clone());
+                        }
+                    }
+                    ui.add_space(16.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+                    if ui.button("Browse…").clicked()
+                        && let Some(p) = rfd::FileDialog::new().add_filter("TOML", &["toml"]).pick_file() {
+                            chosen = Some(p);
+                        }
+                });
+            });
+            if let Some(path) = chosen {
+                self.config_path = path;
+                self.startup_files = None;
+                self.reload();
+            } else {
+                self.startup_files = Some(files);
+            }
+            return;
+        }
+
         let ctx = ui.ctx().clone();
         // ── Top bar: file path ────────────────────────────────────────────────
         egui::Panel::top("top_bar").show_inside(ui, |ui| {
@@ -61,12 +96,7 @@ impl eframe::App for ConfigApp {
                         }
                     });
                 ui.separator();
-                ui.label("Log file");
-                ui.text_edit_singleline(&mut self.log.file);
-                if ui.small_button("…").clicked()
-                    && let Some(p) = rfd::FileDialog::new().save_file() {
-                        self.log.file = p.display().to_string();
-                    }
+                ui.checkbox(&mut self.log.file, "Write log file (logs/<date>_<time>_<config>.log)");
             });
         });
 
@@ -320,10 +350,22 @@ impl eframe::App for ConfigApp {
                     _ => {}
                 }
 
+                ui.add_space(8.0);
+                ui.separator();
+                ui.heading("Authentication");
+                ui.separator();
+                if let Some((idx, token)) = show_auth_panel(ui, &mut self.auth) {
+                    let hash = dicom_broker::auth::hash_token(&token);
+                    let ae = self.auth.clients[idx].ae_title.clone();
+                    self.auth.clients[idx].token_hash = hash;
+                    self.token_dialog = Some(TokenDialogState { ae_title: ae, token });
+                }
+
             });
         });
 
         self.show_cert_dialog(&ctx);
         self.show_backend_cert_prompt_dialog(&ctx);
+        self.show_token_dialog(&ctx);
     }
 }

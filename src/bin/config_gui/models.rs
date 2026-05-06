@@ -98,13 +98,34 @@ pub struct MoveDestEdit {
 #[derive(Default)]
 pub struct LogEdit {
     pub level: usize, // 0=trace 1=debug 2=info 3=warn 4=error
-    pub file: String,
+    pub file: bool,
+}
+
+#[derive(Default, Clone)]
+pub struct ClientAuthEdit {
+    pub ae_title: String,
+    pub description: String,
+    pub token_hash: String,
+}
+
+#[derive(Default)]
+pub struct AuthEdit {
+    pub enabled: bool,
+    pub secret_key: String,
+    pub clients: Vec<ClientAuthEdit>,
+}
+
+pub struct TokenDialogState {
+    pub ae_title: String,
+    pub token: String,
 }
 
 // ── Main app ──────────────────────────────────────────────────────────────────
 
 pub struct ConfigApp {
     pub config_path: PathBuf,
+    /// When `Some`, show the startup file-selection screen instead of the main UI.
+    pub startup_files: Option<Vec<PathBuf>>,
     pub scp: ScpEdit,
     pub frontend: FrontendEdit,
     pub backend: BackendEdit,
@@ -113,6 +134,8 @@ pub struct ConfigApp {
     pub dimse_client: DimseClientEdit,
     pub move_destinations: Vec<MoveDestEdit>,
     pub log: LogEdit,
+    pub auth: AuthEdit,
+    pub token_dialog: Option<TokenDialogState>,
     pub cert_dialog: Option<CertDialogState>,
     pub backend_cert_prompt: Option<BackendCertPromptState>,
     pub status: String,

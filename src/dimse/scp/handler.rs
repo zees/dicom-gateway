@@ -28,7 +28,7 @@ use dicom_ul::{
     pdu::{
         writer::write_pdu,
         AssociationRJ, AssociationRJResult, AssociationRJServiceProviderPresentationReason,
-        AssociationRJSource, Pdu, PDataValue, PDataValueType,
+        AssociationRJSource, Pdu, PDataValue, PDataValueType, UserIdentityType,
     },
 };
 use tracing::{debug, error, info, warn};
@@ -36,6 +36,7 @@ use tracing::{debug, error, info, warn};
 use crate::{
     backend::{Backend, BackendTrait, FindQuery, InstanceData, InstanceId},
     config::{Config, DimseClientConfig},
+    dimse::auth::BrokerAccessControl,
     dimse::scu::{
         client::{establish_association_cstore, establish_association_cstore_tls},
         cstore::{execute_cstore, find_pc_for_abstract_syntax},
@@ -108,7 +109,12 @@ pub async fn handle_connection(
 
     info!(peer = %peer, "Accepted DICOM connection");
 
+    let access_ctrl = BrokerAccessControl::new(
+        config.auth.as_ref().map(|a| Arc::new(a.clone()))
+    );
+
     let mut opts = ServerAssociationOptions::new()
+        .ae_access_control(access_ctrl)
         .ae_title(config.frontend.scp.ae_title.as_str())
         .with_abstract_syntax(STUDY_ROOT_FIND)
         .with_abstract_syntax(PATIENT_ROOT_FIND)
@@ -131,14 +137,25 @@ pub async fn handle_connection(
                 .establish_tls(socket)
                 .map_err(|e| anyhow!("TLS association negotiation failed: {}", e))
         })?;
-        return run_association(assoc, peer, peer_ip, config, backend, guard).await;
+        let token = extract_jwt_from_assoc(&assoc);
+        return run_association(assoc, peer, peer_ip, config, backend, guard, token).await;
     }
 
     let assoc = tokio::task::block_in_place(|| {
         opts.establish(socket)
             .map_err(|e| anyhow!("Association negotiation failed: {}", e))
     })?;
-    run_association(assoc, peer, peer_ip, config, backend, guard).await
+    let token = extract_jwt_from_assoc(&assoc);
+    run_association(assoc, peer, peer_ip, config, backend, guard, token).await
+}
+
+fn extract_jwt_from_assoc<S>(assoc: &ServerAssociation<S>) -> Option<String> {
+    assoc.user_identity()
+        .filter(|id| id.identity_type() == UserIdentityType::Jwt)
+        .and_then(|id| {
+            let bytes = id.primary_field();
+            std::str::from_utf8(&bytes).ok().map(String::from)
+        })
 }
 
 async fn run_association<S>(
@@ -148,6 +165,7 @@ async fn run_association<S>(
     config: &Config,
     backend: &Backend,
     guard: ScpAssocGuard,
+    token: Option<String>,
 ) -> Result<()>
 where
     S: Read + Write + CloseSocket + Send + 'static,
@@ -206,7 +224,7 @@ where
                 debug!(msg_id = cmd.message_id, sop_class = %cmd.affected_sop_class,
                        ctx_id, ts = %ts_uid, "C-FIND-RQ received");
                 guard.set_op(ScpOp::CFind);
-                if let Err(e) = handle_cfind(&mut assoc, &cmd, &id_bytes, ctx_id, &ts_uid, backend).await {
+                if let Err(e) = handle_cfind(&mut assoc, &cmd, &id_bytes, ctx_id, &ts_uid, backend, token.as_deref()).await {
                     error!(error = %e, "C-FIND processing error");
                     let rsp = build_cfind_rsp_command(
                         &cmd.affected_sop_class, cmd.message_id,
@@ -223,7 +241,7 @@ where
                 let (peer_addr, peer_aet) = guard.peer_info();
                 if let Err(e) = handle_cget(
                     &mut assoc, &cmd, &id_bytes, ctx_id, &ts_uid, backend,
-                    guard.broker_state(), &peer_aet, &peer_addr,
+                    guard.broker_state(), &peer_aet, &peer_addr, token.as_deref(),
                 ).await {
                     error!(error = %e, "C-GET processing error");
                     let rsp = build_cget_rsp_command(
@@ -240,7 +258,7 @@ where
                 guard.set_op(ScpOp::CMove);
                 if let Err(e) = handle_cmove(
                     &mut assoc, &cmd, &id_bytes, ctx_id, &ts_uid, backend, config, &peer_ip,
-                    guard.broker_state(),
+                    guard.broker_state(), token.as_deref(),
                 ).await {
                     error!(error = %e, "C-MOVE processing error");
                     let rsp = build_cmove_rsp_command(
@@ -263,7 +281,7 @@ where
                 debug!(msg_id = cmd.message_id, sop_class = %cmd.affected_sop_class,
                        ctx_id, ts = %ts_uid, "C-STORE-RQ received");
                 guard.set_op(ScpOp::CStore);
-                let store_result = handle_cstore(&cmd, &data_bytes, &ts_uid, backend).await;
+                let store_result = handle_cstore(&cmd, &data_bytes, &ts_uid, backend, token.as_deref()).await;
                 guard.set_op(ScpOp::Idle);
                 let status = match &store_result {
                     Ok(_) => STATUS_SUCCESS,
@@ -434,6 +452,7 @@ async fn handle_cstore(
     data_bytes: &[u8],
     ts_uid: &str,
     backend: &Backend,
+    token: Option<&str>,
 ) -> Result<(String, String)> {
     let instance = InstanceData {
         sop_class_uid: cmd.affected_sop_class.clone(),
@@ -441,7 +460,7 @@ async fn handle_cstore(
         transfer_syntax: ts_uid.to_string(),
         bytes: data_bytes.to_vec(),
     };
-    backend.store(&instance).await
+    backend.store(&instance, token).await
         .map_err(|e| anyhow!("C-STORE backend error: {e}"))?;
     info!(msg_id = cmd.message_id, sop = %cmd.affected_sop_instance, "C-STORE stored via backend");
     Ok((String::new(), String::new()))
@@ -456,6 +475,7 @@ async fn handle_cfind<S>(
     ctx_id: u8,
     ts_uid: &str,
     backend: &Backend,
+    token: Option<&str>,
 ) -> Result<()>
 where
     S: Read + Write + CloseSocket,
@@ -477,7 +497,7 @@ where
     }
 
     let query = FindQuery { level: level.clone(), identifier };
-    let matches = backend.find(&query).await
+    let matches = backend.find(&query, token).await
         .map_err(|e| anyhow!("C-FIND backend error: {e}"))?;
 
     let total = matches.len();
@@ -517,6 +537,7 @@ async fn handle_cget<S>(
     broker: &Arc<BrokerState>,
     dest_aet: &str,
     dest_addr: &str,
+    token: Option<&str>,
 ) -> Result<()>
 where
     S: Read + Write + CloseSocket,
@@ -547,7 +568,7 @@ where
         }
     };
 
-    let instances = backend.retrieve(&id).await
+    let instances = backend.retrieve(&id, token).await
         .map_err(|e| anyhow!("C-GET backend retrieve error: {e}"))?;
 
     let mut completed: u16 = 0;
@@ -686,6 +707,7 @@ async fn handle_cmove<S>(
     config: &Config,
     peer_ip: &str,
     broker: &Arc<BrokerState>,
+    token: Option<&str>,
 ) -> Result<()>
 where
     S: Read + Write + CloseSocket,
@@ -747,7 +769,7 @@ where
         }
     };
 
-    let raw_instances = backend.retrieve(&id).await
+    let raw_instances = backend.retrieve(&id, token).await
         .map_err(|e| anyhow!("C-MOVE backend retrieve error: {e}"))?;
 
     // ── Collect instances from the backend ────────────────────────────────────
@@ -786,6 +808,7 @@ where
         let broker_clone = Arc::clone(broker);
         let dest_aet_str  = dest_cfg.ae_title.clone();
         let dest_addr_str = format!("{}:{}", dest_cfg.host, dest_cfg.port);
+        let tok = token.map(String::from);
 
         tokio::task::spawn_blocking(move || {
             let cfg = DimseClientConfig {
@@ -806,7 +829,7 @@ where
 
             if cfg.use_tls_enabled() {
                 run_cmove_inner(
-                    establish_association_cstore_tls(&cfg, &sop_classes)
+                    establish_association_cstore_tls(&cfg, &sop_classes, tok.as_deref())
                         .map_err(|e| anyhow!("C-MOVE: cannot connect to {}: {}", dest.ae_title, e))?,
                     items,
                     originator_aet,
@@ -817,7 +840,7 @@ where
                 )
             } else {
                 run_cmove_inner(
-                    establish_association_cstore(&cfg, &sop_classes)
+                    establish_association_cstore(&cfg, &sop_classes, tok.as_deref())
                         .map_err(|e| anyhow!("C-MOVE: cannot connect to {}: {}", dest.ae_title, e))?,
                     items,
                     originator_aet,
@@ -1110,6 +1133,7 @@ mod tests {
 
     fn test_broker() -> Arc<BrokerState> {
         BrokerState::new(BrokerConfig {
+            config_name: "test".to_string(),
             dimse_scp: None,
             dicomweb_frontend: None,
             dicomweb_frontend_path: None,
@@ -1118,6 +1142,7 @@ mod tests {
             dimse_scu: None,
             dicomweb_backend: None,
             archive: None,
+            auth_enabled: false,
         })
     }
 
@@ -1147,7 +1172,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
 
         let scu = std::thread::spawn(move || {
-            let mut assoc = establish_association_echo(&scu_cfg(addr.port())).unwrap();
+            let mut assoc = establish_association_echo(&scu_cfg(addr.port()), None).unwrap();
             execute_cecho(&mut assoc, 1).unwrap(); // asserts STATUS_SUCCESS
             assoc.release().unwrap();
         });
@@ -1169,7 +1194,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
 
         let scu = std::thread::spawn(move || {
-            let mut assoc = establish_association(&scu_cfg(addr.port())).unwrap();
+            let mut assoc = establish_association(&scu_cfg(addr.port()), None).unwrap();
             let pc_id = find_study_root_pc(&assoc).unwrap();
             let results = execute_cfind(&mut assoc, pc_id, 1, vec![]).unwrap();
             assert_eq!(results.len(), 2);
@@ -1262,6 +1287,7 @@ mod tests {
             let mut assoc = establish_association_cstore(
                 &scu_cfg(addr.port()),
                 &[(sop_class.clone(), ts)],
+                None,
             ).unwrap();
             let pc_id = find_pc_for_abstract_syntax(&assoc, &sop_class).unwrap();
             execute_cstore(&mut assoc, pc_id, &sop_class, "1.2.3.4.5", vec![0u8; 4], 1, None)
@@ -1291,7 +1317,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
 
         let scu = std::thread::spawn(move || {
-            let mut assoc = establish_association_cget(&scu_cfg(addr.port())).unwrap();
+            let mut assoc = establish_association_cget(&scu_cfg(addr.port()), None).unwrap();
             let pc_id = find_study_root_get_pc(&assoc).unwrap();
             // Identifier: STUDY level with a StudyInstanceUID
             let id = crate::dimse::scu::encode::encode_identifier_dataset(&[

@@ -111,6 +111,43 @@ impl ConfigApp {
         }
     }
 
+    pub(super) fn show_token_dialog(&mut self, ctx: &egui::Context) {
+        let Some(dialog) = self.token_dialog.as_ref() else { return };
+        let ae_title = dialog.ae_title.clone();
+        let token = dialog.token.clone();
+        let mut close = false;
+
+        egui::Window::new(format!("Token for {ae_title}"))
+            .collapsible(false)
+            .resizable(false)
+            .default_width(600.0)
+            .show(ctx, |ui| {
+                ui.colored_label(
+                    egui::Color32::DARK_RED,
+                    "This token will not be shown again. Save your config to persist the hash.",
+                );
+                ui.add_space(4.0);
+                ui.add(
+                    egui::TextEdit::multiline(&mut token.as_str())
+                        .font(egui::TextStyle::Monospace)
+                        .desired_width(f32::INFINITY),
+                );
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Copy to clipboard").clicked() {
+                        ui.ctx().copy_text(token.clone());
+                    }
+                    if ui.button("Close").clicked() {
+                        close = true;
+                    }
+                });
+            });
+
+        if close {
+            self.token_dialog = None;
+        }
+    }
+
     pub(super) fn show_backend_cert_prompt_dialog(&mut self, ctx: &egui::Context) {
         let mut open = self.backend_cert_prompt.is_some();
         let mut trust_clicked = false;

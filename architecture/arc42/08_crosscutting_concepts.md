@@ -39,5 +39,5 @@ Single TOML file, loaded once at startup. All config is strongly typed via `serd
 
 - TLS is opt-in per interface; plain connections are allowed by default for backward compatibility.
 - AE title / IP allowlisting available for the archive backend.
-- No credentials beyond TLS private keys; keys are read from the filesystem at startup.
+- Optional JWT Bearer token authentication (`[auth]` config section) enforced on both frontends. Validated tokens are forwarded to the backend transparently (Bearer header for DICOMWeb, PS3.7 User Identity sub-item for DIMSE). Only SHA-256 hashes of tokens are stored; plaintext tokens are never persisted.
 - `RET<port>` auto-routing never uses TLS; the destination is always the IP of the calling AE, so data cannot be redirected to an arbitrary third party.

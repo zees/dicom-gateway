@@ -19,7 +19,7 @@ use std::time::SystemTime;
 
 use axum::{
     body::Bytes,
-    extract::{ConnectInfo, State},
+    extract::{ConnectInfo, Extension, State},
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     Json,
@@ -31,6 +31,7 @@ use tracing::{error, info, warn};
 
 use crate::{
     backend::{BackendTrait, InstanceData},
+    dicomweb::server::auth::AuthToken,
     error::BrokerError,
     tui::state::TransferEntry,
     AppState,
@@ -126,12 +127,14 @@ async fn parse_instances(
 pub async fn store_instances(
     State(state): State<Arc<AppState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Extension(auth): Extension<Option<AuthToken>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     info!("STOW-RS: store instances");
 
     let peer_addr = addr.to_string();
+    let token = auth.as_ref().map(|t| t.0.as_str());
 
     let content_type = match headers
         .get(header::CONTENT_TYPE)
@@ -165,7 +168,7 @@ pub async fn store_instances(
             transfer_syntax: instance.transfer_syntax_uid,
             bytes: instance.dataset_bytes,
         };
-        match state.backend.store(&data).await {
+        match state.backend.store(&data, token).await {
             Ok(()) => {
                 info!(sop_instance = %instance.sop_instance_uid, "STOW-RS: stored instance");
                 state.broker.push_incoming(TransferEntry {

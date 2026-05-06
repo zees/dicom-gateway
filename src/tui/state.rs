@@ -106,6 +106,8 @@ pub struct FrontendTlsCertInfo {
 
 /// Describes which components are configured, for display in the TUI.
 pub struct BrokerConfig {
+    /// e.g. "config.toml"
+    pub config_name: String,
     /// e.g. "0.0.0.0:11112 (BROKER)"
     pub dimse_scp: Option<String>,
     /// e.g. "0.0.0.0:8080"
@@ -122,6 +124,8 @@ pub struct BrokerConfig {
     pub dicomweb_backend: Option<String>,
     /// e.g. "/var/lib/dicom-broker/archive"
     pub archive: Option<String>,
+    /// True when `[auth]` is configured (JWT authentication enforced).
+    pub auth_enabled: bool,
 }
 
 // ── Central observable state ──────────────────────────────────────────────────
