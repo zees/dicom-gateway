@@ -75,4 +75,26 @@ impl AppState {
             entry.finished = finished;
         }
     }
+
+    /// Spawn a background task that evicts completed, TTL-expired transactions every 60 s.
+    /// Uses a weak reference so the task stops automatically when the server shuts down.
+    pub fn start_cleanup_task(state: &Arc<Self>) {
+        let weak = Arc::downgrade(state);
+        let ttl  = state.send_request_ttl_secs;
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+            interval.tick().await; // skip the immediate first tick
+            loop {
+                interval.tick().await;
+                match weak.upgrade() {
+                    None => break,
+                    Some(s) => {
+                        s.send_requests.write().await.retain(|_, entry| {
+                            !(entry.finished && entry.created_at.elapsed().as_secs() >= ttl)
+                        });
+                    }
+                }
+            }
+        });
+    }
 }

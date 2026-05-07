@@ -140,6 +140,7 @@ pub async fn run(
     state: Arc<AppState>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
+    AppState::start_cleanup_task(&state);
     let router = build_router(state, &fe_cfg.path);
     let addr: std::net::SocketAddr = fe_cfg.bind_addr.parse()
         .with_context(|| format!("Invalid bind address: {}", fe_cfg.bind_addr))?;
@@ -488,6 +489,112 @@ mod tests {
         let allow = resp.headers().get("allow").and_then(|v| v.to_str().ok()).unwrap_or("");
         assert!(allow.contains("GET") && allow.contains("OPTIONS"), "bad Allow: {allow}");
         assert!(!allow.contains("POST"), "POST must not appear for /{{uid}}: {allow}");
+        handle.abort();
+    }
+
+    // ── SEND-RS ──────────────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn send_post_missing_destination_returns_400() {
+        let (base, handle, _) = start_test_server(true, vec![], vec![]).await;
+        let resp = client()
+            .post(format!("{base}/dicomweb/studies/send-requests/1.2.3.tx.1"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 400);
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn send_post_with_destination_returns_202() {
+        let (base, handle, _) = start_test_server(true, vec![], vec![]).await;
+        let dest = "http%3A%2F%2Fnowhere.example.org%2Fstow";
+        let resp = client()
+            .post(format!("{base}/dicomweb/studies/send-requests/1.2.3.tx.2?destination={dest}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 202);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["00000900"]["Value"][0], 0xFF00, "initial status must be Pending");
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn send_get_unknown_tx_uid_returns_404() {
+        let (base, handle, _) = start_test_server(true, vec![], vec![]).await;
+        let resp = client()
+            .get(format!("{base}/dicomweb/studies/send-requests/no.such.uid"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 404);
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn send_post_duplicate_tx_uid_returns_409() {
+        let (base, handle, _) = start_test_server(true, vec![], vec![]).await;
+        let dest = "http%3A%2F%2Fnowhere.example.org%2Fstow";
+        let url = format!("{base}/dicomweb/studies/send-requests/1.2.3.tx.3?destination={dest}");
+        let r1 = client().post(&url).send().await.unwrap();
+        assert_eq!(r1.status().as_u16(), 202);
+        let r2 = client().post(&url).send().await.unwrap();
+        assert_eq!(r2.status().as_u16(), 409);
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn send_get_after_task_completes_returns_200_with_terminal_status() {
+        let (base, handle, _) = start_test_server(true, vec![], vec![]).await;
+        let dest = "http%3A%2F%2Fnowhere.example.org%2Fstow";
+        client()
+            .post(format!("{base}/dicomweb/studies/send-requests/1.2.3.tx.4?destination={dest}"))
+            .send()
+            .await
+            .unwrap();
+        // Background task with empty find completes almost immediately.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let resp = client()
+            .get(format!("{base}/dicomweb/studies/send-requests/1.2.3.tx.4"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        // Empty find → no instances delivered → Failure (0xA702)
+        assert_eq!(body["00000900"]["Value"][0], 0xA702, "empty find must yield Failure status");
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn send_post_series_scope_returns_202() {
+        let (base, handle, _) = start_test_server(true, vec![], vec![]).await;
+        let dest = "http%3A%2F%2Fnowhere.example.org%2Fstow";
+        let resp = client()
+            .post(format!(
+                "{base}/dicomweb/studies/1.2.3/series/send-requests/1.2.3.tx.5?destination={dest}"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 202);
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn send_post_instances_scope_returns_202() {
+        let (base, handle, _) = start_test_server(true, vec![], vec![]).await;
+        let dest = "http%3A%2F%2Fnowhere.example.org%2Fstow";
+        let resp = client()
+            .post(format!(
+                "{base}/dicomweb/studies/1.2.3/series/1.2.4/instances/send-requests/1.2.3.tx.6?destination={dest}"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 202);
         handle.abort();
     }
 

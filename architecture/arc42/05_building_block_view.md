@@ -36,7 +36,7 @@ The central abstraction. All frontends call only these four operations:
 | `retrieve(InstanceId)` | Fetch one or more instances |
 | `store(InstanceData)` | Persist one instance |
 
-SEND-RS delivery (`execute_send`) is intentionally outside `BackendTrait` — it composes `find` + `retrieve` with outbound STOW delivery, which is transport logic that does not belong in the backend abstraction.
+SEND-RS delivery (`execute_send`) is intentionally outside `BackendTrait` — it composes `find` + `retrieve` with outbound STOW delivery, which is transport logic that does not belong in the backend abstraction. The explicit find → per-instance retrieve loop is required because SEND-RS must report per-instance progress counters (completed/failed/remaining) back to polling clients; this cannot be done transparently if the find step is hidden inside `retrieve`.
 
 ### DIMSE SCP frontend (`src/scp/`)
 

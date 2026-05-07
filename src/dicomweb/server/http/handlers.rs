@@ -47,6 +47,10 @@ static CAPABILITIES: LazyLock<serde_json::Value> = LazyLock::new(|| {
             "STOW-RS": {
                 "description": "Store Instances",
                 "mimeTypes": ["multipart/related; type=\"application/dicom\""]
+            },
+            "SEND-RS": {
+                "description": "Server-side push to a STOW-RS destination (Supplement 248)",
+                "mimeTypes": ["application/dicom+json"]
             }
         }
     })

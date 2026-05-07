@@ -1118,12 +1118,17 @@ mod tests {
     use crate::dimse::scu::cget::{execute_cget, find_study_root_get_pc};
     use crate::dimse::scu::client::{
         establish_association, establish_association_cget, establish_association_echo,
-        establish_association_cstore, IMPLICIT_VR_LE,
+        establish_association_cstore, IMPLICIT_VR_LE, STUDY_ROOT_MOVE,
     };
     use crate::dimse::scu::cstore::{execute_cstore, find_pc_for_abstract_syntax};
     use crate::dimse::scu::echo::execute_cecho;
+    use crate::dimse::scu::encode::{
+        build_c_move_rq, encode_identifier_dataset, encode_str, encode_uid,
+        parse_c_store_rq_command, build_c_store_rsp,
+    };
     use crate::tui::state::{BrokerConfig, BrokerState};
-    use crate::config::{DimseClientConfig, RetrieveMethod};
+    use crate::config::{DimseClientConfig, MoveDestinationConfig, RetrieveMethod};
+    use dicom_ul::association::server::ServerAssociationOptions;
 
     use super::handle_connection;
 
@@ -1326,6 +1331,259 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].sop_instance_uid, "1.2.3.4.5");
         assert_eq!(calls[0].sop_class_uid, CT_STORAGE);
+    }
+
+    // ── C-MOVE helpers ───────────────────────────────────────────────────────────
+
+    /// Build a Config containing one named move destination.
+    fn config_with_dest(ae: &str, host: &str, port: u16) -> Config {
+        let mut cfg = test_config();
+        cfg.move_destinations = vec![MoveDestinationConfig {
+            ae_title: ae.to_string(),
+            host: Some(host.to_string()),
+            port: Some(port),
+            send_rs_url: None,
+            tls_server_name: None,
+            tls_ca_cert: None,
+            tls_client_cert: None,
+            tls_client_key: None,
+        }];
+        cfg
+    }
+
+    /// Run as a C-MOVE SCU against `scp_port`: send a STUDY-level C-MOVE-RQ for
+    /// `study_uid` targeting `dest_aet`, then drain all C-MOVE-RSP responses and
+    /// return the terminal status.
+    fn run_cmove_scu(scp_port: u16, dest_aet: &str, study_uid: &str) -> u16 {
+        let mut assoc = ClientAssociationOptions::new()
+            .calling_ae_title("TEST-SCU")
+            .called_ae_title("BROKER")
+            .with_presentation_context(STUDY_ROOT_MOVE, vec![IMPLICIT_VR_LE])
+            .establish(format!("127.0.0.1:{scp_port}"))
+            .unwrap();
+
+        let pc_id = assoc.presentation_contexts()
+            .iter()
+            .find(|pc| pc.abstract_syntax == STUDY_ROOT_MOVE)
+            .map(|pc| pc.id)
+            .unwrap();
+
+        let id = encode_identifier_dataset(&[
+            (0x0008, 0x0052, encode_str("STUDY")),
+            (0x0020, 0x000D, encode_uid(study_uid)),
+        ]);
+        let cmd = build_c_move_rq(STUDY_ROOT_MOVE, dest_aet, 1);
+
+        assoc.send(&Pdu::PData {
+            data: vec![
+                PDataValue { presentation_context_id: pc_id, value_type: PDataValueType::Command, is_last: true, data: cmd },
+                PDataValue { presentation_context_id: pc_id, value_type: PDataValueType::Data,    is_last: true, data: id  },
+            ],
+        }).unwrap();
+
+        loop {
+            match assoc.receive() {
+                Ok(Pdu::PData { data }) => {
+                    if let Some(pdv) = data.into_iter().find(|p| p.value_type == PDataValueType::Command && p.is_last) {
+                        if let Ok(cmd) = DimseCommand::parse(&pdv.data) {
+                            if cmd.status != 0xFF00 && cmd.status != 0xFF01 {
+                                let _ = assoc.release();
+                                return cmd.status;
+                            }
+                        }
+                    }
+                }
+                Ok(Pdu::AbortRQ { .. }) | Err(_) => return 0xC000,
+                _ => {}
+            }
+        }
+    }
+
+    /// Minimal C-STORE SCP destination: accepts one DICOM association, responds to
+    /// every C-STORE-RQ with success, and records the count of received instances.
+    /// Returns (port, received_count, thread_handle).
+    fn start_cstore_dest() -> (u16, Arc<Mutex<usize>>, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let count = Arc::new(Mutex::new(0usize));
+        let count_clone = Arc::clone(&count);
+
+        let handle = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut opts = ServerAssociationOptions::new()
+                .ae_title("DEST-SCP")
+                .accept_any()
+                .promiscuous(true);
+            for &sc in crate::dimse::STORAGE_SOP_CLASSES {
+                opts = opts.with_abstract_syntax(sc);
+            }
+            let mut assoc = opts.establish(stream).unwrap();
+            let mut pending_cmd: Vec<u8> = Vec::new();
+            let mut pending_pc_id: u8 = 0;
+            loop {
+                match assoc.receive() {
+                    Ok(Pdu::PData { data }) => {
+                        for pdv in &data {
+                            match pdv.value_type {
+                                PDataValueType::Command => {
+                                    pending_pc_id = pdv.presentation_context_id;
+                                    pending_cmd.extend_from_slice(&pdv.data);
+                                    if pdv.is_last {
+                                        if let Ok((sop_class, sop_instance, msg_id)) =
+                                            parse_c_store_rq_command(&pending_cmd)
+                                        {
+                                            *count_clone.lock().unwrap() += 1;
+                                            let rsp = build_c_store_rsp(&sop_class, &sop_instance, msg_id, 0x0000);
+                                            let _ = assoc.send(&Pdu::PData {
+                                                data: vec![PDataValue {
+                                                    presentation_context_id: pending_pc_id,
+                                                    value_type: PDataValueType::Command,
+                                                    is_last: true,
+                                                    data: rsp,
+                                                }],
+                                            });
+                                        }
+                                        pending_cmd.clear();
+                                    }
+                                }
+                                PDataValueType::Data => {} // ignore payload bytes
+                            }
+                        }
+                    }
+                    Ok(Pdu::ReleaseRQ) => { let _ = assoc.send(&Pdu::ReleaseRP); break; }
+                    _ => break,
+                }
+            }
+        });
+
+        (port, count, handle)
+    }
+
+    // ── C-MOVE ───────────────────────────────────────────────────────────────────
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cmove_handler_unknown_destination_sends_failure_rsp() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let scp_port = listener.local_addr().unwrap().port();
+
+        let scu = std::thread::spawn(move || {
+            let status = run_cmove_scu(scp_port, "UNKNOWN-AET", "1.2.3.study");
+            assert_ne!(status, STATUS_SUCCESS, "unknown destination must not return SUCCESS");
+        });
+
+        let stream = tokio::task::spawn_blocking(move || listener.accept().unwrap().0).await.unwrap();
+        let (backend, _) = test_backend(true, vec![], false, vec![]);
+        let broker = test_broker();
+        let guard = broker.register_scp_assoc("127.0.0.1:0".to_string());
+        handle_connection(stream, &test_config(), &backend, None, guard).await.unwrap();
+        scu.join().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cmove_handler_empty_retrieve_sends_success_rsp() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let scp_port = listener.local_addr().unwrap().port();
+
+        let scu = std::thread::spawn(move || {
+            let status = run_cmove_scu(scp_port, "DEST-SCP", "1.2.3.study");
+            assert_eq!(status, STATUS_SUCCESS, "empty retrieve must return SUCCESS");
+        });
+
+        let stream = tokio::task::spawn_blocking(move || listener.accept().unwrap().0).await.unwrap();
+        let (backend, _) = test_backend(true, vec![], false, vec![]);
+        let broker = test_broker();
+        let guard = broker.register_scp_assoc("127.0.0.1:0".to_string());
+        // Dest exists in config but retrieve is empty — broker never connects to it.
+        let cfg = config_with_dest("DEST-SCP", "127.0.0.1", 19999);
+        handle_connection(stream, &cfg, &backend, None, guard).await.unwrap();
+        scu.join().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cmove_handler_forwards_instances_to_destination() {
+        let (dest_port, dest_count, dest_handle) = start_cstore_dest();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let scp_port = listener.local_addr().unwrap().port();
+
+        let scu = std::thread::spawn(move || {
+            let status = run_cmove_scu(scp_port, "DEST-SCP", "1.2.3.study");
+            assert_eq!(status, STATUS_SUCCESS);
+        });
+
+        let stream = tokio::task::spawn_blocking(move || listener.accept().unwrap().0).await.unwrap();
+        let instances = vec![
+            InstanceData { sop_class_uid: CT_STORAGE.to_string(), sop_instance_uid: "1.2.3.4.100".to_string(), transfer_syntax: IMPLICIT_VR_LE.to_string(), bytes: vec![] },
+            InstanceData { sop_class_uid: CT_STORAGE.to_string(), sop_instance_uid: "1.2.3.4.101".to_string(), transfer_syntax: IMPLICIT_VR_LE.to_string(), bytes: vec![] },
+        ];
+        let (backend, _) = test_backend(true, vec![], false, instances);
+        let broker = test_broker();
+        let guard = broker.register_scp_assoc("127.0.0.1:0".to_string());
+        let cfg = config_with_dest("DEST-SCP", "127.0.0.1", dest_port);
+        handle_connection(stream, &cfg, &backend, None, guard).await.unwrap();
+
+        scu.join().unwrap();
+        dest_handle.join().unwrap();
+        assert_eq!(*dest_count.lock().unwrap(), 2, "destination must receive both instances");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cmove_handler_ret_routing_forwards_to_peer() {
+        let (dest_port, dest_count, dest_handle) = start_cstore_dest();
+        let dest_aet = format!("RET{dest_port}");
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let scp_port = listener.local_addr().unwrap().port();
+
+        let scu = std::thread::spawn(move || {
+            let status = run_cmove_scu(scp_port, &dest_aet, "1.2.3.study");
+            assert_eq!(status, STATUS_SUCCESS);
+        });
+
+        let stream = tokio::task::spawn_blocking(move || listener.accept().unwrap().0).await.unwrap();
+        let instances = vec![
+            InstanceData { sop_class_uid: CT_STORAGE.to_string(), sop_instance_uid: "1.2.3.4.200".to_string(), transfer_syntax: IMPLICIT_VR_LE.to_string(), bytes: vec![] },
+        ];
+        let (backend, _) = test_backend(true, vec![], false, instances);
+        let broker = test_broker();
+        let guard = broker.register_scp_assoc("127.0.0.1:0".to_string());
+        handle_connection(stream, &test_config(), &backend, None, guard).await.unwrap();
+
+        scu.join().unwrap();
+        dest_handle.join().unwrap();
+        assert_eq!(*dest_count.lock().unwrap(), 1, "destination must receive the instance via RET routing");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cmove_handler_missing_dimse_host_sends_failure_rsp() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let scp_port = listener.local_addr().unwrap().port();
+
+        let scu = std::thread::spawn(move || {
+            let status = run_cmove_scu(scp_port, "CLOUD-ONLY", "1.2.3.study");
+            assert_ne!(status, STATUS_SUCCESS, "destination with no DIMSE host must not return SUCCESS");
+        });
+
+        let stream = tokio::task::spawn_blocking(move || listener.accept().unwrap().0).await.unwrap();
+        let instances = vec![
+            InstanceData { sop_class_uid: CT_STORAGE.to_string(), sop_instance_uid: "1.2.3.4.300".to_string(), transfer_syntax: IMPLICIT_VR_LE.to_string(), bytes: vec![] },
+        ];
+        let (backend, _) = test_backend(true, vec![], false, instances);
+        let broker = test_broker();
+        let guard = broker.register_scp_assoc("127.0.0.1:0".to_string());
+        let mut cfg = test_config();
+        cfg.move_destinations = vec![MoveDestinationConfig {
+            ae_title: "CLOUD-ONLY".to_string(),
+            host: None,
+            port: None,
+            send_rs_url: Some("https://cloud.example.org/stow".to_string()),
+            tls_server_name: None,
+            tls_ca_cert: None,
+            tls_client_cert: None,
+            tls_client_key: None,
+        }];
+        handle_connection(stream, &cfg, &backend, None, guard).await.unwrap();
+        scu.join().unwrap();
     }
 
     // ── C-GET ────────────────────────────────────────────────────────────────────

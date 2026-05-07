@@ -12,12 +12,13 @@
  */
 //! Core SEND-RS execution logic: find → retrieve → STOW to destination.
 //!
-//! This is a free function rather than a method on `BackendTrait` because:
-//!   - C-MOVE already has UIDs; no `find()` step is needed there.
-//!   - SEND-RS needs `find()` + `retrieve()` + STOW delivery.
-//!
-//! Putting delivery inside `BackendTrait` would leak transport logic into the
-//! backend abstraction.
+//! This is a free function rather than a method on `BackendTrait` because
+//! SEND-RS delivery is transport logic that does not belong in the backend
+//! abstraction. Semantically C-MOVE and SEND-RS are equivalent (both push
+//! instances matching a scope to a destination); the difference here is
+//! structural: SEND-RS must report per-instance progress counters
+//! (completed / failed / remaining) back to polling clients, so the find step
+//! and the retrieve-per-instance loop must be explicit and separate.
 
 use tracing::{info, warn};
 
@@ -140,7 +141,8 @@ pub async fn execute_send(
     }
 
     // ── 3. Determine terminal status ───────────────────────────────────────────
-    result.status = if result.failed == 0 && result.warning == 0 {
+    // "find returned no matches" is Failure, not Success (Supplement 248 Table @.1-1).
+    result.status = if result.completed > 0 && result.failed == 0 && result.warning == 0 {
         SendStatus::Success
     } else if result.completed > 0 {
         SendStatus::Warning
