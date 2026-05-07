@@ -1,0 +1,81 @@
+/*
+ * DICOM Broker: A DICOM broker translating DIMSE <-> DICOMWeb
+ * Copyright (C) 2026 IHE-RO Tooling Group
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published by
+ * the Free Software Foundation, version 3.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY. See the GNU Affero General Public License
+ * for more details (https://www.gnu.org/licenses/).
+ */
+//! C-FIND-RQ handler.
+
+use std::io::{Read, Write};
+
+use anyhow::{anyhow, Result};
+use dicom_ul::association::{server::ServerAssociation, CloseSocket, SyncAssociation};
+use tracing::{debug, info};
+
+use crate::backend::{Backend, BackendTrait, FindQuery};
+use crate::dimse::{build_cfind_rsp_command, DimseCommand, STATUS_PENDING, STATUS_SUCCESS};
+
+use super::mapping::query_level;
+use super::pdu::{decode_dataset, encode_dataset, send_command, send_data};
+
+pub(super) async fn handle_cfind<S>(
+    assoc: &mut ServerAssociation<S>,
+    cmd: &DimseCommand,
+    id_bytes: &[u8],
+    ctx_id: u8,
+    ts_uid: &str,
+    backend: &Backend,
+    token: Option<&str>,
+) -> Result<()>
+where
+    S: Read + Write + CloseSocket,
+    ServerAssociation<S>: SyncAssociation<S>,
+{
+    let identifier = tokio::task::block_in_place(|| decode_dataset(id_bytes, ts_uid))?;
+    let level = query_level(&identifier).unwrap_or_else(|| "STUDY".to_string());
+    info!(msg_id = cmd.message_id, level = %level, "Processing C-FIND-RQ");
+
+    for elem in identifier.iter() {
+        let tag = elem.header().tag;
+        if let Ok(val) = elem.value().to_str() {
+            if !val.trim().is_empty() {
+                debug!(tag = %tag, value = %val, "C-FIND identifier attribute (with value)");
+            } else {
+                debug!(tag = %tag, "C-FIND identifier attribute (empty)");
+            }
+        }
+    }
+
+    let query = FindQuery { level: level.clone(), identifier };
+    let matches = backend.find(&query, token).await
+        .map_err(|e| anyhow!("C-FIND backend error: {e}"))?;
+
+    let total = matches.len();
+    for (i, dataset) in matches.iter().enumerate() {
+        let (cmd_bytes, data_bytes) = tokio::task::block_in_place(|| {
+            let data_bytes = encode_dataset(dataset, ts_uid)?;
+            let cmd_bytes = build_cfind_rsp_command(
+                &cmd.affected_sop_class, cmd.message_id, STATUS_PENDING, true,
+            );
+            Ok::<_, anyhow::Error>((cmd_bytes, data_bytes))
+        })?;
+
+        debug!(msg_id = cmd.message_id, match_index = i, of_total = total,
+               bytes = data_bytes.len(), "Sending C-FIND-RSP pending");
+        tokio::task::block_in_place(|| send_command(assoc, ctx_id, cmd_bytes))?;
+        tokio::task::block_in_place(|| send_data(assoc, ctx_id, data_bytes))?;
+    }
+
+    info!(msg_id = cmd.message_id, matches = total, "Sending C-FIND-RSP success");
+    let cmd_bytes = build_cfind_rsp_command(
+        &cmd.affected_sop_class, cmd.message_id, STATUS_SUCCESS, false,
+    );
+    tokio::task::block_in_place(|| send_command(assoc, ctx_id, cmd_bytes))?;
+    Ok(())
+}

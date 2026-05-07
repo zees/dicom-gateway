@@ -1,0 +1,148 @@
+/*
+ * DICOM Broker: A DICOM broker translating DIMSE <-> DICOMWeb
+ * Copyright (C) 2026 IHE-RO Tooling Group
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published by
+ * the Free Software Foundation, version 3.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY. See the GNU Affero General Public License
+ * for more details (https://www.gnu.org/licenses/).
+ */
+//! C-MOVE-RQ handler.
+
+use std::io::{Read, Write};
+use std::sync::Arc;
+
+use anyhow::{anyhow, Result};
+use dicom_ul::association::{Association, server::ServerAssociation, CloseSocket, SyncAssociation};
+use tracing::info;
+
+use crate::backend::Backend;
+use crate::config::{Config, DimseClientConfig, MoveDestinationConfig, RetrieveMethod};
+use crate::dimse::{
+    build_cmove_rsp_command, DimseCommand,
+    STATUS_FAILURE_CANNOT_UNDERSTAND, STATUS_SUCCESS, STATUS_WARNING_SUBOP_INCOMPLETE,
+};
+use crate::push::{execute_push, PushDelivery};
+use crate::tui::BrokerState;
+
+use super::mapping::query_level;
+use super::pdu::{decode_dataset, send_command};
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn handle_cmove<S>(
+    assoc: &mut ServerAssociation<S>,
+    cmd: &DimseCommand,
+    id_bytes: &[u8],
+    ctx_id: u8,
+    ts_uid: &str,
+    backend: &Backend,
+    config: &Config,
+    peer_ip: &str,
+    broker: &Arc<BrokerState>,
+    token: Option<&str>,
+) -> Result<()>
+where
+    S: Read + Write + CloseSocket,
+    ServerAssociation<S>: SyncAssociation<S>,
+{
+    let destination = cmd.move_destination.trim().to_string();
+    let identifier = tokio::task::block_in_place(|| decode_dataset(id_bytes, ts_uid))?;
+    let level = query_level(&identifier).unwrap_or_else(|| "STUDY".to_string());
+    info!(msg_id = cmd.message_id, level = %level, destination = %destination, "Processing C-MOVE-RQ");
+
+    // ── Auto-route: RET<port> → peer IP, extracted port, no TLS ─────────────
+    let dest_cfg: MoveDestinationConfig = if let Some(port_str) = destination
+        .to_ascii_uppercase()
+        .strip_prefix("RET")
+        .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
+    {
+        let port: u16 = port_str
+            .parse()
+            .map_err(|_| anyhow!("RET destination port overflow: {}", port_str))?;
+        info!(destination = %destination, host = %peer_ip, port, "C-MOVE auto-route via RET<port>");
+        MoveDestinationConfig {
+            ae_title: destination.clone(),
+            host: Some(peer_ip.to_string()),
+            port: Some(port),
+            send_rs_url: None,
+            tls_server_name: None,
+            tls_ca_cert: None,
+            tls_client_cert: None,
+            tls_client_key: None,
+        }
+    } else {
+        config
+            .move_destinations
+            .iter()
+            .find(|d| d.ae_title.trim().eq_ignore_ascii_case(&destination))
+            .ok_or_else(|| anyhow!("Unknown move destination AE title: {:?}", destination))?
+            .clone()
+    };
+
+    // Require DIMSE host/port — destinations with only a send_rs_url cannot be
+    // reached via C-STORE and produce a clear error before any retrieval.
+    let dest_host = dest_cfg.host.clone()
+        .ok_or_else(|| anyhow!("C-MOVE destination {:?} has no DIMSE host configured", dest_cfg.ae_title))?;
+    let dest_port = dest_cfg.port
+        .ok_or_else(|| anyhow!("C-MOVE destination {:?} has no DIMSE port configured", dest_cfg.ae_title))?;
+
+    let dest_addr = format!("{dest_host}:{dest_port}");
+    let dest_aet  = dest_cfg.ae_title.clone();
+    let cstore_cfg = DimseClientConfig {
+        host: dest_host,
+        port: dest_port,
+        calling_ae_title: config.frontend.scp.ae_title.clone(),
+        called_ae_title: dest_aet.clone(),
+        max_connections: 1,
+        use_tls: Some(dest_cfg.tls_server_name.is_some()),
+        tls_server_name: dest_cfg.tls_server_name.clone(),
+        tls_ca_cert: dest_cfg.tls_ca_cert.clone(),
+        tls_client_cert: dest_cfg.tls_client_cert.clone(),
+        tls_client_key: dest_cfg.tls_client_key.clone(),
+        retrieve_method: RetrieveMethod::CGet,
+        move_aet: None,
+        move_port: None,
+    };
+
+    let originator_aet = assoc.peer_ae_title().trim().to_string();
+    let delivery = PushDelivery::DimseCStore {
+        cfg: cstore_cfg,
+        broker: Arc::clone(broker),
+        move_originator: Some((originator_aet, cmd.message_id)),
+        dest_aet: dest_aet.clone(),
+        dest_addr,
+    };
+
+    // Use the C-MOVE identifier as a single scope entry.  execute_push calls
+    // backend.retrieve() once with the scope extracted from the identifier,
+    // which expands to all instances within that study / series / instance.
+    let matches = [identifier];
+    let result = execute_push(backend, &matches, &level, delivery, token, |_| {}).await;
+
+    // Apply C-MOVE terminal status rules (PS3.4 Table C.4-2).
+    // "No sub-operations" (completed=0, failed=0) is SUCCESS for C-MOVE,
+    // unlike SEND-RS where an empty find is Failure.
+    let final_status = if result.failed == 0 && result.warning == 0 {
+        STATUS_SUCCESS
+    } else if result.completed == 0 {
+        STATUS_FAILURE_CANNOT_UNDERSTAND
+    } else {
+        STATUS_WARNING_SUBOP_INCOMPLETE
+    };
+
+    info!(
+        msg_id = cmd.message_id,
+        completed = result.completed,
+        failed = result.failed,
+        "Sending C-MOVE-RSP final"
+    );
+    let rsp = build_cmove_rsp_command(
+        &cmd.affected_sop_class, cmd.message_id, final_status,
+        0, result.completed, result.failed, result.warning,
+    );
+    tokio::task::block_in_place(|| send_command(assoc, ctx_id, rsp))?;
+    Ok(())
+}

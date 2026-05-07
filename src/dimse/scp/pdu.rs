@@ -1,0 +1,283 @@
+/*
+ * DICOM Broker: A DICOM broker translating DIMSE <-> DICOMWeb
+ * Copyright (C) 2026 IHE-RO Tooling Group
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published by
+ * the Free Software Foundation, version 3.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY. See the GNU Affero General Public License
+ * for more details (https://www.gnu.org/licenses/).
+ */
+//! Shared PDU I/O helpers and codec utilities for the SCP handler.
+
+use std::io::{Read, Write};
+
+use anyhow::{anyhow, Result};
+use dicom_core::Tag;
+use dicom_encoding::transfer_syntax::TransferSyntaxIndex;
+use dicom_object::InMemDicomObject;
+use dicom_transfer_syntax_registry::TransferSyntaxRegistry;
+use dicom_ul::{
+    association::{server::ServerAssociation, CloseSocket, SyncAssociation},
+    pdu::{Pdu, PDataValue, PDataValueType},
+};
+use tracing::{debug, warn};
+
+use crate::dimse::{
+    DimseCommand, C_ECHO_RQ, C_FIND_RQ, C_GET_RQ, C_MOVE_RQ, C_STORE_RQ, EXPLICIT_VR_LE,
+};
+
+// ── Association message type ──────────────────────────────────────────────────
+
+pub(super) enum AssocMessage {
+    CFind  { cmd: DimseCommand, id_bytes: Vec<u8>, ctx_id: u8, ts_uid: String },
+    CGet   { cmd: DimseCommand, id_bytes: Vec<u8>, ctx_id: u8, ts_uid: String },
+    CMove  { cmd: DimseCommand, id_bytes: Vec<u8>, ctx_id: u8, ts_uid: String },
+    CStore { cmd: DimseCommand, data_bytes: Vec<u8>, ctx_id: u8, ts_uid: String },
+    CEcho  { cmd: DimseCommand, ctx_id: u8 },
+    Release,
+    Abort,
+    Unknown(u16),
+}
+
+// ── Message receiving ─────────────────────────────────────────────────────────
+
+pub(super) fn receive_message<S>(assoc: &mut ServerAssociation<S>) -> Result<AssocMessage>
+where
+    S: Read + Write + CloseSocket,
+    ServerAssociation<S>: SyncAssociation<S>,
+{
+    let mut cmd_bytes: Vec<u8> = Vec::new();
+    let mut data_bytes: Vec<u8> = Vec::new();
+    let mut ctx_id: u8 = 0;
+    let mut cmd_complete = false;
+    let mut data_complete = false;
+
+    loop {
+        if cmd_complete {
+            let cmd = DimseCommand::parse(&cmd_bytes)?;
+            if !cmd.has_dataset() || data_complete {
+                if cmd.command_field == C_ECHO_RQ {
+                    return Ok(AssocMessage::CEcho { cmd, ctx_id });
+                }
+                let ts_uid = resolve_ts(assoc, ctx_id);
+                return Ok(dispatch(cmd, data_bytes, ctx_id, ts_uid));
+            }
+        }
+
+        let pdu = assoc.receive()
+            .map_err(|e| anyhow!("PDU receive error: {}", e))?;
+
+        match pdu {
+            Pdu::PData { data } => {
+                for pdv in data {
+                    log_pdv(&pdv);
+                    match pdv.value_type {
+                        PDataValueType::Command => {
+                            ctx_id = pdv.presentation_context_id;
+                            cmd_bytes.extend_from_slice(&pdv.data);
+                            if pdv.is_last { cmd_complete = true; }
+                        }
+                        PDataValueType::Data => {
+                            data_bytes.extend_from_slice(&pdv.data);
+                            if pdv.is_last { data_complete = true; }
+                        }
+                    }
+                }
+            }
+            Pdu::ReleaseRQ => return Ok(AssocMessage::Release),
+            Pdu::AbortRQ { .. } => return Ok(AssocMessage::Abort),
+            other => {
+                debug!("Ignoring unexpected PDU during message receive: {:?}", other);
+            }
+        }
+    }
+}
+
+fn dispatch(cmd: DimseCommand, data_bytes: Vec<u8>, ctx_id: u8, ts_uid: String) -> AssocMessage {
+    match cmd.command_field {
+        C_FIND_RQ  => AssocMessage::CFind  { cmd, id_bytes: data_bytes, ctx_id, ts_uid },
+        C_GET_RQ   => AssocMessage::CGet   { cmd, id_bytes: data_bytes, ctx_id, ts_uid },
+        C_MOVE_RQ  => AssocMessage::CMove  { cmd, id_bytes: data_bytes, ctx_id, ts_uid },
+        C_STORE_RQ => AssocMessage::CStore { cmd, data_bytes, ctx_id, ts_uid },
+        other      => AssocMessage::Unknown(other),
+    }
+}
+
+fn resolve_ts<S: Read + Write + CloseSocket>(assoc: &ServerAssociation<S>, ctx_id: u8) -> String {
+    assoc.presentation_contexts().iter()
+        .find(|pc| pc.id == ctx_id)
+        .map(|pc| pc.transfer_syntax.clone())
+        .unwrap_or_else(|| EXPLICIT_VR_LE.to_string())
+}
+
+fn log_pdv(pdv: &PDataValue) {
+    debug!(ctx_id = pdv.presentation_context_id, value_type = ?pdv.value_type,
+           is_last = pdv.is_last, bytes = pdv.data.len(), "P-DATA PDV");
+}
+
+// ── Presentation context lookup ───────────────────────────────────────────────
+
+pub(super) fn find_presentation_context<S: Read + Write + CloseSocket>(
+    assoc: &ServerAssociation<S>,
+    sop_class_uid: &str,
+) -> Option<(u8, String)> {
+    use dicom_ul::pdu::PresentationContextResultReason;
+    assoc.presentation_contexts().iter()
+        .find(|pc| {
+            pc.abstract_syntax == sop_class_uid
+                && pc.reason == PresentationContextResultReason::Acceptance
+        })
+        .map(|pc| (pc.id, pc.transfer_syntax.clone()))
+}
+
+// ── C-STORE-RSP receiver (used by C-GET sub-ops) ─────────────────────────────
+
+pub(super) fn receive_cstore_rsp<S>(assoc: &mut ServerAssociation<S>) -> Result<u16>
+where
+    S: Read + Write + CloseSocket,
+    ServerAssociation<S>: SyncAssociation<S>,
+{
+    let mut cmd_bytes: Vec<u8> = Vec::new();
+    let mut cmd_complete = false;
+    loop {
+        if cmd_complete {
+            return Ok(DimseCommand::parse(&cmd_bytes)?.status);
+        }
+        let pdu = assoc.receive()
+            .map_err(|e| anyhow!("PDU receive error waiting for C-STORE-RSP: {}", e))?;
+        match pdu {
+            Pdu::PData { data } => {
+                for pdv in data {
+                    if pdv.value_type == PDataValueType::Command {
+                        cmd_bytes.extend_from_slice(&pdv.data);
+                        if pdv.is_last { cmd_complete = true; }
+                    }
+                }
+            }
+            other => return Err(anyhow!("Unexpected PDU waiting for C-STORE-RSP: {:?}", other)),
+        }
+    }
+}
+
+// ── PDV senders ───────────────────────────────────────────────────────────────
+
+pub(super) fn send_command<S>(
+    assoc: &mut ServerAssociation<S>,
+    ctx_id: u8,
+    data: Vec<u8>,
+) -> Result<()>
+where
+    S: Read + Write + CloseSocket,
+    ServerAssociation<S>: SyncAssociation<S>,
+{
+    let bytes = data.len();
+    assoc.send(&Pdu::PData { data: vec![PDataValue {
+        presentation_context_id: ctx_id, value_type: PDataValueType::Command,
+        is_last: true, data,
+    }] }).map_err(|e| anyhow!("Failed to send command PDV: {}", e))?;
+    debug!(ctx_id, bytes, "Sent command PDV");
+    Ok(())
+}
+
+pub(super) fn send_data<S>(
+    assoc: &mut ServerAssociation<S>,
+    ctx_id: u8,
+    data: Vec<u8>,
+) -> Result<()>
+where
+    S: Read + Write + CloseSocket,
+    ServerAssociation<S>: SyncAssociation<S>,
+{
+    let bytes = data.len();
+    assoc.send(&Pdu::PData { data: vec![PDataValue {
+        presentation_context_id: ctx_id, value_type: PDataValueType::Data,
+        is_last: true, data,
+    }] }).map_err(|e| anyhow!("Failed to send data PDV: {}", e))?;
+    debug!(ctx_id, bytes, "Sent data PDV");
+    Ok(())
+}
+
+pub(super) fn send_data_chunked<S>(
+    assoc: &mut ServerAssociation<S>,
+    ctx_id: u8,
+    data: Vec<u8>,
+    max_pdu_length: usize,
+) -> Result<()>
+where
+    S: Read + Write + CloseSocket,
+    ServerAssociation<S>: SyncAssociation<S>,
+{
+    let chunk_size = max_pdu_length.saturating_sub(12).max(512);
+    let total = data.len();
+    if total == 0 {
+        return send_data(assoc, ctx_id, vec![]);
+    }
+    let mut offset = 0usize;
+    while offset < total {
+        let end = (offset + chunk_size).min(total);
+        let is_last = end == total;
+        let chunk = data[offset..end].to_vec();
+        offset = end;
+        assoc.send(&Pdu::PData { data: vec![PDataValue {
+            presentation_context_id: ctx_id, value_type: PDataValueType::Data,
+            is_last, data: chunk,
+        }] }).map_err(|e| anyhow!("Failed to send data PDV chunk: {}", e))?;
+    }
+    debug!(ctx_id, total_bytes = total, "Sent chunked data PDVs");
+    Ok(())
+}
+
+// ── Dataset codec ─────────────────────────────────────────────────────────────
+
+pub(super) fn decode_dataset(data: &[u8], ts_uid: &str) -> Result<InMemDicomObject> {
+    let cursor = std::io::Cursor::new(data);
+    match TransferSyntaxRegistry.get(ts_uid) {
+        Some(ts) => InMemDicomObject::read_dataset_with_ts(cursor, ts)
+            .map_err(|e| anyhow!("Failed to decode dataset (TS={}): {}", ts_uid, e)),
+        None => {
+            warn!(ts_uid, "Unknown TS; falling back to Explicit VR LE");
+            let fallback = TransferSyntaxRegistry.get(EXPLICIT_VR_LE)
+                .ok_or_else(|| anyhow!("Explicit VR LE TS not in registry"))?;
+            InMemDicomObject::read_dataset_with_ts(cursor, fallback)
+                .map_err(|e| anyhow!("Failed to decode dataset (fallback TS): {}", e))
+        }
+    }
+}
+
+pub(super) fn encode_dataset(obj: &InMemDicomObject, ts_uid: &str) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    match TransferSyntaxRegistry.get(ts_uid) {
+        Some(ts) => obj.write_dataset_with_ts(&mut buf, ts)
+            .map_err(|e| anyhow!("Failed to encode dataset (TS={}): {}", ts_uid, e))?,
+        None => {
+            warn!(ts_uid, "Unknown TS; encoding with Explicit VR LE");
+            let fallback = TransferSyntaxRegistry.get(EXPLICIT_VR_LE)
+                .ok_or_else(|| anyhow!("Explicit VR LE TS not in registry"))?;
+            obj.write_dataset_with_ts(&mut buf, fallback)
+                .map_err(|e| anyhow!("Failed to encode dataset (fallback TS): {}", e))?;
+        }
+    }
+    Ok(buf)
+}
+
+/// Extract Study and Series Instance UIDs from raw dataset bytes.
+/// Returns empty strings on failure — used for non-blocking transfer recording only.
+pub(super) fn extract_transfer_uids(data: &[u8], ts: &str) -> (String, String) {
+    const STUDY_UID:  Tag = Tag(0x0020, 0x000D);
+    const SERIES_UID: Tag = Tag(0x0020, 0x000E);
+    match decode_dataset(data, ts) {
+        Ok(obj) => {
+            let st = obj.element_opt(STUDY_UID)
+                .ok().flatten().and_then(|e| e.to_str().ok().map(|s| s.trim().to_string()))
+                .unwrap_or_default();
+            let se = obj.element_opt(SERIES_UID)
+                .ok().flatten().and_then(|e| e.to_str().ok().map(|s| s.trim().to_string()))
+                .unwrap_or_default();
+            (st, se)
+        }
+        Err(_) => (String::new(), String::new()),
+    }
+}

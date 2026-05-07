@@ -1,0 +1,199 @@
+/*
+ * DICOM Broker: A DICOM broker translating DIMSE <-> DICOMWeb
+ * Copyright (C) 2026 IHE-RO Tooling Group
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published by
+ * the Free Software Foundation, version 3.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY. See the GNU Affero General Public License
+ * for more details (https://www.gnu.org/licenses/).
+ */
+//! C-GET-RQ handler and C-STORE sub-operation helper.
+
+use std::io::{Read, Write};
+use std::sync::Arc;
+
+use anyhow::{anyhow, Result};
+use dicom_ul::association::{server::ServerAssociation, CloseSocket, SyncAssociation};
+use tracing::{debug, error, info};
+
+use crate::backend::{Backend, BackendTrait, InstanceData, InstanceId};
+use crate::dimse::{
+    build_cget_rsp_command, build_cstore_rq_command, DimseCommand,
+    STATUS_FAILURE_CANNOT_UNDERSTAND, STATUS_PENDING, STATUS_SUCCESS,
+    STATUS_WARNING_SUBOP_INCOMPLETE,
+};
+use crate::tui::BrokerState;
+use crate::tui::state::TransferEntry;
+
+use super::mapping::{cget_uids, query_level};
+use super::pdu::{
+    decode_dataset, encode_dataset, extract_transfer_uids,
+    find_presentation_context, receive_cstore_rsp,
+    send_command, send_data_chunked,
+};
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn handle_cget<S>(
+    assoc: &mut ServerAssociation<S>,
+    cmd: &DimseCommand,
+    id_bytes: &[u8],
+    ctx_id: u8,
+    ts_uid: &str,
+    backend: &Backend,
+    broker: &Arc<BrokerState>,
+    dest_aet: &str,
+    dest_addr: &str,
+    token: Option<&str>,
+) -> Result<()>
+where
+    S: Read + Write + CloseSocket,
+    ServerAssociation<S>: SyncAssociation<S>,
+{
+    let identifier = tokio::task::block_in_place(|| decode_dataset(id_bytes, ts_uid))?;
+    let level = query_level(&identifier).unwrap_or_else(|| "STUDY".to_string());
+    info!(msg_id = cmd.message_id, level = %level, "Processing C-GET-RQ");
+
+    let (study_uid, series_uid, sop_uid) = cget_uids(&identifier);
+    let study_uid = study_uid.ok_or_else(|| anyhow!("C-GET-RQ missing StudyInstanceUID"))?;
+
+    let id = match level.as_str() {
+        "SERIES" => InstanceId::Series {
+            study_uid,
+            series_uid: series_uid.ok_or_else(|| anyhow!("C-GET SERIES missing SeriesInstanceUID"))?,
+        },
+        "IMAGE" => InstanceId::Instance {
+            study_uid,
+            series_uid: series_uid.ok_or_else(|| anyhow!("C-GET IMAGE missing SeriesInstanceUID"))?,
+            sop_uid: sop_uid.ok_or_else(|| anyhow!("C-GET IMAGE missing SOPInstanceUID"))?,
+        },
+        other => {
+            if other != "STUDY" && other != "PATIENT" {
+                tracing::warn!(level = other, "Unknown QR level for C-GET; defaulting to STUDY");
+            }
+            InstanceId::Study { study_uid }
+        }
+    };
+
+    let mut rx = backend.retrieve(&id, token).await
+        .map_err(|e| anyhow!("C-GET backend retrieve error: {e}"))?;
+
+    let mut completed: u16 = 0;
+    let mut failed: u16 = 0;
+    let mut warnings: u16 = 0;
+    let mut next_msg_id: u16 = cmd.message_id.wrapping_add(1);
+
+    while let Some(result) = rx.recv().await {
+        let instance = match result {
+            Ok(i) => i,
+            Err(e) => { error!(error = %e, "C-GET retrieve error"); failed += 1; continue; }
+        };
+        let InstanceData { sop_class_uid, sop_instance_uid, transfer_syntax, bytes } = instance;
+        let (study_uid, series_uid) = extract_transfer_uids(&bytes, &transfer_syntax);
+        match tokio::task::block_in_place(|| {
+            do_cstore_subop_raw(
+                assoc,
+                &sop_class_uid,
+                &sop_instance_uid,
+                bytes,
+                &transfer_syntax,
+                &mut next_msg_id,
+            )
+        }) {
+            Ok(status) => {
+                update_counters(status, &mut completed, &mut failed, &mut warnings);
+                if status == 0x0000 || status & 0xF000 == 0xB000 {
+                    broker.push_outgoing(TransferEntry {
+                        seq: broker.next_seq(),
+                        sop_instance_uid,
+                        sop_class_uid,
+                        study_instance_uid: study_uid,
+                        series_instance_uid: series_uid,
+                        peer_aet: dest_aet.to_string(),
+                        peer_addr: dest_addr.to_string(),
+                        incoming: false,
+                        time: std::time::SystemTime::now(),
+                    });
+                }
+            }
+            Err(e) => { error!(error = %e, "C-STORE sub-op failed"); failed += 1; }
+        }
+
+        let rsp = build_cget_rsp_command(
+            &cmd.affected_sop_class, cmd.message_id, STATUS_PENDING,
+            0, completed, failed, warnings,
+        );
+        tokio::task::block_in_place(|| send_command(assoc, ctx_id, rsp))?;
+    }
+
+    let final_status = if failed == 0 && warnings == 0 {
+        STATUS_SUCCESS
+    } else if completed == 0 {
+        STATUS_FAILURE_CANNOT_UNDERSTAND
+    } else {
+        STATUS_WARNING_SUBOP_INCOMPLETE
+    };
+
+    info!(msg_id = cmd.message_id, completed, failed, warnings, "Sending C-GET-RSP final");
+    let rsp = build_cget_rsp_command(
+        &cmd.affected_sop_class, cmd.message_id, final_status,
+        0, completed, failed, warnings,
+    );
+    tokio::task::block_in_place(|| send_command(assoc, ctx_id, rsp))?;
+    Ok(())
+}
+
+/// Send one C-STORE sub-op using raw bytes, transcoding only if the stored
+/// transfer syntax differs from the negotiated one.
+/// Must be called inside block_in_place.
+fn do_cstore_subop_raw<S>(
+    assoc: &mut ServerAssociation<S>,
+    sop_class_uid: &str,
+    sop_instance_uid: &str,
+    raw: Vec<u8>,
+    stored_ts: &str,
+    next_msg_id: &mut u16,
+) -> Result<u16>
+where
+    S: Read + Write + CloseSocket,
+    ServerAssociation<S>: SyncAssociation<S>,
+{
+    let (store_ctx_id, negotiated_ts) = find_presentation_context(assoc, sop_class_uid)
+        .ok_or_else(|| anyhow!("No presentation context for SOP class {}", sop_class_uid))?;
+
+    let dataset_bytes = if stored_ts == negotiated_ts {
+        raw
+    } else {
+        let object = decode_dataset(&raw, stored_ts)?;
+        encode_dataset(&object, &negotiated_ts)?
+    };
+
+    let msg_id = *next_msg_id;
+    *next_msg_id = next_msg_id.wrapping_add(1);
+
+    let store_cmd = build_cstore_rq_command(sop_class_uid, msg_id, sop_instance_uid);
+    let send_max_pdu = assoc.requestor_max_pdu_length();
+
+    debug!(sop_instance = %sop_instance_uid, ctx_id = store_ctx_id,
+           ts = %negotiated_ts, bytes = dataset_bytes.len(), "Sending C-STORE-RQ");
+
+    send_command(assoc, store_ctx_id, store_cmd)?;
+    send_data_chunked(assoc, store_ctx_id, dataset_bytes, send_max_pdu as usize)?;
+
+    let status = receive_cstore_rsp(assoc)?;
+    debug!(status, "C-STORE-RSP received");
+    Ok(status)
+}
+
+fn update_counters(status: u16, completed: &mut u16, failed: &mut u16, warnings: &mut u16) {
+    if status == 0x0000 {
+        *completed += 1;
+    } else if status & 0xF000 == 0xB000 {
+        *completed += 1;
+        *warnings += 1;
+    } else {
+        *failed += 1;
+    }
+}
