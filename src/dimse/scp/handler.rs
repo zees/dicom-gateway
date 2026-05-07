@@ -1234,12 +1234,12 @@ mod tests {
         loop {
             match assoc.receive() {
                 Ok(Pdu::PData { data }) => {
-                    if let Some(pdv) = data.into_iter().find(|p| p.value_type == PDataValueType::Command && p.is_last) {
-                        if let Ok(cmd) = DimseCommand::parse(&pdv.data) {
-                            if cmd.status != 0xFF00 && cmd.status != 0xFF01 {
-                                let _ = assoc.release();
-                                return cmd.status;
-                            }
+                    if let Some(pdv) = data.into_iter().find(|p| p.value_type == PDataValueType::Command && p.is_last)
+                        && let Ok(cmd) = DimseCommand::parse(&pdv.data)
+                    {
+                        if cmd.status != 0xFF00 && cmd.status != 0xFF01 {
+                            let _ = assoc.release();
+                            return cmd.status;
                         }
                     }
                 }
@@ -1269,16 +1269,15 @@ mod tests {
             }
             let mut assoc = opts.establish(stream).unwrap();
             let mut pending_cmd: Vec<u8> = Vec::new();
-            let mut pending_pc_id: u8 = 0;
             loop {
                 match assoc.receive() {
                     Ok(Pdu::PData { data }) => {
                         for pdv in &data {
                             match pdv.value_type {
                                 PDataValueType::Command => {
-                                    pending_pc_id = pdv.presentation_context_id;
                                     pending_cmd.extend_from_slice(&pdv.data);
                                     if pdv.is_last {
+                                        let pc_id = pdv.presentation_context_id;
                                         if let Ok((sop_class, sop_instance, msg_id)) =
                                             parse_c_store_rq_command(&pending_cmd)
                                         {
@@ -1286,7 +1285,7 @@ mod tests {
                                             let rsp = build_c_store_rsp(&sop_class, &sop_instance, msg_id, 0x0000);
                                             let _ = assoc.send(&Pdu::PData {
                                                 data: vec![PDataValue {
-                                                    presentation_context_id: pending_pc_id,
+                                                    presentation_context_id: pc_id,
                                                     value_type: PDataValueType::Command,
                                                     is_last: true,
                                                     data: rsp,
