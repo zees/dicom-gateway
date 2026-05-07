@@ -405,14 +405,8 @@ fn build_broker_config(config: &config::Config, config_path: &Path) -> BrokerCon
     };
 
     let has_tls_material = matches!((&config.frontend.tls_cert, &config.frontend.tls_key), (Some(_), Some(_)));
-    let frontend_tls = has_tls_material
-        && match config.frontend.mode {
-            FrontendMode::Dimse => config.frontend.dimse_tls_enabled(),
-            FrontendMode::DicomWeb => config.frontend.dicomweb_tls_enabled(),
-            FrontendMode::Both => {
-                config.frontend.dimse_tls_enabled() || config.frontend.dicomweb_tls_enabled()
-            }
-        };
+    let dimse_tls = has_tls_material && config.frontend.dimse_tls_enabled();
+    let dicomweb_tls = has_tls_material && config.frontend.dicomweb_tls_enabled();
     let frontend_tls_cert = build_frontend_tls_cert_info(config);
 
     BrokerConfig {
@@ -420,7 +414,8 @@ fn build_broker_config(config: &config::Config, config_path: &Path) -> BrokerCon
         dimse_scp,
         dicomweb_frontend,
         dicomweb_frontend_path,
-        frontend_tls,
+        dimse_tls,
+        dicomweb_tls,
         frontend_tls_cert,
         dimse_scu,
         dicomweb_backend,

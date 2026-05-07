@@ -20,7 +20,7 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::{backend::BackendTrait, AppState};
 
@@ -122,11 +122,14 @@ pub async fn get_health(State(state): State<Arc<AppState>>) -> Response {
             Json(serde_json::json!({ "status": "ok" })),
         )
             .into_response(),
-        Err(e) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            [(header::CONTENT_TYPE, "application/dicom+json")],
-            Json(serde_json::json!({ "status": "error", "detail": e.to_string() })),
-        )
-            .into_response(),
+        Err(e) => {
+            warn!(error = %e, "Health check: backend echo failed");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                [(header::CONTENT_TYPE, "application/dicom+json")],
+                Json(serde_json::json!({ "status": "error", "detail": e.to_string() })),
+            )
+                .into_response()
+        }
     }
 }

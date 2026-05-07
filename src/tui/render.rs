@@ -63,7 +63,7 @@ pub fn render(
 
     if let Some(entry) = &ui.detail_entry {
         render_detail_dialog(frame, entry);
-    } else if show_cert_dialog && state.cfg.frontend_tls {
+    } else if show_cert_dialog && (state.cfg.dimse_tls || state.cfg.dicomweb_tls) {
         render_cert_dialog(frame, state);
     }
 
@@ -154,7 +154,7 @@ fn render_config_strip(frame: &mut Frame, state: &BrokerState, area: Rect) {
 
 fn render_scp_compact(frame: &mut Frame, state: &BrokerState, area: Rect) {
     let configured = state.cfg.dimse_scp.is_some();
-    let tls_label = if state.cfg.frontend_tls { " TLS" } else { "" };
+    let tls_label = if state.cfg.dimse_tls { " TLS" } else { "" };
     let block = Block::default()
         .title(format!(" DIMSE SCP{tls_label} "))
         .borders(Borders::ALL)
@@ -178,7 +178,7 @@ fn render_scp_compact(frame: &mut Frame, state: &BrokerState, area: Rect) {
 
 fn render_dw_server_compact(frame: &mut Frame, state: &BrokerState, area: Rect) {
     let configured = state.cfg.dicomweb_frontend.is_some();
-    let tls_label = if state.cfg.frontend_tls { " TLS" } else { "" };
+    let tls_label = if state.cfg.dicomweb_tls { " TLS" } else { "" };
     let block = Block::default()
         .title(format!(" DICOMWeb server{tls_label} "))
         .borders(Borders::ALL)
