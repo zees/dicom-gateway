@@ -40,6 +40,22 @@
 
 ---
 
+## ADR-06: Unified push pipeline for SEND-RS and C-MOVE
+
+**Context:** SEND-RS (Supplement 248) and C-MOVE are semantically equivalent push operations: find matching instances, retrieve them, deliver to a destination. Before unification, separate `execute_send` and `run_cmove_inner` functions duplicated the find → retrieve → deliver logic, and improvements (transcoding, TUI reporting) had to be made in two places.
+
+**Decision:** Introduce `src/push.rs` with `execute_push` as the shared pipeline. A `PushDelivery` enum abstracts over the two delivery strategies. For SEND-RS, `execute_send` is now a thin wrapper that calls `backend.find()` then delegates to `execute_push`. For C-MOVE, `handle_cmove` passes the C-MOVE identifier dataset as a synthetic single-element scope list and uses `PushDelivery::DimseCStore`.
+
+The two delivery strategies differ structurally:
+- **STOW-RS**: streams each instance immediately as it arrives from `backend.retrieve()`.
+- **DIMSE C-STORE**: drains all instances first (to know the exact SOP-class list for presentation-context negotiation), then opens one C-STORE association and delivers all instances in sequence. No connection is opened when the retrieve returns nothing.
+
+Terminal status semantics are handled by callers: `execute_push` uses SEND-RS rules (empty retrieve → Failure); `handle_cmove` applies C-MOVE rules on top of the returned counters (empty sub-operations → Success, per PS3.4 Table C.4-2).
+
+**Consequences:** Bug fixes and capability improvements apply to both protocols automatically. The drain-first DIMSE approach uses more memory for large studies but eliminates unnecessary outbound connections and ensures association negotiation uses the exact SOP-class set.
+
+---
+
 ## ADR-05: Shared TLS certificate for both frontends
 
 **Context:** Running DIMSE SCP and DICOMWeb HTTP simultaneously (archive mode) with separate certificates complicates administration.

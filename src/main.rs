@@ -18,6 +18,7 @@ mod dimse;
 mod dicomweb;
 mod archive;
 mod backend;
+mod push;
 mod tui;
 #[cfg(windows)]
 mod service;

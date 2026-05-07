@@ -35,12 +35,9 @@ use tracing::{debug, error, info, warn};
 
 use crate::{
     backend::{Backend, BackendTrait, FindQuery, InstanceData, InstanceId},
-    config::{Config, DimseClientConfig},
+    config::{Config, DimseClientConfig, RetrieveMethod},
     dimse::auth::BrokerAccessControl,
-    dimse::scu::{
-        client::{establish_association_cstore, establish_association_cstore_tls},
-        cstore::{execute_cstore, find_pc_for_abstract_syntax},
-    },
+    push::{execute_push, PushDelivery},
     tui::{BrokerState, ScpAssocGuard, ScpOp},
     tui::state::TransferEntry,
 };
@@ -56,18 +53,6 @@ use crate::dimse::{
     VERIFICATION_SOP_CLASS,
 };
 use super::mapping::{cget_uids, query_level};
-
-// ── Sub-op instances ──────────────────────────────────────────────────────────
-
-/// A fully-encoded instance ready to be forwarded via C-STORE to a move destination.
-struct CmoveItem {
-    sop_class_uid: String,
-    sop_instance_uid: String,
-    study_instance_uid: String,
-    series_instance_uid: String,
-    dataset_bytes: Vec<u8>,
-    transfer_syntax: String,
-}
 
 /// Extract Study and Series Instance UIDs from raw dataset bytes.
 /// Returns empty strings on failure — used for non-blocking transfer recording only.
@@ -639,69 +624,6 @@ where
 
 // ── C-MOVE ────────────────────────────────────────────────────────────────────
 
-/// Send all `items` to the already-established C-STORE destination association.
-/// Returns `(completed, failed, warnings)`. Must run inside `spawn_blocking`.
-fn run_cmove_inner<S: Read + Write + CloseSocket>(
-    mut assoc: dicom_ul::ClientAssociation<S>,
-    items: Vec<CmoveItem>,
-    move_originator_aet: String,
-    move_originator_msg_id: u16,
-    broker: Arc<BrokerState>,
-    dest_aet: String,
-    dest_addr: String,
-) -> Result<(u16, u16, u16)> {
-    let mut completed = 0u16;
-    let mut failed = 0u16;
-    let warnings = 0u16;
-
-    for (msg_id, item) in items.into_iter().enumerate() {
-        let pc_id = match find_pc_for_abstract_syntax(&assoc, &item.sop_class_uid) {
-            Some(id) => id,
-            None => {
-                warn!(sop_class = %item.sop_class_uid, "No accepted presentation context for C-MOVE sub-op");
-                failed += 1;
-                continue;
-            }
-        };
-        let sop_instance_uid   = item.sop_instance_uid.clone();
-        let sop_class_uid      = item.sop_class_uid.clone();
-        let study_instance_uid = item.study_instance_uid.clone();
-        let series_instance_uid = item.series_instance_uid.clone();
-        match execute_cstore(
-            &mut assoc,
-            pc_id,
-            &item.sop_class_uid,
-            &item.sop_instance_uid,
-            item.dataset_bytes,
-            (msg_id + 1) as u16,
-            Some((move_originator_aet.as_str(), move_originator_msg_id)),
-        ) {
-            Ok(()) => {
-                info!(sop_instance = %sop_instance_uid, "C-MOVE sub-op stored at destination");
-                completed += 1;
-                broker.push_outgoing(TransferEntry {
-                    seq: broker.next_seq(),
-                    sop_instance_uid,
-                    sop_class_uid,
-                    study_instance_uid,
-                    series_instance_uid,
-                    peer_aet: dest_aet.clone(),
-                    peer_addr: dest_addr.clone(),
-                    incoming: false,
-                    time: std::time::SystemTime::now(),
-                });
-            }
-            Err(e) => {
-                warn!(sop_instance = %sop_instance_uid, error = %e, "C-MOVE sub-op failed at destination");
-                failed += 1;
-            }
-        }
-    }
-
-    let _ = assoc.release();
-    Ok((completed, failed, warnings))
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn handle_cmove<S>(
     assoc: &mut ServerAssociation<S>,
@@ -755,139 +677,66 @@ where
             .clone()
     };
 
-    let (study_uid, series_uid, sop_uid) = cget_uids(&identifier);
-    let study_uid = study_uid.ok_or_else(|| anyhow!("C-MOVE missing StudyInstanceUID"))?;
+    // Require DIMSE host/port — destinations with only a send_rs_url cannot be
+    // reached via C-STORE and produce a clear error before any retrieval.
+    let dest_host = dest_cfg.host.clone()
+        .ok_or_else(|| anyhow!("C-MOVE destination {:?} has no DIMSE host configured", dest_cfg.ae_title))?;
+    let dest_port = dest_cfg.port
+        .ok_or_else(|| anyhow!("C-MOVE destination {:?} has no DIMSE port configured", dest_cfg.ae_title))?;
 
-    let id = match level.as_str() {
-        "SERIES" => InstanceId::Series {
-            study_uid,
-            series_uid: series_uid.ok_or_else(|| anyhow!("C-MOVE SERIES missing SeriesInstanceUID"))?,
-        },
-        "IMAGE" => InstanceId::Instance {
-            study_uid,
-            series_uid: series_uid.ok_or_else(|| anyhow!("C-MOVE IMAGE missing SeriesInstanceUID"))?,
-            sop_uid: sop_uid.ok_or_else(|| anyhow!("C-MOVE IMAGE missing SOPInstanceUID"))?,
-        },
-        other => {
-            if other != "STUDY" && other != "PATIENT" {
-                warn!(level = other, "Unknown QR level for C-MOVE; defaulting to STUDY");
-            }
-            InstanceId::Study { study_uid }
-        }
+    let dest_addr = format!("{dest_host}:{dest_port}");
+    let dest_aet  = dest_cfg.ae_title.clone();
+    let cstore_cfg = DimseClientConfig {
+        host: dest_host,
+        port: dest_port,
+        calling_ae_title: config.frontend.scp.ae_title.clone(),
+        called_ae_title: dest_aet.clone(),
+        max_connections: 1,
+        use_tls: Some(dest_cfg.tls_server_name.is_some()),
+        tls_server_name: dest_cfg.tls_server_name.clone(),
+        tls_ca_cert: dest_cfg.tls_ca_cert.clone(),
+        tls_client_cert: dest_cfg.tls_client_cert.clone(),
+        tls_client_key: dest_cfg.tls_client_key.clone(),
+        retrieve_method: RetrieveMethod::CGet,
+        move_aet: None,
+        move_port: None,
     };
 
-    let mut rx = backend.retrieve(&id, token).await
-        .map_err(|e| anyhow!("C-MOVE backend retrieve error: {e}"))?;
-
-    // ── Collect instances from the backend ────────────────────────────────────
-    // C-MOVE must establish the outbound C-STORE association before sending any
-    // data, and association negotiation requires the full SOP-class list upfront.
-    // We therefore drain the receiver completely before connecting to the destination.
-    let mut items: Vec<CmoveItem> = Vec::new();
-    let mut prefetch_failed: u16 = 0;
-
-    while let Some(result) = rx.recv().await {
-        match result {
-            Err(e) => { warn!(error = %e, "C-MOVE: retrieve error for instance"); prefetch_failed += 1; }
-            Ok(instance) => {
-                let (study_uid, series_uid) = extract_transfer_uids(&instance.bytes, &instance.transfer_syntax);
-                items.push(CmoveItem {
-                    sop_class_uid: instance.sop_class_uid,
-                    sop_instance_uid: instance.sop_instance_uid,
-                    study_instance_uid: study_uid,
-                    series_instance_uid: series_uid,
-                    dataset_bytes: instance.bytes,
-                    transfer_syntax: instance.transfer_syntax,
-                });
-            }
-        }
-    }
-
-    info!(instances = items.len(), prefetch_failed, "C-MOVE: collected instances");
-
-    // ── Forward to destination via C-STORE SCU ────────────────────────────────
-    let (completed, mut failed, warnings) = if items.is_empty() {
-        (0u16, 0u16, 0u16)
-    } else {
-        let mut sop_classes: Vec<(String, String)> = items
-            .iter()
-            .map(|i| (i.sop_class_uid.clone(), i.transfer_syntax.clone()))
-            .collect();
-        sop_classes.sort();
-        sop_classes.dedup();
-
-        let calling_ae = config.frontend.scp.ae_title.clone();
-        let dest = dest_cfg.clone();
-        let originator_aet = assoc.peer_ae_title().trim().to_string();
-        let originator_msg_id = cmd.message_id;
-        let broker_clone = Arc::clone(broker);
-        let dest_aet_str  = dest_cfg.ae_title.clone();
-        let dest_host = dest_cfg.host.clone()
-            .ok_or_else(|| anyhow!("C-MOVE destination {:?} has no DIMSE host configured", dest_cfg.ae_title))?;
-        let dest_port = dest_cfg.port
-            .ok_or_else(|| anyhow!("C-MOVE destination {:?} has no DIMSE port configured", dest_cfg.ae_title))?;
-        let dest_addr_str = format!("{dest_host}:{dest_port}");
-        let tok = token.map(String::from);
-
-        tokio::task::spawn_blocking(move || {
-            let cfg = DimseClientConfig {
-                host: dest.host.clone().unwrap_or_default(),
-                port: dest.port.unwrap_or(104),
-                calling_ae_title: calling_ae,
-                called_ae_title: dest.ae_title.clone(),
-                max_connections: 1,
-                use_tls: Some(dest.tls_server_name.is_some()),
-                tls_server_name: dest.tls_server_name.clone(),
-                tls_ca_cert: dest.tls_ca_cert.clone(),
-                tls_client_cert: dest.tls_client_cert.clone(),
-                tls_client_key: dest.tls_client_key.clone(),
-                retrieve_method: crate::config::RetrieveMethod::CGet,
-                move_aet: None,
-                move_port: None,
-            };
-
-            if cfg.use_tls_enabled() {
-                run_cmove_inner(
-                    establish_association_cstore_tls(&cfg, &sop_classes, tok.as_deref())
-                        .map_err(|e| anyhow!("C-MOVE: cannot connect to {}: {}", dest.ae_title, e))?,
-                    items,
-                    originator_aet,
-                    originator_msg_id,
-                    broker_clone,
-                    dest_aet_str,
-                    dest_addr_str,
-                )
-            } else {
-                run_cmove_inner(
-                    establish_association_cstore(&cfg, &sop_classes, tok.as_deref())
-                        .map_err(|e| anyhow!("C-MOVE: cannot connect to {}: {}", dest.ae_title, e))?,
-                    items,
-                    originator_aet,
-                    originator_msg_id,
-                    broker_clone,
-                    dest_aet_str,
-                    dest_addr_str,
-                )
-            }
-        })
-        .await
-        .map_err(|e| anyhow!("C-MOVE spawn_blocking error: {}", e))??
+    let originator_aet = assoc.peer_ae_title().trim().to_string();
+    let delivery = PushDelivery::DimseCStore {
+        cfg: cstore_cfg,
+        broker: Arc::clone(broker),
+        move_originator: Some((originator_aet, cmd.message_id)),
+        dest_aet: dest_aet.clone(),
+        dest_addr,
     };
 
-    failed += prefetch_failed;
+    // Use the C-MOVE identifier as a single scope entry.  execute_push calls
+    // backend.retrieve() once with the scope extracted from the identifier,
+    // which expands to all instances within that study / series / instance.
+    let matches = [identifier];
+    let result = execute_push(backend, &matches, &level, delivery, token, |_| {}).await;
 
-    let final_status = if failed == 0 && warnings == 0 {
+    // Apply C-MOVE terminal status rules (PS3.4 Table C.4-2).
+    // "No sub-operations" (completed=0, failed=0) is SUCCESS for C-MOVE,
+    // unlike SEND-RS where an empty find is Failure.
+    let final_status = if result.failed == 0 && result.warning == 0 {
         STATUS_SUCCESS
-    } else if completed == 0 {
+    } else if result.completed == 0 {
         STATUS_FAILURE_CANNOT_UNDERSTAND
     } else {
         STATUS_WARNING_SUBOP_INCOMPLETE
     };
 
-    info!(msg_id = cmd.message_id, completed, failed, warnings, "Sending C-MOVE-RSP final");
+    info!(
+        msg_id = cmd.message_id,
+        completed = result.completed,
+        failed = result.failed,
+        "Sending C-MOVE-RSP final"
+    );
     let rsp = build_cmove_rsp_command(
         &cmd.affected_sop_class, cmd.message_id, final_status,
-        0, completed, failed, warnings,
+        0, result.completed, result.failed, result.warning,
     );
     tokio::task::block_in_place(|| send_command(assoc, ctx_id, rsp))?;
     Ok(())
