@@ -126,6 +126,8 @@ pub struct BrokerConfig {
     pub dicomweb_backend: Option<String>,
     /// e.g. "/var/lib/dicom-broker/archive"
     pub archive: Option<String>,
+    /// e.g. "2 destinations" or "https://cloud.example.org/stow"
+    pub send_rs: Option<String>,
     /// True when `[auth]` is configured (JWT authentication enforced).
     pub auth_enabled: bool,
 }
@@ -139,6 +141,7 @@ pub struct BrokerState {
     pub scu_active:        AtomicU32,
     pub dw_backend_active: AtomicU32,
     pub archive_active:    AtomicU32,
+    pub send_rs_active:    AtomicU32,
     pub logs:              Mutex<VecDeque<LogLine>>,
     pub incoming:          Mutex<VecDeque<TransferEntry>>,
     pub outgoing:          Mutex<VecDeque<TransferEntry>>,
@@ -154,6 +157,7 @@ impl BrokerState {
             scu_active:        AtomicU32::new(0),
             dw_backend_active: AtomicU32::new(0),
             archive_active:    AtomicU32::new(0),
+            send_rs_active:    AtomicU32::new(0),
             logs:              Mutex::new(VecDeque::with_capacity(1000)),
             incoming:          Mutex::new(VecDeque::new()),
             outgoing:          Mutex::new(VecDeque::new()),
@@ -217,6 +221,9 @@ impl BrokerState {
 
     pub fn inc_archive(&self) { self.archive_active.fetch_add(1, Ordering::Relaxed); }
     pub fn dec_archive(&self) { self.archive_active.fetch_sub(1, Ordering::Relaxed); }
+
+    pub fn inc_send_rs(&self) { self.send_rs_active.fetch_add(1, Ordering::Relaxed); }
+    pub fn dec_send_rs(&self) { self.send_rs_active.fetch_sub(1, Ordering::Relaxed); }
 }
 
 // ── RAII guard for a single SCP association ───────────────────────────────────

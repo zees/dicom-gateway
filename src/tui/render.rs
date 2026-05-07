@@ -136,12 +136,13 @@ fn render_config_strip(frame: &mut Frame, state: &BrokerState, area: Rect) {
         .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
         .areas(fe_area);
 
-    let [scu_a, dw_cli_a, arc_a] = Layout::default()
+    let [scu_a, dw_cli_a, arc_a, send_rs_a] = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([
-            Constraint::Ratio(1, 3),
-            Constraint::Ratio(1, 3),
-            Constraint::Ratio(1, 3),
+            Constraint::Ratio(1, 4),
+            Constraint::Ratio(1, 4),
+            Constraint::Ratio(1, 4),
+            Constraint::Ratio(1, 4),
         ])
         .areas(be_area);
 
@@ -150,6 +151,7 @@ fn render_config_strip(frame: &mut Frame, state: &BrokerState, area: Rect) {
     render_scu_compact(frame, state, scu_a);
     render_dw_client_compact(frame, state, dw_cli_a);
     render_archive_compact(frame, state, arc_a);
+    render_send_rs_compact(frame, state, send_rs_a);
 }
 
 fn render_scp_compact(frame: &mut Frame, state: &BrokerState, area: Rect) {
@@ -263,6 +265,29 @@ fn render_archive_compact(frame: &mut Frame, state: &BrokerState, area: Rect) {
     let lines: Vec<Line> = if let Some(dir) = &state.cfg.archive {
         vec![
             Line::from(format!(" {dir}")),
+            Line::from(format!(" {active} ops")),
+        ]
+    } else {
+        vec![
+            Line::from(Span::styled(" not configured", Style::default().fg(Color::DarkGray))),
+            Line::from(""),
+        ]
+    };
+
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn render_send_rs_compact(frame: &mut Frame, state: &BrokerState, area: Rect) {
+    let configured = state.cfg.send_rs.is_some();
+    let block = Block::default()
+        .title(" SEND-RS ")
+        .borders(Borders::ALL)
+        .style(border_style(configured));
+
+    let active = state.send_rs_active.load(Ordering::Relaxed);
+    let lines: Vec<Line> = if let Some(info) = &state.cfg.send_rs {
+        vec![
+            Line::from(format!(" {info}")),
             Line::from(format!(" {active} ops")),
         ]
     } else {

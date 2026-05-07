@@ -404,6 +404,19 @@ fn build_broker_config(config: &config::Config, config_path: &Path) -> BrokerCon
         _ => None,
     };
 
+    let send_rs_dests: Vec<&str> = config
+        .move_destinations
+        .iter()
+        .filter_map(|d| d.send_rs_url.as_deref())
+        .collect();
+    let send_rs = if send_rs_dests.is_empty() {
+        None
+    } else if send_rs_dests.len() == 1 {
+        Some(send_rs_dests[0].to_string())
+    } else {
+        Some(format!("{} destinations", send_rs_dests.len()))
+    };
+
     let has_tls_material = matches!((&config.frontend.tls_cert, &config.frontend.tls_key), (Some(_), Some(_)));
     let dimse_tls = has_tls_material && config.frontend.dimse_tls_enabled();
     let dicomweb_tls = has_tls_material && config.frontend.dicomweb_tls_enabled();
@@ -420,6 +433,7 @@ fn build_broker_config(config: &config::Config, config_path: &Path) -> BrokerCon
         dimse_scu,
         dicomweb_backend,
         archive,
+        send_rs,
         auth_enabled: config.auth.is_some(),
     }
 }
