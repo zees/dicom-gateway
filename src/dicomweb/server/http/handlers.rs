@@ -20,7 +20,7 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::{backend::BackendTrait, AppState};
 
@@ -47,6 +47,10 @@ static CAPABILITIES: LazyLock<serde_json::Value> = LazyLock::new(|| {
             "STOW-RS": {
                 "description": "Store Instances",
                 "mimeTypes": ["multipart/related; type=\"application/dicom\""]
+            },
+            "SEND-RS": {
+                "description": "Server-side push to a STOW-RS destination (Supplement 248)",
+                "mimeTypes": ["application/dicom+json"]
             }
         }
     })
@@ -108,6 +112,13 @@ pub async fn options_instance_uid(headers: HeaderMap) -> Response {
     options_response("GET, OPTIONS", &headers)
 }
 
+/// `OPTIONS /dicomweb/studies/send-requests/{tx_uid}`
+/// `OPTIONS /dicomweb/studies/{study_uid}/series/send-requests/{tx_uid}`
+/// `OPTIONS /dicomweb/studies/{study_uid}/series/{series_uid}/instances/send-requests/{tx_uid}`
+pub async fn options_send_requests(headers: HeaderMap) -> Response {
+    options_response("GET, POST, OPTIONS", &headers)
+}
+
 /// `GET /health`
 pub async fn get_health(State(state): State<Arc<AppState>>) -> Response {
     info!("Health: Get health state");
@@ -118,11 +129,14 @@ pub async fn get_health(State(state): State<Arc<AppState>>) -> Response {
             Json(serde_json::json!({ "status": "ok" })),
         )
             .into_response(),
-        Err(e) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            [(header::CONTENT_TYPE, "application/dicom+json")],
-            Json(serde_json::json!({ "status": "error", "detail": e.to_string() })),
-        )
-            .into_response(),
+        Err(e) => {
+            warn!(error = %e, "Health check: backend echo failed");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                [(header::CONTENT_TYPE, "application/dicom+json")],
+                Json(serde_json::json!({ "status": "error", "detail": e.to_string() })),
+            )
+                .into_response()
+        }
     }
 }

@@ -18,6 +18,7 @@ mod dimse;
 mod dicomweb;
 mod archive;
 mod backend;
+mod push;
 mod tui;
 #[cfg(windows)]
 mod service;
@@ -228,7 +229,8 @@ pub async fn run_frontend(
                 }
             };
             info!(addr = %fe_cfg.bind_addr, "Frontend: DICOMWeb HTTP server");
-            let state = Arc::new(AppState::new(backend, Arc::clone(&broker), config.auth.clone()));
+            let ttl = fe_cfg.send_request_ttl_secs;
+            let state = Arc::new(AppState::new(backend, Arc::clone(&broker), config.auth.clone(), ttl));
             dicomweb::server::run(fe_cfg, &config.frontend, state, stop_rx).await
         }
         FrontendMode::Both => {
@@ -240,15 +242,16 @@ pub async fn run_frontend(
             })?);
             info!(dir = %arc_cfg.dir.display(), "Backend: local archive (shared)");
 
+            let fe_cfg = config.frontend.dicomweb.clone()
+                .ok_or_else(|| anyhow!("[frontend.dicomweb] section missing"))?;
+
             let scp_backend = Arc::new(Backend::LocalArchive(Arc::clone(&store)));
             let http_state = Arc::new(AppState::new(
                 Backend::LocalArchive(Arc::clone(&store)),
                 Arc::clone(&broker),
                 config.auth.clone(),
+                fe_cfg.send_request_ttl_secs,
             ));
-
-            let fe_cfg = config.frontend.dicomweb.clone()
-                .ok_or_else(|| anyhow!("[frontend.dicomweb] section missing"))?;
             let frontend_cfg = config.frontend.clone();
 
             info!(
@@ -402,14 +405,8 @@ fn build_broker_config(config: &config::Config, config_path: &Path) -> BrokerCon
     };
 
     let has_tls_material = matches!((&config.frontend.tls_cert, &config.frontend.tls_key), (Some(_), Some(_)));
-    let frontend_tls = has_tls_material
-        && match config.frontend.mode {
-            FrontendMode::Dimse => config.frontend.dimse_tls_enabled(),
-            FrontendMode::DicomWeb => config.frontend.dicomweb_tls_enabled(),
-            FrontendMode::Both => {
-                config.frontend.dimse_tls_enabled() || config.frontend.dicomweb_tls_enabled()
-            }
-        };
+    let dimse_tls = has_tls_material && config.frontend.dimse_tls_enabled();
+    let dicomweb_tls = has_tls_material && config.frontend.dicomweb_tls_enabled();
     let frontend_tls_cert = build_frontend_tls_cert_info(config);
 
     BrokerConfig {
@@ -417,7 +414,8 @@ fn build_broker_config(config: &config::Config, config_path: &Path) -> BrokerCon
         dimse_scp,
         dicomweb_frontend,
         dicomweb_frontend_path,
-        frontend_tls,
+        dimse_tls,
+        dicomweb_tls,
         frontend_tls_cert,
         dimse_scu,
         dicomweb_backend,

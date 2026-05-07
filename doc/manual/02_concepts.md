@@ -1,0 +1,260 @@
+# Concepts
+
+## System Context
+
+The broker sits between DICOM clients (PACS workstations, viewers, modalities) and one of three backend targets. A client can speak either the DIMSE wire protocol or the DICOMWeb REST API; the broker translates on the fly regardless of which backend is configured.
+
+```mermaid
+graph LR
+    subgraph Clients
+        C1[DICOM client\nDIMSE]
+        C2[Browser / viewer\nDICOMWeb REST]
+    end
+
+    subgraph dicom-broker
+        FE_DIMSE[DIMSE SCP\nfrontend]
+        FE_WEB[DICOMWeb HTTP\nfrontend]
+        TRAIT[[BackendTrait]]
+        BE_DW[DicomWeb\nbackend]
+        BE_DIMSE[DIMSE SCU\nbackend]
+        BE_ARC[LocalArchive\nbackend]
+    end
+
+    subgraph External targets
+        EXT_DW[DICOMWeb server\nWADO · QIDO · STOW]
+        EXT_PACS[PACS\nDIMSE]
+        DISK[(SQLite + filesystem)]
+    end
+
+    C1 -->|DICOM assoc.| FE_DIMSE
+    C2 -->|HTTP| FE_WEB
+    FE_DIMSE --> TRAIT
+    FE_WEB   --> TRAIT
+    TRAIT --> BE_DW
+    TRAIT --> BE_DIMSE
+    TRAIT --> BE_ARC
+    BE_DW    -->|WADO/QIDO/STOW| EXT_DW
+    BE_DIMSE -->|C-FIND/GET/MOVE/STORE| EXT_PACS
+    BE_ARC   --> DISK
+```
+
+---
+
+## Frontend / Backend Combinations
+
+Each frontend works with every backend. Running both frontends simultaneously (`mode = "both"`) is restricted to the Local Archive backend because both frontends must share the same store instance.
+
+| Frontend \ Backend | DICOMWeb | DIMSE SCU | Local Archive |
+|---|---|---|---|
+| DIMSE SCP | ✓ | ✓ | ✓ |
+| DICOMWeb HTTP | ✓ | ✓ | ✓ |
+| Both (concurrent) | — | — | ✓ |
+
+---
+
+## Operation Mapping
+
+| Inbound | Outbound |
+|---|---|
+| C-FIND | QIDO-RS query / Local Archive lookup |
+| C-GET | WADO-RS retrieve / Local Archive read |
+| C-MOVE | WADO-RS / Local Archive read → C-STORE SCU to move destination |
+| C-STORE | STOW-RS store / Local Archive write |
+| C-ECHO | `GET /health` (fallback: `HEAD /`) |
+| QIDO-RS | C-FIND / Local Archive lookup |
+| WADO-RS | C-GET or C-MOVE / Local Archive read |
+| STOW-RS | C-STORE / Local Archive write |
+
+---
+
+## The BackendTrait — Protocol Abstraction
+
+All protocol translation goes through a single `BackendTrait` interface. The frontend never knows which backend is active; it calls `find`, `retrieve`, `store`, or `echo`, and the backend does the appropriate protocol work.
+
+| Operation | DICOMWeb backend | DIMSE SCU backend | Local Archive backend |
+|---|---|---|---|
+| `echo` | `GET /health` then `HEAD /` | C-ECHO to remote PACS | `SELECT 1` on SQLite |
+| `find` | QIDO-RS query | C-FIND (IMPLICIT_VR_LE) | SQLite SELECT with filters |
+| `retrieve` | WADO-RS streaming | C-GET or C-MOVE per config | File paths from SQLite |
+| `store` | STOW-RS multipart POST | Outbound C-STORE association | Write bytes + SQLite record |
+
+---
+
+## Data Flows
+
+### Query (C-FIND / QIDO-RS)
+
+```mermaid
+sequenceDiagram
+    participant CL as Client
+    participant FE as Frontend
+    participant BE as BackendTrait
+    participant EXT as Backend target
+
+    CL->>FE: C-FIND-RQ / GET /studies?...
+
+    alt DIMSE SCP frontend
+        FE->>FE: decode identifier dataset
+        FE->>FE: extract QueryRetrieveLevel
+    else DICOMWeb HTTP frontend
+        FE->>FE: parse HTTP query params
+        FE->>FE: build identifier bytes
+    end
+
+    FE->>BE: find(FindQuery { level, identifier })
+
+    alt DicomWeb backend
+        BE->>EXT: QIDO-RS GET /studies?...
+        EXT-->>BE: application/dicom+json
+    else DIMSE SCU backend
+        BE->>EXT: C-FIND-RQ
+        EXT-->>BE: C-FIND-RSP pending × N + success
+    else LocalArchive backend
+        BE->>EXT: SQLite SELECT with filters
+    end
+
+    BE-->>FE: Vec<InMemDicomObject>
+
+    alt DIMSE SCP frontend
+        loop for each match
+            FE->>CL: C-FIND-RSP STATUS_PENDING + dataset
+        end
+        FE->>CL: C-FIND-RSP STATUS_SUCCESS
+    else DICOMWeb HTTP frontend
+        FE->>CL: 200 application/dicom+json array
+    end
+```
+
+### Retrieve (C-GET / WADO-RS)
+
+```mermaid
+sequenceDiagram
+    participant CL as Client
+    participant FE as Frontend
+    participant BE as BackendTrait
+    participant EXT as Backend target
+
+    CL->>FE: C-GET-RQ / GET /studies/:uid/...
+    FE->>BE: retrieve(InstanceId::Study|Series|Instance)
+
+    alt DicomWeb backend
+        BE->>EXT: WADO-RS GET /studies/:uid/...
+        EXT-->>BE: multipart stream of DICOM parts
+    else DIMSE SCU backend (C-GET)
+        BE->>EXT: C-GET-RQ
+        EXT-->>BE: C-STORE sub-ops (one per instance)
+    else DIMSE SCU backend (C-MOVE)
+        BE->>EXT: C-MOVE-RQ → move listener
+        EXT-->>BE: C-STORE to move_aet listener
+    else LocalArchive backend
+        BE->>EXT: SQLite lookup → file paths
+        EXT-->>BE: bytes from filesystem
+    end
+
+    BE-->>FE: Vec<InstanceData>
+
+    alt DIMSE SCP frontend (C-GET)
+        loop for each InstanceData
+            FE->>CL: C-STORE-RQ sub-op
+            CL-->>FE: C-STORE-RSP
+            FE->>CL: C-GET-RSP STATUS_PENDING
+        end
+        FE->>CL: C-GET-RSP final status
+    else DICOMWeb HTTP frontend (WADO-RS)
+        FE->>CL: 200 multipart/related
+    end
+```
+
+### SEND-RS (Supplement 248)
+
+A client instructs the broker to push matching instances to a third-party STOW-RS destination. No instance data flows through the client.
+
+```mermaid
+sequenceDiagram
+    participant CL as Client
+    participant FE as DICOMWeb HTTP frontend
+    participant TX as send_requests map
+    participant BG as background task
+    participant BE as BackendTrait
+    participant DST as Destination STOW-RS
+
+    CL->>FE: POST /studies/send-requests/{tx_uid}?destination=URL&filters
+    FE->>TX: register (status=Pending)
+    FE->>BG: spawn execute_send
+    FE-->>CL: 202 Accepted + Retry-After:30 + SendResult{Pending}
+
+    loop for each matching instance
+        BG->>BE: find → retrieve → store_instance
+        BG->>DST: STOW-RS POST
+        BG->>TX: update counters
+    end
+    BG->>TX: update to terminal SendResult
+
+    CL->>FE: GET /studies/send-requests/{tx_uid}
+    FE-->>CL: 200 OK + SendResult{Success|Warning|Failure}
+```
+
+---
+
+## C-MOVE Destination Resolution
+
+When a C-MOVE-RQ arrives, the broker looks up the `MoveDestination` AE title:
+
+```mermaid
+flowchart LR
+    DEST[MoveDestination\nfrom C-MOVE-RQ]
+    RET{starts with\nRET&lt;port&gt;?}
+    AUTO[auto-route to\npeer IP:port\nno TLS]
+    CFG[look up in\nmove_destinations config]
+    NOTFOUND[error: unknown\ndestination]
+    STORE[open C-STORE SCU\nforward instances]
+
+    DEST --> RET
+    RET -->|yes| AUTO --> STORE
+    RET -->|no| CFG
+    CFG -->|found| STORE
+    CFG -->|not found| NOTFOUND
+```
+
+The `RET<port>` convention (e.g., `RET11112`) lets a client pull to itself without any broker-side configuration: the broker routes back to the requesting peer's IP on the given port.
+
+---
+
+## Local Archive — Internal Structure
+
+```mermaid
+graph TD
+    subgraph ArchiveStore
+        DB[(SQLite\ninstances table)]
+        FS[Filesystem\n&lt;dir&gt;/&lt;study&gt;/&lt;series&gt;/&lt;sop&gt;.dcm]
+    end
+
+    DB -.->|file_path| FS
+```
+
+The SQLite `instances` table holds patient, study, series, and instance metadata plus a `file_path` column pointing to the stored `.dcm` file. Indexes exist on `study_uid`, `series_uid`, `patient_id`, and `study_date` to support efficient C-FIND / QIDO-RS queries.
+
+---
+
+## Configuration Hierarchy
+
+```mermaid
+graph TD
+    CFG[config.toml]
+
+    CFG --> FE[frontend]
+    CFG --> BE[backend]
+    CFG --> DWC[dicomweb]
+    CFG --> DIM[dimse_client]
+    CFG --> ARC[archive]
+    CFG --> MV["[[move_destinations]]"]
+    CFG --> AUTH[auth]
+    CFG --> LOG[log]
+
+    FE --> FM["mode: dimse · dicom_web · both"]
+    FE --> SCP["[frontend.scp]"]
+    FE --> FWEB["[frontend.dicomweb]"]
+    FE --> FTLS["tls_cert / tls_key / tls_version_mode"]
+
+    BE --> BM["mode: archive · dicom_web · dimse"]
+```

@@ -39,6 +39,21 @@ impl StowClient {
         }
     }
 
+    /// Construct a `StowClient` pointed at an arbitrary STOW-RS base URL, using
+    /// the OS trust store for TLS.  Used by the SEND-RS origin-server role to
+    /// deliver instances to a caller-supplied destination URL.
+    pub fn new_with_base_url(base_url: &str) -> Result<Self> {
+        let client = tls::build_reqwest_client(OutboundTlsPaths {
+            ca_cert: None,
+            client_cert: None,
+            client_key: None,
+        })?;
+        Ok(Self {
+            base_url: base_url.trim_end_matches('/').to_string(),
+            client,
+        })
+    }
+
     /// Store a DICOM instance via STOW-RS.
     pub async fn store_instance(&self, dicom_bytes: &[u8], token: Option<&str>) -> Result<()> {
         let url = format!("{}/studies", self.base_url);

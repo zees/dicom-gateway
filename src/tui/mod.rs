@@ -133,7 +133,7 @@ fn run_tui_loop(
                             FocusPanel::None => None,
                         };
                     }
-                    KeyCode::Char('c') | KeyCode::Char('C') if state.cfg.frontend_tls => {
+                    KeyCode::Char('c') | KeyCode::Char('C') if state.cfg.dimse_tls || state.cfg.dicomweb_tls => {
                         show_cert_dialog = !show_cert_dialog;
                     }
                     KeyCode::Esc => {

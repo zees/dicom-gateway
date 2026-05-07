@@ -45,15 +45,45 @@ The broker is configured via a TOML file (default: `config.toml`). Run with `--c
 
 **C-MOVE named destinations (`[[move_destinations]]` array):**
 
-| Parameter | TOML Key | Type | Description |
-|-----------|----------|------|-------------|
-| AE title | `ae_title` | string | Move destination AE title (matched against C-MOVE-RQ MoveDestination) |
-| Host | `host` | string | Destination hostname or IP |
-| Port | `port` | integer | Destination TCP port |
-| TLS server name | `tls_server_name` | string | SNI hostname (presence enables TLS) |
-| TLS CA cert | `tls_ca_cert` | path | Custom PEM CA certificate |
-| TLS client cert | `tls_client_cert` | path | PEM client certificate for mTLS |
-| TLS client key | `tls_client_key` | path | PEM private key for mTLS |
+At least one of (`host` + `port`) or `send_rs_url` must be present per entry.
+
+| Parameter | TOML Key | Type | Required | Description |
+|-----------|----------|------|----------|-------------|
+| AE title | `ae_title` | string | Yes | Move destination AE title (matched against C-MOVE-RQ MoveDestination) |
+| Host | `host` | string | Cond. | Destination hostname or IP — required for C-STORE sub-operations |
+| Port | `port` | integer | Cond. | Destination TCP port — required for C-STORE sub-operations |
+| STOW-RS URL | `send_rs_url` | string | Cond. | Base URL of the destination STOW-RS endpoint — enables Alternative Sub-operation Mechanism (Supplement 248, §C.4.2.3.1.1) or C-MOVE Proxy Option (§C.4.2.3.1.2) when implemented |
+| TLS server name | `tls_server_name` | string | No | SNI hostname for DICOM-TLS (presence enables TLS on the DIMSE connection) |
+| TLS CA cert | `tls_ca_cert` | path | No | Custom PEM CA certificate |
+| TLS client cert | `tls_client_cert` | path | No | PEM client certificate for mTLS |
+| TLS client key | `tls_client_key` | path | No | PEM private key for mTLS |
+
+Example — destination reachable only via DIMSE C-STORE (current behaviour, unchanged):
+
+```toml
+[[move_destinations]]
+ae_title = "WORKSTATION"
+host = "192.168.1.20"
+port = 11112
+```
+
+Example — destination reachable via STOW-RS (used once C-MOVE Proxy Option is implemented):
+
+```toml
+[[move_destinations]]
+ae_title = "CLOUD_PACS"
+send_rs_url = "https://cloud.pacs.example.org/wado/studies"
+```
+
+Example — destination with both transport options (mixed-mechanism delivery, Supplement 248 §C.4.2.3.1.1.5):
+
+```toml
+[[move_destinations]]
+ae_title = "REMOTE_PACS"
+host = "remote.pacs.example.org"
+port = 11112
+send_rs_url = "https://remote.pacs.example.org/wado/studies"
+```
 
 **Local Archive settings (used when `backend.mode = "archive"`):**
 
@@ -94,6 +124,25 @@ Uses the same frontend/backend settings as the Retrieve Transaction (§6.3.2.1).
 #### 6.3.2.3 Search Transaction (QIDO-RS) Configuration
 
 Uses the same frontend/backend settings as the Retrieve Transaction (§6.3.2.1).
+
+#### 6.3.2.4 Send Transaction (SEND-RS) Configuration
+
+**Origin Server (frontend):**
+
+| Parameter | TOML Key | Type | Default | Description |
+|-----------|----------|------|---------|-------------|
+| Transaction TTL | `frontend.dicomweb.send_request_ttl_secs` | integer | `3600` | Seconds a completed transaction remains queryable before the GET endpoint returns 410 Gone. Active (Pending) transactions are never expired by TTL. |
+
+The destination URL for each send transaction is supplied by the client as the `destination` query parameter on the POST request; it is not configured on the broker.
+
+Example:
+
+```toml
+[frontend.dicomweb]
+bind_addr = "0.0.0.0:8080"
+path = "/dicomweb"
+send_request_ttl_secs = 1800   # 30 minutes
+```
 
 ## 6.4 Configuration of Media Storage Service
 

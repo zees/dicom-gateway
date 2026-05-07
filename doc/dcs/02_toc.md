@@ -11,6 +11,7 @@
 | 5.1 | Mapping of Services to Application Entities | [05_1_service_mapping.md](05_1_service_mapping.md) |
 | 5.2 | DIMSE Services | [05_2_dimse_services.md](05_2_dimse_services.md) |
 | 5.3 | DICOM Web Services – Studies Service | [05_3_dicomweb_services.md](05_3_dicomweb_services.md) |
+| 5.3.2.5 | Send Transaction (SEND-RS) | [05_3_dicomweb_services.md](05_3_dicomweb_services.md#5325-send-transaction-send-rs) |
 | 6 | Configuration | [06_configuration.md](06_configuration.md) |
 | 7 | Network and Media Communication Details | [07_network_communication.md](07_network_communication.md) |
 | 8 | Security | [08_security.md](08_security.md) |

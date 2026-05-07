@@ -7,7 +7,7 @@
 A configurable DICOM broker written in Rust, bridging DIMSE and DICOMWeb transports, including TLS handling.
 Designed to run as a Windows Service or a Linux systemd service.
 
-![DICOM Broker TUI](architecture/images/broker_tui.png)
+![DICOM Broker TUI](doc/manual/images/broker_tui.png)
 
 ## Features
 
@@ -45,9 +45,9 @@ For the "Local Archive" backend, both frontends can run simultaneously (`fronten
 
 ## Documentation
 
+- [User Manual](doc/manual/index.md) — installation, configuration reference, use cases, TLS, authentication
 - [DICOM Conformance Statement](doc/dcs/02_toc.md)
-- [OpenAPI specification](openapi.yaml) — DICOMweb HTTP frontend (QIDO-RS, WADO-RS, STOW-RS)
-- [Use cases](architecture/usecases.md) — six annotated deployment scenarios with config examples
+- [OpenAPI specification](doc/openapi.yaml) — DICOMweb HTTP frontend (QIDO-RS, WADO-RS, STOW-RS)
 - [arc42 documentation](architecture/arc42/index.md) — goals, constraints, building blocks, decisions, risks, glossary
 
 ---
@@ -63,7 +63,7 @@ Optional JWT Bearer token authentication can be enabled via the `[auth]` config 
 The broker is configured via a TOML file (default: `config.toml`).
 Run with `--config /path/to/config.toml`.
 
-See [architecture/configuration.md](architecture/configuration.md) for the full key reference, TLS options, and C-MOVE destination setup.
+See [doc/manual/03_configuration_reference.md](doc/manual/03_configuration_reference.md) for the full key reference, TLS options, and C-MOVE destination setup.
 
 ---
 

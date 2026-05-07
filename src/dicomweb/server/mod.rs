@@ -15,13 +15,14 @@
 pub mod auth;
 pub mod http;
 pub mod qido;
+pub mod send;
 pub mod stow;
 pub mod wado;
 
 use std::{io::BufReader, net::SocketAddr, sync::{Arc, atomic::{AtomicBool, Ordering}}};
 
 use anyhow::{Context, Result};
-use axum::{extract::State, middleware, response::Response, routing::{get, options}, Router};
+use axum::{extract::State, middleware, response::Response, routing::{get, options, post}, Router};
 use axum_server::tls_rustls::RustlsConfig;
 use tokio::sync::watch;
 use tower_http::trace::TraceLayer;
@@ -109,6 +110,19 @@ pub fn build_router(state: Arc<AppState>, mount_path: &str) -> Router {
         .route("/studies/{study_uid}/series/{series_uid}/instances/{sop_uid}",
             get(wado::handlers::retrieve_instance)
             .options(http::handlers::options_instance_uid))
+        // ── SEND-RS (Supplement 248) ──────────────────────────────────────────
+        .route("/studies/send-requests/{tx_uid}",
+            post(send::handlers::send_studies)
+            .get(send::handlers::check_send_studies)
+            .options(http::handlers::options_send_requests))
+        .route("/studies/{study_uid}/series/send-requests/{tx_uid}",
+            post(send::handlers::send_series_in_study)
+            .get(send::handlers::check_send_series_in_study)
+            .options(http::handlers::options_send_requests))
+        .route("/studies/{study_uid}/series/{series_uid}/instances/send-requests/{tx_uid}",
+            post(send::handlers::send_instances_in_series)
+            .get(send::handlers::check_send_instances_in_series)
+            .options(http::handlers::options_send_requests))
         // ── Health ────────────────────────────────────────────────────────────
         .route("/health", get(http::handlers::get_health));
 
@@ -129,6 +143,7 @@ pub async fn run(
     state: Arc<AppState>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
+    AppState::start_cleanup_task(&state);
     let router = build_router(state, &fe_cfg.path);
     let addr: std::net::SocketAddr = fe_cfg.bind_addr.parse()
         .with_context(|| format!("Invalid bind address: {}", fe_cfg.bind_addr))?;
@@ -254,14 +269,15 @@ mod tests {
             dimse_scp: None,
             dicomweb_frontend: None,
             dicomweb_frontend_path: None,
-            frontend_tls: false,
+            dimse_tls: false,
+            dicomweb_tls: false,
             frontend_tls_cert: None,
             dimse_scu: None,
             dicomweb_backend: None,
             archive: None,
             auth_enabled: false,
         });
-        let state = Arc::new(AppState::new(backend, broker, None));
+        let state = Arc::new(AppState::new(backend, broker, None, 3600));
         let router = build_router(state, "/dicomweb");
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -477,6 +493,156 @@ mod tests {
         let allow = resp.headers().get("allow").and_then(|v| v.to_str().ok()).unwrap_or("");
         assert!(allow.contains("GET") && allow.contains("OPTIONS"), "bad Allow: {allow}");
         assert!(!allow.contains("POST"), "POST must not appear for /{{uid}}: {allow}");
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn options_send_requests_returns_get_post_options() {
+        let (base, handle, _) = start_test_server(true, vec![], vec![]).await;
+        for url in [
+            format!("{base}/dicomweb/studies/send-requests/1.2.3.tx.0"),
+            format!("{base}/dicomweb/studies/1.2.3/series/send-requests/1.2.3.tx.0"),
+            format!("{base}/dicomweb/studies/1.2.3/series/1.2.4/instances/send-requests/1.2.3.tx.0"),
+        ] {
+            let resp = client()
+                .request(reqwest::Method::OPTIONS, &url)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status().as_u16(), 200, "url={url}");
+            let allow = resp.headers().get("allow").and_then(|v| v.to_str().ok()).unwrap_or("");
+            assert!(
+                allow.contains("GET") && allow.contains("POST") && allow.contains("OPTIONS"),
+                "bad Allow for {url}: {allow}"
+            );
+        }
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn options_send_requests_with_accept_returns_capabilities_body() {
+        let (base, handle, _) = start_test_server(true, vec![], vec![]).await;
+        let resp = client()
+            .request(
+                reqwest::Method::OPTIONS,
+                format!("{base}/dicomweb/studies/send-requests/1.2.3.tx.0"),
+            )
+            .header("Accept", "application/dicom+json")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        let send_rs = body
+            .get("studies")
+            .and_then(|s| s.get("SEND-RS"));
+        assert!(send_rs.is_some(), "SEND-RS missing from capabilities body: {body}");
+        handle.abort();
+    }
+
+    // ── SEND-RS ──────────────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn send_post_missing_destination_returns_400() {
+        let (base, handle, _) = start_test_server(true, vec![], vec![]).await;
+        let resp = client()
+            .post(format!("{base}/dicomweb/studies/send-requests/1.2.3.tx.1"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 400);
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn send_post_with_destination_returns_202() {
+        let (base, handle, _) = start_test_server(true, vec![], vec![]).await;
+        let dest = "http%3A%2F%2Fnowhere.example.org%2Fstow";
+        let resp = client()
+            .post(format!("{base}/dicomweb/studies/send-requests/1.2.3.tx.2?destination={dest}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 202);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["00000900"]["Value"][0], 0xFF00, "initial status must be Pending");
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn send_get_unknown_tx_uid_returns_404() {
+        let (base, handle, _) = start_test_server(true, vec![], vec![]).await;
+        let resp = client()
+            .get(format!("{base}/dicomweb/studies/send-requests/no.such.uid"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 404);
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn send_post_duplicate_tx_uid_returns_409() {
+        let (base, handle, _) = start_test_server(true, vec![], vec![]).await;
+        let dest = "http%3A%2F%2Fnowhere.example.org%2Fstow";
+        let url = format!("{base}/dicomweb/studies/send-requests/1.2.3.tx.3?destination={dest}");
+        let r1 = client().post(&url).send().await.unwrap();
+        assert_eq!(r1.status().as_u16(), 202);
+        let r2 = client().post(&url).send().await.unwrap();
+        assert_eq!(r2.status().as_u16(), 409);
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn send_get_after_task_completes_returns_200_with_terminal_status() {
+        let (base, handle, _) = start_test_server(true, vec![], vec![]).await;
+        let dest = "http%3A%2F%2Fnowhere.example.org%2Fstow";
+        client()
+            .post(format!("{base}/dicomweb/studies/send-requests/1.2.3.tx.4?destination={dest}"))
+            .send()
+            .await
+            .unwrap();
+        // Background task with empty find completes almost immediately.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let resp = client()
+            .get(format!("{base}/dicomweb/studies/send-requests/1.2.3.tx.4"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        // Empty find → no instances delivered → Failure (0xA702)
+        assert_eq!(body["00000900"]["Value"][0], 0xA702, "empty find must yield Failure status");
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn send_post_series_scope_returns_202() {
+        let (base, handle, _) = start_test_server(true, vec![], vec![]).await;
+        let dest = "http%3A%2F%2Fnowhere.example.org%2Fstow";
+        let resp = client()
+            .post(format!(
+                "{base}/dicomweb/studies/1.2.3/series/send-requests/1.2.3.tx.5?destination={dest}"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 202);
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn send_post_instances_scope_returns_202() {
+        let (base, handle, _) = start_test_server(true, vec![], vec![]).await;
+        let dest = "http%3A%2F%2Fnowhere.example.org%2Fstow";
+        let resp = client()
+            .post(format!(
+                "{base}/dicomweb/studies/1.2.3/series/1.2.4/instances/send-requests/1.2.3.tx.6?destination={dest}"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 202);
         handle.abort();
     }
 

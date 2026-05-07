@@ -4,8 +4,9 @@ info:
   title: DICOM Broker DICOMweb API
   version: "1.0"
   description: >
-    DICOMweb facade (QIDO-RS, WADO-RS, STOW-RS) that proxies requests to a
-    DICOM archive via DIMSE. Implements a subset of DICOM PS3.18.
+    DICOMweb facade (QIDO-RS, WADO-RS, STOW-RS, SEND-RS) that proxies
+    requests to a DICOM archive via DIMSE or another DICOMweb server.
+    Implements a subset of DICOM PS3.18 and Supplement 248 (SEND-RS).
     Authentication is optional: when the `[auth]` section is present in the
     broker configuration, all DICOMWeb endpoints require an
     `Authorization: Bearer <token>` header. When `[auth]` is absent, all
@@ -26,6 +27,8 @@ tags:
     description: Web Access to DICOM Objects (PS3.18 §6.5)
   - name: STOW-RS
     description: Store Over the Web (PS3.18 §6.6)
+  - name: SEND-RS
+    description: Send Transaction — server-side push to a STOW-RS destination (Supplement 248)
   - name: Health
 
 security:
@@ -355,6 +358,223 @@ paths:
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
 
+  /studies/send-requests/{transactionUID}:
+    post:
+      summary: Start a Send Transaction for all studies matching the filter
+      description: >
+        Supplement 248 SEND-RS. The broker finds matching instances, retrieves
+        them, and delivers them to the `destination` STOW-RS URL asynchronously.
+        Returns 202 Accepted immediately; poll the GET endpoint for progress.
+      tags: [SEND-RS]
+      parameters:
+        - $ref: "#/components/parameters/TransactionUID"
+        - $ref: "#/components/parameters/Destination"
+        - $ref: "#/components/parameters/StudyDate"
+        - $ref: "#/components/parameters/StudyTime"
+        - $ref: "#/components/parameters/AccessionNumber"
+        - $ref: "#/components/parameters/ModalitiesInStudy"
+        - $ref: "#/components/parameters/ReferringPhysicianName"
+        - $ref: "#/components/parameters/PatientName"
+        - $ref: "#/components/parameters/PatientID"
+        - $ref: "#/components/parameters/StudyInstanceUID"
+        - $ref: "#/components/parameters/StudyID"
+        - $ref: "#/components/parameters/StudyDescription"
+      responses:
+        "202":
+          description: >
+            Transaction registered; delivery is running asynchronously.
+            `Retry-After: 30` header is included.
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+                example: 30
+          content:
+            application/dicom+json:
+              schema:
+                $ref: "#/components/schemas/SendResult"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "409":
+          description: A non-expired transaction with the same Transaction UID already exists
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: string
+    get:
+      summary: Check the result of a Send Transaction (studies scope)
+      tags: [SEND-RS]
+      parameters:
+        - $ref: "#/components/parameters/TransactionUID"
+      responses:
+        "200":
+          description: Transaction complete (terminal status)
+          content:
+            application/dicom+json:
+              schema:
+                $ref: "#/components/schemas/SendResult"
+        "202":
+          description: >
+            Transaction still running. `Retry-After: 30` header is included.
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+                example: 30
+          content:
+            application/dicom+json:
+              schema:
+                $ref: "#/components/schemas/SendResult"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: No transaction with this Transaction UID exists
+        "410":
+          $ref: "#/components/responses/Gone"
+
+  /studies/{studyInstanceUID}/series/send-requests/{transactionUID}:
+    post:
+      summary: Start a Send Transaction for all series within a study
+      tags: [SEND-RS]
+      parameters:
+        - $ref: "#/components/parameters/StudyInstanceUIDPath"
+        - $ref: "#/components/parameters/TransactionUID"
+        - $ref: "#/components/parameters/Destination"
+        - $ref: "#/components/parameters/Modality"
+        - $ref: "#/components/parameters/SeriesInstanceUID"
+        - $ref: "#/components/parameters/SeriesNumber"
+        - $ref: "#/components/parameters/SeriesDescription"
+        - $ref: "#/components/parameters/PerformedProcedureStepStartDate"
+      responses:
+        "202":
+          description: Transaction registered; delivery running asynchronously
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+                example: 30
+          content:
+            application/dicom+json:
+              schema:
+                $ref: "#/components/schemas/SendResult"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "409":
+          description: A non-expired transaction with the same Transaction UID already exists
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: string
+    get:
+      summary: Check the result of a Send Transaction (series scope)
+      tags: [SEND-RS]
+      parameters:
+        - $ref: "#/components/parameters/StudyInstanceUIDPath"
+        - $ref: "#/components/parameters/TransactionUID"
+      responses:
+        "200":
+          description: Transaction complete (terminal status)
+          content:
+            application/dicom+json:
+              schema:
+                $ref: "#/components/schemas/SendResult"
+        "202":
+          description: Transaction still running
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+                example: 30
+          content:
+            application/dicom+json:
+              schema:
+                $ref: "#/components/schemas/SendResult"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: No transaction with this Transaction UID exists
+        "410":
+          $ref: "#/components/responses/Gone"
+
+  /studies/{studyInstanceUID}/series/{seriesInstanceUID}/instances/send-requests/{transactionUID}:
+    post:
+      summary: Start a Send Transaction for all instances within a series
+      tags: [SEND-RS]
+      parameters:
+        - $ref: "#/components/parameters/StudyInstanceUIDPath"
+        - $ref: "#/components/parameters/SeriesInstanceUIDPath"
+        - $ref: "#/components/parameters/TransactionUID"
+        - $ref: "#/components/parameters/Destination"
+        - $ref: "#/components/parameters/SOPClassUID"
+        - $ref: "#/components/parameters/SOPInstanceUID"
+        - $ref: "#/components/parameters/InstanceNumber"
+      responses:
+        "202":
+          description: Transaction registered; delivery running asynchronously
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+                example: 30
+          content:
+            application/dicom+json:
+              schema:
+                $ref: "#/components/schemas/SendResult"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "409":
+          description: A non-expired transaction with the same Transaction UID already exists
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: string
+    get:
+      summary: Check the result of a Send Transaction (instances scope)
+      tags: [SEND-RS]
+      parameters:
+        - $ref: "#/components/parameters/StudyInstanceUIDPath"
+        - $ref: "#/components/parameters/SeriesInstanceUIDPath"
+        - $ref: "#/components/parameters/TransactionUID"
+      responses:
+        "200":
+          description: Transaction complete (terminal status)
+          content:
+            application/dicom+json:
+              schema:
+                $ref: "#/components/schemas/SendResult"
+        "202":
+          description: Transaction still running
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+                example: 30
+          content:
+            application/dicom+json:
+              schema:
+                $ref: "#/components/schemas/SendResult"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: No transaction with this Transaction UID exists
+        "410":
+          $ref: "#/components/responses/Gone"
+
 components:
   parameters:
     AcceptCapabilities:
@@ -366,6 +586,30 @@ components:
       description: >
         When set to `application/dicom+json`, the response body contains the
         Capabilities Representation (PS3.18 Annex H).
+
+    # --- SEND-RS parameters ---
+    TransactionUID:
+      name: transactionUID
+      in: path
+      required: true
+      schema:
+        type: string
+      description: >
+        Client-supplied Transaction UID (DICOM UID format recommended,
+        e.g. `1.2.840.10008.5.1.4.1.1.2.1.1234567`). Must be unique among
+        non-expired transactions; reuse returns 409 Conflict.
+
+    Destination:
+      name: destination
+      in: query
+      required: true
+      schema:
+        type: string
+        format: uri
+      description: >
+        Percent-encoded absolute STOW-RS base URL of the delivery destination
+        (e.g. `https%3A%2F%2Fpacs.example.org%2Fwado%2Fstudies`).
+        Supplied by the client; not configured on the broker.
 
     # --- Path parameters ---
     StudyInstanceUIDPath:
@@ -572,6 +816,85 @@ components:
           description: Referenced SOP Sequence
           type: object
 
+    SendResult:
+      type: object
+      description: >
+        Send Request Response Module (Supplement 248, Annex @, Table @.1-1).
+        DICOM JSON object using Group 0000 command tags and tag (0008,0058).
+        All numeric values are wrapped in `{"vr": "US", "Value": [...]}` objects.
+      properties:
+        "00000900":
+          type: object
+          description: >
+            Status (VR=US). 0xFF00=Pending, 0x0000=Success,
+            0xB000=Warning (partial), 0xA702=Failure.
+          properties:
+            vr:
+              type: string
+              example: "US"
+            Value:
+              type: array
+              items:
+                type: integer
+              example: [65280]
+        "00001020":
+          type: object
+          description: Number of remaining sub-operations (VR=US). Present when Pending or remaining > 0.
+          properties:
+            vr:
+              type: string
+              example: "US"
+            Value:
+              type: array
+              items:
+                type: integer
+        "00001021":
+          type: object
+          description: Number of completed sub-operations (VR=US). Always present.
+          properties:
+            vr:
+              type: string
+              example: "US"
+            Value:
+              type: array
+              items:
+                type: integer
+        "00001022":
+          type: object
+          description: Number of failed sub-operations (VR=US). Always present.
+          properties:
+            vr:
+              type: string
+              example: "US"
+            Value:
+              type: array
+              items:
+                type: integer
+        "00001023":
+          type: object
+          description: Number of warning sub-operations (VR=US). Always present.
+          properties:
+            vr:
+              type: string
+              example: "US"
+            Value:
+              type: array
+              items:
+                type: integer
+        "00080058":
+          type: object
+          description: >
+            Failed SOP Instance UID List (VR=UI). Present in terminal responses
+            when one or more instances failed delivery.
+          properties:
+            vr:
+              type: string
+              example: "UI"
+            Value:
+              type: array
+              items:
+                type: string
+
     HealthOk:
       type: object
       properties:
@@ -642,6 +965,11 @@ components:
             properties:
               error:
                 type: string
+
+    Gone:
+      description: >
+        Transaction existed but has exceeded the configured TTL
+        (`send_request_ttl_secs`); the result is no longer available.
 
     ServiceUnavailable:
       description: DICOM backend unreachable or no suitable presentation context

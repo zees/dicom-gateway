@@ -71,9 +71,10 @@ fn run_service(_arguments: Vec<OsString>) -> Result<()> {
         })
         .map_err(|e| anyhow!("Failed to set service status Running: {}", e))?;
 
-    let config = crate::config::load(std::path::Path::new("config.toml"))?;
+    let config_path = std::path::Path::new("config.toml");
+    let config = crate::config::load(config_path)?;
 
-    let broker_cfg = crate::build_broker_config(&config);
+    let broker_cfg = crate::build_broker_config(&config, config_path);
     let broker = crate::tui::BrokerState::new(broker_cfg);
 
     let rt = tokio::runtime::Runtime::new()?;

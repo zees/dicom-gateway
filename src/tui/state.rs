@@ -114,8 +114,10 @@ pub struct BrokerConfig {
     pub dicomweb_frontend: Option<String>,
     /// e.g. "/dicomweb"
     pub dicomweb_frontend_path: Option<String>,
-    /// True when frontend listeners are configured to use TLS.
-    pub frontend_tls: bool,
+    /// True when the DIMSE SCP is configured to use TLS.
+    pub dimse_tls: bool,
+    /// True when the DICOMWeb HTTP frontend is configured to use TLS.
+    pub dicomweb_tls: bool,
     /// Parsed X.509 details for the shared frontend TLS certificate.
     pub frontend_tls_cert: Option<FrontendTlsCertInfo>,
     /// e.g. "pacs.example.com:104 / AET PACS / max 4"
