@@ -112,6 +112,13 @@ pub async fn options_instance_uid(headers: HeaderMap) -> Response {
     options_response("GET, OPTIONS", &headers)
 }
 
+/// `OPTIONS /dicomweb/studies/send-requests/{tx_uid}`
+/// `OPTIONS /dicomweb/studies/{study_uid}/series/send-requests/{tx_uid}`
+/// `OPTIONS /dicomweb/studies/{study_uid}/series/{series_uid}/instances/send-requests/{tx_uid}`
+pub async fn options_send_requests(headers: HeaderMap) -> Response {
+    options_response("GET, POST, OPTIONS", &headers)
+}
+
 /// `GET /health`
 pub async fn get_health(State(state): State<Arc<AppState>>) -> Response {
     info!("Health: Get health state");

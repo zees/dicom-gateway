@@ -113,13 +113,16 @@ pub fn build_router(state: Arc<AppState>, mount_path: &str) -> Router {
         // ── SEND-RS (Supplement 248) ──────────────────────────────────────────
         .route("/studies/send-requests/{tx_uid}",
             post(send::handlers::send_studies)
-            .get(send::handlers::check_send_studies))
+            .get(send::handlers::check_send_studies)
+            .options(http::handlers::options_send_requests))
         .route("/studies/{study_uid}/series/send-requests/{tx_uid}",
             post(send::handlers::send_series_in_study)
-            .get(send::handlers::check_send_series_in_study))
+            .get(send::handlers::check_send_series_in_study)
+            .options(http::handlers::options_send_requests))
         .route("/studies/{study_uid}/series/{series_uid}/instances/send-requests/{tx_uid}",
             post(send::handlers::send_instances_in_series)
-            .get(send::handlers::check_send_instances_in_series))
+            .get(send::handlers::check_send_instances_in_series)
+            .options(http::handlers::options_send_requests))
         // ── Health ────────────────────────────────────────────────────────────
         .route("/health", get(http::handlers::get_health));
 
@@ -490,6 +493,50 @@ mod tests {
         let allow = resp.headers().get("allow").and_then(|v| v.to_str().ok()).unwrap_or("");
         assert!(allow.contains("GET") && allow.contains("OPTIONS"), "bad Allow: {allow}");
         assert!(!allow.contains("POST"), "POST must not appear for /{{uid}}: {allow}");
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn options_send_requests_returns_get_post_options() {
+        let (base, handle, _) = start_test_server(true, vec![], vec![]).await;
+        for url in [
+            format!("{base}/dicomweb/studies/send-requests/1.2.3.tx.0"),
+            format!("{base}/dicomweb/studies/1.2.3/series/send-requests/1.2.3.tx.0"),
+            format!("{base}/dicomweb/studies/1.2.3/series/1.2.4/instances/send-requests/1.2.3.tx.0"),
+        ] {
+            let resp = client()
+                .request(reqwest::Method::OPTIONS, &url)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status().as_u16(), 200, "url={url}");
+            let allow = resp.headers().get("allow").and_then(|v| v.to_str().ok()).unwrap_or("");
+            assert!(
+                allow.contains("GET") && allow.contains("POST") && allow.contains("OPTIONS"),
+                "bad Allow for {url}: {allow}"
+            );
+        }
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn options_send_requests_with_accept_returns_capabilities_body() {
+        let (base, handle, _) = start_test_server(true, vec![], vec![]).await;
+        let resp = client()
+            .request(
+                reqwest::Method::OPTIONS,
+                format!("{base}/dicomweb/studies/send-requests/1.2.3.tx.0"),
+            )
+            .header("Accept", "application/dicom+json")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        let send_rs = body
+            .get("studies")
+            .and_then(|s| s.get("SEND-RS"));
+        assert!(send_rs.is_some(), "SEND-RS missing from capabilities body: {body}");
         handle.abort();
     }
 
