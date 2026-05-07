@@ -1236,11 +1236,10 @@ mod tests {
                 Ok(Pdu::PData { data }) => {
                     if let Some(pdv) = data.into_iter().find(|p| p.value_type == PDataValueType::Command && p.is_last)
                         && let Ok(cmd) = DimseCommand::parse(&pdv.data)
+                        && cmd.status != 0xFF00 && cmd.status != 0xFF01
                     {
-                        if cmd.status != 0xFF00 && cmd.status != 0xFF01 {
-                            let _ = assoc.release();
-                            return cmd.status;
-                        }
+                        let _ = assoc.release();
+                        return cmd.status;
                     }
                 }
                 Ok(Pdu::AbortRQ { .. }) | Err(_) => return 0xC000,
