@@ -1,0 +1,179 @@
+# Configuration Reference
+
+The broker is configured via a TOML file (`config.toml` by default).
+
+```bash
+dicom-broker --config /path/to/config.toml run
+```
+
+See [Use Cases](use_cases/index.md) for complete per-scenario configuration examples.
+
+---
+
+## `[frontend]` — Frontend settings
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `mode` | string | `"dimse"` | `"dimse"`, `"dicom_web"`, or `"both"` (archive backend only) |
+| `tls_cert` | path | — | PEM certificate chain; enables TLS on both frontends when combined with `tls_key` |
+| `tls_key` | path | — | PEM private key matching `tls_cert` |
+| `tls_version_mode` | string | `"tls_1_3"` | `"tls_1_3"`, `"tls_1_3_with_fallback_1_2"`, or `"tls_1_2"` |
+| `tls_dimse_enabled` | bool | auto | Explicitly enable/disable TLS on the DIMSE frontend (default: enabled when cert+key are set) |
+| `tls_dicomweb_enabled` | bool | auto | Explicitly enable/disable TLS on the DICOMWeb frontend (default: enabled when cert+key are set) |
+
+## `[frontend.scp]` — DIMSE SCP listener
+
+Used when `frontend.mode = "dimse"` or `"both"`.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `ae_title` | string | `"DICOM-BROKER"` | AE title the broker advertises |
+| `host` | string | `"0.0.0.0"` | Listener bind address |
+| `port` | integer | `11112` | Listener TCP port (2762 is the IANA well-known port for DICOM-TLS) |
+| `max_pdu_length` | integer | `65535` | Maximum PDU size in bytes |
+| `max_associations` | integer | `10` | Maximum concurrent associations |
+
+## `[frontend.dicomweb]` — DICOMWeb HTTP frontend
+
+Required when `frontend.mode = "dicom_web"` or `"both"`.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `bind_addr` | string | `"0.0.0.0:8080"` | Bind address and port |
+| `path` | string | `"/dicomweb"` | URL path prefix |
+| `send_request_ttl_secs` | integer | `3600` | Seconds a completed SEND-RS transaction remains queryable before returning 410 Gone; active (Pending) transactions are never expired |
+
+---
+
+## `[backend]` — Backend selection
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `mode` | string | `"archive"` | `"archive"`, `"dicom_web"`, or `"dimse"` |
+
+## `[dicomweb]` — DICOMWeb backend
+
+Required when `backend.mode = "dicom_web"`.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `base_url` | string | — | Base URL of the DICOMWeb server (no trailing slash) |
+| `use_tls` | bool | auto | Explicitly enable/disable TLS (default: inferred from `https://` prefix) |
+| `tls_server_name` | string | — | SNI hostname override for TLS verification |
+| `tls_ca_cert` | path | — | Custom CA certificate (default: OS trust store) |
+| `tls_client_cert` | path | — | Client certificate for mutual TLS |
+| `tls_client_key` | path | — | Private key for the client certificate |
+
+## `[dimse_client]` — DIMSE SCU backend
+
+Required when `backend.mode = "dimse"`.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `host` | string | — | Target PACS hostname or IP |
+| `port` | integer | — | Target PACS TCP port |
+| `calling_ae_title` | string | — | Local AE title for outbound connections |
+| `called_ae_title` | string | — | Remote PACS AE title |
+| `max_connections` | integer | `10` | Maximum concurrent connections |
+| `use_tls` | bool | auto | Explicitly enable/disable TLS (default: inferred from presence of TLS fields) |
+| `tls_server_name` | string | — | SNI hostname; presence enables DICOM-TLS |
+| `tls_ca_cert` | path | — | Custom CA certificate (default: OS trust store) |
+| `tls_client_cert` | path | — | Client certificate for mutual TLS |
+| `tls_client_key` | path | — | Private key for the client certificate |
+| `retrieve_method` | string | `"c_get"` | `"c_get"` or `"c_move"` |
+| `move_aet` | string | — | Local AE title for the C-MOVE listener; required when `retrieve_method = "c_move"`. Accepts `RET<port>` convention. |
+| `move_port` | integer | — | TCP port for the local C-MOVE listener; optional when encoded in `move_aet` via `RET<port>` |
+
+## `[archive]` — Local archive backend
+
+Required when `backend.mode = "archive"`.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `dir` | path | — | Directory for the DICOM file store |
+| `accept_any_aet` | bool | `true` | Accept requests from any calling AE title |
+| `allowed_callers` | array | `[]` | Allowlist of allowed callers (see `[[archive.allowed_callers]]`) |
+
+### `[[archive.allowed_callers]]`
+
+| Key | Type | Description |
+|---|---|---|
+| `aet` | string | Allowed calling AE title |
+| `ip` | string | Allowed calling IP address |
+
+---
+
+## `[[move_destinations]]` — C-MOVE routing
+
+C-MOVE is only supported on the DIMSE SCP frontend. When a C-MOVE-RQ arrives, the broker retrieves the requested instances from the backend and pushes them to the move destination via C-STORE SCU. One block per named destination; the AE title is matched case-insensitively against the `MoveDestination` field of incoming C-MOVE-RQ.
+
+| Key | Type | Description |
+|---|---|---|
+| `ae_title` | string | Destination AE title |
+| `host` | string | Target hostname or IP |
+| `port` | integer | Target TCP port |
+| `send_rs_url` | string | Base URL of the destination STOW-RS endpoint (Supplement 248 alternative sub-operation) |
+| `tls_server_name` | string | SNI hostname; presence enables DICOM-TLS for this destination |
+| `tls_ca_cert` | path | Custom CA certificate (default: OS trust store) |
+| `tls_client_cert` | path | Client certificate for mutual TLS |
+| `tls_client_key` | path | Private key for the client certificate |
+
+```toml
+[[move_destinations]]
+ae_title = "WORKSTATION"   # matched against MoveDestination in C-MOVE-RQ
+host    = "192.168.1.20"
+port    = 11112
+
+# Optional — presence of tls_server_name enables DICOM-TLS for this destination
+# tls_server_name  = "workstation.example.org"
+# tls_ca_cert      = "/etc/certs/ca.pem"
+# tls_client_cert  = "/etc/certs/me.pem"
+# tls_client_key   = "/etc/certs/me.key"
+```
+
+Multiple destinations can be configured; the broker matches the AE title case-insensitively.
+
+### Auto-routing — `RET<port>`
+
+When the `MoveDestination` AE title starts with `RET` followed by a decimal port number (e.g., `RET11112`), the broker automatically routes the transfer back to the requesting host without requiring a named destination entry:
+
+- **Host**: IP address of the incoming TCP connection
+- **Port**: the number after `RET`
+- **TLS**: disabled
+
+This allows a client to pull images to itself using an AE title like `RET104` without any broker-side configuration change.
+
+---
+
+## `[log]` — Logging
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `level` | string | `"info"` | `"trace"`, `"debug"`, `"info"`, `"warn"`, or `"error"` |
+| `file` | string / bool | — | Log file path, or `true` to auto-generate a timestamped log file; omit to log to stdout only |
+
+---
+
+## Config GUI
+
+The `dicom-broker-config` graphical application provides a point-and-click editor for `config.toml`. It also handles JWT token generation (plaintext shown once, hash stored). Build with:
+
+```bash
+cargo build --release --bin dicom-broker-config
+```
+
+### Broker Configuration tab
+
+![Broker Configuration](images/config_broker.png)
+
+> _**[Screenshot]** — The Broker Configuration tab shows frontend/backend mode selection, AE title, host and port fields, and backend URL._
+
+### Archive Configuration tab
+
+![Archive Configuration](images/config_archive.png)
+
+> _**[Screenshot]** — The Archive Configuration tab shows the archive directory path and allowed-callers list._
+
+> _**[Screenshot needed]** — Auth tab: list of registered clients, "Generate token" button, token hash display._
+
+> _**[Screenshot needed]** — TLS tab: certificate and key path fields, TLS version selector._
