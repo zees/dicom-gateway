@@ -210,7 +210,7 @@ where
     S: Read + Write + CloseSocket,
     ServerAssociation<S>: SyncAssociation<S>,
 {
-    let chunk_size = max_pdu_length.saturating_sub(12).max(512);
+    let chunk_size = max_pdu_length.saturating_sub(6).max(512);
     let total = data.len();
     if total == 0 {
         return send_data(assoc, ctx_id, vec![]);
