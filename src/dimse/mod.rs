@@ -141,6 +141,36 @@ pub const STORAGE_SOP_CLASSES: &[&str] = &[
 
     ];
 
+/// RT storage SOP classes — all share a tendency toward large attribute values
+/// (DVH Data, pixel data grids) that exceed the Explicit VR 16-bit length limit.
+pub const RT_SOP_CLASSES: &[&str] = &[
+    "1.2.840.10008.5.1.4.1.1.481.1",   // RT Image Storage
+    "1.2.840.10008.5.1.4.1.1.481.2",   // RT Dose Storage
+    "1.2.840.10008.5.1.4.1.1.481.3",   // RT Structure Set Storage
+    "1.2.840.10008.5.1.4.1.1.481.4",   // RTBeamsTreatmentRecordStorage
+    "1.2.840.10008.5.1.4.1.1.481.5",   // RT Plan Storage
+    "1.2.840.10008.5.1.4.1.1.481.6",   // RTBrachyTreatmentRecordStorage
+    "1.2.840.10008.5.1.4.1.1.481.7",   // RTTreatmentSummaryRecordStorage
+    "1.2.840.10008.5.1.4.1.1.481.8",   // RTIonPlanStorage
+    "1.2.840.10008.5.1.4.1.1.481.9",   // RTIonBeamsTreatmentRecordStorage
+    "1.2.840.10008.5.1.4.1.1.481.10",  // RTPhysicianIntentStorage
+    "1.2.840.10008.5.1.4.1.1.481.11",  // RTSegmentAnnotationStorage
+    "1.2.840.10008.5.1.4.1.1.481.12",  // RTRadiationSetStorage
+    "1.2.840.10008.5.1.4.1.1.481.13",  // CArmPhotonElectronRadiationStorage
+    "1.2.840.10008.5.1.4.1.1.481.14",  // TomotherapeuticRadiationStorage
+    "1.2.840.10008.5.1.4.1.1.481.15",  // RoboticArmRadiationStorage
+    "1.2.840.10008.5.1.4.1.1.481.18",  // TomotherapeuticRadiationRecordStorage
+    "1.2.840.10008.5.1.4.1.1.481.19",  // CArmPhotonElectronRadiationRecordStorage
+    "1.2.840.10008.5.1.4.1.1.481.20",  // RoboticArmRadiationRecordStorage
+    "1.2.840.10008.5.1.4.1.1.481.21",  // RTRadiationSetDeliveryInstructionStorage
+    "1.2.840.10008.5.1.4.1.1.481.22",  // RTTreatmentPreparationStorage
+    "1.2.840.10008.5.1.4.1.1.481.23",  // EnhancedRTImageStorage
+    "1.2.840.10008.5.1.4.1.1.481.24",  // EnhancedContinuousRTImageStorage
+    "1.2.840.10008.5.1.4.1.1.481.25",  // RTPatientPositionAcquisitionInstructionStorage
+    "1.2.840.10008.5.1.4.34.7",        // RTBeamsDeliveryInstructionStorage
+    "1.2.840.10008.5.1.4.34.10",       // RTBrachyApplicationSetupDeliveryInstructionsStorage
+];
+
 // ── Transfer syntax UIDs ──────────────────────────────────────────────────────
 
 pub const IMPLICIT_VR_LE: &str = "1.2.840.10008.1.2";

@@ -15,7 +15,7 @@
 use std::io::{Read, Write};
 
 use anyhow::{anyhow, Result};
-use dicom_core::Tag;
+use dicom_core::{header::Header, DataElement, PrimitiveValue, Tag, VR};
 use dicom_encoding::transfer_syntax::TransferSyntaxIndex;
 use dicom_object::InMemDicomObject;
 use dicom_transfer_syntax_registry::TransferSyntaxRegistry;
@@ -27,6 +27,7 @@ use tracing::{debug, warn};
 
 use crate::dimse::{
     DimseCommand, C_ECHO_RQ, C_FIND_RQ, C_GET_RQ, C_MOVE_RQ, C_STORE_RQ, EXPLICIT_VR_LE,
+    IMPLICIT_VR_LE, RT_SOP_CLASSES,
 };
 
 // ── Association message type ──────────────────────────────────────────────────
@@ -125,12 +126,25 @@ pub(super) fn find_presentation_context<S: Read + Write + CloseSocket>(
     sop_class_uid: &str,
 ) -> Option<(u8, String)> {
     use dicom_ul::pdu::PresentationContextResultReason;
-    assoc.presentation_contexts().iter()
-        .find(|pc| {
+
+    let accepted: Vec<_> = assoc
+        .presentation_contexts()
+        .iter()
+        .filter(|pc| {
             pc.abstract_syntax == sop_class_uid
                 && pc.reason == PresentationContextResultReason::Acceptance
         })
-        .map(|pc| (pc.id, pc.transfer_syntax.clone()))
+        .collect();
+
+    // For RT SOP classes prefer Implicit VR LE to avoid transcoding issues with
+    // attributes whose values exceed the Explicit VR 16-bit length limit (e.g. DVH Data).
+    if RT_SOP_CLASSES.contains(&sop_class_uid) {
+        if let Some(pc) = accepted.iter().find(|pc| pc.transfer_syntax == IMPLICIT_VR_LE) {
+            return Some((pc.id, pc.transfer_syntax.clone()));
+        }
+    }
+
+    accepted.first().map(|pc| (pc.id, pc.transfer_syntax.clone()))
 }
 
 // ── C-STORE-RSP receiver (used by C-GET sub-ops) ─────────────────────────────
@@ -248,6 +262,20 @@ pub(super) fn decode_dataset(data: &[u8], ts_uid: &str) -> Result<InMemDicomObje
 }
 
 pub(super) fn encode_dataset(obj: &InMemDicomObject, ts_uid: &str) -> Result<Vec<u8>> {
+    // Implicit VR LE uses 4-byte length fields for all elements, so any value length is
+    // representable. Explicit VR transfer syntaxes use a 2-byte length field for a subset
+    // of VRs (max 65534 bytes). dicom-encoding silently truncates lengths that exceed u16,
+    // producing corrupt headers. Per PS3.5 §6.2.2 we promote those elements to VR=UN,
+    // which always uses a 4-byte length field.
+    let mut cloned;
+    let obj = if ts_uid != IMPLICIT_VR_LE {
+        cloned = obj.clone();
+        promote_oversized_to_un(&mut cloned);
+        &cloned
+    } else {
+        obj
+    };
+
     let mut buf = Vec::new();
     match TransferSyntaxRegistry.get(ts_uid) {
         Some(ts) => obj.write_dataset_with_ts(&mut buf, ts)
@@ -261,6 +289,59 @@ pub(super) fn encode_dataset(obj: &InMemDicomObject, ts_uid: &str) -> Result<Vec
         }
     }
     Ok(buf)
+}
+
+/// Walk `obj` (and all nested sequence items recursively) and replace any short-VR element
+/// whose serialised byte length exceeds 65534 with a VR=UN element carrying the same raw
+/// bytes.  Must be called on a clone — it mutates in place.
+///
+/// Short-VR types (AE AS AT CS DA DS DT FL FD IS LO LT PN SH SL SS ST TM UI UL US) use a
+/// 2-byte length field in Explicit VR transfer syntaxes. VR=UN always uses a 4-byte field.
+fn promote_oversized_to_un(obj: &mut InMemDicomObject) {
+    const LIMIT: usize = 65534;
+
+    // ── 1. Fix oversized primitives at this level ─────────────────────────────
+    let to_replace: Vec<(Tag, Vec<u8>)> = obj
+        .iter()
+        .filter(|e| uses_short_length_in_explicit_vr(e.vr()))
+        .filter_map(|e| {
+            e.to_bytes()
+                .ok()
+                .filter(|b| b.len() > LIMIT)
+                .map(|b| (e.tag(), b.into_owned()))
+        })
+        .collect();
+
+    for (tag, bytes) in to_replace {
+        warn!(tag = ?tag, len = bytes.len(), "Promoting oversized element to VR=UN for Explicit VR encoding (PS3.5 §6.2.2)");
+        obj.put(DataElement::new(tag, VR::UN, PrimitiveValue::from(bytes)));
+    }
+
+    // ── 2. Recurse into sequence items ────────────────────────────────────────
+    let sq_tags: Vec<Tag> = obj
+        .iter()
+        .filter(|e| e.vr() == VR::SQ)
+        .map(|e| e.tag())
+        .collect();
+
+    for sq_tag in sq_tags {
+        obj.update_value(sq_tag, |v| {
+            if let Some(items) = v.items_mut() {
+                for item in items.iter_mut() {
+                    promote_oversized_to_un(item);
+                }
+            }
+        });
+    }
+}
+
+fn uses_short_length_in_explicit_vr(vr: VR) -> bool {
+    matches!(
+        vr,
+        VR::AE | VR::AS | VR::AT | VR::CS | VR::DA | VR::DS | VR::DT
+            | VR::FL | VR::FD | VR::IS | VR::LO | VR::LT | VR::PN | VR::SH
+            | VR::SL | VR::SS | VR::ST | VR::TM | VR::UI | VR::UL | VR::US
+    )
 }
 
 /// Extract Study and Series Instance UIDs from raw dataset bytes.
