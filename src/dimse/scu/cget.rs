@@ -65,24 +65,56 @@ pub fn find_study_root_get_pc<S: Read + Write + CloseSocket>(assoc: &ClientAssoc
 
 // ─── PDU helpers ─────────────────────────────────────────────────────────────
 
+/// Collects P-DATA PDV fragments of the requested `want` type until `is_last`.
+///
+/// PDV items of a different type that arrive in the same P-DATA-TF PDU are
+/// stored in `spillover` so the next call can consume them without losing data.
+/// This handles PACS implementations that pack Command + Data PDVs in a single
+/// P-DATA-TF (valid per DICOM PS3.8 §9.3.5).
 #[allow(unused_assignments)]
 fn collect_pdata<S: Read + Write + CloseSocket>(
     assoc: &mut ClientAssociation<S>,
     want: PDataValueType,
+    spillover: &mut Vec<PDataValue>,
 ) -> Result<(u8, Vec<u8>)> {
     let mut buf = Vec::new();
     let mut pc_id = 0u8;
+
+    // First drain any matching items left over from a previous call
+    let prev = std::mem::take(spillover);
+    let mut leftover = Vec::new();
+    for item in prev {
+        if item.value_type == want {
+            pc_id = item.presentation_context_id;
+            buf.extend_from_slice(&item.data);
+            if item.is_last {
+                spillover.extend(leftover);
+                return Ok((pc_id, buf));
+            }
+        } else {
+            leftover.push(item);
+        }
+    }
+    spillover.extend(leftover);
+
     loop {
         match assoc.receive().map_err(|e| BrokerError::Dimse(e.to_string()))? {
             Pdu::PData { data } => {
+                let mut done = false;
                 for item in data {
-                    if item.value_type == want {
+                    if !done && item.value_type == want {
                         pc_id = item.presentation_context_id;
                         buf.extend_from_slice(&item.data);
                         if item.is_last {
-                            return Ok((pc_id, buf));
+                            done = true;
+                            // Don't return yet — drain remaining items to spillover
                         }
+                    } else {
+                        spillover.push(item);
                     }
+                }
+                if done {
+                    return Ok((pc_id, buf));
                 }
             }
             other => {
@@ -132,9 +164,10 @@ pub fn execute_cget<S: Read + Write + CloseSocket>(
     })?;
 
     let mut results: Vec<CGetResult> = Vec::new();
+    let mut spillover: Vec<PDataValue> = Vec::new();
 
     loop {
-        let (recv_pc_id, cmd_bytes) = collect_pdata(assoc, PDataValueType::Command)?;
+        let (recv_pc_id, cmd_bytes) = collect_pdata(assoc, PDataValueType::Command, &mut spillover)?;
         let cmd_field = parse_command_field(&cmd_bytes)
             .map_err(|e| BrokerError::DicomParse(e.to_string()))?;
         debug!(cmd_field = format!("0x{cmd_field:04X}"), recv_pc_id, "Received command in C-GET loop");
@@ -148,7 +181,7 @@ pub fn execute_cget<S: Read + Write + CloseSocket>(
                 debug!(sop_instance = %sop_instance, "Receiving C-STORE-RQ sub-operation");
 
                 let (data_pc_id, dataset_bytes) =
-                    collect_pdata(assoc, PDataValueType::Data)?;
+                    collect_pdata(assoc, PDataValueType::Data, &mut spillover)?;
 
                 let ts_uid = assoc
                     .presentation_contexts()

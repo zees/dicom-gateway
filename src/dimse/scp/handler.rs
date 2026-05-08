@@ -832,7 +832,7 @@ mod tests {
             ]);
             let results = execute_cget(&mut assoc, pc_id, 1, id).unwrap();
             assert_eq!(results.len(), 2);
-            assoc.release().unwrap();
+            let _ = assoc.release(); // SCP may close first
         });
 
         let stream = tokio::task::spawn_blocking(move || listener.accept().unwrap().0)
