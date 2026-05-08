@@ -138,10 +138,10 @@ pub(super) fn find_presentation_context<S: Read + Write + CloseSocket>(
 
     // For RT SOP classes prefer Implicit VR LE to avoid transcoding issues with
     // attributes whose values exceed the Explicit VR 16-bit length limit (e.g. DVH Data).
-    if RT_SOP_CLASSES.contains(&sop_class_uid) {
-        if let Some(pc) = accepted.iter().find(|pc| pc.transfer_syntax == IMPLICIT_VR_LE) {
-            return Some((pc.id, pc.transfer_syntax.clone()));
-        }
+    if RT_SOP_CLASSES.contains(&sop_class_uid)
+        && let Some(pc) = accepted.iter().find(|pc| pc.transfer_syntax == IMPLICIT_VR_LE)
+    {
+        return Some((pc.id, pc.transfer_syntax.clone()));
     }
 
     accepted.first().map(|pc| (pc.id, pc.transfer_syntax.clone()))
