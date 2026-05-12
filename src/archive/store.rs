@@ -298,6 +298,7 @@ pub struct InstanceMetadata {
     pub treatment_site: Option<String>,
 }
 
+#[derive(Default)]
 pub struct CfindFilters {
     pub patient_name: Option<String>,
     pub patient_id: Option<String>,

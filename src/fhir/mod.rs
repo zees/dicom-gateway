@@ -1,0 +1,51 @@
+/*
+ * DICOM Broker: A DICOM broker translating DIMSE <-> DICOMWeb
+ * Copyright (C) 2026 IHE-RO Tooling Group
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published by
+ * the Free Software Foundation, version 3.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY. See the GNU Affero General Public License
+ * for more details (https://www.gnu.org/licenses/).
+ */
+//! FHIR R4 frontend — Patient and ImagingStudy resources over the local archive.
+//!
+//! Only available when `backend.mode = "archive"`.  Configure with:
+//!
+//! ```toml
+//! [frontend.fhir]
+//! path = "/fhir"                                    # default
+//! dicomweb_endpoint_url = "http://host:8080/dicomweb"
+//! ```
+//!
+//! Supported endpoints:
+//! - `GET /fhir/metadata`           → CapabilityStatement
+//! - `GET /fhir/Patient`            → Bundle (search)
+//! - `GET /fhir/Patient/:id`        → Patient (read)
+//! - `GET /fhir/ImagingStudy`       → Bundle (search)
+//! - `GET /fhir/ImagingStudy/:id`   → ImagingStudy (read)
+
+pub mod handlers;
+pub mod mapping;
+pub mod types;
+
+use std::sync::Arc;
+
+use axum::{routing::get, Router};
+
+use crate::app_state::AppState;
+
+/// Build the FHIR sub-router with `Arc<AppState>` as its state type.
+///
+/// State is NOT bound here — the caller's outer router provides it via
+/// `.with_state()` so that nesting works without a type mismatch.
+pub fn build_fhir_router() -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/metadata", get(handlers::capability_statement))
+        .route("/Patient", get(handlers::search_patient))
+        .route("/Patient/{id}", get(handlers::read_patient))
+        .route("/ImagingStudy", get(handlers::search_imaging_study))
+        .route("/ImagingStudy/{id}", get(handlers::read_imaging_study))
+}

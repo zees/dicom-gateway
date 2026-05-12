@@ -18,6 +18,7 @@ mod dimse;
 mod dicomweb;
 mod archive;
 mod backend;
+mod fhir;
 mod push;
 mod tui;
 #[cfg(windows)]
@@ -230,7 +231,12 @@ pub async fn run_frontend(
             };
             info!(addr = %fe_cfg.bind_addr, "Frontend: DICOMWeb HTTP server");
             let ttl = fe_cfg.send_request_ttl_secs;
-            let state = Arc::new(AppState::new(backend, Arc::clone(&broker), config.auth.clone(), ttl));
+            let fhir_endpoint = config.frontend.fhir.as_ref()
+                .and_then(|f| f.dicomweb_endpoint_url.clone());
+            let state = Arc::new(
+                AppState::new(backend, Arc::clone(&broker), config.auth.clone(), ttl)
+                    .with_fhir_endpoint(fhir_endpoint),
+            );
             dicomweb::server::run(fe_cfg, &config.frontend, state, stop_rx).await
         }
         FrontendMode::Both => {
@@ -246,12 +252,17 @@ pub async fn run_frontend(
                 .ok_or_else(|| anyhow!("[frontend.dicomweb] section missing"))?;
 
             let scp_backend = Arc::new(Backend::LocalArchive(Arc::clone(&store)));
-            let http_state = Arc::new(AppState::new(
-                Backend::LocalArchive(Arc::clone(&store)),
-                Arc::clone(&broker),
-                config.auth.clone(),
-                fe_cfg.send_request_ttl_secs,
-            ));
+            let fhir_endpoint = config.frontend.fhir.as_ref()
+                .and_then(|f| f.dicomweb_endpoint_url.clone());
+            let http_state = Arc::new(
+                AppState::new(
+                    Backend::LocalArchive(Arc::clone(&store)),
+                    Arc::clone(&broker),
+                    config.auth.clone(),
+                    fe_cfg.send_request_ttl_secs,
+                )
+                .with_fhir_endpoint(fhir_endpoint),
+            );
             let frontend_cfg = config.frontend.clone();
 
             info!(
@@ -387,6 +398,13 @@ fn build_broker_config(config: &config::Config, config_path: &Path) -> BrokerCon
         _ => None,
     };
 
+    let fhir_frontend_path = match config.frontend.mode {
+        FrontendMode::DicomWeb | FrontendMode::Both => config
+            .frontend.fhir.as_ref()
+            .map(|f| f.path.clone()),
+        _ => None,
+    };
+
     let dimse_scu = match config.backend.mode {
         BackendMode::Dimse => config.dimse_client.as_ref().map(|c| {
             format!("{}:{} / {} / max {}", c.host, c.port, c.called_ae_title, c.max_connections)
@@ -414,6 +432,7 @@ fn build_broker_config(config: &config::Config, config_path: &Path) -> BrokerCon
         dimse_scp,
         dicomweb_frontend,
         dicomweb_frontend_path,
+        fhir_frontend_path,
         dimse_tls,
         dicomweb_tls,
         frontend_tls_cert,

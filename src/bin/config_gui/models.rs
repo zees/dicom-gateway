@@ -36,6 +36,15 @@ pub struct FrontendEdit {
 }
 
 #[derive(Default)]
+pub struct FhirEdit {
+    pub enabled: bool,
+    pub path: String,
+    /// Host (or host:port) entered by the user for the DICOMweb endpoint URL
+    /// embedded in ImagingStudy.endpoint.  Scheme, port and path are derived.
+    pub dicomweb_host: String,
+}
+
+#[derive(Default)]
 pub struct BackendEdit {
     pub mode: usize, // 0=archive 1=dicomweb 2=dimse
 }
@@ -128,6 +137,7 @@ pub struct ConfigApp {
     pub startup_files: Option<Vec<PathBuf>>,
     pub scp: ScpEdit,
     pub frontend: FrontendEdit,
+    pub fhir: FhirEdit,
     pub backend: BackendEdit,
     pub dw_backend: DicomWebBackendEdit,
     pub archive: ArchiveEdit,

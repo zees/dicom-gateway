@@ -114,6 +114,8 @@ pub struct BrokerConfig {
     pub dicomweb_frontend: Option<String>,
     /// e.g. "/dicomweb"
     pub dicomweb_frontend_path: Option<String>,
+    /// e.g. "/fhir" — set when the FHIR R4 frontend is enabled alongside DICOMweb.
+    pub fhir_frontend_path: Option<String>,
     /// True when the DIMSE SCP is configured to use TLS.
     pub dimse_tls: bool,
     /// True when the DICOMWeb HTTP frontend is configured to use TLS.

@@ -398,6 +398,7 @@ mod tests {
             dicomweb_backend: None,
             archive: None,
             auth_enabled: false,
+            fhir_frontend_path: None,
         })
     }
 

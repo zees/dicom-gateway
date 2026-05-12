@@ -28,7 +28,7 @@ use tokio::sync::watch;
 use tower_http::trace::TraceLayer;
 use tracing::{info, warn};
 
-use crate::{app_state::AppState, config::{DicomWebFrontendConfig, FrontendConfig}};
+use crate::{app_state::AppState, config::{DicomWebFrontendConfig, FrontendConfig, FhirFrontendConfig}};
 
 #[derive(Clone)]
 struct InFlightHttpRequest {
@@ -83,7 +83,11 @@ fn normalize_mount_path(path: &str) -> String {
     normalized
 }
 
-pub fn build_router(state: Arc<AppState>, mount_path: &str) -> Router {
+pub fn build_router(
+    state: Arc<AppState>,
+    mount_path: &str,
+    fhir_cfg: Option<&FhirFrontendConfig>,
+) -> Router {
     let mount_path = normalize_mount_path(mount_path);
 
     let dicomweb_routes = Router::new()
@@ -129,12 +133,38 @@ pub fn build_router(state: Arc<AppState>, mount_path: &str) -> Router {
     let dicomweb_routes = dicomweb_routes
         .layer(middleware::from_fn_with_state(Arc::clone(&state), auth::require_auth));
 
-    Router::new()
+    let mut router = Router::new()
         .route("/health", get(http::handlers::get_health))
-        .nest(&mount_path, dicomweb_routes)
+        .nest(&mount_path, dicomweb_routes);
+
+    if let Some(fhir) = fhir_cfg {
+        let fhir_path = normalize_fhir_path(&fhir.path);
+        let fhir_routes = crate::fhir::build_fhir_router()
+            .layer(middleware::from_fn_with_state(Arc::clone(&state), auth::require_auth));
+        router = router.nest(&fhir_path, fhir_routes);
+        tracing::info!(path = %fhir_path, "FHIR frontend mounted");
+    }
+
+    router
         .layer(middleware::from_fn_with_state(Arc::clone(&state), track_http_request))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
+}
+
+fn normalize_fhir_path(path: &str) -> String {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed == "/" {
+        return "/fhir".to_string();
+    }
+    let mut normalized = if trimmed.starts_with('/') {
+        trimmed.to_string()
+    } else {
+        format!("/{trimmed}")
+    };
+    while normalized.len() > 1 && normalized.ends_with('/') {
+        normalized.pop();
+    }
+    normalized
 }
 
 pub async fn run(
@@ -144,7 +174,7 @@ pub async fn run(
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
     AppState::start_cleanup_task(&state);
-    let router = build_router(state, &fe_cfg.path);
+    let router = build_router(Arc::clone(&state), &fe_cfg.path, frontend.fhir.as_ref());
     let addr: std::net::SocketAddr = fe_cfg.bind_addr.parse()
         .with_context(|| format!("Invalid bind address: {}", fe_cfg.bind_addr))?;
 

@@ -38,9 +38,10 @@ async fn start_test_server(
         dicomweb_backend: None,
         archive: None,
         auth_enabled: false,
+        fhir_frontend_path: None,
     });
     let state = Arc::new(AppState::new(backend, broker, None, 3600));
-    let router = build_router(state, "/dicomweb");
+    let router = build_router(state, "/dicomweb", None);
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

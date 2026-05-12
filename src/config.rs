@@ -66,6 +66,18 @@ impl FrontendTlsVersionMode {
     }
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct FhirFrontendConfig {
+    /// URL mount prefix for FHIR routes (default: "/fhir").
+    #[serde(default = "default_fhir_path")]
+    pub path: String,
+    /// Full URL of the DICOMweb base endpoint to embed in ImagingStudy.endpoint.
+    /// Example: "http://localhost:8080/dicomweb"
+    pub dicomweb_endpoint_url: Option<String>,
+}
+
+fn default_fhir_path() -> String { "/fhir".to_string() }
+
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct FrontendConfig {
     #[serde(default)]
@@ -74,6 +86,8 @@ pub struct FrontendConfig {
     #[serde(default)]
     pub scp: ScpConfig,
     pub dicomweb: Option<DicomWebFrontendConfig>,
+    /// FHIR R4 frontend — only active when backend.mode = "archive".
+    pub fhir: Option<FhirFrontendConfig>,
     /// Path to the PEM-encoded TLS certificate chain.
     /// When both `tls_cert` and `tls_key` are set, both the DICOMWeb HTTPS
     /// listener and the DICOM SCP use TLS with this certificate.
@@ -407,7 +421,7 @@ pub fn validate(config: &Config) -> Result<()> {
         FrontendMode::DicomWeb => {
             if config.frontend.dicomweb.is_none() {
                 return Err(anyhow!(
-                    "frontend.mode = \"dicomweb\" requires a [frontend.dicomweb] section"
+                    "frontend.mode = \"dicom_web\" requires a [frontend.dicomweb] section"
                 ));
             }
             if config.backend.mode == BackendMode::Archive {
@@ -419,7 +433,7 @@ pub fn validate(config: &Config) -> Result<()> {
             }
             else if config.dimse_client.is_none() {
                 return Err(anyhow!(
-                    "frontend.mode = \"dicomweb\" requires a [dimse_client] section"
+                    "frontend.mode = \"dicom_web\" requires a [dimse_client] section"
                 ));
             }
         }
@@ -449,7 +463,7 @@ pub fn validate(config: &Config) -> Result<()> {
         BackendMode::DicomWeb => {
             if config.dicomweb.is_none() {
                 return Err(anyhow!(
-                    "backend.mode = \"dicomweb\" requires a [dicomweb] section"
+                    "backend.mode = \"dicom_web\" requires a [dicomweb] section"
                 ));
             }
         }
