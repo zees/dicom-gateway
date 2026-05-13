@@ -220,8 +220,33 @@ impl Bundle {
 // ── CapabilityStatement ───────────────────────────────────────────────────────
 
 #[derive(Serialize)]
+pub struct CapabilityStatementSoftware {
+    pub name: String,
+    pub version: String,
+}
+
+#[derive(Serialize)]
 pub struct CapabilityStatementInteraction {
     pub code: String,
+}
+
+#[derive(Serialize)]
+pub struct CapabilityStatementSearchParam {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub param_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub documentation: Option<String>,
+}
+
+impl CapabilityStatementSearchParam {
+    fn new(name: &str, param_type: &str, doc: &str) -> Self {
+        Self {
+            name: name.into(),
+            param_type: param_type.into(),
+            documentation: Some(doc.into()),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -231,6 +256,8 @@ pub struct CapabilityStatementResource {
     pub interaction: Vec<CapabilityStatementInteraction>,
     #[serde(rename = "searchInclude", skip_serializing_if = "Vec::is_empty", default)]
     pub search_include: Vec<String>,
+    #[serde(rename = "searchParam", skip_serializing_if = "Vec::is_empty", default)]
+    pub search_param: Vec<CapabilityStatementSearchParam>,
 }
 
 #[derive(Serialize)]
@@ -243,6 +270,12 @@ pub struct CapabilityStatementRest {
 pub struct CapabilityStatement {
     #[serde(rename = "resourceType")]
     pub resource_type: String,
+    /// SHALL: date the capability statement was last changed (ISO 8601 dateTime).
+    pub date: String,
+    /// SHALL: "instance" for a live running server.
+    pub kind: String,
+    /// SHOULD: software name and version.
+    pub software: CapabilityStatementSoftware,
     pub status: String,
     #[serde(rename = "fhirVersion")]
     pub fhir_version: String,
@@ -255,8 +288,24 @@ impl Default for CapabilityStatement {
         let interaction = |codes: &[&str]| -> Vec<CapabilityStatementInteraction> {
             codes.iter().map(|c| CapabilityStatementInteraction { code: c.to_string() }).collect()
         };
+        // RFC 3339 timestamp of the current instant, used as the capability date.
+        let date = {
+            use std::time::{SystemTime, UNIX_EPOCH};
+            let secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let (y, mo, d, h, mi, s) = epoch_to_parts(secs);
+            format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}Z")
+        };
         Self {
             resource_type: "CapabilityStatement".into(),
+            date,
+            kind: "instance".into(),
+            software: CapabilityStatementSoftware {
+                name: "dicom-broker".into(),
+                version: env!("CARGO_PKG_VERSION").into(),
+            },
             status: "active".into(),
             fhir_version: "4.0.1".into(),
             format: vec!["application/fhir+json".into()],
@@ -267,6 +316,12 @@ impl Default for CapabilityStatement {
                         resource_type: "Patient".into(),
                         interaction: interaction(&["read", "search-type"]),
                         search_include: vec![],
+                        search_param: vec![
+                            CapabilityStatementSearchParam::new("_id",        "token",  "Logical id of the resource"),
+                            CapabilityStatementSearchParam::new("identifier", "token",  "DICOM patient ID (system urn:dicom:patient-id)"),
+                            CapabilityStatementSearchParam::new("name",       "string", "Patient name, matched with SQL LIKE"),
+                            CapabilityStatementSearchParam::new("birthdate",  "date",   "Patient birth date in YYYY-MM-DD format"),
+                        ],
                     },
                     CapabilityStatementResource {
                         resource_type: "ImagingStudy".into(),
@@ -275,9 +330,49 @@ impl Default for CapabilityStatement {
                             "ImagingStudy:patient".into(),
                             "ImagingStudy:subject".into(),
                         ],
+                        search_param: vec![
+                            CapabilityStatementSearchParam::new("_id",        "token",     "Logical id — equals the DICOM StudyInstanceUID"),
+                            CapabilityStatementSearchParam::new("patient",    "reference", "The subject of the study (Patient reference or FHIR id)"),
+                            CapabilityStatementSearchParam::new("subject",    "reference", "Alias for patient"),
+                            CapabilityStatementSearchParam::new("identifier", "token",     "Study identifier — urn:oid:<StudyUID> or urn:dicom:uid|<StudyUID>"),
+                            CapabilityStatementSearchParam::new("modality",   "token",     "Series modality code (matches any series in the study)"),
+                        ],
                     },
                 ],
             }],
         }
     }
+}
+
+/// Convert a Unix timestamp (seconds) to (year, month, day, hour, min, sec).
+/// Handles leap years correctly without pulling in the full `time` crate API.
+fn epoch_to_parts(secs: u64) -> (u32, u32, u32, u32, u32, u32) {
+    let s = (secs % 60) as u32;
+    let m = ((secs / 60) % 60) as u32;
+    let h = ((secs / 3600) % 24) as u32;
+    let mut days = (secs / 86400) as u32;
+    // Epoch is Thursday 1970-01-01
+    let mut year = 1970u32;
+    loop {
+        let dy = if is_leap(year) { 366 } else { 365 };
+        if days < dy { break; }
+        days -= dy;
+        year += 1;
+    }
+    let months = if is_leap(year) {
+        [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+    } else {
+        [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+    };
+    let mut month = 1u32;
+    for &dm in &months {
+        if days < dm { break; }
+        days -= dm;
+        month += 1;
+    }
+    (year, month, days + 1, h, m, s)
+}
+
+fn is_leap(y: u32) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
 }
