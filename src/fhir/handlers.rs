@@ -162,6 +162,10 @@ pub struct ImagingStudySearchParams {
     pub modality: Option<String>,
     #[serde(rename = "_id")]
     pub id: Option<String>,
+    /// e.g. `ImagingStudy:patient` or `ImagingStudy:subject` — inlines Patient
+    /// resources into the Bundle with `search.mode = "include"`.
+    #[serde(rename = "_include")]
+    pub include: Option<String>,
 }
 
 pub async fn search_imaging_study(
@@ -210,7 +214,14 @@ pub async fn search_imaging_study(
         Err(e) => return fhir_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
 
-    let mut entries = Vec::new();
+    let include_patient = params.include.as_deref().map_or(false, |v| {
+        v == "ImagingStudy:patient" || v == "ImagingStudy:subject"
+    });
+
+    let mut match_entries = Vec::new();
+    let mut seen_patients: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut include_entries: Vec<serde_json::Value> = Vec::new();
+
     for study_row in &studies {
         let series_filters = CfindFilters {
             study_instance_uid: Some(study_row.study_instance_uid.clone()),
@@ -220,14 +231,26 @@ pub async fn search_imaging_study(
             tokio::task::block_in_place(|| store.find_series(&series_filters)).unwrap_or_default();
 
         let series: Vec<_> = series_rows.iter().map(series_row_to_summary).collect();
-        let imaging_study =
-            study_row_to_imaging_study(study_row, series, endpoint.as_deref());
+        let imaging_study = study_row_to_imaging_study(study_row, series, endpoint.as_deref());
         if let Ok(v) = serde_json::to_value(imaging_study) {
-            entries.push(v);
+            match_entries.push(v);
+        }
+
+        if include_patient {
+            let patient = study_row_to_patient(study_row);
+            if seen_patients.insert(patient.id.clone()) {
+                if let Ok(v) = serde_json::to_value(patient) {
+                    include_entries.push(v);
+                }
+            }
         }
     }
 
-    fhir_json(Bundle::searchset(entries))
+    if include_entries.is_empty() {
+        fhir_json(Bundle::searchset(match_entries))
+    } else {
+        fhir_json(Bundle::searchset_with_includes(match_entries, include_entries))
+    }
 }
 
 pub async fn read_imaging_study(

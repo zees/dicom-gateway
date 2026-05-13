@@ -150,8 +150,15 @@ impl ImagingStudy {
 // ── Bundle ────────────────────────────────────────────────────────────────────
 
 #[derive(Serialize)]
+pub struct BundleEntrySearch {
+    pub mode: String,
+}
+
+#[derive(Serialize)]
 pub struct BundleEntry {
     pub resource: serde_json::Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub search: Option<BundleEntrySearch>,
 }
 
 #[derive(Serialize)]
@@ -160,6 +167,7 @@ pub struct Bundle {
     pub resource_type: String,
     #[serde(rename = "type")]
     pub bundle_type: String,
+    /// Count of primary match entries only (excludes _include entries).
     pub total: u32,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub entry: Vec<BundleEntry>,
@@ -174,8 +182,37 @@ impl Bundle {
             total,
             entry: entries
                 .into_iter()
-                .map(|r| BundleEntry { resource: r })
+                .map(|r| BundleEntry {
+                    resource: r,
+                    search: Some(BundleEntrySearch { mode: "match".into() }),
+                })
                 .collect(),
+        }
+    }
+
+    /// Build a searchset Bundle with primary match entries plus _include entries.
+    /// `total` reflects only the match count per the FHIR spec.
+    pub fn searchset_with_includes(
+        matches: Vec<serde_json::Value>,
+        includes: Vec<serde_json::Value>,
+    ) -> Self {
+        let total = matches.len() as u32;
+        let entry = matches
+            .into_iter()
+            .map(|r| BundleEntry {
+                resource: r,
+                search: Some(BundleEntrySearch { mode: "match".into() }),
+            })
+            .chain(includes.into_iter().map(|r| BundleEntry {
+                resource: r,
+                search: Some(BundleEntrySearch { mode: "include".into() }),
+            }))
+            .collect();
+        Self {
+            resource_type: "Bundle".into(),
+            bundle_type: "searchset".into(),
+            total,
+            entry,
         }
     }
 }
@@ -192,6 +229,8 @@ pub struct CapabilityStatementResource {
     #[serde(rename = "type")]
     pub resource_type: String,
     pub interaction: Vec<CapabilityStatementInteraction>,
+    #[serde(rename = "searchInclude", skip_serializing_if = "Vec::is_empty", default)]
+    pub search_include: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -227,10 +266,15 @@ impl Default for CapabilityStatement {
                     CapabilityStatementResource {
                         resource_type: "Patient".into(),
                         interaction: interaction(&["read", "search-type"]),
+                        search_include: vec![],
                     },
                     CapabilityStatementResource {
                         resource_type: "ImagingStudy".into(),
                         interaction: interaction(&["read", "search-type"]),
+                        search_include: vec![
+                            "ImagingStudy:patient".into(),
+                            "ImagingStudy:subject".into(),
+                        ],
                     },
                 ],
             }],
