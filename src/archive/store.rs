@@ -89,6 +89,20 @@ CREATE INDEX IF NOT EXISTS idx_patient_id  ON instances(patient_id);
 CREATE INDEX IF NOT EXISTS idx_study_date  ON instances(study_date);
 ";
 
+const CREATE_SUBSCRIPTIONS_SQL: &str = "
+CREATE TABLE IF NOT EXISTS fhir_subscriptions (
+    id            TEXT NOT NULL PRIMARY KEY,
+    status        TEXT NOT NULL DEFAULT 'requested',
+    criteria      TEXT NOT NULL,
+    reason        TEXT NOT NULL DEFAULT '',
+    endpoint      TEXT NOT NULL,
+    payload_type  TEXT NOT NULL DEFAULT 'application/fhir+json',
+    headers       TEXT NOT NULL DEFAULT '[]',
+    created_at    INTEGER NOT NULL,
+    error_message TEXT
+);
+";
+
 /// Run for existing databases to add new columns. Each statement is executed
 /// individually; errors (e.g. "duplicate column name") are silently ignored.
 const MIGRATE_ADD_COLUMNS: &[&str] = &[
@@ -298,6 +312,7 @@ pub struct InstanceMetadata {
     pub treatment_site: Option<String>,
 }
 
+#[derive(Default)]
 pub struct CfindFilters {
     pub patient_name: Option<String>,
     pub patient_id: Option<String>,
@@ -338,6 +353,8 @@ impl ArchiveStore {
         for stmt in MIGRATE_ADD_COLUMNS {
             let _ = conn.execute_batch(stmt); // ignore "duplicate column" errors on existing DBs
         }
+        conn.execute_batch(CREATE_SUBSCRIPTIONS_SQL)
+            .context("Failed to create subscriptions schema")?;
 
         info!(db = %db_path.display(), "Archive database opened");
         Ok(Self { db: ConnectionPool::new(conn, db_path), dir })
@@ -834,6 +851,96 @@ fn dicom_to_sql_like(value: &str) -> (String, bool) {
 
 fn sanitize_uid(uid: &str) -> String {
     uid.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '.').collect()
+}
+
+// ── FHIR Subscription persistence ────────────────────────────────────────────
+
+pub struct SubscriptionRow {
+    pub id:            String,
+    pub status:        String,
+    pub criteria:      String,
+    pub reason:        String,
+    pub endpoint:      String,
+    pub payload_type:  String,
+    pub headers:       String,  // JSON array of "Name: Value" strings
+    pub created_at:    i64,
+    pub error_message: Option<String>,
+}
+
+impl ArchiveStore {
+    pub fn insert_subscription(&self, row: &SubscriptionRow) -> Result<()> {
+        let conn = self.db.get()?;
+        conn.execute(
+            "INSERT INTO fhir_subscriptions \
+             (id, status, criteria, reason, endpoint, payload_type, headers, created_at, error_message) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            rusqlite::params![
+                row.id, row.status, row.criteria, row.reason,
+                row.endpoint, row.payload_type, row.headers,
+                row.created_at, row.error_message,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_subscription(&self, id: &str) -> Result<Option<SubscriptionRow>> {
+        let conn = self.db.get()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, status, criteria, reason, endpoint, payload_type, headers, created_at, error_message \
+             FROM fhir_subscriptions WHERE id = ?1"
+        )?;
+        let mut rows = stmt.query(rusqlite::params![id])?;
+        if let Some(row) = rows.next()? {
+            Ok(Some(subscription_row_from_row(row)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn list_subscriptions(&self) -> Result<Vec<SubscriptionRow>> {
+        let conn = self.db.get()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, status, criteria, reason, endpoint, payload_type, headers, created_at, error_message \
+             FROM fhir_subscriptions ORDER BY created_at"
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(subscription_row_from_row(row))
+        })?;
+        let mut result = Vec::new();
+        for r in rows {
+            result.push(r??);
+        }
+        Ok(result)
+    }
+
+    pub fn delete_subscription(&self, id: &str) -> Result<bool> {
+        let conn = self.db.get()?;
+        let n = conn.execute("DELETE FROM fhir_subscriptions WHERE id = ?1", rusqlite::params![id])?;
+        Ok(n > 0)
+    }
+
+    pub fn update_subscription_status(&self, id: &str, status: &str, error: Option<&str>) -> Result<()> {
+        let conn = self.db.get()?;
+        conn.execute(
+            "UPDATE fhir_subscriptions SET status = ?1, error_message = ?2 WHERE id = ?3",
+            rusqlite::params![status, error, id],
+        )?;
+        Ok(())
+    }
+}
+
+fn subscription_row_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SubscriptionRow> {
+    Ok(SubscriptionRow {
+        id:            row.get(0)?,
+        status:        row.get(1)?,
+        criteria:      row.get(2)?,
+        reason:        row.get(3)?,
+        endpoint:      row.get(4)?,
+        payload_type:  row.get(5)?,
+        headers:       row.get(6)?,
+        created_at:    row.get(7)?,
+        error_message: row.get(8)?,
+    })
 }
 
 #[cfg(test)]

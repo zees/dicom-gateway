@@ -155,7 +155,6 @@ impl eframe::App for ConfigApp {
                         ui.add_space(8.0);
                         ui.label(egui::RichText::new("DICOMWeb HTTP listener").strong());
                         ui.separator();
-                        ui.checkbox(&mut self.frontend.tls_dicomweb_enabled, "Enable TLS for DICOMWeb frontend");
                         egui::Grid::new("fe_dw_grid").num_columns(2).spacing([8.0, 8.0]).show(ui, |ui| {
                             ui.label("Bind + path");
                             ui.horizontal(|ui| {
@@ -165,6 +164,42 @@ impl eframe::App for ConfigApp {
                             });
                             ui.end_row();
                         });
+                    }
+
+                    // FHIR R4 frontend — archive backend + DICOMweb HTTP only
+                    if (self.frontend.mode == 1 || self.frontend.mode == 2) && self.backend.mode == 0 {
+                        ui.add_space(8.0);
+                        ui.label(egui::RichText::new("FHIR R4 frontend").strong());
+                        ui.separator();
+                        ui.checkbox(&mut self.fhir.enabled, "Enable FHIR R4 endpoint (Patient / ImagingStudy)");
+                        if self.fhir.enabled {
+                            egui::Grid::new("fhir_grid")
+                                .num_columns(2)
+                                .spacing([12.0, 4.0])
+                                .show(ui, |ui| {
+                                    ui.label("Path");
+                                    ui.text_edit_singleline(&mut self.fhir.path);
+                                    ui.end_row();
+                                    ui.label("DICOMweb endpoint URL");
+                                    ui.horizontal(|ui| {
+                                        let scheme = if self.frontend.tls_dicomweb_enabled { "https://" } else { "http://" };
+                                        let port = self.frontend.bind_addr.trim()
+                                            .rsplit(':').next().unwrap_or("8080");
+                                        let dw_path = if self.frontend.path.trim().is_empty() { "/dicomweb" } else { self.frontend.path.trim() };
+                                        ui.label(egui::RichText::new(scheme).code());
+                                        ui.add(egui::TextEdit::singleline(&mut self.fhir.dicomweb_host)
+                                            .hint_text("hostname"));
+                                        ui.label(egui::RichText::new(format!(":{port}{dw_path}")).code());
+                                    });
+                                    ui.end_row();
+                                });
+                        }
+                    }
+
+                    // TLS enable for HTTP frontends (DICOMWeb + FHIR share one listener)
+                    if self.frontend.mode == 1 || self.frontend.mode == 2 {
+                        ui.add_space(4.0);
+                        ui.checkbox(&mut self.frontend.tls_dicomweb_enabled, "Enable TLS for http frontends");
                     }
 
                     // TLS — always shown (shared between SCP and HTTP)

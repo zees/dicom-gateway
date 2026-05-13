@@ -131,9 +131,13 @@ fn render_config_strip(frame: &mut Frame, state: &BrokerState, area: Rect) {
         .collect();
     frame.render_widget(Paragraph::new(sep_lines), sep_area);
 
-    let [scp_a, dw_srv_a] = Layout::default()
+    let [scp_a, dw_srv_a, fhir_a] = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .constraints([
+            Constraint::Ratio(1, 3),
+            Constraint::Ratio(1, 3),
+            Constraint::Ratio(1, 3),
+        ])
         .areas(fe_area);
 
     let [scu_a, dw_cli_a, arc_a] = Layout::default()
@@ -147,6 +151,7 @@ fn render_config_strip(frame: &mut Frame, state: &BrokerState, area: Rect) {
 
     render_scp_compact(frame, state, scp_a);
     render_dw_server_compact(frame, state, dw_srv_a);
+    render_fhir_compact(frame, state, fhir_a);
     render_scu_compact(frame, state, scu_a);
     render_dw_client_compact(frame, state, dw_cli_a);
     render_archive_compact(frame, state, arc_a);
@@ -186,14 +191,33 @@ fn render_dw_server_compact(frame: &mut Frame, state: &BrokerState, area: Rect) 
 
     let active = state.http_active.load(Ordering::Relaxed);
     let lines: Vec<Line> = if let Some(addr) = &state.cfg.dicomweb_frontend {
-        let path = state
-            .cfg
-            .dicomweb_frontend_path
-            .as_deref()
-            .unwrap_or("/dicomweb");
+        let dw_path = state.cfg.dicomweb_frontend_path.as_deref().unwrap_or("/dicomweb");
         vec![
             Line::from(format!(" {addr}")),
-            Line::from(format!(" {path} | {active} req")),
+            Line::from(format!(" {dw_path} | {active} req")),
+        ]
+    } else {
+        vec![
+            Line::from(Span::styled(" not configured", Style::default().fg(Color::DarkGray))),
+            Line::from(""),
+        ]
+    };
+
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn render_fhir_compact(frame: &mut Frame, state: &BrokerState, area: Rect) {
+    let configured = state.cfg.fhir_frontend_path.is_some();
+    let tls_label = if state.cfg.dicomweb_tls { " TLS" } else { "" };
+    let block = Block::default()
+        .title(format!(" FHIR R4{tls_label} "))
+        .borders(Borders::ALL)
+        .style(border_style(configured));
+
+    let lines: Vec<Line> = if let Some(path) = &state.cfg.fhir_frontend_path {
+        vec![
+            Line::from(format!(" {path}")),
+            Line::from(Span::styled(" Patient, ImagingStudy", Style::default().fg(Color::DarkGray))),
         ]
     } else {
         vec![

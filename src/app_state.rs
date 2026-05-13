@@ -39,6 +39,9 @@ pub struct AppState {
     pub send_requests: Arc<RwLock<HashMap<String, SendState>>>,
     /// How long to keep a completed transaction visible for polling (seconds).
     pub send_request_ttl_secs: u64,
+    /// Full URL of the DICOMweb endpoint to embed in FHIR ImagingStudy.endpoint.
+    /// Set when `[frontend.fhir]` is configured alongside the archive backend.
+    pub fhir_dicomweb_endpoint: Option<String>,
 }
 
 impl AppState {
@@ -54,7 +57,13 @@ impl AppState {
             auth: auth.map(Arc::new),
             send_requests: Arc::new(RwLock::new(HashMap::new())),
             send_request_ttl_secs,
+            fhir_dicomweb_endpoint: None,
         }
+    }
+
+    pub fn with_fhir_endpoint(mut self, url: Option<String>) -> Self {
+        self.fhir_dicomweb_endpoint = url;
+        self
     }
 
     /// Insert a new transaction as Pending with `remaining` set to the instance count.

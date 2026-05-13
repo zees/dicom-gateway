@@ -30,6 +30,7 @@ impl ConfigApp {
             startup_files: None,
             scp: ScpEdit::default(),
             frontend: FrontendEdit::default(),
+            fhir: FhirEdit { path: "/fhir".into(), dicomweb_host: "localhost".into(), ..Default::default() },
             backend: BackendEdit::default(),
             dw_backend: DicomWebBackendEdit::default(),
             archive: ArchiveEdit { accept_any_aet: true, ..Default::default() },
@@ -57,6 +58,7 @@ impl ConfigApp {
             startup_files: Some(files),
             scp: ScpEdit::default(),
             frontend: FrontendEdit::default(),
+            fhir: FhirEdit { path: "/fhir".into(), dicomweb_host: "localhost".into(), ..Default::default() },
             backend: BackendEdit::default(),
             dw_backend: DicomWebBackendEdit::default(),
             archive: ArchiveEdit { accept_any_aet: true, ..Default::default() },
@@ -107,6 +109,34 @@ impl ConfigApp {
                     .as_ref().map(|p| p.display().to_string()).unwrap_or_default();
                 self.frontend.tls_key = cfg.frontend.tls_key
                     .as_ref().map(|p| p.display().to_string()).unwrap_or_default();
+
+                // FHIR frontend
+                if let Some(fhir) = &cfg.frontend.fhir {
+                    self.fhir.enabled = true;
+                    self.fhir.path = fhir.path.clone();
+                    // Extract the host from the stored dicomweb_endpoint_url so the
+                    // user-supplied hostname survives a save/reload cycle.
+                    self.fhir.dicomweb_host = fhir.dicomweb_endpoint_url
+                        .as_deref()
+                        .map(|url| {
+                            url.trim_start_matches("https://")
+                                .trim_start_matches("http://")
+                                .split('/')   // drop path suffix
+                                .next()
+                                .unwrap_or("")
+                                .split(':')   // drop port suffix
+                                .next()
+                                .unwrap_or("localhost")
+                                .to_string()
+                        })
+                        .unwrap_or_else(|| "localhost".into());
+                } else {
+                    self.fhir = FhirEdit {
+                        path: "/fhir".into(),
+                        dicomweb_host: "localhost".into(),
+                        ..Default::default()
+                    };
+                }
 
                 // Backend
                 self.backend.mode = match cfg.backend.mode {
@@ -294,6 +324,34 @@ impl ConfigApp {
             });
             t["tls_dimse_enabled"] = value(self.frontend.tls_dimse_enabled);
             t["tls_dicomweb_enabled"] = value(self.frontend.tls_dicomweb_enabled);
+
+            // [frontend.fhir] — only when DICOMweb HTTP + archive backend
+            let fhir_applicable = has_dw && self.backend.mode == 0;
+            if fhir_applicable && self.fhir.enabled {
+                let fhir = t["fhir"].or_insert(Item::Table(Table::new()));
+                let ft = fhir.as_table_mut().unwrap();
+                let fhir_path = self.fhir.path.trim();
+                ft["path"] = value(if fhir_path.is_empty() { "/fhir" } else { fhir_path });
+                // Compose the DICOMweb endpoint URL:
+                //   scheme from TLS setting, host from user input,
+                //   port from bind_addr, path from DICOMweb path.
+                let scheme = if self.frontend.tls_dicomweb_enabled { "https" } else { "http" };
+                let port = self.frontend.bind_addr.trim()
+                    .rsplit(':').next().unwrap_or("8080");
+                let dw_path = {
+                    let p = self.frontend.path.trim();
+                    if p.is_empty() { "/dicomweb" } else { p }
+                };
+                let host = {
+                    let h = self.fhir.dicomweb_host.trim();
+                    if h.is_empty() { "localhost" } else { h }
+                };
+                ft["dicomweb_endpoint_url"] = value(
+                    format!("{scheme}://{host}:{port}{dw_path}")
+                );
+            } else {
+                t.remove("fhir");
+            }
         }
 
         // [backend]
