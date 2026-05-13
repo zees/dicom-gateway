@@ -147,6 +147,74 @@ impl ImagingStudy {
     }
 }
 
+// ── Subscription ─────────────────────────────────────────────────────────────
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct SubscriptionChannel {
+    #[serde(rename = "type")]
+    pub channel_type: String,
+    pub endpoint: String,
+    pub payload: String,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub header: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Subscription {
+    #[serde(rename = "resourceType")]
+    pub resource_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub status: String,
+    pub reason: String,
+    pub criteria: String,
+    pub channel: SubscriptionChannel,
+}
+
+// ── Notification Bundle (rest-hook payload) ───────────────────────────────────
+
+#[derive(Serialize)]
+pub struct BundleEntryRequest {
+    pub method: String,
+    pub url: String,
+}
+
+#[derive(Serialize)]
+pub struct HistoryBundleEntry {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resource: Option<serde_json::Value>,
+    pub request: BundleEntryRequest,
+}
+
+#[derive(Serialize)]
+pub struct HistoryBundle {
+    #[serde(rename = "resourceType")]
+    pub resource_type: String,
+    #[serde(rename = "type")]
+    pub bundle_type: String,
+    pub entry: Vec<HistoryBundleEntry>,
+}
+
+impl HistoryBundle {
+    pub fn for_resource(
+        res_type: &str,
+        res_id: &str,
+        resource: serde_json::Value,
+    ) -> Self {
+        Self {
+            resource_type: "Bundle".into(),
+            bundle_type: "history".into(),
+            entry: vec![HistoryBundleEntry {
+                resource: Some(resource),
+                request: BundleEntryRequest {
+                    method: "PUT".into(),
+                    url: format!("{res_type}/{res_id}"),
+                },
+            }],
+        }
+    }
+}
+
 // ── Bundle ────────────────────────────────────────────────────────────────────
 
 #[derive(Serialize)]
@@ -336,6 +404,15 @@ impl Default for CapabilityStatement {
                             CapabilityStatementSearchParam::new("subject",    "reference", "Alias for patient"),
                             CapabilityStatementSearchParam::new("identifier", "token",     "Study identifier — urn:oid:<StudyUID> or urn:dicom:uid|<StudyUID>"),
                             CapabilityStatementSearchParam::new("modality",   "token",     "Series modality code (matches any series in the study)"),
+                        ],
+                    },
+                    CapabilityStatementResource {
+                        resource_type: "Subscription".into(),
+                        interaction: interaction(&["read", "create", "delete", "search-type"]),
+                        search_include: vec![],
+                        search_param: vec![
+                            CapabilityStatementSearchParam::new("criteria", "string", "FHIR search criteria string, e.g. ImagingStudy?patient=P001"),
+                            CapabilityStatementSearchParam::new("status",   "token",  "active | error | off | requested"),
                         ],
                     },
                 ],

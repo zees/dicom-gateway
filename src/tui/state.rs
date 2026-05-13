@@ -132,6 +132,17 @@ pub struct BrokerConfig {
     pub auth_enabled: bool,
 }
 
+// ── FHIR subscription event ───────────────────────────────────────────────────
+
+/// Emitted after every successful DICOM instance ingestion.
+/// Consumed by the FHIR subscription delivery background task.
+#[derive(Clone, Debug)]
+pub struct SubscriptionEvent {
+    pub study_uid:  String,
+    pub series_uid: String,
+    pub sop_uid:    String,
+}
+
 // ── Central observable state ──────────────────────────────────────────────────
 
 pub struct BrokerState {
@@ -145,6 +156,8 @@ pub struct BrokerState {
     pub incoming:          Mutex<VecDeque<TransferEntry>>,
     pub outgoing:          Mutex<VecDeque<TransferEntry>>,
     pub next_id:           AtomicU64,
+    /// Set once at startup when the FHIR frontend is active.
+    pub subscription_tx:   std::sync::OnceLock<tokio::sync::broadcast::Sender<SubscriptionEvent>>,
 }
 
 impl BrokerState {
@@ -160,7 +173,16 @@ impl BrokerState {
             incoming:          Mutex::new(VecDeque::new()),
             outgoing:          Mutex::new(VecDeque::new()),
             next_id:           AtomicU64::new(1),
+            subscription_tx:   std::sync::OnceLock::new(),
         })
+    }
+
+    /// Send a subscription event to all registered listeners.
+    /// No-op when the FHIR frontend is not active (OnceLock not set).
+    pub fn emit_subscription_event(&self, event: SubscriptionEvent) {
+        if let Some(tx) = self.subscription_tx.get() {
+            let _ = tx.send(event);
+        }
     }
 
     pub fn push_log(&self, level: LogLevel, message: String) {

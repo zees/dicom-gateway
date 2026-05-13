@@ -35,7 +35,7 @@ use crate::{
     config::Config,
     dimse::auth::BrokerAccessControl,
     tui::{ScpAssocGuard, ScpOp},
-    tui::state::TransferEntry,
+    tui::state::{SubscriptionEvent, TransferEntry},
 };
 use crate::dimse::{
     build_cfind_rsp_command, build_cget_rsp_command, build_cmove_rsp_command,
@@ -275,6 +275,11 @@ where
                         (study_uid, series_uid)
                     };
                     tokio::spawn(async move {
+                        bs.emit_subscription_event(SubscriptionEvent {
+                            study_uid:  final_study.clone(),
+                            series_uid: final_series.clone(),
+                            sop_uid:    sop_instance_uid.clone(),
+                        });
                         bs.push_incoming(TransferEntry {
                             seq: bs.next_seq(),
                             sop_instance_uid,

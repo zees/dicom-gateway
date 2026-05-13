@@ -231,12 +231,17 @@ pub async fn run_frontend(
             };
             info!(addr = %fe_cfg.bind_addr, "Frontend: DICOMWeb HTTP server");
             let ttl = fe_cfg.send_request_ttl_secs;
-            let fhir_endpoint = config.frontend.fhir.as_ref()
-                .and_then(|f| f.dicomweb_endpoint_url.clone());
+            let fhir_cfg = config.frontend.fhir.as_ref();
+            let fhir_endpoint = fhir_cfg.and_then(|f| f.dicomweb_endpoint_url.clone());
+            let (sub_tx, sub_rx) = tokio::sync::broadcast::channel::<tui::state::SubscriptionEvent>(256);
+            broker.subscription_tx.set(sub_tx).ok();
             let state = Arc::new(
                 AppState::new(backend, Arc::clone(&broker), config.auth.clone(), ttl)
                     .with_fhir_endpoint(fhir_endpoint),
             );
+            if config.frontend.fhir.is_some() {
+                fhir::subscription::start_subscription_delivery_task(Arc::clone(&state), sub_rx);
+            }
             dicomweb::server::run(fe_cfg, &config.frontend, state, stop_rx).await
         }
         FrontendMode::Both => {
@@ -254,6 +259,8 @@ pub async fn run_frontend(
             let scp_backend = Arc::new(Backend::LocalArchive(Arc::clone(&store)));
             let fhir_endpoint = config.frontend.fhir.as_ref()
                 .and_then(|f| f.dicomweb_endpoint_url.clone());
+            let (sub_tx, sub_rx) = tokio::sync::broadcast::channel::<tui::state::SubscriptionEvent>(256);
+            broker.subscription_tx.set(sub_tx).ok();
             let http_state = Arc::new(
                 AppState::new(
                     Backend::LocalArchive(Arc::clone(&store)),
@@ -263,6 +270,9 @@ pub async fn run_frontend(
                 )
                 .with_fhir_endpoint(fhir_endpoint),
             );
+            if config.frontend.fhir.is_some() {
+                fhir::subscription::start_subscription_delivery_task(Arc::clone(&http_state), sub_rx);
+            }
             let frontend_cfg = config.frontend.clone();
 
             info!(

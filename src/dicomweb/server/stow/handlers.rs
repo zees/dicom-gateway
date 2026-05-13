@@ -33,7 +33,7 @@ use crate::{
     backend::{BackendTrait, InstanceData},
     dicomweb::server::auth::AuthToken,
     error::BrokerError,
-    tui::state::TransferEntry,
+    tui::state::{SubscriptionEvent, TransferEntry},
     AppState,
 };
 
@@ -171,6 +171,11 @@ pub async fn store_instances(
         match state.backend.store(&data, token).await {
             Ok(()) => {
                 info!(sop_instance = %instance.sop_instance_uid, "STOW-RS: stored instance");
+                state.broker.emit_subscription_event(SubscriptionEvent {
+                    study_uid:  instance.study_instance_uid.clone(),
+                    series_uid: instance.series_instance_uid.clone(),
+                    sop_uid:    instance.sop_instance_uid.clone(),
+                });
                 state.broker.push_incoming(TransferEntry {
                     seq: state.broker.next_seq(),
                     sop_instance_uid: instance.sop_instance_uid.clone(),

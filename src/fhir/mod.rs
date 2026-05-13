@@ -29,6 +29,7 @@
 
 pub mod handlers;
 pub mod mapping;
+pub mod subscription;
 pub mod types;
 
 use std::sync::Arc;
@@ -48,4 +49,10 @@ pub fn build_fhir_router() -> Router<Arc<AppState>> {
         .route("/Patient/{id}", get(handlers::read_patient))
         .route("/ImagingStudy", get(handlers::search_imaging_study))
         .route("/ImagingStudy/{id}", get(handlers::read_imaging_study))
+        .route("/Subscription",
+            get(subscription::list_subscriptions)
+                .post(subscription::create_subscription))
+        .route("/Subscription/{id}",
+            get(subscription::read_subscription)
+                .delete(subscription::delete_subscription))
 }
