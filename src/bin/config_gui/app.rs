@@ -551,7 +551,6 @@ impl ConfigApp {
                         ot["client_secret"] = value(self.fhir.client_secret.trim());
                         set_optional_str(ot, "tls_ca_cert", &self.fhir.oauth_tls_ca_cert);
                     } else {
-                        t.remove("tls_ca_cert");
                         t.remove("oauth");
                     }
                 }

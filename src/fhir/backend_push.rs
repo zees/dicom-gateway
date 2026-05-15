@@ -22,7 +22,7 @@ use anyhow::{anyhow, Context, Result};
 use reqwest::header::CONTENT_TYPE;
 use serde_json::Value;
 use tokio::sync::Mutex;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::{
     app_state::AppState,
@@ -86,7 +86,7 @@ impl FhirPushClient {
             Ok(c) => c,
             Err(e) => {
                 warn!(
-                    err = %e,
+                    err = ?e,
                     "FHIR push: pinned TLS client build failed; falling back to default reqwest \
                     client (system roots only)"
                 );
@@ -120,6 +120,7 @@ impl FhirPushClient {
             urlencoded(&oauth.client_id),
             urlencoded(&oauth.client_secret),
         );
+        debug!(endpoint = %oauth.token_endpoint, "FHIR push: requesting OAuth token");
         let resp = self.http
             .post(&oauth.token_endpoint)
             .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
@@ -174,6 +175,7 @@ impl FhirPushClient {
             "{}/Patient?identifier=urn:dicom:patient-id|{}",
             self.base_url(), patient_id
         );
+        debug!(url = %url, "FHIR push: GET Patient (search by identifier)");
         let mut req = self.http.get(&url);
         if let Some(h) = Self::auth_header(token) { req = req.header(h.0, h.1); }
 
@@ -188,11 +190,13 @@ impl FhirPushClient {
                 .as_str()
                 .ok_or_else(|| anyhow!("Patient entry missing id"))?
                 .to_string();
+            debug!(patient_server_id = %id, "FHIR push: Patient already exists, reusing id");
             return Ok(id);
         }
 
         // Not found — create it
         let url = format!("{}/Patient", self.base_url());
+        debug!(url = %url, "FHIR push: POST Patient (creating new resource)");
         let mut req = self.http.post(&url)
             .header(CONTENT_TYPE, "application/fhir+json")
             .json(patient_json);
@@ -204,10 +208,12 @@ impl FhirPushClient {
         }
 
         let created: Value = resp.json().await.context("POST Patient response not JSON")?;
-        created["id"]
+        let id = created["id"]
             .as_str()
-            .ok_or_else(|| anyhow!("POST Patient response missing id"))
-            .map(str::to_string)
+            .ok_or_else(|| anyhow!("POST Patient response missing id"))?
+            .to_string();
+        info!(patient_server_id = %id, "Patient created on FHIR server");
+        Ok(id)
     }
 
     /// Push ImagingStudy to the FHIR server.
@@ -234,6 +240,7 @@ impl FhirPushClient {
             "{}/ImagingStudy?identifier=urn:oid:{}",
             self.base_url(), study_uid
         );
+        debug!(url = %search_url, "FHIR push: GET ImagingStudy (search by identifier)");
         let mut req = self.http.get(&search_url);
         if let Some(h) = Self::auth_header(token) { req = req.header(h.0, h.1); }
 
@@ -247,6 +254,7 @@ impl FhirPushClient {
         if bundle["total"].as_u64().unwrap_or(0) == 0 {
             // Create
             let url = format!("{}/ImagingStudy", self.base_url());
+            debug!(url = %url, study_uid, "FHIR push: POST ImagingStudy (creating new resource)");
             let mut req = self.http.post(&url)
                 .header(CONTENT_TYPE, "application/fhir+json")
                 .json(&study_json);
@@ -258,19 +266,20 @@ impl FhirPushClient {
             }
             info!(study_uid, "ImagingStudy created on FHIR server");
         } else {
-            // Merge and PUT
-            let remote = bundle["entry"][0]["resource"].clone();
-            let remote_id = remote["id"]
+            // Replace remote with the locally-rebuilt resource (broker is source
+            // of truth for DICOM-derived fields) and PUT under the server's id.
+            let remote_id = bundle["entry"][0]["resource"]["id"]
                 .as_str()
                 .ok_or_else(|| anyhow!("Remote ImagingStudy missing id"))?
                 .to_string();
 
-            let merged = merge_series(remote, &study_json);
+            let body = build_update_body(&remote_id, &study_json);
 
             let url = format!("{}/ImagingStudy/{remote_id}", self.base_url());
+            debug!(url = %url, study_uid, remote_id, "FHIR push: PUT ImagingStudy");
             let mut req = self.http.put(&url)
                 .header(CONTENT_TYPE, "application/fhir+json")
-                .json(&merged);
+                .json(&body);
             if let Some(h) = Self::auth_header(token) { req = req.header(h.0, h.1); }
 
             let resp = req.send().await.context("PUT ImagingStudy failed")?;
@@ -284,47 +293,26 @@ impl FhirPushClient {
     }
 }
 
-/// Append any series from `local` that are not already present in `remote`.
-/// Returns the merged remote value.
-fn merge_series(mut remote: Value, local: &Value) -> Value {
-    let existing_uids: std::collections::HashSet<String> = remote["series"]
-        .as_array()
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|s| s["uid"].as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let local_series = local["series"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-
-    let new_series: Vec<Value> = local_series
-        .into_iter()
-        .filter(|s| {
-            s["uid"].as_str().is_none_or(|uid| !existing_uids.contains(uid))
-        })
-        .collect();
-
-    if new_series.is_empty() {
-        return remote;
-    }
-
-    match remote["series"].as_array_mut() {
-        Some(a) => { a.extend(new_series); }
-        None => { remote["series"] = Value::Array(new_series); }
-    }
-
-    // Update numberOfSeries
-    let count = remote["series"].as_array().map(|a| a.len()).unwrap_or(0);
-    remote["numberOfSeries"] = Value::Number(count.into());
-
-    remote
+/// Build the PUT body for an existing ImagingStudy.
+///
+/// The local archive is the source of truth for every DICOM-derived field, so
+/// the locally-built resource is used as-is. Only the server-assigned `id` is
+/// stamped in so the URL and body agree. HAPI maintains `meta.versionId` and
+/// `meta.lastUpdated` on its side and ignores any values the client sends.
+fn build_update_body(remote_id: &str, local: &Value) -> Value {
+    let mut out = local.clone();
+    out["id"] = Value::String(remote_id.to_string());
+    out
 }
 
 // ── Background task ───────────────────────────────────────────────────────────
+
+/// Push a study only after this much idle time has passed since its last event.
+/// Coalesces bursts of C-STOREs for the same study into one FHIR upsert.
+const PUSH_DEBOUNCE: Duration = Duration::from_secs(3);
+
+/// How often the debounce task scans for studies that have gone idle.
+const DEBOUNCE_TICK: Duration = Duration::from_millis(500);
 
 pub fn start_fhir_backend_push_task(
     config: FhirConfig,
@@ -333,92 +321,122 @@ pub fn start_fhir_backend_push_task(
 ) {
     let client = Arc::new(FhirPushClient::new(&config));
     tokio::spawn(async move {
+        // study_uid → time of most recent event arrival
+        let mut pending: std::collections::HashMap<String, Instant> =
+            std::collections::HashMap::new();
+        let mut ticker = tokio::time::interval(DEBOUNCE_TICK);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
         loop {
-            let event = match rx.recv().await {
-                Ok(e) => e,
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                    warn!(skipped = n, "FHIR backend push task lagged; events dropped");
-                    continue;
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-            };
-
-            let store = match state.backend.as_ref() {
-                Backend::LocalArchive(s) => Arc::clone(s),
-                _ => continue,
-            };
-
-            // Load full study + series + instances from archive (blocking)
-            let load_result = tokio::task::block_in_place(|| {
-                let filters = CfindFilters {
-                    study_instance_uid: Some(event.study_uid.clone()),
-                    ..Default::default()
-                };
-                let studies = store.find_studies(&filters)?;
-                let study_row = studies.into_iter().next()
-                    .ok_or_else(|| anyhow!("Study not found in archive: {}", event.study_uid))?;
-
-                let series_filters = CfindFilters {
-                    study_instance_uid: Some(event.study_uid.clone()),
-                    ..Default::default()
-                };
-                let series_rows = store.find_series(&series_filters)?;
-
-                let mut series = Vec::new();
-                for sr in &series_rows {
-                    let inst_filters = CfindFilters {
-                        series_instance_uid: Some(sr.series_instance_uid.clone()),
-                        ..Default::default()
-                    };
-                    let inst_rows = store.find_instances(&inst_filters)?;
-                    let instances: Vec<_> = inst_rows.iter()
-                        .map(instance_row_to_imaging_instance)
+            tokio::select! {
+                recv = rx.recv() => match recv {
+                    Ok(event) => {
+                        debug!(
+                            study_uid = %event.study_uid,
+                            series_uid = %event.series_uid,
+                            sop_uid = %event.sop_uid,
+                            "FHIR push: arming debounce for study"
+                        );
+                        pending.insert(event.study_uid, Instant::now());
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                        warn!(skipped = n, "FHIR backend push task lagged; events dropped");
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                },
+                _ = ticker.tick() => {
+                    let now = Instant::now();
+                    let ready: Vec<String> = pending.iter()
+                        .filter(|(_, t)| now.duration_since(**t) >= PUSH_DEBOUNCE)
+                        .map(|(k, _)| k.clone())
                         .collect();
-                    series.push(series_row_to_imaging_series(sr, instances));
+                    for study_uid in ready {
+                        pending.remove(&study_uid);
+                        push_study(&state, &client, &study_uid).await;
+                    }
                 }
-
-                let patient = study_row_to_patient(&study_row);
-                let imaging_study = study_row_to_imaging_study(&study_row, series, None);
-                Ok::<_, anyhow::Error>((patient, imaging_study))
-            });
-
-            let (patient, imaging_study) = match load_result {
-                Ok(r) => r,
-                Err(e) => {
-                    error!(study_uid = %event.study_uid, err = %e, "FHIR backend push: archive load failed");
-                    continue;
-                }
-            };
-
-            let client = Arc::clone(&client);
-            let patient_json = match serde_json::to_value(&patient) {
-                Ok(v) => v,
-                Err(e) => { error!(err = %e, "FHIR backend push: serialize Patient"); continue; }
-            };
-
-            // Run async FHIR operations
-            let token = match client.get_token().await {
-                Ok(t) => t,
-                Err(e) => {
-                    error!(err = %e, "FHIR backend push: OAuth failed");
-                    continue; // best-effort: skip this event
-                }
-            };
-            let token_ref = token.as_deref();
-
-            let patient_server_id = match client.ensure_patient(&patient_json, token_ref).await {
-                Ok(id) => id,
-                Err(e) => {
-                    // Fall back to local FHIR id so ImagingStudy.subject has some value
-                    let fallback = patient_fhir_id(patient.id.as_str().into());
-                    warn!(err = %e, fallback_id = %fallback, "FHIR backend push: ensure_patient failed, using local id");
-                    fallback
-                }
-            };
-
-            if let Err(e) = client.push_imaging_study(&imaging_study, &patient_server_id, token_ref).await {
-                error!(study_uid = %event.study_uid, err = %e, "FHIR backend push: push_imaging_study failed");
             }
         }
     });
+}
+
+/// Push the current snapshot of `study_uid` from the local archive to the FHIR
+/// server. Best-effort: errors are logged and the study is not retried unless a
+/// fresh event re-arms the debounce.
+async fn push_study(state: &AppState, client: &FhirPushClient, study_uid: &str) {
+    let store = match state.backend.as_ref() {
+        Backend::LocalArchive(s) => Arc::clone(s),
+        _ => return,
+    };
+
+    info!(study_uid, "FHIR push: pushing debounced study");
+
+    let load_result = tokio::task::block_in_place(|| {
+        let filters = CfindFilters {
+            study_instance_uid: Some(study_uid.to_string()),
+            ..Default::default()
+        };
+        let studies = store.find_studies(&filters)?;
+        let study_row = studies.into_iter().next()
+            .ok_or_else(|| anyhow!("Study not found in archive: {study_uid}"))?;
+
+        let series_rows = store.find_series(&filters)?;
+
+        let mut series = Vec::new();
+        for sr in &series_rows {
+            let inst_filters = CfindFilters {
+                series_instance_uid: Some(sr.series_instance_uid.clone()),
+                ..Default::default()
+            };
+            let inst_rows = store.find_instances(&inst_filters)?;
+            let instances: Vec<_> = inst_rows.iter()
+                .map(instance_row_to_imaging_instance)
+                .collect();
+            series.push(series_row_to_imaging_series(sr, instances));
+        }
+
+        let patient = study_row_to_patient(&study_row);
+        let imaging_study = study_row_to_imaging_study(&study_row, series, None);
+        Ok::<_, anyhow::Error>((patient, imaging_study))
+    });
+
+    let (patient, imaging_study) = match load_result {
+        Ok(r) => r,
+        Err(e) => {
+            error!(study_uid, err = ?e, "FHIR backend push: archive load failed");
+            return;
+        }
+    };
+
+    let patient_json = match serde_json::to_value(&patient) {
+        Ok(v) => v,
+        Err(e) => {
+            error!(study_uid, err = ?e, "FHIR backend push: serialize Patient");
+            return;
+        }
+    };
+
+    let token = match client.get_token().await {
+        Ok(t) => t,
+        Err(e) => {
+            error!(study_uid, err = ?e, "FHIR backend push: OAuth failed");
+            return;
+        }
+    };
+    let token_ref = token.as_deref();
+
+    let patient_server_id = match client.ensure_patient(&patient_json, token_ref).await {
+        Ok(id) => id,
+        Err(e) => {
+            let fallback = patient_fhir_id(patient.id.as_str().into());
+            warn!(study_uid, err = ?e, fallback_id = %fallback, "FHIR backend push: ensure_patient failed, using local id");
+            fallback
+        }
+    };
+
+    if let Err(e) = client.push_imaging_study(&imaging_study, &patient_server_id, token_ref).await {
+        error!(study_uid, err = ?e, "FHIR backend push: push_imaging_study failed");
+    } else {
+        info!(study_uid, "FHIR backend push: completed");
+    }
 }
