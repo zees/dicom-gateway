@@ -38,7 +38,7 @@ The FHIR R4 frontend is only available with the Local Archive backend. It mounts
 | Backend | Protocol | TLS |
 |---|---|---|
 | Local Archive | SQLite + filesystem | — |
-| FHIR | FHIR Patient, ImagingStudy | HTTPS |
+| FHIR | Patient, ImagingStudy (search, create, update) | HTTPS |
 
 The local archive allows the DICOM broker to work as a DICOM archive which can be access via DICOM DIMSE, DICOMweb and FHIR (for querying only). 
 
