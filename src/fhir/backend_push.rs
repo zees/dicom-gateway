@@ -27,7 +27,7 @@ use tracing::{error, info, warn};
 use crate::{
     app_state::AppState,
     archive::store::CfindFilters,
-    backend::Backend,
+    backend::{tls, Backend},
     config::{FhirConfig, FhirOAuthConfig},
     tui::state::SubscriptionEvent,
 };
@@ -70,10 +70,34 @@ struct FhirPushClient {
 
 impl FhirPushClient {
     fn new(cfg: &FhirConfig) -> Self {
+        // Collect all CA cert paths the push client needs to trust: FHIR
+        // endpoint + (optional) OAuth token endpoint. The pinning verifier
+        // accepts any matching cert in the chain, so unioning is safe even
+        // when both files contain distinct self-signed CAs.
+        let mut ca_paths: Vec<&std::path::Path> = Vec::new();
+        if let Some(p) = cfg.tls_ca_cert.as_deref() {
+            ca_paths.push(p);
+        }
+        if let Some(p) = cfg.oauth.as_ref().and_then(|o| o.tls_ca_cert.as_deref()) {
+            ca_paths.push(p);
+        }
+
+        let http = match tls::build_reqwest_client_multi_pin(&ca_paths, None, None) {
+            Ok(c) => c,
+            Err(e) => {
+                warn!(
+                    err = %e,
+                    "FHIR push: pinned TLS client build failed; falling back to default reqwest \
+                    client (system roots only)"
+                );
+                reqwest::Client::new()
+            }
+        };
+
         Self {
             endpoint: cfg.endpoint.clone().unwrap_or_default(),
             oauth: cfg.oauth.clone(),
-            http: reqwest::Client::new(),
+            http,
             token_cache: Mutex::new(None),
         }
     }

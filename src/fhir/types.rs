@@ -147,6 +147,37 @@ impl ImagingStudy {
     }
 }
 
+// ── OperationOutcome ─────────────────────────────────────────────────────────
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct OperationOutcomeIssue {
+    pub severity: String,
+    pub code: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct OperationOutcome {
+    #[serde(rename = "resourceType")]
+    pub resource_type: String,
+    pub issue: Vec<OperationOutcomeIssue>,
+}
+
+impl OperationOutcome {
+    /// Build an `error`-severity OperationOutcome carrying a single issue.
+    pub fn error(code: &str, diagnostics: impl Into<String>) -> Self {
+        Self {
+            resource_type: "OperationOutcome".into(),
+            issue: vec![OperationOutcomeIssue {
+                severity: "error".into(),
+                code: code.into(),
+                diagnostics: Some(diagnostics.into()),
+            }],
+        }
+    }
+}
+
 // ── Subscription ─────────────────────────────────────────────────────────────
 
 #[derive(Serialize, Deserialize, Clone)]

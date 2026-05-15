@@ -10,10 +10,10 @@
  * but WITHOUT ANY WARRANTY. See the GNU Affero General Public License
  * for more details (https://www.gnu.org/licenses/).
  */
-use std::io::Cursor;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
+use dicom_broker::backend::tls;
 use super::models::{DimseClientEdit, DicomWebBackendEdit};
 use super::utils::{normalize_dicomweb_endpoint, compose_dicomweb_base_url};
 
@@ -181,47 +181,28 @@ fn encode_ui_elem(group: u16, element: u16, value: &str) -> Vec<u8> {
 }
 
 fn build_gui_dimse_tls(dc: &DimseClientEdit) -> std::result::Result<Arc<rustls::ClientConfig>, String> {
-    let mut root_store = rustls::RootCertStore::empty();
-    for cert in rustls_native_certs::load_native_certs().certs {
-        root_store.add(cert).ok();
-    }
+    // Match the runtime DIMSE-TLS path: pinning verifier, TLS 1.3 only.
+    let ca = dc.tls_ca_cert.trim();
+    let client_cert = dc.tls_client_cert.trim();
+    let client_key = dc.tls_client_key.trim();
 
-    if !dc.tls_ca_cert.trim().is_empty() {
-        let ca_path = Path::new(dc.tls_ca_cert.trim());
-        let pem = std::fs::read(ca_path)
-            .map_err(|e| format!("Cannot read CA cert {}: {e}", ca_path.display()))?;
-        let certs: std::result::Result<Vec<_>, _> = rustls_pemfile::certs(&mut Cursor::new(pem)).collect();
-        let certs = certs
-            .map_err(|e| format!("Invalid CA cert {}: {e}", ca_path.display()))?;
-        for cert in certs {
-            root_store
-                .add(cert)
-                .map_err(|e| format!("Invalid CA cert {}: {e}", ca_path.display()))?;
-        }
-    }
-
-    let builder = rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-        .with_root_certificates(root_store);
-
-    let config = if !dc.tls_client_cert.trim().is_empty() && !dc.tls_client_key.trim().is_empty() {
-        let cert_path = Path::new(dc.tls_client_cert.trim());
-        let key_path = Path::new(dc.tls_client_key.trim());
-        let cert_pem = std::fs::read(cert_path)
-            .map_err(|e| format!("Cannot read client cert {}: {e}", cert_path.display()))?;
-        let certs: std::result::Result<Vec<_>, _> = rustls_pemfile::certs(&mut Cursor::new(cert_pem)).collect();
-        let certs = certs
-            .map_err(|e| format!("Invalid client cert {}: {e}", cert_path.display()))?;
-        let key_pem = std::fs::read(key_path)
-            .map_err(|e| format!("Cannot read client key {}: {e}", key_path.display()))?;
-        let key = rustls_pemfile::private_key(&mut Cursor::new(key_pem))
-            .map_err(|e| format!("Cannot parse client key {}: {e}", key_path.display()))?
-            .ok_or_else(|| "No private key found in client key file".to_string())?;
-        builder
-            .with_client_auth_cert(certs, key)
-            .map_err(|e| format!("Invalid client cert/key pair: {e}"))?
+    let buf: [&Path; 1];
+    let ca_certs: &[&Path] = if ca.is_empty() {
+        &[]
     } else {
-        builder.with_no_client_auth()
+        buf = [Path::new(ca)];
+        &buf
     };
+    let client_cert_path = (!client_cert.is_empty()).then(|| Path::new(client_cert));
+    let client_key_path = (!client_key.is_empty()).then(|| Path::new(client_key));
+
+    let config = tls::build_pinned_rustls_client_config(
+        ca_certs,
+        client_cert_path,
+        client_key_path,
+        &[&rustls::version::TLS13],
+    )
+    .map_err(|e| format!("Failed to build DIMSE-TLS config: {e}"))?;
 
     Ok(Arc::new(config))
 }
@@ -277,28 +258,29 @@ fn build_gui_dicomweb_client(dw: &DicomWebBackendEdit) -> std::result::Result<re
 
     if dw.use_tls {
         builder = builder.https_only(true);
-    }
 
-    if dw.use_tls && !dw.tls_ca_cert.trim().is_empty() {
-        let ca_path = Path::new(dw.tls_ca_cert.trim());
-        let roots = load_gui_reqwest_root_certificates(ca_path)?;
-        if !roots.is_empty() {
-            builder = builder.tls_certs_merge(roots);
-        }
-    }
+        let ca = dw.tls_ca_cert.trim();
+        let client_cert = dw.tls_client_cert.trim();
+        let client_key = dw.tls_client_key.trim();
 
-    if dw.use_tls && !dw.tls_client_cert.trim().is_empty() && !dw.tls_client_key.trim().is_empty() {
-        let cert_path = Path::new(dw.tls_client_cert.trim());
-        let key_path = Path::new(dw.tls_client_key.trim());
-        let mut pem = std::fs::read(cert_path)
-            .map_err(|e| format!("Cannot read TLS client cert {}: {e}", cert_path.display()))?;
-        pem.extend_from_slice(
-            &std::fs::read(key_path)
-                .map_err(|e| format!("Cannot read TLS client key {}: {e}", key_path.display()))?,
-        );
-        let identity = reqwest::Identity::from_pem(&pem)
-            .map_err(|e| format!("Invalid TLS client identity: {e}"))?;
-        builder = builder.identity(identity);
+        let buf: [&Path; 1];
+        let ca_certs: &[&Path] = if ca.is_empty() {
+            &[]
+        } else {
+            buf = [Path::new(ca)];
+            &buf
+        };
+        let client_cert_path = (!client_cert.is_empty()).then(|| Path::new(client_cert));
+        let client_key_path = (!client_key.is_empty()).then(|| Path::new(client_key));
+
+        let tls_config = tls::build_pinned_rustls_client_config(
+            ca_certs,
+            client_cert_path,
+            client_key_path,
+            &[&rustls::version::TLS13, &rustls::version::TLS12],
+        )
+        .map_err(|e| format!("Failed to build DICOMWeb TLS config: {e}"))?;
+        builder = builder.use_preconfigured_tls(tls_config);
     }
 
     if dw.use_tls && !dw.tls_server_name.trim().is_empty() {
@@ -380,34 +362,24 @@ pub(super) fn fhir_oauth_echo_from_url(
 }
 
 fn build_gui_fhir_client(ca_cert: &str) -> std::result::Result<reqwest::Client, String> {
-    let mut builder = reqwest::ClientBuilder::new().timeout(Duration::from_secs(15));
-    if !ca_cert.trim().is_empty() {
-        let roots = load_gui_reqwest_root_certificates(Path::new(ca_cert.trim()))?;
-        if !roots.is_empty() {
-            builder = builder.tls_certs_merge(roots);
-        }
-    }
-    builder.build().map_err(|e| format!("Failed to build FHIR client: {e}"))
-}
-
-fn load_gui_reqwest_root_certificates(path: &Path) -> Result<Vec<reqwest::Certificate>, String> {
-    let pem = std::fs::read(path)
-        .map_err(|e| format!("Cannot read TLS CA cert {}: {e}", path.display()))?;
-    let certs: std::result::Result<Vec<_>, _> = rustls_pemfile::certs(&mut Cursor::new(pem)).collect();
-    let certs = certs
-        .map_err(|e| format!("Invalid TLS CA cert {}: {e}", path.display()))?;
-
-    let mut roots = Vec::new();
-    for cert in certs {
-        match reqwest::Certificate::from_der(cert.as_ref()) {
-            Ok(root) => roots.push(root),
-            Err(e) => {
-                eprintln!(
-                    "[TLS] skipped invalid GUI CA cert while loading reqwest roots from {}: {e}",
-                    path.display()
-                );
-            }
-        }
-    }
-    Ok(roots)
+    let ca = ca_cert.trim();
+    let buf: [&Path; 1];
+    let ca_certs: &[&Path] = if ca.is_empty() {
+        &[]
+    } else {
+        buf = [Path::new(ca)];
+        &buf
+    };
+    let tls_config = tls::build_pinned_rustls_client_config(
+        ca_certs,
+        None,
+        None,
+        &[&rustls::version::TLS13, &rustls::version::TLS12],
+    )
+    .map_err(|e| format!("Failed to build FHIR TLS config: {e}"))?;
+    reqwest::ClientBuilder::new()
+        .timeout(Duration::from_secs(15))
+        .use_preconfigured_tls(tls_config)
+        .build()
+        .map_err(|e| format!("Failed to build FHIR client: {e}"))
 }
