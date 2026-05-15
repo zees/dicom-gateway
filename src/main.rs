@@ -572,42 +572,17 @@ fn make_log_path(config_path: &Path) -> Result<(std::path::PathBuf, String)> {
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "dicom-broker".to_string());
 
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?;
-    let secs = now.as_secs();
-    let (y, mo, d, h, mi, s) = {
-        let s = secs;
-        let sec  = s % 60;
-        let min  = (s / 60) % 60;
-        let hour = (s / 3600) % 24;
-        let days = s / 86400;
-        // Gregorian calendar computation (good for years 1970-2099).
-        let mut y = 1970u32;
-        let mut rem = days;
-        loop {
-            let leap = if y.is_multiple_of(4) { 366 } else { 365 };
-            if rem < leap { break; }
-            rem -= leap;
-            y += 1;
-        }
-        let leap_year = y.is_multiple_of(4);
-        let month_days = [31u64,if leap_year{29}else{28},31,30,31,30,31,31,30,31,30,31];
-        let mut mo = 1u32;
-        for &md in &month_days {
-            if rem < md { break; }
-            rem -= md;
-            mo += 1;
-        }
-        (y, mo, rem + 1, hour, min, sec)
-    };
-
-    let fname = format!("{y:04}{mo:02}{d:02}_{h:02}{mi:02}{s:02}_{config_stem}.log");
+    let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
+    let fname = format!("{stamp}_{config_stem}.log");
     Ok((std::path::PathBuf::from("logs"), fname))
 }
 
 fn init_logging(log: &config::LogConfig, config_path: &Path, use_tui: bool, broker: Arc<BrokerState>) -> Result<()> {
+    use tracing_subscriber::fmt::time::ChronoLocal;
+
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new(&log.level));
+    let timer = || ChronoLocal::new("%Y-%m-%dT%H:%M:%S%.6f%:z".to_string());
 
     if use_tui {
         let tui_layer = tui::log_layer::TuiLogLayer::new(Arc::clone(&broker))
@@ -620,6 +595,7 @@ fn init_logging(log: &config::LogConfig, config_path: &Path, use_tui: bool, brok
             let (non_blocking, guard) = tracing_appender::non_blocking(appender);
             std::mem::forget(guard);
             let file_layer = fmt::layer()
+                .with_timer(timer())
                 .with_thread_ids(true)
                 .with_target(true)
                 .with_ansi(false)
@@ -639,12 +615,14 @@ fn init_logging(log: &config::LogConfig, config_path: &Path, use_tui: bool, brok
             let (non_blocking, guard) = tracing_appender::non_blocking(appender);
             std::mem::forget(guard);
             let file_layer = fmt::layer()
+                .with_timer(timer())
                 .with_thread_ids(true)
                 .with_target(true)
                 .with_ansi(false)
                 .with_writer(non_blocking)
                 .with_filter(filter);
             let stdout_layer = fmt::layer()
+                .with_timer(timer())
                 .with_thread_ids(true)
                 .with_target(true)
                 .with_filter(EnvFilter::new("info"));
@@ -654,6 +632,7 @@ fn init_logging(log: &config::LogConfig, config_path: &Path, use_tui: bool, brok
                 .init();
         } else {
             fmt()
+                .with_timer(timer())
                 .with_env_filter(filter)
                 .with_thread_ids(true)
                 .with_target(true)

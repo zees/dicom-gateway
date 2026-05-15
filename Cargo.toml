@@ -41,8 +41,9 @@ toml = "0.8"
 
 # Logging
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "chrono"] }
 tracing-appender = "0.2"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
 # CLI
 clap = { version = "4", features = ["derive"] }

@@ -11,7 +11,8 @@
  * for more details (https://www.gnu.org/licenses/).
  */
 use std::sync::atomic::Ordering;
-use std::time::UNIX_EPOCH;
+
+use chrono::{DateTime, Local};
 
 use ratatui::{
     Frame,
@@ -687,15 +688,5 @@ fn border_style(active: bool) -> Style {
 }
 
 fn fmt_system_time(t: std::time::SystemTime) -> String {
-    match t.duration_since(UNIX_EPOCH) {
-        Ok(d) => {
-            let secs = d.as_secs();
-            let h = (secs / 3600) % 24;
-            let m = (secs / 60) % 60;
-            let s = secs % 60;
-            let ms = d.subsec_millis();
-            format!("{h:02}:{m:02}:{s:02}.{ms:03}")
-        }
-        Err(_) => "??:??:??.???".to_string(),
-    }
+    DateTime::<Local>::from(t).format("%H:%M:%S%.3f").to_string()
 }
