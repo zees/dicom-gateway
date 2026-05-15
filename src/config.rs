@@ -170,6 +170,9 @@ pub struct FhirOAuthConfig {
     pub token_endpoint: String,
     pub client_id: String,
     pub client_secret: String,
+    /// Path to a PEM CA certificate to trust for the OAuth token endpoint.
+    /// Only needed when the OAuth server uses a custom/self-signed CA.
+    pub tls_ca_cert: Option<PathBuf>,
 }
 
 /// Unified FHIR configuration.  Only active when `backend.mode = "archive"`.
@@ -182,9 +185,11 @@ pub struct FhirConfig {
     pub path: String,
     /// DICOMweb base URL embedded in ImagingStudy.endpoint (mode = "local").
     pub dicomweb_endpoint_url: Option<String>,
-    /// Base URL of the external FHIR server (mode = "push").
+    /// Base URL of the external FHIR server (mode = "remote").
     pub endpoint: Option<String>,
-    /// OAuth 2.0 client-credentials for the push destination (mode = "push").
+    /// Path to a PEM CA certificate to trust for the remote FHIR endpoint.
+    pub tls_ca_cert: Option<PathBuf>,
+    /// OAuth 2.0 client-credentials for the remote destination (mode = "remote").
     pub oauth: Option<FhirOAuthConfig>,
 }
 

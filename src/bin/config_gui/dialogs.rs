@@ -222,6 +222,14 @@ impl ConfigApp {
                                 }
                                 self.run_dicomweb_echo();
                             }
+                            BackendTlsTarget::FhirEndpoint => {
+                                self.fhir.tls_ca_cert = path.display().to_string();
+                                self.run_fhir_echo();
+                            }
+                            BackendTlsTarget::FhirOAuth => {
+                                self.fhir.oauth_tls_ca_cert = path.display().to_string();
+                                self.run_fhir_oauth_echo();
+                            }
                         }
                         self.status = format!("Trusted server certificate: {}", path.display());
                         self.status_error = false;

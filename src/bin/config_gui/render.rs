@@ -396,15 +396,40 @@ impl eframe::App for ConfigApp {
                             }
                             _ => {
                                 // remote
+                                let mut run_fhir_echo = false;
+                                let mut run_fhir_oauth_echo = false;
                                 egui::Grid::new("fhir_remote_grid")
                                     .num_columns(2)
                                     .spacing([12.0, 4.0])
                                     .show(ui, |ui| {
                                         ui.label("FHIR endpoint");
-                                        ui.add(egui::TextEdit::singleline(&mut self.fhir.endpoint)
-                                            .hint_text("https://fhir.example.com/fhir"));
+                                        ui.horizontal(|ui| {
+                                            ui.add(egui::TextEdit::singleline(&mut self.fhir.endpoint)
+                                                .hint_text("https://fhir.example.com/fhir"));
+                                            if ui.button("Test connection").clicked() {
+                                                run_fhir_echo = true;
+                                            }
+                                        });
+                                        ui.end_row();
+                                        ui.label("TLS CA cert");
+                                        ui.horizontal(|ui| {
+                                            ui.add(egui::TextEdit::singleline(&mut self.fhir.tls_ca_cert)
+                                                .hint_text("(optional, auto-filled on trust)"));
+                                            if ui.small_button("…").clicked()
+                                                && let Some(p) = rfd::FileDialog::new().pick_file() {
+                                                    self.fhir.tls_ca_cert = p.display().to_string();
+                                                }
+                                        });
                                         ui.end_row();
                                     });
+                                if !self.fhir_echo_status.is_empty() {
+                                    let color = if self.fhir_echo_status.starts_with("Failed") {
+                                        egui::Color32::RED
+                                    } else {
+                                        egui::Color32::GREEN
+                                    };
+                                    ui.colored_label(color, &self.fhir_echo_status);
+                                }
                                 ui.checkbox(&mut self.fhir.oauth_enabled, "OAuth 2.0 (client credentials)");
                                 if self.fhir.oauth_enabled {
                                     egui::Grid::new("fhir_remote_oauth_grid")
@@ -412,8 +437,23 @@ impl eframe::App for ConfigApp {
                                         .spacing([12.0, 4.0])
                                         .show(ui, |ui| {
                                             ui.label("Token endpoint");
-                                            ui.add(egui::TextEdit::singleline(&mut self.fhir.token_endpoint)
-                                                .hint_text("https://auth.example.com/oauth/token"));
+                                            ui.horizontal(|ui| {
+                                                ui.add(egui::TextEdit::singleline(&mut self.fhir.token_endpoint)
+                                                    .hint_text("https://auth.example.com/oauth/token"));
+                                                if ui.button("Test connection").clicked() {
+                                                    run_fhir_oauth_echo = true;
+                                                }
+                                            });
+                                            ui.end_row();
+                                            ui.label("TLS CA cert");
+                                            ui.horizontal(|ui| {
+                                                ui.add(egui::TextEdit::singleline(&mut self.fhir.oauth_tls_ca_cert)
+                                                    .hint_text("(optional, if OAuth server uses different CA)"));
+                                                if ui.small_button("…").clicked()
+                                                    && let Some(p) = rfd::FileDialog::new().pick_file() {
+                                                        self.fhir.oauth_tls_ca_cert = p.display().to_string();
+                                                    }
+                                            });
                                             ui.end_row();
                                             ui.label("Client ID");
                                             ui.text_edit_singleline(&mut self.fhir.client_id);
@@ -423,7 +463,17 @@ impl eframe::App for ConfigApp {
                                                 .password(true));
                                             ui.end_row();
                                         });
+                                    if !self.fhir_oauth_echo_status.is_empty() {
+                                        let color = if self.fhir_oauth_echo_status.starts_with("Failed") {
+                                            egui::Color32::RED
+                                        } else {
+                                            egui::Color32::GREEN
+                                        };
+                                        ui.colored_label(color, &self.fhir_oauth_echo_status);
+                                    }
                                 }
+                                if run_fhir_echo { self.run_fhir_echo(); }
+                                if run_fhir_oauth_echo { self.run_fhir_oauth_echo(); }
                             }
                         }
                     }

@@ -310,6 +310,86 @@ fn build_gui_dicomweb_client(dw: &DicomWebBackendEdit) -> std::result::Result<re
         .map_err(|e| format!("Failed to build DICOMWeb client: {e}"))
 }
 
+pub(super) fn fhir_echo_from_url(
+    base_url: &str,
+    ca_cert: &str,
+) -> std::result::Result<(), String> {
+    let base_url = base_url.trim().trim_end_matches('/');
+    if base_url.is_empty() {
+        return Err("FHIR endpoint is required".to_string());
+    }
+
+    let client = build_gui_fhir_client(ca_cert)?;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("Cannot create async runtime: {e}"))?;
+
+    rt.block_on(async {
+        let metadata_url = format!("{base_url}/metadata");
+        match client.get(&metadata_url).send().await {
+            Ok(r) if r.status().is_success() || r.status().as_u16() == 401 => return Ok(()),
+            Ok(_) | Err(_) => {}
+        }
+
+        let head_resp = client
+            .head(base_url)
+            .send()
+            .await
+            .map_err(|e| format!("FHIR HEAD request failed: {e}"))?;
+
+        if head_resp.status().is_success() || head_resp.status().as_u16() == 401 {
+            Ok(())
+        } else {
+            Err(format!("FHIR endpoint returned {}", head_resp.status()))
+        }
+    })
+}
+
+pub(super) fn fhir_oauth_echo_from_url(
+    token_endpoint: &str,
+    ca_cert: &str,
+) -> std::result::Result<(), String> {
+    let url = token_endpoint.trim();
+    if url.is_empty() {
+        return Err("OAuth token endpoint is required".to_string());
+    }
+
+    let client = build_gui_fhir_client(ca_cert)?;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("Cannot create async runtime: {e}"))?;
+
+    rt.block_on(async {
+        let resp = client
+            .head(url)
+            .send()
+            .await
+            .map_err(|e| format!("OAuth endpoint HEAD request failed: {e}"))?;
+        if resp.status().is_success()
+            || resp.status().as_u16() == 400
+            || resp.status().as_u16() == 401
+            || resp.status().as_u16() == 405
+        {
+            Ok(())
+        } else {
+            Err(format!("OAuth endpoint returned {}", resp.status()))
+        }
+    })
+}
+
+fn build_gui_fhir_client(ca_cert: &str) -> std::result::Result<reqwest::Client, String> {
+    let mut builder = reqwest::ClientBuilder::new().timeout(Duration::from_secs(15));
+    if !ca_cert.trim().is_empty() {
+        let roots = load_gui_reqwest_root_certificates(Path::new(ca_cert.trim()))?;
+        if !roots.is_empty() {
+            builder = builder.tls_certs_merge(roots);
+        }
+    }
+    builder.build().map_err(|e| format!("Failed to build FHIR client: {e}"))
+}
+
 fn load_gui_reqwest_root_certificates(path: &Path) -> Result<Vec<reqwest::Certificate>, String> {
     let pem = std::fs::read(path)
         .map_err(|e| format!("Cannot read TLS CA cert {}: {e}", path.display()))?;

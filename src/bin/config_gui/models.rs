@@ -46,8 +46,10 @@ pub struct FhirEdit {
     pub dicomweb_host: String,
     // remote mode
     pub endpoint: String,
+    pub tls_ca_cert: String,
     pub oauth_enabled: bool,
     pub token_endpoint: String,
+    pub oauth_tls_ca_cert: String,
     pub client_id: String,
     pub client_secret: String,
 }
@@ -163,6 +165,8 @@ pub struct ConfigApp {
     pub dimse_echo_details: String,
     pub dicomweb_echo_status: String,
     pub dicomweb_echo_details: String,
+    pub fhir_echo_status: String,
+    pub fhir_oauth_echo_status: String,
 }
 
 pub const FHIR_MODES: &[&str] = &["local", "remote"];
@@ -207,6 +211,8 @@ pub struct CertDialogState {
 pub enum BackendTlsTarget {
     Dimse,
     DicomWeb,
+    FhirEndpoint,
+    FhirOAuth,
 }
 
 pub struct BackendCertPromptState {
