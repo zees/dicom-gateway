@@ -207,7 +207,7 @@ fn render_dw_server_compact(frame: &mut Frame, state: &BrokerState, area: Rect) 
 }
 
 fn render_fhir_compact(frame: &mut Frame, state: &BrokerState, area: Rect) {
-    let configured = state.cfg.fhir_frontend_path.is_some();
+    let configured = state.cfg.fhir_frontend_path.is_some() || state.cfg.fhir_remote_endpoint.is_some();
     let tls_label = if state.cfg.dicomweb_tls { " TLS" } else { "" };
     let block = Block::default()
         .title(format!(" FHIR R4{tls_label} "))
@@ -216,7 +216,12 @@ fn render_fhir_compact(frame: &mut Frame, state: &BrokerState, area: Rect) {
 
     let lines: Vec<Line> = if let Some(path) = &state.cfg.fhir_frontend_path {
         vec![
-            Line::from(format!(" {path}")),
+            Line::from(format!(" local {path}")),
+            Line::from(Span::styled(" Patient, ImagingStudy", Style::default().fg(Color::DarkGray))),
+        ]
+    } else if let Some(ep) = &state.cfg.fhir_remote_endpoint {
+        vec![
+            Line::from(format!(" remote → {ep}")),
             Line::from(Span::styled(" Patient, ImagingStudy", Style::default().fg(Color::DarkGray))),
         ]
     } else {

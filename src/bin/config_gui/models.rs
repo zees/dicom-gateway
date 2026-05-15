@@ -38,10 +38,18 @@ pub struct FrontendEdit {
 #[derive(Default)]
 pub struct FhirEdit {
     pub enabled: bool,
+    pub mode: usize, // 0=local 1=remote
+    // local mode
     pub path: String,
     /// Host (or host:port) entered by the user for the DICOMweb endpoint URL
     /// embedded in ImagingStudy.endpoint.  Scheme, port and path are derived.
     pub dicomweb_host: String,
+    // remote mode
+    pub endpoint: String,
+    pub oauth_enabled: bool,
+    pub token_endpoint: String,
+    pub client_id: String,
+    pub client_secret: String,
 }
 
 #[derive(Default)]
@@ -120,6 +128,7 @@ pub struct ClientAuthEdit {
 #[derive(Default)]
 pub struct AuthEdit {
     pub enabled: bool,
+    pub mode: usize, // 0=local 1=remote (remote not yet implemented)
     pub secret_key: String,
     pub clients: Vec<ClientAuthEdit>,
 }
@@ -156,6 +165,8 @@ pub struct ConfigApp {
     pub dicomweb_echo_details: String,
 }
 
+pub const FHIR_MODES: &[&str] = &["local", "remote"];
+pub const AUTH_MODES: &[&str] = &["local", "remote"];
 pub const FRONTEND_MODES: &[&str] = &["dimse", "dicom_web", "both"];
 pub const FRONTEND_TLS_VERSION_MODE_LABELS: &[&str] = &[
     "TLS 1.3",

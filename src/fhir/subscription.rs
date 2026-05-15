@@ -34,6 +34,9 @@ use super::{
     types::{Bundle, BundleEntry, BundleEntrySearch, HistoryBundle, Subscription},
 };
 
+/// (subscription_id, forwarded_headers, endpoint_url, notification_bundle)
+type PendingDeliveries = Vec<(String, Vec<String>, String, HistoryBundle)>;
+
 const FHIR_JSON_TYPE: &str = "application/fhir+json";
 
 fn fhir_json<T: serde::Serialize>(value: T) -> Response {
@@ -46,6 +49,7 @@ fn fhir_error(status: StatusCode, msg: impl Into<String>) -> Response {
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
+#[allow(clippy::result_large_err)]
 fn require_archive(state: &AppState) -> Result<Arc<crate::archive::store::ArchiveStore>, Response> {
     match state.backend.as_ref() {
         Backend::LocalArchive(store) => Ok(Arc::clone(store)),
@@ -300,7 +304,7 @@ fn process_event(
     store: &crate::archive::store::ArchiveStore,
     event: &SubscriptionEvent,
     endpoint_url: Option<&str>,
-) -> anyhow::Result<Vec<(String, Vec<String>, String, HistoryBundle)>> {
+) -> anyhow::Result<PendingDeliveries> {
     // Fetch study row to get patient_id
     let study_filters = CfindFilters {
         study_instance_uid: Some(event.study_uid.clone()),

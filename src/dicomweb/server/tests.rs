@@ -39,6 +39,7 @@ async fn start_test_server(
         archive: None,
         auth_enabled: false,
         fhir_frontend_path: None,
+        fhir_remote_endpoint: None,
     });
     let state = Arc::new(AppState::new(backend, broker, None, 3600));
     let router = build_router(state, "/dicomweb", None);

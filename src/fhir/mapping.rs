@@ -63,10 +63,9 @@ pub fn study_row_to_patient(row: &StudyRow) -> Patient {
         });
     }
 
-    if let Some(pn) = &row.patient_name {
-        if let Some(name) = parse_dicom_name(pn) {
-            patient.name.push(name);
-        }
+    if let Some(pn) = &row.patient_name
+        && let Some(name) = parse_dicom_name(pn) {
+        patient.name.push(name);
     }
 
     if let Some(dob) = &row.patient_birth_date {

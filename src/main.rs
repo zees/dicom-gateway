@@ -231,18 +231,27 @@ pub async fn run_frontend(
             };
             info!(addr = %fe_cfg.bind_addr, "Frontend: DICOMWeb HTTP server");
             let ttl = fe_cfg.send_request_ttl_secs;
-            let fhir_cfg = config.frontend.fhir.as_ref();
-            let fhir_endpoint = fhir_cfg.and_then(|f| f.dicomweb_endpoint_url.clone());
+            let fhir_dicomweb_endpoint = config.fhir.as_ref()
+                .filter(|f| f.mode == config::FhirMode::Local)
+                .and_then(|f| f.dicomweb_endpoint_url.clone());
+            let fhir_mount = config.fhir.as_ref()
+                .filter(|f| f.mode == config::FhirMode::Local)
+                .map(|f| f.path.clone());
             let (sub_tx, sub_rx) = tokio::sync::broadcast::channel::<tui::state::SubscriptionEvent>(256);
             broker.subscription_tx.set(sub_tx).ok();
             let state = Arc::new(
                 AppState::new(backend, Arc::clone(&broker), config.auth.clone(), ttl)
-                    .with_fhir_endpoint(fhir_endpoint),
+                    .with_fhir_endpoint(fhir_dicomweb_endpoint),
             );
-            if config.frontend.fhir.is_some() {
-                fhir::subscription::start_subscription_delivery_task(Arc::clone(&state), sub_rx);
+            if let Some(fhir_cfg) = &config.fhir {
+                match fhir_cfg.mode {
+                    config::FhirMode::Remote =>
+                        fhir::backend_push::start_fhir_backend_push_task(fhir_cfg.clone(), Arc::clone(&state), sub_rx),
+                    config::FhirMode::Local =>
+                        fhir::subscription::start_subscription_delivery_task(Arc::clone(&state), sub_rx),
+                }
             }
-            dicomweb::server::run(fe_cfg, &config.frontend, state, stop_rx).await
+            dicomweb::server::run(fe_cfg, &config.frontend, fhir_mount.as_deref(), state, stop_rx).await
         }
         FrontendMode::Both => {
             // Open one ArchiveStore and share it between both frontends.
@@ -257,8 +266,12 @@ pub async fn run_frontend(
                 .ok_or_else(|| anyhow!("[frontend.dicomweb] section missing"))?;
 
             let scp_backend = Arc::new(Backend::LocalArchive(Arc::clone(&store)));
-            let fhir_endpoint = config.frontend.fhir.as_ref()
+            let fhir_dicomweb_endpoint = config.fhir.as_ref()
+                .filter(|f| f.mode == config::FhirMode::Local)
                 .and_then(|f| f.dicomweb_endpoint_url.clone());
+            let fhir_mount = config.fhir.as_ref()
+                .filter(|f| f.mode == config::FhirMode::Local)
+                .map(|f| f.path.clone());
             let (sub_tx, sub_rx) = tokio::sync::broadcast::channel::<tui::state::SubscriptionEvent>(256);
             broker.subscription_tx.set(sub_tx).ok();
             let http_state = Arc::new(
@@ -268,10 +281,15 @@ pub async fn run_frontend(
                     config.auth.clone(),
                     fe_cfg.send_request_ttl_secs,
                 )
-                .with_fhir_endpoint(fhir_endpoint),
+                .with_fhir_endpoint(fhir_dicomweb_endpoint),
             );
-            if config.frontend.fhir.is_some() {
-                fhir::subscription::start_subscription_delivery_task(Arc::clone(&http_state), sub_rx);
+            if let Some(fhir_cfg) = &config.fhir {
+                match fhir_cfg.mode {
+                    config::FhirMode::Remote =>
+                        fhir::backend_push::start_fhir_backend_push_task(fhir_cfg.clone(), Arc::clone(&http_state), sub_rx),
+                    config::FhirMode::Local =>
+                        fhir::subscription::start_subscription_delivery_task(Arc::clone(&http_state), sub_rx),
+                }
             }
             let frontend_cfg = config.frontend.clone();
 
@@ -283,7 +301,7 @@ pub async fn run_frontend(
 
             tokio::try_join!(
                 dimse::scp::run(config, scp_backend, stop_rx.clone(), Arc::clone(&broker)),
-                dicomweb::server::run(&fe_cfg, &frontend_cfg, http_state, stop_rx),
+                dicomweb::server::run(&fe_cfg, &frontend_cfg, fhir_mount.as_deref(), http_state, stop_rx),
             ).map(|_| ())
         }
     }
@@ -408,12 +426,12 @@ fn build_broker_config(config: &config::Config, config_path: &Path) -> BrokerCon
         _ => None,
     };
 
-    let fhir_frontend_path = match config.frontend.mode {
-        FrontendMode::DicomWeb | FrontendMode::Both => config
-            .frontend.fhir.as_ref()
-            .map(|f| f.path.clone()),
-        _ => None,
-    };
+    let fhir_frontend_path = config.fhir.as_ref()
+        .filter(|f| f.mode == config::FhirMode::Local)
+        .map(|f| f.path.clone());
+    let fhir_remote_endpoint = config.fhir.as_ref()
+        .filter(|f| f.mode == config::FhirMode::Remote)
+        .and_then(|f| f.endpoint.clone());
 
     let dimse_scu = match config.backend.mode {
         BackendMode::Dimse => config.dimse_client.as_ref().map(|c| {
@@ -443,6 +461,7 @@ fn build_broker_config(config: &config::Config, config_path: &Path) -> BrokerCon
         dicomweb_frontend,
         dicomweb_frontend_path,
         fhir_frontend_path,
+        fhir_remote_endpoint,
         dimse_tls,
         dicomweb_tls,
         frontend_tls_cert,

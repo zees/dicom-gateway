@@ -66,16 +66,6 @@ impl FrontendTlsVersionMode {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct FhirFrontendConfig {
-    /// URL mount prefix for FHIR routes (default: "/fhir").
-    #[serde(default = "default_fhir_path")]
-    pub path: String,
-    /// Full URL of the DICOMweb base endpoint to embed in ImagingStudy.endpoint.
-    /// Example: "http://localhost:8080/dicomweb"
-    pub dicomweb_endpoint_url: Option<String>,
-}
-
 fn default_fhir_path() -> String { "/fhir".to_string() }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -86,8 +76,6 @@ pub struct FrontendConfig {
     #[serde(default)]
     pub scp: ScpConfig,
     pub dicomweb: Option<DicomWebFrontendConfig>,
-    /// FHIR R4 frontend — only active when backend.mode = "archive".
-    pub fhir: Option<FhirFrontendConfig>,
     /// Path to the PEM-encoded TLS certificate chain.
     /// When both `tls_cert` and `tls_key` are set, both the DICOMWeb HTTPS
     /// listener and the DICOM SCP use TLS with this certificate.
@@ -162,6 +150,44 @@ pub struct BackendConfig {
     pub mode: BackendMode,
 }
 
+// ── FHIR ──────────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum FhirMode {
+    /// Serve FHIR R4 Patient / ImagingStudy resources locally (the broker acts
+    /// as a FHIR server).  Requires a DICOMweb HTTP frontend.
+    #[default]
+    Local,
+    /// Push Patient / ImagingStudy to an external (remote) FHIR R4 server on
+    /// every ingest event.
+    Remote,
+}
+
+/// OAuth 2.0 client-credentials config for the remote FHIR destination.
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct FhirOAuthConfig {
+    pub token_endpoint: String,
+    pub client_id: String,
+    pub client_secret: String,
+}
+
+/// Unified FHIR configuration.  Only active when `backend.mode = "archive"`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct FhirConfig {
+    #[serde(default)]
+    pub mode: FhirMode,
+    /// Mount path for the local FHIR server (mode = "local").
+    #[serde(default = "default_fhir_path")]
+    pub path: String,
+    /// DICOMweb base URL embedded in ImagingStudy.endpoint (mode = "local").
+    pub dicomweb_endpoint_url: Option<String>,
+    /// Base URL of the external FHIR server (mode = "push").
+    pub endpoint: Option<String>,
+    /// OAuth 2.0 client-credentials for the push destination (mode = "push").
+    pub oauth: Option<FhirOAuthConfig>,
+}
+
 // ── Top-level config ──────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Deserialize)]
@@ -183,6 +209,9 @@ pub struct Config {
     #[serde(default)]
     pub log: LogConfig,
     pub auth: Option<AuthConfig>,
+    /// FHIR R4 integration — local server or push to external server.
+    /// Only active when `backend.mode = "archive"`.
+    pub fhir: Option<FhirConfig>,
 }
 
 // ── Section structs ───────────────────────────────────────────────────────────
@@ -417,6 +446,18 @@ pub fn load(path: &Path) -> Result<Config> {
 }
 
 pub fn validate(config: &Config) -> Result<()> {
+    if config.fhir.is_some() && config.backend.mode != BackendMode::Archive {
+        return Err(anyhow!(
+            "[fhir] requires backend.mode = \"archive\""
+        ));
+    }
+    if let Some(fhir) = &config.fhir
+        && fhir.mode == FhirMode::Remote && fhir.endpoint.as_deref().unwrap_or("").is_empty() {
+        return Err(anyhow!(
+            "[fhir] mode = \"remote\" requires a non-empty endpoint"
+        ));
+    }
+
     match config.frontend.mode {
         FrontendMode::DicomWeb => {
             if config.frontend.dicomweb.is_none() {

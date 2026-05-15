@@ -12,7 +12,7 @@
  */
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use dicom_broker::config::{self, BackendMode, FrontendMode, FrontendTlsVersionMode, RetrieveMethod};
+use dicom_broker::config::{self, BackendMode, FhirMode, FrontendMode, FrontendTlsVersionMode, RetrieveMethod};
 use toml_edit::{value, Array, DocumentMut, Item, Table};
 use super::models::*;
 use super::utils::{
@@ -110,26 +110,36 @@ impl ConfigApp {
                 self.frontend.tls_key = cfg.frontend.tls_key
                     .as_ref().map(|p| p.display().to_string()).unwrap_or_default();
 
-                // FHIR frontend
-                if let Some(fhir) = &cfg.frontend.fhir {
+                // FHIR (unified)
+                if let Some(fhir) = &cfg.fhir {
                     self.fhir.enabled = true;
+                    self.fhir.mode = match fhir.mode {
+                        FhirMode::Local => 0,
+                        FhirMode::Remote => 1,
+                    };
                     self.fhir.path = fhir.path.clone();
-                    // Extract the host from the stored dicomweb_endpoint_url so the
-                    // user-supplied hostname survives a save/reload cycle.
                     self.fhir.dicomweb_host = fhir.dicomweb_endpoint_url
                         .as_deref()
                         .map(|url| {
                             url.trim_start_matches("https://")
                                 .trim_start_matches("http://")
-                                .split('/')   // drop path suffix
-                                .next()
-                                .unwrap_or("")
-                                .split(':')   // drop port suffix
-                                .next()
-                                .unwrap_or("localhost")
+                                .split('/').next().unwrap_or("")
+                                .split(':').next().unwrap_or("localhost")
                                 .to_string()
                         })
                         .unwrap_or_else(|| "localhost".into());
+                    self.fhir.endpoint = fhir.endpoint.clone().unwrap_or_default();
+                    if let Some(oauth) = &fhir.oauth {
+                        self.fhir.oauth_enabled = true;
+                        self.fhir.token_endpoint = oauth.token_endpoint.clone();
+                        self.fhir.client_id = oauth.client_id.clone();
+                        self.fhir.client_secret = oauth.client_secret.clone();
+                    } else {
+                        self.fhir.oauth_enabled = false;
+                        self.fhir.token_endpoint.clear();
+                        self.fhir.client_id.clear();
+                        self.fhir.client_secret.clear();
+                    }
                 } else {
                     self.fhir = FhirEdit {
                         path: "/fhir".into(),
@@ -325,33 +335,6 @@ impl ConfigApp {
             t["tls_dimse_enabled"] = value(self.frontend.tls_dimse_enabled);
             t["tls_dicomweb_enabled"] = value(self.frontend.tls_dicomweb_enabled);
 
-            // [frontend.fhir] — only when DICOMweb HTTP + archive backend
-            let fhir_applicable = has_dw && self.backend.mode == 0;
-            if fhir_applicable && self.fhir.enabled {
-                let fhir = t["fhir"].or_insert(Item::Table(Table::new()));
-                let ft = fhir.as_table_mut().unwrap();
-                let fhir_path = self.fhir.path.trim();
-                ft["path"] = value(if fhir_path.is_empty() { "/fhir" } else { fhir_path });
-                // Compose the DICOMweb endpoint URL:
-                //   scheme from TLS setting, host from user input,
-                //   port from bind_addr, path from DICOMweb path.
-                let scheme = if self.frontend.tls_dicomweb_enabled { "https" } else { "http" };
-                let port = self.frontend.bind_addr.trim()
-                    .rsplit(':').next().unwrap_or("8080");
-                let dw_path = {
-                    let p = self.frontend.path.trim();
-                    if p.is_empty() { "/dicomweb" } else { p }
-                };
-                let host = {
-                    let h = self.fhir.dicomweb_host.trim();
-                    if h.is_empty() { "localhost" } else { h }
-                };
-                ft["dicomweb_endpoint_url"] = value(
-                    format!("{scheme}://{host}:{port}{dw_path}")
-                );
-            } else {
-                t.remove("fhir");
-            }
         }
 
         // [backend]
@@ -523,6 +506,44 @@ impl ConfigApp {
             }
         } else {
             doc.remove("auth");
+        }
+
+        // [fhir] — only when archive backend
+        if self.backend.mode == 0 && self.fhir.enabled {
+            let fhir_table = doc["fhir"].or_insert(Item::Table(Table::new()));
+            let t = fhir_table.as_table_mut().unwrap();
+            t["mode"] = value(FHIR_MODES[self.fhir.mode]);
+            match self.fhir.mode {
+                0 => {
+                    // local
+                    let fhir_path = self.fhir.path.trim();
+                    t["path"] = value(if fhir_path.is_empty() { "/fhir" } else { fhir_path });
+                    let scheme = if self.frontend.tls_dicomweb_enabled { "https" } else { "http" };
+                    let port = self.frontend.bind_addr.trim().rsplit(':').next().unwrap_or("8080");
+                    let dw_path = { let p = self.frontend.path.trim(); if p.is_empty() { "/dicomweb" } else { p } };
+                    let host = { let h = self.fhir.dicomweb_host.trim(); if h.is_empty() { "localhost" } else { h } };
+                    t["dicomweb_endpoint_url"] = value(format!("{scheme}://{host}:{port}{dw_path}"));
+                    t.remove("endpoint");
+                    t.remove("oauth");
+                }
+                _ => {
+                    // remote
+                    t["endpoint"] = value(self.fhir.endpoint.trim());
+                    t.remove("path");
+                    t.remove("dicomweb_endpoint_url");
+                    if self.fhir.oauth_enabled {
+                        let oauth = t["oauth"].or_insert(Item::Table(Table::new()));
+                        let ot = oauth.as_table_mut().unwrap();
+                        ot["token_endpoint"] = value(self.fhir.token_endpoint.trim());
+                        ot["client_id"] = value(self.fhir.client_id.trim());
+                        ot["client_secret"] = value(self.fhir.client_secret.trim());
+                    } else {
+                        t.remove("oauth");
+                    }
+                }
+            }
+        } else {
+            doc.remove("fhir");
         }
 
         let warnings = self.frontend_tls_config_warnings();
