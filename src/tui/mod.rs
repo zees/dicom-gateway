@@ -31,7 +31,7 @@ use crossterm::{
 use ratatui::{backend::CrosstermBackend, Terminal};
 use tokio::sync::watch;
 
-use render::{FocusPanel, UiState};
+use render::{FocusPanel, SubscriptionsDialogState, UiState};
 use state::TransferEntry;
 
 /// Returns `true` when stdout is an interactive terminal (as opposed to a pipe
@@ -89,13 +89,19 @@ fn run_tui_loop(
     let mut incoming_sel: usize = 0;
     let mut outgoing_sel: usize = 0;
     let mut detail_entry: Option<TransferEntry> = None;
+    let mut subscriptions_dialog: Option<SubscriptionsDialogState> = None;
 
     loop {
+        if let Some(d) = subscriptions_dialog.as_mut() {
+            refresh_subscriptions_dialog(&state, d);
+        }
+
         let ui = UiState {
             focus,
             incoming_sel,
             outgoing_sel,
             detail_entry: detail_entry.clone(),
+            subscriptions_dialog: subscriptions_dialog.clone(),
         };
 
         terminal.draw(|frame| {
@@ -107,10 +113,37 @@ fn run_tui_loop(
                 if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
                     continue;
                 }
+
+                // Subscriptions dialog captures most keys when open.
+                if subscriptions_dialog.is_some() {
+                    let dialog_action = handle_subscriptions_key(
+                        key.code,
+                        &state,
+                        subscriptions_dialog.as_mut().unwrap(),
+                    );
+                    match dialog_action {
+                        DialogAction::Close => { subscriptions_dialog = None; }
+                        DialogAction::Quit  => { stop_tx.send(true).ok(); break; }
+                        DialogAction::Stay  => {}
+                    }
+                    continue;
+                }
+
                 match key.code {
                     KeyCode::Char('q') | KeyCode::Char('Q') => {
                         stop_tx.send(true).ok();
                         break;
+                    }
+                    KeyCode::Char('s') | KeyCode::Char('S') if detail_entry.is_none() => {
+                        // Open the subscriptions dialog. Initial fetch happens
+                        // on next render via refresh_subscriptions_dialog.
+                        subscriptions_dialog = Some(SubscriptionsDialogState {
+                            rows: Vec::new(),
+                            sel: 0,
+                            delete_armed: false,
+                            status: None,
+                        });
+                        show_cert_dialog = false;
                     }
                     KeyCode::Tab => {
                         detail_entry = None;
@@ -199,4 +232,99 @@ fn run_tui_loop(
     terminal.show_cursor()?;
 
     Ok(())
+}
+
+// ── Subscriptions dialog plumbing ─────────────────────────────────────────────
+
+enum DialogAction { Stay, Close, Quit }
+
+/// Re-fetch the subscription list from the archive store and update selection
+/// bounds. Called once per render frame while the dialog is open.
+fn refresh_subscriptions_dialog(state: &BrokerState, dialog: &mut SubscriptionsDialogState) {
+    let Some(store) = state.archive_store.get() else {
+        dialog.rows.clear();
+        dialog.sel = 0;
+        dialog.status = Some(
+            "Archive backend not configured — no subscription store available.".into(),
+        );
+        return;
+    };
+    match store.list_subscriptions() {
+        Ok(rows) => {
+            dialog.rows = rows;
+            if dialog.rows.is_empty() {
+                dialog.sel = 0;
+            } else if dialog.sel >= dialog.rows.len() {
+                dialog.sel = dialog.rows.len() - 1;
+            }
+        }
+        Err(e) => {
+            dialog.rows.clear();
+            dialog.sel = 0;
+            dialog.status = Some(format!("Failed to load subscriptions: {e}"));
+        }
+    }
+}
+
+fn handle_subscriptions_key(
+    code: KeyCode,
+    state: &BrokerState,
+    dialog: &mut SubscriptionsDialogState,
+) -> DialogAction {
+    match code {
+        KeyCode::Char('q') | KeyCode::Char('Q') => DialogAction::Quit,
+        KeyCode::Esc
+        | KeyCode::Char('s') | KeyCode::Char('S') => DialogAction::Close,
+        KeyCode::Up => {
+            dialog.delete_armed = false;
+            dialog.sel = dialog.sel.saturating_sub(1);
+            DialogAction::Stay
+        }
+        KeyCode::Down => {
+            dialog.delete_armed = false;
+            if !dialog.rows.is_empty() {
+                dialog.sel = (dialog.sel + 1).min(dialog.rows.len() - 1);
+            }
+            DialogAction::Stay
+        }
+        KeyCode::Char(c) if c.is_ascii_digit() && c != '0' => {
+            dialog.delete_armed = false;
+            let idx = (c as usize) - ('1' as usize);
+            if idx < dialog.rows.len() {
+                dialog.sel = idx;
+            }
+            DialogAction::Stay
+        }
+        KeyCode::Char('d') | KeyCode::Char('D') => {
+            if dialog.rows.is_empty() {
+                dialog.status = Some("Nothing to delete.".into());
+                return DialogAction::Stay;
+            }
+            if !dialog.delete_armed {
+                dialog.delete_armed = true;
+                return DialogAction::Stay;
+            }
+            // Second press confirms.
+            let row = &dialog.rows[dialog.sel];
+            let id = row.id.clone();
+            let short_id = if id.len() >= 8 { id[..8].to_string() } else { id.clone() };
+            match state.archive_store.get() {
+                Some(store) => match store.delete_subscription(&id) {
+                    Ok(true)  => dialog.status = Some(format!("Deleted subscription {short_id}")),
+                    Ok(false) => dialog.status = Some(format!("Subscription {short_id} not found (already removed?)")),
+                    Err(e)    => dialog.status = Some(format!("Delete failed: {e}")),
+                },
+                None => dialog.status = Some(
+                    "Archive backend not configured — cannot delete.".into(),
+                ),
+            }
+            dialog.delete_armed = false;
+            DialogAction::Stay
+        }
+        _ => {
+            // Any unrecognised key cancels the armed delete.
+            dialog.delete_armed = false;
+            DialogAction::Stay
+        }
+    }
 }

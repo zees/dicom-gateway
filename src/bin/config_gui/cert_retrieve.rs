@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use x509_parser::extensions::GeneralName;
 use x509_parser::prelude::parse_x509_certificate;
-use super::models::{DimseClientEdit, DicomWebBackendEdit, BackendTlsTarget, RetrievedServerCert};
+use super::models::{BackendTlsTarget, DicomWebBackendEdit, DimseClientEdit, RetrievedServerCert};
 use super::utils::normalize_dicomweb_endpoint;
 
 #[derive(Debug)]
@@ -79,6 +79,16 @@ pub(super) fn retrieve_dimse_server_cert(dc: &DimseClientEdit) -> Result<Retriev
     };
 
     build_retrieved_server_cert(host, port, &server_name)
+}
+
+pub(super) fn retrieve_fhir_server_cert(endpoint: &str) -> Result<RetrievedServerCert, String> {
+    let (host, port) = extract_https_host_port(endpoint.trim())?;
+    build_retrieved_server_cert(&host, port, &host)
+}
+
+pub(super) fn retrieve_fhir_oauth_cert(token_endpoint: &str) -> Result<RetrievedServerCert, String> {
+    let (host, port) = extract_https_host_port(token_endpoint.trim())?;
+    build_retrieved_server_cert(&host, port, &host)
 }
 
 pub(super) fn retrieve_dicomweb_server_cert(dw: &DicomWebBackendEdit) -> Result<RetrievedServerCert, String> {
@@ -230,6 +240,8 @@ pub(super) fn persist_backend_trusted_ca(
     let file_name = match target {
         BackendTlsTarget::Dimse => "dimse-backend-trusted-ca.pem",
         BackendTlsTarget::DicomWeb => "dicomweb-backend-trusted-ca.pem",
+        BackendTlsTarget::FhirEndpoint => "fhir-endpoint-trusted-ca.pem",
+        BackendTlsTarget::FhirOAuth => "fhir-oauth-trusted-ca.pem",
     };
     let path = base_dir.join(file_name);
 

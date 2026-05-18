@@ -166,40 +166,11 @@ impl eframe::App for ConfigApp {
                         });
                     }
 
-                    // FHIR R4 frontend — archive backend + DICOMweb HTTP only
-                    if (self.frontend.mode == 1 || self.frontend.mode == 2) && self.backend.mode == 0 {
-                        ui.add_space(8.0);
-                        ui.label(egui::RichText::new("FHIR R4 frontend").strong());
-                        ui.separator();
-                        ui.checkbox(&mut self.fhir.enabled, "Enable FHIR R4 endpoint (Patient / ImagingStudy)");
-                        if self.fhir.enabled {
-                            egui::Grid::new("fhir_grid")
-                                .num_columns(2)
-                                .spacing([12.0, 4.0])
-                                .show(ui, |ui| {
-                                    ui.label("Path");
-                                    ui.text_edit_singleline(&mut self.fhir.path);
-                                    ui.end_row();
-                                    ui.label("DICOMweb endpoint URL");
-                                    ui.horizontal(|ui| {
-                                        let scheme = if self.frontend.tls_dicomweb_enabled { "https://" } else { "http://" };
-                                        let port = self.frontend.bind_addr.trim()
-                                            .rsplit(':').next().unwrap_or("8080");
-                                        let dw_path = if self.frontend.path.trim().is_empty() { "/dicomweb" } else { self.frontend.path.trim() };
-                                        ui.label(egui::RichText::new(scheme).code());
-                                        ui.add(egui::TextEdit::singleline(&mut self.fhir.dicomweb_host)
-                                            .hint_text("hostname"));
-                                        ui.label(egui::RichText::new(format!(":{port}{dw_path}")).code());
-                                    });
-                                    ui.end_row();
-                                });
-                        }
-                    }
 
                     // TLS enable for HTTP frontends (DICOMWeb + FHIR share one listener)
                     if self.frontend.mode == 1 || self.frontend.mode == 2 {
                         ui.add_space(4.0);
-                        ui.checkbox(&mut self.frontend.tls_dicomweb_enabled, "Enable TLS for http frontends");
+                        ui.checkbox(&mut self.frontend.tls_dicomweb_enabled, "Enable TLS for http frontends (DICOMweb + local FHIR)");
                     }
 
                     // TLS — always shown (shared between SCP and HTTP)
@@ -383,6 +354,129 @@ impl eframe::App for ConfigApp {
                         }
                     }
                     _ => {}
+                }
+
+                // FHIR — only when archive backend
+                if self.backend.mode == 0 {
+                    ui.add_space(8.0);
+                    ui.label(egui::RichText::new("FHIR R4").strong());
+                    ui.separator();
+                    ui.checkbox(&mut self.fhir.enabled, "Enable FHIR R4 integration");
+                    if self.fhir.enabled {
+                        ui.horizontal(|ui| {
+                            ui.label("Mode");
+                            for (i, &label) in FHIR_MODES.iter().enumerate() {
+                                ui.selectable_value(&mut self.fhir.mode, i, label);
+                            }
+                        });
+                        ui.add_space(4.0);
+                        match self.fhir.mode {
+                            0 => {
+                                // local
+                                egui::Grid::new("fhir_local_grid")
+                                    .num_columns(2)
+                                    .spacing([12.0, 4.0])
+                                    .show(ui, |ui| {
+                                        ui.label("Path");
+                                        ui.text_edit_singleline(&mut self.fhir.path);
+                                        ui.end_row();
+                                        ui.label("DICOMweb endpoint URL");
+                                        ui.horizontal(|ui| {
+                                            let scheme = if self.frontend.tls_dicomweb_enabled { "https://" } else { "http://" };
+                                            let port = self.frontend.bind_addr.trim()
+                                                .rsplit(':').next().unwrap_or("8080");
+                                            let dw_path = if self.frontend.path.trim().is_empty() { "/dicomweb" } else { self.frontend.path.trim() };
+                                            ui.label(egui::RichText::new(scheme).code());
+                                            ui.add(egui::TextEdit::singleline(&mut self.fhir.dicomweb_host)
+                                                .hint_text("hostname"));
+                                            ui.label(egui::RichText::new(format!(":{port}{dw_path}")).code());
+                                        });
+                                        ui.end_row();
+                                    });
+                            }
+                            _ => {
+                                // remote
+                                let mut run_fhir_echo = false;
+                                let mut run_fhir_oauth_echo = false;
+                                egui::Grid::new("fhir_remote_grid")
+                                    .num_columns(2)
+                                    .spacing([12.0, 4.0])
+                                    .show(ui, |ui| {
+                                        ui.label("FHIR endpoint");
+                                        ui.horizontal(|ui| {
+                                            ui.add(egui::TextEdit::singleline(&mut self.fhir.endpoint)
+                                                .hint_text("https://fhir.example.com/fhir"));
+                                            if ui.button("Test connection").clicked() {
+                                                run_fhir_echo = true;
+                                            }
+                                        });
+                                        ui.end_row();
+                                        ui.label("TLS CA cert");
+                                        ui.horizontal(|ui| {
+                                            ui.add(egui::TextEdit::singleline(&mut self.fhir.tls_ca_cert)
+                                                .hint_text("(optional, auto-filled on trust)"));
+                                            if ui.small_button("…").clicked()
+                                                && let Some(p) = rfd::FileDialog::new().pick_file() {
+                                                    self.fhir.tls_ca_cert = p.display().to_string();
+                                                }
+                                        });
+                                        ui.end_row();
+                                    });
+                                if !self.fhir_echo_status.is_empty() {
+                                    let color = if self.fhir_echo_status.starts_with("Failed") {
+                                        egui::Color32::RED
+                                    } else {
+                                        egui::Color32::GREEN
+                                    };
+                                    ui.colored_label(color, &self.fhir_echo_status);
+                                }
+                                ui.checkbox(&mut self.fhir.oauth_enabled, "OAuth 2.0 (client credentials)");
+                                if self.fhir.oauth_enabled {
+                                    egui::Grid::new("fhir_remote_oauth_grid")
+                                        .num_columns(2)
+                                        .spacing([12.0, 4.0])
+                                        .show(ui, |ui| {
+                                            ui.label("Token endpoint");
+                                            ui.horizontal(|ui| {
+                                                ui.add(egui::TextEdit::singleline(&mut self.fhir.token_endpoint)
+                                                    .hint_text("https://auth.example.com/oauth/token"));
+                                                if ui.button("Test connection").clicked() {
+                                                    run_fhir_oauth_echo = true;
+                                                }
+                                            });
+                                            ui.end_row();
+                                            ui.label("TLS CA cert");
+                                            ui.horizontal(|ui| {
+                                                ui.add(egui::TextEdit::singleline(&mut self.fhir.oauth_tls_ca_cert)
+                                                    .hint_text("(optional, if OAuth server uses different CA)"));
+                                                if ui.small_button("…").clicked()
+                                                    && let Some(p) = rfd::FileDialog::new().pick_file() {
+                                                        self.fhir.oauth_tls_ca_cert = p.display().to_string();
+                                                    }
+                                            });
+                                            ui.end_row();
+                                            ui.label("Client ID");
+                                            ui.text_edit_singleline(&mut self.fhir.client_id);
+                                            ui.end_row();
+                                            ui.label("Client secret");
+                                            ui.add(egui::TextEdit::singleline(&mut self.fhir.client_secret)
+                                                .password(true));
+                                            ui.end_row();
+                                        });
+                                    if !self.fhir_oauth_echo_status.is_empty() {
+                                        let color = if self.fhir_oauth_echo_status.starts_with("Failed") {
+                                            egui::Color32::RED
+                                        } else {
+                                            egui::Color32::GREEN
+                                        };
+                                        ui.colored_label(color, &self.fhir_oauth_echo_status);
+                                    }
+                                }
+                                if run_fhir_echo { self.run_fhir_echo(); }
+                                if run_fhir_oauth_echo { self.run_fhir_oauth_echo(); }
+                            }
+                        }
+                    }
                 }
 
                 ui.add_space(8.0);

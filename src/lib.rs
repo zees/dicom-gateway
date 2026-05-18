@@ -12,3 +12,10 @@
  */
 pub mod auth;
 pub mod config;
+/// Outbound TLS helpers (pinning verifier, reqwest builder).
+///
+/// Only the `tls` submodule of `backend` is exposed through the library —
+/// the rest of `backend` lives in the main binary's module tree.
+pub mod backend {
+    pub mod tls;
+}

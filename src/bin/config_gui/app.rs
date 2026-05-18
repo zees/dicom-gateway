@@ -12,7 +12,7 @@
  */
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use dicom_broker::config::{self, BackendMode, FrontendMode, FrontendTlsVersionMode, RetrieveMethod};
+use dicom_broker::config::{self, BackendMode, FhirMode, FrontendMode, FrontendTlsVersionMode, RetrieveMethod};
 use toml_edit::{value, Array, DocumentMut, Item, Table};
 use super::models::*;
 use super::utils::{
@@ -20,8 +20,8 @@ use super::utils::{
     create_self_signed_cert_and_key, normalize_dicomweb_endpoint, compose_dicomweb_base_url,
     split_dicomweb_base_url,
 };
-use super::cert_retrieve::{retrieve_dimse_server_cert, retrieve_dicomweb_server_cert};
-use super::echo::{dimse_echo_from_edit, dicomweb_echo_from_edit};
+use super::cert_retrieve::{retrieve_dimse_server_cert, retrieve_dicomweb_server_cert, retrieve_fhir_server_cert, retrieve_fhir_oauth_cert};
+use super::echo::{dimse_echo_from_edit, dicomweb_echo_from_edit, fhir_echo_from_url, fhir_oauth_echo_from_url};
 
 impl ConfigApp {
     pub fn load(path: PathBuf) -> Self {
@@ -47,6 +47,8 @@ impl ConfigApp {
             dimse_echo_details: String::new(),
             dicomweb_echo_status: String::new(),
             dicomweb_echo_details: String::new(),
+            fhir_echo_status: String::new(),
+            fhir_oauth_echo_status: String::new(),
         };
         app.reload();
         app
@@ -75,6 +77,8 @@ impl ConfigApp {
             dimse_echo_details: String::new(),
             dicomweb_echo_status: String::new(),
             dicomweb_echo_details: String::new(),
+            fhir_echo_status: String::new(),
+            fhir_oauth_echo_status: String::new(),
         }
     }
 
@@ -110,26 +114,41 @@ impl ConfigApp {
                 self.frontend.tls_key = cfg.frontend.tls_key
                     .as_ref().map(|p| p.display().to_string()).unwrap_or_default();
 
-                // FHIR frontend
-                if let Some(fhir) = &cfg.frontend.fhir {
+                // FHIR (unified)
+                if let Some(fhir) = &cfg.fhir {
                     self.fhir.enabled = true;
+                    self.fhir.mode = match fhir.mode {
+                        FhirMode::Local => 0,
+                        FhirMode::Remote => 1,
+                    };
                     self.fhir.path = fhir.path.clone();
-                    // Extract the host from the stored dicomweb_endpoint_url so the
-                    // user-supplied hostname survives a save/reload cycle.
                     self.fhir.dicomweb_host = fhir.dicomweb_endpoint_url
                         .as_deref()
                         .map(|url| {
                             url.trim_start_matches("https://")
                                 .trim_start_matches("http://")
-                                .split('/')   // drop path suffix
-                                .next()
-                                .unwrap_or("")
-                                .split(':')   // drop port suffix
-                                .next()
-                                .unwrap_or("localhost")
+                                .split('/').next().unwrap_or("")
+                                .split(':').next().unwrap_or("localhost")
                                 .to_string()
                         })
                         .unwrap_or_else(|| "localhost".into());
+                    self.fhir.endpoint = fhir.endpoint.clone().unwrap_or_default();
+                    self.fhir.tls_ca_cert = fhir.tls_ca_cert.as_ref()
+                        .map(|p| p.display().to_string()).unwrap_or_default();
+                    if let Some(oauth) = &fhir.oauth {
+                        self.fhir.oauth_enabled = true;
+                        self.fhir.token_endpoint = oauth.token_endpoint.clone();
+                        self.fhir.oauth_tls_ca_cert = oauth.tls_ca_cert.as_ref()
+                            .map(|p| p.display().to_string()).unwrap_or_default();
+                        self.fhir.client_id = oauth.client_id.clone();
+                        self.fhir.client_secret = oauth.client_secret.clone();
+                    } else {
+                        self.fhir.oauth_enabled = false;
+                        self.fhir.token_endpoint.clear();
+                        self.fhir.oauth_tls_ca_cert.clear();
+                        self.fhir.client_id.clear();
+                        self.fhir.client_secret.clear();
+                    }
                 } else {
                     self.fhir = FhirEdit {
                         path: "/fhir".into(),
@@ -253,6 +272,8 @@ impl ConfigApp {
                 self.dimse_echo_details.clear();
                 self.dicomweb_echo_status.clear();
                 self.dicomweb_echo_details.clear();
+                self.fhir_echo_status.clear();
+                self.fhir_oauth_echo_status.clear();
             }
             Err(e) => {
                 self.status = format!("Load error: {e}");
@@ -325,33 +346,6 @@ impl ConfigApp {
             t["tls_dimse_enabled"] = value(self.frontend.tls_dimse_enabled);
             t["tls_dicomweb_enabled"] = value(self.frontend.tls_dicomweb_enabled);
 
-            // [frontend.fhir] — only when DICOMweb HTTP + archive backend
-            let fhir_applicable = has_dw && self.backend.mode == 0;
-            if fhir_applicable && self.fhir.enabled {
-                let fhir = t["fhir"].or_insert(Item::Table(Table::new()));
-                let ft = fhir.as_table_mut().unwrap();
-                let fhir_path = self.fhir.path.trim();
-                ft["path"] = value(if fhir_path.is_empty() { "/fhir" } else { fhir_path });
-                // Compose the DICOMweb endpoint URL:
-                //   scheme from TLS setting, host from user input,
-                //   port from bind_addr, path from DICOMweb path.
-                let scheme = if self.frontend.tls_dicomweb_enabled { "https" } else { "http" };
-                let port = self.frontend.bind_addr.trim()
-                    .rsplit(':').next().unwrap_or("8080");
-                let dw_path = {
-                    let p = self.frontend.path.trim();
-                    if p.is_empty() { "/dicomweb" } else { p }
-                };
-                let host = {
-                    let h = self.fhir.dicomweb_host.trim();
-                    if h.is_empty() { "localhost" } else { h }
-                };
-                ft["dicomweb_endpoint_url"] = value(
-                    format!("{scheme}://{host}:{port}{dw_path}")
-                );
-            } else {
-                t.remove("fhir");
-            }
         }
 
         // [backend]
@@ -525,6 +519,46 @@ impl ConfigApp {
             doc.remove("auth");
         }
 
+        // [fhir] — only when archive backend
+        if self.backend.mode == 0 && self.fhir.enabled {
+            let fhir_table = doc["fhir"].or_insert(Item::Table(Table::new()));
+            let t = fhir_table.as_table_mut().unwrap();
+            t["mode"] = value(FHIR_MODES[self.fhir.mode]);
+            match self.fhir.mode {
+                0 => {
+                    // local
+                    let fhir_path = self.fhir.path.trim();
+                    t["path"] = value(if fhir_path.is_empty() { "/fhir" } else { fhir_path });
+                    let scheme = if self.frontend.tls_dicomweb_enabled { "https" } else { "http" };
+                    let port = self.frontend.bind_addr.trim().rsplit(':').next().unwrap_or("8080");
+                    let dw_path = { let p = self.frontend.path.trim(); if p.is_empty() { "/dicomweb" } else { p } };
+                    let host = { let h = self.fhir.dicomweb_host.trim(); if h.is_empty() { "localhost" } else { h } };
+                    t["dicomweb_endpoint_url"] = value(format!("{scheme}://{host}:{port}{dw_path}"));
+                    t.remove("endpoint");
+                    t.remove("oauth");
+                }
+                _ => {
+                    // remote
+                    t["endpoint"] = value(self.fhir.endpoint.trim());
+                    t.remove("path");
+                    t.remove("dicomweb_endpoint_url");
+                    set_optional_str(t, "tls_ca_cert", &self.fhir.tls_ca_cert);
+                    if self.fhir.oauth_enabled {
+                        let oauth = t["oauth"].or_insert(Item::Table(Table::new()));
+                        let ot = oauth.as_table_mut().unwrap();
+                        ot["token_endpoint"] = value(self.fhir.token_endpoint.trim());
+                        ot["client_id"] = value(self.fhir.client_id.trim());
+                        ot["client_secret"] = value(self.fhir.client_secret.trim());
+                        set_optional_str(ot, "tls_ca_cert", &self.fhir.oauth_tls_ca_cert);
+                    } else {
+                        t.remove("oauth");
+                    }
+                }
+            }
+        } else {
+            doc.remove("fhir");
+        }
+
         let warnings = self.frontend_tls_config_warnings();
 
         match std::fs::write(&self.config_path, doc.to_string()) {
@@ -615,6 +649,64 @@ impl ConfigApp {
                             cert,
                         });
                     }
+            }
+        }
+    }
+
+    pub(super) fn run_fhir_echo(&mut self) {
+        self.backend_cert_prompt = None;
+        match fhir_echo_from_url(&self.fhir.endpoint, &self.fhir.tls_ca_cert) {
+            Ok(()) => {
+                self.fhir_echo_status = "OK".to_string();
+                self.status = "FHIR connection test succeeded".to_string();
+                self.status_error = false;
+            }
+            Err(e) => {
+                self.fhir_echo_status = format!("Failed: {e}");
+                self.status = format!("FHIR connection test failed: {e}");
+                self.status_error = true;
+                let endpoint = self.fhir.endpoint.trim().to_string();
+                if self.fhir.tls_ca_cert.trim().is_empty()
+                    && endpoint.starts_with("https")
+                    && let Ok(cert) = retrieve_fhir_server_cert(&endpoint)
+                {
+                    self.backend_cert_prompt = Some(BackendCertPromptState {
+                        target: BackendTlsTarget::FhirEndpoint,
+                        title: "Untrusted FHIR TLS certificate".to_string(),
+                        error: e,
+                        cert,
+                    });
+                }
+            }
+        }
+    }
+
+    pub(super) fn run_fhir_oauth_echo(&mut self) {
+        self.backend_cert_prompt = None;
+        let oauth_ca = self.fhir.oauth_tls_ca_cert.clone();
+        let effective_ca = if oauth_ca.trim().is_empty() { &self.fhir.tls_ca_cert } else { &oauth_ca };
+        match fhir_oauth_echo_from_url(&self.fhir.token_endpoint, effective_ca) {
+            Ok(()) => {
+                self.fhir_oauth_echo_status = "OK".to_string();
+                self.status = "FHIR OAuth connection test succeeded".to_string();
+                self.status_error = false;
+            }
+            Err(e) => {
+                self.fhir_oauth_echo_status = format!("Failed: {e}");
+                self.status = format!("FHIR OAuth connection test failed: {e}");
+                self.status_error = true;
+                let token_endpoint = self.fhir.token_endpoint.trim().to_string();
+                if self.fhir.oauth_tls_ca_cert.trim().is_empty()
+                    && token_endpoint.starts_with("https")
+                    && let Ok(cert) = retrieve_fhir_oauth_cert(&token_endpoint)
+                {
+                    self.backend_cert_prompt = Some(BackendCertPromptState {
+                        target: BackendTlsTarget::FhirOAuth,
+                        title: "Untrusted OAuth TLS certificate".to_string(),
+                        error: e,
+                        cert,
+                    });
+                }
             }
         }
     }

@@ -50,6 +50,7 @@ fn fhir_error(status: StatusCode, msg: impl Into<String>) -> Response {
 }
 
 /// Extract the ArchiveStore from AppState, returning 503 for non-archive backends.
+#[allow(clippy::result_large_err)]
 fn require_archive(state: &AppState) -> Result<Arc<ArchiveStore>, Response> {
     match state.backend.as_ref() {
         Backend::LocalArchive(store) => Ok(Arc::clone(store)),
@@ -214,7 +215,7 @@ pub async fn search_imaging_study(
         Err(e) => return fhir_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
 
-    let include_patient = params.include.as_deref().map_or(false, |v| {
+    let include_patient = params.include.as_deref().is_some_and(|v| {
         v == "ImagingStudy:patient" || v == "ImagingStudy:subject"
     });
 
@@ -238,10 +239,9 @@ pub async fn search_imaging_study(
 
         if include_patient {
             let patient = study_row_to_patient(study_row);
-            if seen_patients.insert(patient.id.clone()) {
-                if let Ok(v) = serde_json::to_value(patient) {
-                    include_entries.push(v);
-                }
+            if seen_patients.insert(patient.id.clone())
+                && let Ok(v) = serde_json::to_value(patient) {
+                include_entries.push(v);
             }
         }
     }

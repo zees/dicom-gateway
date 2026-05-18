@@ -40,7 +40,7 @@ pub struct AppState {
     /// How long to keep a completed transaction visible for polling (seconds).
     pub send_request_ttl_secs: u64,
     /// Full URL of the DICOMweb endpoint to embed in FHIR ImagingStudy.endpoint.
-    /// Set when `[frontend.fhir]` is configured alongside the archive backend.
+    /// Set when `[fhir]` mode = "local" is configured.
     pub fhir_dicomweb_endpoint: Option<String>,
 }
 

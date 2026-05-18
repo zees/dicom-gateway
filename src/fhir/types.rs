@@ -147,6 +147,37 @@ impl ImagingStudy {
     }
 }
 
+// ── OperationOutcome ─────────────────────────────────────────────────────────
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct OperationOutcomeIssue {
+    pub severity: String,
+    pub code: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct OperationOutcome {
+    #[serde(rename = "resourceType")]
+    pub resource_type: String,
+    pub issue: Vec<OperationOutcomeIssue>,
+}
+
+impl OperationOutcome {
+    /// Build an `error`-severity OperationOutcome carrying a single issue.
+    pub fn error(code: &str, diagnostics: impl Into<String>) -> Self {
+        Self {
+            resource_type: "OperationOutcome".into(),
+            issue: vec![OperationOutcomeIssue {
+                severity: "error".into(),
+                code: code.into(),
+                diagnostics: Some(diagnostics.into()),
+            }],
+        }
+    }
+}
+
 // ── Subscription ─────────────────────────────────────────────────────────────
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -451,5 +482,5 @@ fn epoch_to_parts(secs: u64) -> (u32, u32, u32, u32, u32, u32) {
 }
 
 fn is_leap(y: u32) -> bool {
-    (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
+    (y.is_multiple_of(4) && !y.is_multiple_of(100)) || y.is_multiple_of(400)
 }

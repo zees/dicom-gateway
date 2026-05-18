@@ -197,7 +197,7 @@ pub async fn run_frontend(
 ) -> Result<()> {
     match config.frontend.mode {
         FrontendMode::Dimse => {
-            let backend = Arc::new(build_scp_backend(&config)?);
+            let backend = Arc::new(build_scp_backend(&config, &broker)?);
             info!("Frontend: DIMSE SCP");
             dimse::scp::run(config, backend, stop_rx, Arc::clone(&broker)).await
         }
@@ -220,10 +220,11 @@ pub async fn run_frontend(
                         .ok_or_else(|| anyhow!("[archive] section missing"))?;
                     info!(dir = %arc_cfg.dir.display(), "Backend: local archive");
                     let dir = arc_cfg.dir.clone();
-                    let store = tokio::task::block_in_place(|| {
+                    let store = Arc::new(tokio::task::block_in_place(|| {
                         crate::archive::store::ArchiveStore::open(dir)
-                    })?;
-                    Backend::LocalArchive(Arc::new(store))
+                    })?);
+                    broker.set_archive_store(Arc::clone(&store));
+                    Backend::LocalArchive(store)
                 }
                 BackendMode::DicomWeb => {
                     return Err(anyhow!("backend.mode = \"dicomweb\" is not supported with the DICOMWeb HTTP frontend"));
@@ -231,18 +232,27 @@ pub async fn run_frontend(
             };
             info!(addr = %fe_cfg.bind_addr, "Frontend: DICOMWeb HTTP server");
             let ttl = fe_cfg.send_request_ttl_secs;
-            let fhir_cfg = config.frontend.fhir.as_ref();
-            let fhir_endpoint = fhir_cfg.and_then(|f| f.dicomweb_endpoint_url.clone());
+            let fhir_dicomweb_endpoint = config.fhir.as_ref()
+                .filter(|f| f.mode == config::FhirMode::Local)
+                .and_then(|f| f.dicomweb_endpoint_url.clone());
+            let fhir_mount = config.fhir.as_ref()
+                .filter(|f| f.mode == config::FhirMode::Local)
+                .map(|f| f.path.clone());
             let (sub_tx, sub_rx) = tokio::sync::broadcast::channel::<tui::state::SubscriptionEvent>(256);
             broker.subscription_tx.set(sub_tx).ok();
             let state = Arc::new(
                 AppState::new(backend, Arc::clone(&broker), config.auth.clone(), ttl)
-                    .with_fhir_endpoint(fhir_endpoint),
+                    .with_fhir_endpoint(fhir_dicomweb_endpoint),
             );
-            if config.frontend.fhir.is_some() {
-                fhir::subscription::start_subscription_delivery_task(Arc::clone(&state), sub_rx);
+            if let Some(fhir_cfg) = &config.fhir {
+                match fhir_cfg.mode {
+                    config::FhirMode::Remote =>
+                        fhir::backend_push::start_fhir_backend_push_task(fhir_cfg.clone(), Arc::clone(&state), sub_rx),
+                    config::FhirMode::Local =>
+                        fhir::subscription::start_subscription_delivery_task(Arc::clone(&state), sub_rx),
+                }
             }
-            dicomweb::server::run(fe_cfg, &config.frontend, state, stop_rx).await
+            dicomweb::server::run(fe_cfg, &config.frontend, fhir_mount.as_deref(), state, stop_rx).await
         }
         FrontendMode::Both => {
             // Open one ArchiveStore and share it between both frontends.
@@ -251,14 +261,19 @@ pub async fn run_frontend(
             let store = Arc::new(tokio::task::block_in_place(|| {
                 crate::archive::store::ArchiveStore::open(arc_cfg.dir.clone())
             })?);
+            broker.set_archive_store(Arc::clone(&store));
             info!(dir = %arc_cfg.dir.display(), "Backend: local archive (shared)");
 
             let fe_cfg = config.frontend.dicomweb.clone()
                 .ok_or_else(|| anyhow!("[frontend.dicomweb] section missing"))?;
 
             let scp_backend = Arc::new(Backend::LocalArchive(Arc::clone(&store)));
-            let fhir_endpoint = config.frontend.fhir.as_ref()
+            let fhir_dicomweb_endpoint = config.fhir.as_ref()
+                .filter(|f| f.mode == config::FhirMode::Local)
                 .and_then(|f| f.dicomweb_endpoint_url.clone());
+            let fhir_mount = config.fhir.as_ref()
+                .filter(|f| f.mode == config::FhirMode::Local)
+                .map(|f| f.path.clone());
             let (sub_tx, sub_rx) = tokio::sync::broadcast::channel::<tui::state::SubscriptionEvent>(256);
             broker.subscription_tx.set(sub_tx).ok();
             let http_state = Arc::new(
@@ -268,10 +283,15 @@ pub async fn run_frontend(
                     config.auth.clone(),
                     fe_cfg.send_request_ttl_secs,
                 )
-                .with_fhir_endpoint(fhir_endpoint),
+                .with_fhir_endpoint(fhir_dicomweb_endpoint),
             );
-            if config.frontend.fhir.is_some() {
-                fhir::subscription::start_subscription_delivery_task(Arc::clone(&http_state), sub_rx);
+            if let Some(fhir_cfg) = &config.fhir {
+                match fhir_cfg.mode {
+                    config::FhirMode::Remote =>
+                        fhir::backend_push::start_fhir_backend_push_task(fhir_cfg.clone(), Arc::clone(&http_state), sub_rx),
+                    config::FhirMode::Local =>
+                        fhir::subscription::start_subscription_delivery_task(Arc::clone(&http_state), sub_rx),
+                }
             }
             let frontend_cfg = config.frontend.clone();
 
@@ -283,7 +303,7 @@ pub async fn run_frontend(
 
             tokio::try_join!(
                 dimse::scp::run(config, scp_backend, stop_rx.clone(), Arc::clone(&broker)),
-                dicomweb::server::run(&fe_cfg, &frontend_cfg, http_state, stop_rx),
+                dicomweb::server::run(&fe_cfg, &frontend_cfg, fhir_mount.as_deref(), http_state, stop_rx),
             ).map(|_| ())
         }
     }
@@ -345,7 +365,7 @@ fn restart_process() -> ! {
 }
 
 /// Build the backend for the DIMSE SCP frontend from config.
-fn build_scp_backend(config: &config::Config) -> Result<Backend> {
+fn build_scp_backend(config: &config::Config, broker: &Arc<BrokerState>) -> Result<Backend> {
     match config.backend.mode {
         BackendMode::DicomWeb => {
             let dw = config.dicomweb.as_ref()
@@ -371,10 +391,11 @@ fn build_scp_backend(config: &config::Config) -> Result<Backend> {
             let arc_cfg = config.archive.as_ref()
                 .ok_or_else(|| anyhow!("[archive] section missing"))?;
             info!(dir = %arc_cfg.dir.display(), "Backend: local archive");
-            let store = tokio::task::block_in_place(|| {
+            let store = Arc::new(tokio::task::block_in_place(|| {
                 crate::archive::store::ArchiveStore::open(arc_cfg.dir.clone())
-            })?;
-            Ok(Backend::LocalArchive(Arc::new(store)))
+            })?);
+            broker.set_archive_store(Arc::clone(&store));
+            Ok(Backend::LocalArchive(store))
         }
     }
 }
@@ -408,12 +429,12 @@ fn build_broker_config(config: &config::Config, config_path: &Path) -> BrokerCon
         _ => None,
     };
 
-    let fhir_frontend_path = match config.frontend.mode {
-        FrontendMode::DicomWeb | FrontendMode::Both => config
-            .frontend.fhir.as_ref()
-            .map(|f| f.path.clone()),
-        _ => None,
-    };
+    let fhir_frontend_path = config.fhir.as_ref()
+        .filter(|f| f.mode == config::FhirMode::Local)
+        .map(|f| f.path.clone());
+    let fhir_remote_endpoint = config.fhir.as_ref()
+        .filter(|f| f.mode == config::FhirMode::Remote)
+        .and_then(|f| f.endpoint.clone());
 
     let dimse_scu = match config.backend.mode {
         BackendMode::Dimse => config.dimse_client.as_ref().map(|c| {
@@ -443,6 +464,7 @@ fn build_broker_config(config: &config::Config, config_path: &Path) -> BrokerCon
         dicomweb_frontend,
         dicomweb_frontend_path,
         fhir_frontend_path,
+        fhir_remote_endpoint,
         dimse_tls,
         dicomweb_tls,
         frontend_tls_cert,
@@ -553,42 +575,17 @@ fn make_log_path(config_path: &Path) -> Result<(std::path::PathBuf, String)> {
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "dicom-broker".to_string());
 
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?;
-    let secs = now.as_secs();
-    let (y, mo, d, h, mi, s) = {
-        let s = secs;
-        let sec  = s % 60;
-        let min  = (s / 60) % 60;
-        let hour = (s / 3600) % 24;
-        let days = s / 86400;
-        // Gregorian calendar computation (good for years 1970-2099).
-        let mut y = 1970u32;
-        let mut rem = days;
-        loop {
-            let leap = if y.is_multiple_of(4) { 366 } else { 365 };
-            if rem < leap { break; }
-            rem -= leap;
-            y += 1;
-        }
-        let leap_year = y.is_multiple_of(4);
-        let month_days = [31u64,if leap_year{29}else{28},31,30,31,30,31,31,30,31,30,31];
-        let mut mo = 1u32;
-        for &md in &month_days {
-            if rem < md { break; }
-            rem -= md;
-            mo += 1;
-        }
-        (y, mo, rem + 1, hour, min, sec)
-    };
-
-    let fname = format!("{y:04}{mo:02}{d:02}_{h:02}{mi:02}{s:02}_{config_stem}.log");
+    let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
+    let fname = format!("{stamp}_{config_stem}.log");
     Ok((std::path::PathBuf::from("logs"), fname))
 }
 
 fn init_logging(log: &config::LogConfig, config_path: &Path, use_tui: bool, broker: Arc<BrokerState>) -> Result<()> {
+    use tracing_subscriber::fmt::time::ChronoLocal;
+
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new(&log.level));
+    let timer = || ChronoLocal::new("%Y-%m-%dT%H:%M:%S%.6f%:z".to_string());
 
     if use_tui {
         let tui_layer = tui::log_layer::TuiLogLayer::new(Arc::clone(&broker))
@@ -601,6 +598,7 @@ fn init_logging(log: &config::LogConfig, config_path: &Path, use_tui: bool, brok
             let (non_blocking, guard) = tracing_appender::non_blocking(appender);
             std::mem::forget(guard);
             let file_layer = fmt::layer()
+                .with_timer(timer())
                 .with_thread_ids(true)
                 .with_target(true)
                 .with_ansi(false)
@@ -620,12 +618,14 @@ fn init_logging(log: &config::LogConfig, config_path: &Path, use_tui: bool, brok
             let (non_blocking, guard) = tracing_appender::non_blocking(appender);
             std::mem::forget(guard);
             let file_layer = fmt::layer()
+                .with_timer(timer())
                 .with_thread_ids(true)
                 .with_target(true)
                 .with_ansi(false)
                 .with_writer(non_blocking)
                 .with_filter(filter);
             let stdout_layer = fmt::layer()
+                .with_timer(timer())
                 .with_thread_ids(true)
                 .with_target(true)
                 .with_filter(EnvFilter::new("info"));
@@ -635,6 +635,7 @@ fn init_logging(log: &config::LogConfig, config_path: &Path, use_tui: bool, brok
                 .init();
         } else {
             fmt()
+                .with_timer(timer())
                 .with_env_filter(filter)
                 .with_thread_ids(true)
                 .with_target(true)

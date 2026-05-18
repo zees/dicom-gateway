@@ -21,7 +21,7 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use tracing::{error, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::{
     app_state::AppState,
@@ -31,8 +31,14 @@ use crate::{
 };
 use super::{
     mapping::{patient_fhir_id, series_row_to_summary, study_row_to_imaging_study, study_row_to_patient},
-    types::{Bundle, BundleEntry, BundleEntrySearch, HistoryBundle, Subscription},
+    types::{Bundle, BundleEntry, BundleEntrySearch, HistoryBundle, OperationOutcome, Subscription},
 };
+
+/// Resource types accepted in `Subscription.criteria`.
+const SUPPORTED_RESOURCE_TYPES: &[&str] = &["Patient", "ImagingStudy"];
+
+/// (subscription_id, forwarded_headers, endpoint_url, notification_bundle)
+type PendingDeliveries = Vec<(String, Vec<String>, String, HistoryBundle)>;
 
 const FHIR_JSON_TYPE: &str = "application/fhir+json";
 
@@ -44,8 +50,47 @@ fn fhir_error(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, [(header::CONTENT_TYPE, FHIR_JSON_TYPE)], msg.into()).into_response()
 }
 
+/// Return an HTTP error with a FHIR `OperationOutcome` JSON body.
+fn fhir_outcome_error(
+    status: StatusCode,
+    code: &str,
+    diagnostics: impl Into<String>,
+) -> Response {
+    (
+        status,
+        [(header::CONTENT_TYPE, FHIR_JSON_TYPE)],
+        Json(OperationOutcome::error(code, diagnostics)),
+    )
+        .into_response()
+}
+
+/// Validate that `criteria` has the FHIR R4 form `{ResourceType}?[params]`.
+///
+/// Returns the resource-type prefix on success, or a diagnostic string on failure.
+/// The diagnostic wording mirrors HAPI's `HAPI-0014` so existing clients can match it.
+fn parse_subscription_criteria(criteria: &str) -> Result<&str, String> {
+    const FORM_DIAGNOSTIC: &str =
+        "Subscription.criteria must be in the form \"{Resource Type}?[params]\"";
+
+    let Some(idx) = criteria.find('?') else {
+        return Err(FORM_DIAGNOSTIC.into());
+    };
+    let resource = &criteria[..idx];
+    if resource.is_empty() || !resource.chars().all(|c| c.is_ascii_alphabetic()) {
+        return Err(FORM_DIAGNOSTIC.into());
+    }
+    if !SUPPORTED_RESOURCE_TYPES.contains(&resource) {
+        return Err(format!(
+            "Subscription.criteria references unsupported resource type \"{resource}\" — supported: {}",
+            SUPPORTED_RESOURCE_TYPES.join(", ")
+        ));
+    }
+    Ok(resource)
+}
+
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
+#[allow(clippy::result_large_err)]
 fn require_archive(state: &AppState) -> Result<Arc<crate::archive::store::ArchiveStore>, Response> {
     match state.backend.as_ref() {
         Backend::LocalArchive(store) => Ok(Arc::clone(store)),
@@ -105,6 +150,7 @@ pub fn matches_criteria(criteria: &str, study_uid: &str, patient_id: &str) -> bo
         "ImagingStudy" => {
             let Some(q) = query else { return true };
             for pair in q.split('&') {
+                if pair.is_empty() { continue; }
                 let Some((key, val)) = pair.split_once('=') else { return false };
                 match key.trim() {
                     "patient" | "subject" => {
@@ -126,6 +172,7 @@ pub fn matches_criteria(criteria: &str, study_uid: &str, patient_id: &str) -> bo
         "Patient" => {
             let Some(q) = query else { return !patient_id.is_empty() };
             for pair in q.split('&') {
+                if pair.is_empty() { continue; }
                 let Some((key, val)) = pair.split_once('=') else { return false };
                 match key.trim() {
                     "_id" => {
@@ -159,12 +206,8 @@ pub async fn create_subscription(
             "Only channel.type = \"rest-hook\" is supported",
         );
     }
-    let resource_prefix = body.criteria.split('?').next().unwrap_or("");
-    if resource_prefix != "Patient" && resource_prefix != "ImagingStudy" {
-        return fhir_error(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "criteria must start with \"Patient\" or \"ImagingStudy\"",
-        );
+    if let Err(diag) = parse_subscription_criteria(&body.criteria) {
+        return fhir_outcome_error(StatusCode::UNPROCESSABLE_ENTITY, "invalid", diag);
     }
     let ep = body.channel.endpoint.as_str();
     if !ep.starts_with("http://") && !ep.starts_with("https://") {
@@ -275,6 +318,13 @@ pub fn start_subscription_delivery_task(
             };
             let endpoint_url = state.fhir_dicomweb_endpoint.clone();
 
+            debug!(
+                study_uid = %event.study_uid,
+                series_uid = %event.series_uid,
+                sop_uid = %event.sop_uid,
+                "Subscription delivery: handling SubscriptionEvent"
+            );
+
             let result = tokio::task::block_in_place(|| {
                 process_event(&store, &event, endpoint_url.as_deref())
             });
@@ -282,11 +332,17 @@ pub fn start_subscription_delivery_task(
             let deliveries = match result {
                 Ok(d) => d,
                 Err(e) => {
-                    error!(err = %e, "Failed to build subscription notifications");
+                    error!(err = ?e, "Failed to build subscription notifications");
                     continue;
                 }
             };
 
+            if deliveries.is_empty() {
+                debug!(
+                    study_uid = %event.study_uid,
+                    "Subscription delivery: no matching subscriptions for this event"
+                );
+            }
             for (sub_id, headers, endpoint, bundle) in deliveries {
                 deliver(&client, &store, &sub_id, &headers, &endpoint, bundle).await;
             }
@@ -300,7 +356,7 @@ fn process_event(
     store: &crate::archive::store::ArchiveStore,
     event: &SubscriptionEvent,
     endpoint_url: Option<&str>,
-) -> anyhow::Result<Vec<(String, Vec<String>, String, HistoryBundle)>> {
+) -> anyhow::Result<PendingDeliveries> {
     // Fetch study row to get patient_id
     let study_filters = CfindFilters {
         study_instance_uid: Some(event.study_uid.clone()),
@@ -314,10 +370,17 @@ fn process_event(
     let patient_id_str = patient_fhir_id(study_row.patient_id.as_deref());
 
     let subs = store.list_subscriptions()?;
+    debug!(
+        count = subs.len(),
+        study_uid = %event.study_uid,
+        patient_id = %patient_id_str,
+        "Subscription delivery: evaluating subscriptions"
+    );
     let mut deliveries = Vec::new();
 
     for sub in &subs {
         if sub.status == "off" {
+            debug!(sub_id = %sub.id, "Subscription delivery: skipped (status=off)");
             continue;
         }
 
@@ -327,6 +390,11 @@ fn process_event(
         }
 
         if !matches_criteria(&sub.criteria, &event.study_uid, &patient_id_str) {
+            debug!(
+                sub_id = %sub.id,
+                criteria = %sub.criteria,
+                "Subscription delivery: criteria did not match"
+            );
             continue;
         }
 
@@ -372,9 +440,12 @@ async fn deliver(
         }
     }
 
+    debug!(sub_id, endpoint, "Subscription delivery: POSTing notification");
     let result = req.json(&bundle).send().await;
     match result {
-        Ok(resp) if resp.status().is_success() => {}
+        Ok(resp) if resp.status().is_success() => {
+            info!(sub_id, endpoint, status = %resp.status(), "Subscription delivery succeeded");
+        }
         Ok(resp) => {
             let msg = format!("HTTP {}", resp.status());
             error!(sub_id, endpoint, status = %resp.status(), "Subscription delivery failed");
@@ -384,10 +455,214 @@ async fn deliver(
         }
         Err(e) => {
             let msg = e.to_string();
-            error!(sub_id, endpoint, err = %e, "Subscription delivery error");
+            error!(sub_id, endpoint, err = ?e, "Subscription delivery error");
             let _ = tokio::task::block_in_place(|| {
                 store.update_subscription_status(sub_id, "error", Some(&msg))
             });
         }
+    }
+}
+
+// ── Tests ─────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::archive::store::ArchiveStore;
+    use crate::tui::state::{BrokerConfig, BrokerState};
+    use axum::body::to_bytes;
+    use tempfile::TempDir;
+
+    // ── parse_subscription_criteria (pure validator) ─────────────────────────
+
+    // ── matches_criteria (event matching) ────────────────────────────────────
+
+    #[test]
+    fn matches_criteria_empty_query_matches_imaging_study() {
+        // "ImagingStudy?" must match any study/patient — empty query has no
+        // constraints. Regression for the validator-tightening interaction:
+        // create_subscription now requires "?", so this is the form clients
+        // send when they want "all ImagingStudy changes".
+        assert!(matches_criteria("ImagingStudy?", "1.2.3", "P001"));
+    }
+
+    #[test]
+    fn matches_criteria_empty_query_matches_patient_when_patient_id_present() {
+        assert!(matches_criteria("Patient?", "1.2.3", "P001"));
+    }
+
+    #[test]
+    fn matches_criteria_empty_query_patient_rejects_empty_id() {
+        // Patient criteria implicitly requires patient_id to be non-empty.
+        assert!(!matches_criteria("Patient?", "1.2.3", ""));
+    }
+
+    #[test]
+    fn matches_criteria_imaging_study_id_filter() {
+        assert!(matches_criteria("ImagingStudy?_id=1.2.3", "1.2.3", "P001"));
+        assert!(!matches_criteria("ImagingStudy?_id=9.9.9", "1.2.3", "P001"));
+    }
+
+    #[test]
+    fn matches_criteria_trailing_ampersand_tolerated() {
+        // A stray trailing `&` produces an empty pair after split. It must not
+        // poison the match.
+        assert!(matches_criteria("ImagingStudy?_id=1.2.3&", "1.2.3", "P001"));
+    }
+
+    #[test]
+    fn criteria_validator_rejects_bare_resource_name() {
+        let err = parse_subscription_criteria("Patient").unwrap_err();
+        assert!(
+            err.contains("must be in the form"),
+            "diagnostic should mention required form, got: {err}"
+        );
+    }
+
+    #[test]
+    fn criteria_validator_rejects_bare_imaging_study() {
+        let err = parse_subscription_criteria("ImagingStudy").unwrap_err();
+        assert!(err.contains("must be in the form"));
+    }
+
+    #[test]
+    fn criteria_validator_accepts_resource_with_empty_params() {
+        assert_eq!(parse_subscription_criteria("Patient?").unwrap(), "Patient");
+        assert_eq!(parse_subscription_criteria("ImagingStudy?").unwrap(), "ImagingStudy");
+    }
+
+    #[test]
+    fn criteria_validator_accepts_resource_with_params() {
+        assert_eq!(
+            parse_subscription_criteria("Patient?_id=P001").unwrap(),
+            "Patient"
+        );
+        assert_eq!(
+            parse_subscription_criteria("ImagingStudy?patient=Patient/P001").unwrap(),
+            "ImagingStudy"
+        );
+    }
+
+    #[test]
+    fn criteria_validator_rejects_unsupported_resource_type() {
+        let err = parse_subscription_criteria("Foo?").unwrap_err();
+        assert!(
+            err.contains("unsupported resource type") && err.contains("Foo"),
+            "diagnostic should name the unsupported type, got: {err}"
+        );
+    }
+
+    #[test]
+    fn criteria_validator_rejects_non_alpha_prefix() {
+        // Missing resource type before the `?`.
+        assert!(parse_subscription_criteria("?_id=x").is_err());
+        // Whitespace / punctuation in the prefix.
+        assert!(parse_subscription_criteria("Patient X?").is_err());
+        assert!(parse_subscription_criteria("123?").is_err());
+    }
+
+    // ── HTTP handler integration ─────────────────────────────────────────────
+
+    fn test_state() -> (Arc<AppState>, TempDir) {
+        let dir = TempDir::new().unwrap();
+        let store = ArchiveStore::open(dir.path().to_path_buf()).unwrap();
+        let backend = Backend::LocalArchive(Arc::new(store));
+        let broker = BrokerState::new(BrokerConfig {
+            config_name: "test".to_string(),
+            dimse_scp: None,
+            dicomweb_frontend: None,
+            dicomweb_frontend_path: None,
+            dimse_tls: false,
+            dicomweb_tls: false,
+            frontend_tls_cert: None,
+            dimse_scu: None,
+            dicomweb_backend: None,
+            archive: None,
+            auth_enabled: false,
+            fhir_frontend_path: None,
+            fhir_remote_endpoint: None,
+        });
+        let state = Arc::new(AppState::new(backend, broker, None, 3600));
+        (state, dir)
+    }
+
+    fn sub_with_criteria(criteria: &str) -> Subscription {
+        Subscription {
+            resource_type: "Subscription".into(),
+            id: None,
+            status: "requested".into(),
+            reason: "test".into(),
+            criteria: criteria.into(),
+            channel: super::super::types::SubscriptionChannel {
+                channel_type: "rest-hook".into(),
+                endpoint: "http://example.com/hook".into(),
+                payload: "application/fhir+json".into(),
+                header: vec![],
+            },
+        }
+    }
+
+    async fn response_body_json(resp: Response) -> serde_json::Value {
+        let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        serde_json::from_slice(&bytes).expect("body should be JSON")
+    }
+
+    fn expect_form_diagnostic(body: &serde_json::Value) {
+        assert_eq!(body["resourceType"], "OperationOutcome");
+        let diag = body["issue"][0]["diagnostics"]
+            .as_str()
+            .expect("OperationOutcome.issue[0].diagnostics should be a string");
+        // HAPI-compatible wording — clients may match on this substring.
+        assert!(
+            diag.contains(r#"Subscription.criteria must be in the form "{Resource Type}?[params]""#),
+            "diagnostic did not match HAPI form, got: {diag}",
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn create_rejects_bare_patient_criteria() {
+        let (state, _dir) = test_state();
+        let resp = create_subscription(State(state), Json(sub_with_criteria("Patient"))).await;
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let body = response_body_json(resp).await;
+        expect_form_diagnostic(&body);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn create_rejects_bare_imaging_study_criteria() {
+        let (state, _dir) = test_state();
+        let resp = create_subscription(State(state), Json(sub_with_criteria("ImagingStudy"))).await;
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let body = response_body_json(resp).await;
+        expect_form_diagnostic(&body);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn create_accepts_patient_with_empty_params() {
+        let (state, _dir) = test_state();
+        let resp = create_subscription(State(state), Json(sub_with_criteria("Patient?"))).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn create_accepts_patient_with_id_param() {
+        let (state, _dir) = test_state();
+        let resp =
+            create_subscription(State(state), Json(sub_with_criteria("Patient?_id=P001"))).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn create_rejects_unsupported_resource_type() {
+        let (state, _dir) = test_state();
+        let resp = create_subscription(State(state), Json(sub_with_criteria("Foo?"))).await;
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let body = response_body_json(resp).await;
+        assert_eq!(body["resourceType"], "OperationOutcome");
+        let diag = body["issue"][0]["diagnostics"].as_str().unwrap();
+        assert!(
+            diag.contains("unsupported resource type") && diag.contains("Foo"),
+            "diagnostic should name the unsupported type, got: {diag}",
+        );
     }
 }

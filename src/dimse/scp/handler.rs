@@ -404,6 +404,7 @@ mod tests {
             archive: None,
             auth_enabled: false,
             fhir_frontend_path: None,
+            fhir_remote_endpoint: None,
         })
     }
 

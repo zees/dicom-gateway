@@ -14,10 +14,12 @@ use std::{
     collections::VecDeque,
     sync::{
         atomic::{AtomicU32, AtomicU64, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
     },
     time::{Instant, SystemTime},
 };
+
+use crate::archive::store::ArchiveStore;
 
 // ── DIMSE SCP per-association state ───────────────────────────────────────────
 
@@ -114,8 +116,10 @@ pub struct BrokerConfig {
     pub dicomweb_frontend: Option<String>,
     /// e.g. "/dicomweb"
     pub dicomweb_frontend_path: Option<String>,
-    /// e.g. "/fhir" — set when the FHIR R4 frontend is enabled alongside DICOMweb.
+    /// Set when fhir.mode = "local": the mount path, e.g. "/fhir".
     pub fhir_frontend_path: Option<String>,
+    /// Set when fhir.mode = "remote": the external FHIR server endpoint.
+    pub fhir_remote_endpoint: Option<String>,
     /// True when the DIMSE SCP is configured to use TLS.
     pub dimse_tls: bool,
     /// True when the DICOMWeb HTTP frontend is configured to use TLS.
@@ -158,6 +162,9 @@ pub struct BrokerState {
     pub next_id:           AtomicU64,
     /// Set once at startup when the FHIR frontend is active.
     pub subscription_tx:   std::sync::OnceLock<tokio::sync::broadcast::Sender<SubscriptionEvent>>,
+    /// Set once at startup when the backend is a local archive. Exposed so the
+    /// TUI can list / delete FHIR subscriptions stored in SQLite.
+    pub archive_store:     OnceLock<Arc<ArchiveStore>>,
 }
 
 impl BrokerState {
@@ -174,7 +181,13 @@ impl BrokerState {
             outgoing:          Mutex::new(VecDeque::new()),
             next_id:           AtomicU64::new(1),
             subscription_tx:   std::sync::OnceLock::new(),
+            archive_store:     OnceLock::new(),
         })
+    }
+
+    /// Register the archive store with the broker state. No-op on second call.
+    pub fn set_archive_store(&self, store: Arc<ArchiveStore>) {
+        let _ = self.archive_store.set(store);
     }
 
     /// Send a subscription event to all registered listeners.

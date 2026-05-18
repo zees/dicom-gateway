@@ -11,7 +11,7 @@
  * for more details (https://www.gnu.org/licenses/).
  */
 use eframe::egui;
-use super::models::{ArchiveEdit, AllowedCallerEdit, AuthEdit, ClientAuthEdit, DicomWebBackendEdit, DimseClientEdit, RETRIEVE_METHODS};
+use super::models::{ArchiveEdit, AllowedCallerEdit, AuthEdit, ClientAuthEdit, DicomWebBackendEdit, DimseClientEdit, AUTH_MODES, RETRIEVE_METHODS};
 
 pub(super) fn show_archive(ui: &mut egui::Ui, arc: &mut ArchiveEdit) {
     egui::Grid::new("arc_grid").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
@@ -145,6 +145,14 @@ pub(super) fn show_auth_panel(ui: &mut egui::Ui, auth: &mut AuthEdit) -> Option<
     }
 
     ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.label("Mode");
+        ui.selectable_value(&mut auth.mode, 0, AUTH_MODES[0]);
+        let remote_resp = ui.add_enabled(false, egui::Button::selectable(auth.mode == 1, AUTH_MODES[1]));
+        remote_resp.on_disabled_hover_text("Not yet implemented (future: external JWKS endpoint)");
+    });
+    ui.add_space(4.0);
+
     egui::Grid::new("auth_key_grid").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
         ui.label("Secret key (hex)");
         ui.horizontal(|ui| {

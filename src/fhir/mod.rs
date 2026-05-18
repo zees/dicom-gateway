@@ -27,6 +27,7 @@
 //! - `GET /fhir/ImagingStudy`       → Bundle (search)
 //! - `GET /fhir/ImagingStudy/:id`   → ImagingStudy (read)
 
+pub mod backend_push;
 pub mod handlers;
 pub mod mapping;
 pub mod subscription;
