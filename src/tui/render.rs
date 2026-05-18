@@ -22,6 +22,8 @@ use ratatui::{
     widgets::{Block, Borders, Clear, Paragraph, Wrap},
 };
 
+use crate::archive::store::SubscriptionRow;
+
 use super::state::{BrokerState, LogLevel, TransferEntry};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -36,6 +38,21 @@ pub struct UiState {
     pub incoming_sel: usize,
     pub outgoing_sel: usize,
     pub detail_entry: Option<TransferEntry>,
+    /// When `Some`, the FHIR subscriptions dialog is open. Holds the
+    /// currently-cached list (re-fetched on each render) plus selection state.
+    pub subscriptions_dialog: Option<SubscriptionsDialogState>,
+}
+
+#[derive(Clone)]
+pub struct SubscriptionsDialogState {
+    pub rows: Vec<SubscriptionRow>,
+    pub sel: usize,
+    /// Set when 'd' was pressed once; a second 'd' confirms deletion. Resets on
+    /// any other key, on selection change, or after a successful delete.
+    pub delete_armed: bool,
+    /// Last-action status text shown in the dialog footer (e.g. "Deleted abc12345"
+    /// or "Failed to load: …"). Cleared on close.
+    pub status: Option<String>,
 }
 
 pub fn render(
@@ -64,6 +81,8 @@ pub fn render(
 
     if let Some(entry) = &ui.detail_entry {
         render_detail_dialog(frame, entry);
+    } else if let Some(subs) = &ui.subscriptions_dialog {
+        render_subscriptions_dialog(frame, subs);
     } else if show_cert_dialog && (state.cfg.dimse_tls || state.cfg.dicomweb_tls) {
         render_cert_dialog(frame, state);
     }
@@ -73,7 +92,7 @@ pub fn render(
 
 fn render_title(frame: &mut Frame, state: &BrokerState, area: Rect) {
     let text = format!(
-        " dicom-broker {} · {}  │  Tab focus  ↑↓ select/scroll  Enter details  Esc close  q quit  c cert",
+        " dicom-broker {} · {}  │  Tab focus  ↑↓ select/scroll  Enter details  s subs  c cert  Esc close  q quit",
         env!("CARGO_PKG_VERSION"),
         state.cfg.config_name,
     );
@@ -470,6 +489,126 @@ fn render_detail_dialog(frame: &mut Frame, entry: &TransferEntry) {
         Paragraph::new(lines).block(block).wrap(Wrap { trim: false }),
         popup,
     );
+}
+
+// ── Subscriptions dialog ──────────────────────────────────────────────────────
+
+fn render_subscriptions_dialog(frame: &mut Frame, dialog: &SubscriptionsDialogState) {
+    let popup = centered_rect(90, 70, frame.area());
+    frame.render_widget(Clear, popup);
+
+    let block = Block::default()
+        .title(format!(" FHIR Subscriptions ({}) ", dialog.rows.len()))
+        .borders(Borders::ALL)
+        .style(Style::default().bg(Color::Black));
+
+    let mut lines: Vec<Line> = Vec::new();
+
+    if dialog.rows.is_empty() {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "  No subscriptions registered.",
+            Style::default().fg(Color::DarkGray),
+        )));
+        lines.push(Line::from(Span::styled(
+            "  (FHIR Subscription resources are stored only when the broker hosts /fhir.)",
+            Style::default().fg(Color::DarkGray),
+        )));
+    } else {
+        lines.push(Line::from(""));
+        let sel = dialog.sel.min(dialog.rows.len().saturating_sub(1));
+
+        for (i, row) in dialog.rows.iter().enumerate() {
+            let label_num = if i < 9 {
+                format!("[{}]", i + 1)
+            } else {
+                "   ".to_string()
+            };
+            let short_id = if row.id.len() >= 8 { &row.id[..8] } else { row.id.as_str() };
+            let prefix = format!(" {label_num} {short_id}  ");
+            let status_text = format!("{:<9}", row.status);
+            let tail = format!(
+                "  {:<40}  → {}",
+                truncate(&row.criteria, 40),
+                truncate(&row.endpoint, 50),
+            );
+
+            let spans = if i == sel {
+                vec![Span::styled(
+                    format!("{prefix}{status_text}{tail}"),
+                    Style::default().add_modifier(Modifier::REVERSED),
+                )]
+            } else {
+                let status_color = match row.status.as_str() {
+                    "active"    => Color::Green,
+                    "requested" => Color::Yellow,
+                    "error"     => Color::Red,
+                    _           => Color::DarkGray,
+                };
+                vec![
+                    Span::raw(prefix),
+                    Span::styled(status_text, Style::default().fg(status_color)),
+                    Span::raw(tail),
+                ]
+            };
+            lines.push(Line::from(spans));
+        }
+
+        if let Some(row) = dialog.rows.get(sel) {
+            lines.push(Line::from(""));
+            lines.push(Line::from(vec![
+                Span::styled("  Selected id: ", Style::default().add_modifier(Modifier::BOLD)),
+                Span::raw(row.id.clone()),
+            ]));
+            lines.push(Line::from(vec![
+                Span::styled("  Criteria:    ", Style::default().add_modifier(Modifier::BOLD)),
+                Span::raw(row.criteria.clone()),
+            ]));
+            lines.push(Line::from(vec![
+                Span::styled("  Endpoint:    ", Style::default().add_modifier(Modifier::BOLD)),
+                Span::raw(row.endpoint.clone()),
+            ]));
+            if let Some(err) = &row.error_message {
+                lines.push(Line::from(vec![
+                    Span::styled("  Last error:  ", Style::default().add_modifier(Modifier::BOLD)),
+                    Span::styled(err.clone(), Style::default().fg(Color::Red)),
+                ]));
+            }
+        }
+    }
+
+    lines.push(Line::from(""));
+    if let Some(status) = &dialog.status {
+        lines.push(Line::from(Span::styled(
+            format!("  {status}"),
+            Style::default().fg(Color::Cyan),
+        )));
+    }
+    let hint = if dialog.delete_armed {
+        "  Press d again to CONFIRM delete, any other key to cancel"
+    } else {
+        "  ↑↓ select  1-9 jump  d delete  Esc/s close"
+    };
+    let hint_style = if dialog.delete_armed {
+        Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::DarkGray)
+    };
+    lines.push(Line::from(Span::styled(hint, hint_style)));
+
+    frame.render_widget(
+        Paragraph::new(lines).block(block).wrap(Wrap { trim: false }),
+        popup,
+    );
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let cut = max.saturating_sub(1);
+    let head: String = s.chars().take(cut).collect();
+    format!("{head}…")
 }
 
 // ── Certificate dialog ────────────────────────────────────────────────────────

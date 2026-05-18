@@ -197,7 +197,7 @@ pub async fn run_frontend(
 ) -> Result<()> {
     match config.frontend.mode {
         FrontendMode::Dimse => {
-            let backend = Arc::new(build_scp_backend(&config)?);
+            let backend = Arc::new(build_scp_backend(&config, &broker)?);
             info!("Frontend: DIMSE SCP");
             dimse::scp::run(config, backend, stop_rx, Arc::clone(&broker)).await
         }
@@ -220,10 +220,11 @@ pub async fn run_frontend(
                         .ok_or_else(|| anyhow!("[archive] section missing"))?;
                     info!(dir = %arc_cfg.dir.display(), "Backend: local archive");
                     let dir = arc_cfg.dir.clone();
-                    let store = tokio::task::block_in_place(|| {
+                    let store = Arc::new(tokio::task::block_in_place(|| {
                         crate::archive::store::ArchiveStore::open(dir)
-                    })?;
-                    Backend::LocalArchive(Arc::new(store))
+                    })?);
+                    broker.set_archive_store(Arc::clone(&store));
+                    Backend::LocalArchive(store)
                 }
                 BackendMode::DicomWeb => {
                     return Err(anyhow!("backend.mode = \"dicomweb\" is not supported with the DICOMWeb HTTP frontend"));
@@ -260,6 +261,7 @@ pub async fn run_frontend(
             let store = Arc::new(tokio::task::block_in_place(|| {
                 crate::archive::store::ArchiveStore::open(arc_cfg.dir.clone())
             })?);
+            broker.set_archive_store(Arc::clone(&store));
             info!(dir = %arc_cfg.dir.display(), "Backend: local archive (shared)");
 
             let fe_cfg = config.frontend.dicomweb.clone()
@@ -363,7 +365,7 @@ fn restart_process() -> ! {
 }
 
 /// Build the backend for the DIMSE SCP frontend from config.
-fn build_scp_backend(config: &config::Config) -> Result<Backend> {
+fn build_scp_backend(config: &config::Config, broker: &Arc<BrokerState>) -> Result<Backend> {
     match config.backend.mode {
         BackendMode::DicomWeb => {
             let dw = config.dicomweb.as_ref()
@@ -389,10 +391,11 @@ fn build_scp_backend(config: &config::Config) -> Result<Backend> {
             let arc_cfg = config.archive.as_ref()
                 .ok_or_else(|| anyhow!("[archive] section missing"))?;
             info!(dir = %arc_cfg.dir.display(), "Backend: local archive");
-            let store = tokio::task::block_in_place(|| {
+            let store = Arc::new(tokio::task::block_in_place(|| {
                 crate::archive::store::ArchiveStore::open(arc_cfg.dir.clone())
-            })?;
-            Ok(Backend::LocalArchive(Arc::new(store)))
+            })?);
+            broker.set_archive_store(Arc::clone(&store));
+            Ok(Backend::LocalArchive(store))
         }
     }
 }

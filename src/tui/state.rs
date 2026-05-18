@@ -14,10 +14,12 @@ use std::{
     collections::VecDeque,
     sync::{
         atomic::{AtomicU32, AtomicU64, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
     },
     time::{Instant, SystemTime},
 };
+
+use crate::archive::store::ArchiveStore;
 
 // ── DIMSE SCP per-association state ───────────────────────────────────────────
 
@@ -160,6 +162,9 @@ pub struct BrokerState {
     pub next_id:           AtomicU64,
     /// Set once at startup when the FHIR frontend is active.
     pub subscription_tx:   std::sync::OnceLock<tokio::sync::broadcast::Sender<SubscriptionEvent>>,
+    /// Set once at startup when the backend is a local archive. Exposed so the
+    /// TUI can list / delete FHIR subscriptions stored in SQLite.
+    pub archive_store:     OnceLock<Arc<ArchiveStore>>,
 }
 
 impl BrokerState {
@@ -176,7 +181,13 @@ impl BrokerState {
             outgoing:          Mutex::new(VecDeque::new()),
             next_id:           AtomicU64::new(1),
             subscription_tx:   std::sync::OnceLock::new(),
+            archive_store:     OnceLock::new(),
         })
+    }
+
+    /// Register the archive store with the broker state. No-op on second call.
+    pub fn set_archive_store(&self, store: Arc<ArchiveStore>) {
+        let _ = self.archive_store.set(store);
     }
 
     /// Send a subscription event to all registered listeners.

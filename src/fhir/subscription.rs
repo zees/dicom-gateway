@@ -21,7 +21,7 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use tracing::{error, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::{
     app_state::AppState,
@@ -150,6 +150,7 @@ pub fn matches_criteria(criteria: &str, study_uid: &str, patient_id: &str) -> bo
         "ImagingStudy" => {
             let Some(q) = query else { return true };
             for pair in q.split('&') {
+                if pair.is_empty() { continue; }
                 let Some((key, val)) = pair.split_once('=') else { return false };
                 match key.trim() {
                     "patient" | "subject" => {
@@ -171,6 +172,7 @@ pub fn matches_criteria(criteria: &str, study_uid: &str, patient_id: &str) -> bo
         "Patient" => {
             let Some(q) = query else { return !patient_id.is_empty() };
             for pair in q.split('&') {
+                if pair.is_empty() { continue; }
                 let Some((key, val)) = pair.split_once('=') else { return false };
                 match key.trim() {
                     "_id" => {
@@ -316,6 +318,13 @@ pub fn start_subscription_delivery_task(
             };
             let endpoint_url = state.fhir_dicomweb_endpoint.clone();
 
+            debug!(
+                study_uid = %event.study_uid,
+                series_uid = %event.series_uid,
+                sop_uid = %event.sop_uid,
+                "Subscription delivery: handling SubscriptionEvent"
+            );
+
             let result = tokio::task::block_in_place(|| {
                 process_event(&store, &event, endpoint_url.as_deref())
             });
@@ -323,11 +332,17 @@ pub fn start_subscription_delivery_task(
             let deliveries = match result {
                 Ok(d) => d,
                 Err(e) => {
-                    error!(err = %e, "Failed to build subscription notifications");
+                    error!(err = ?e, "Failed to build subscription notifications");
                     continue;
                 }
             };
 
+            if deliveries.is_empty() {
+                debug!(
+                    study_uid = %event.study_uid,
+                    "Subscription delivery: no matching subscriptions for this event"
+                );
+            }
             for (sub_id, headers, endpoint, bundle) in deliveries {
                 deliver(&client, &store, &sub_id, &headers, &endpoint, bundle).await;
             }
@@ -355,10 +370,17 @@ fn process_event(
     let patient_id_str = patient_fhir_id(study_row.patient_id.as_deref());
 
     let subs = store.list_subscriptions()?;
+    debug!(
+        count = subs.len(),
+        study_uid = %event.study_uid,
+        patient_id = %patient_id_str,
+        "Subscription delivery: evaluating subscriptions"
+    );
     let mut deliveries = Vec::new();
 
     for sub in &subs {
         if sub.status == "off" {
+            debug!(sub_id = %sub.id, "Subscription delivery: skipped (status=off)");
             continue;
         }
 
@@ -368,6 +390,11 @@ fn process_event(
         }
 
         if !matches_criteria(&sub.criteria, &event.study_uid, &patient_id_str) {
+            debug!(
+                sub_id = %sub.id,
+                criteria = %sub.criteria,
+                "Subscription delivery: criteria did not match"
+            );
             continue;
         }
 
@@ -413,9 +440,12 @@ async fn deliver(
         }
     }
 
+    debug!(sub_id, endpoint, "Subscription delivery: POSTing notification");
     let result = req.json(&bundle).send().await;
     match result {
-        Ok(resp) if resp.status().is_success() => {}
+        Ok(resp) if resp.status().is_success() => {
+            info!(sub_id, endpoint, status = %resp.status(), "Subscription delivery succeeded");
+        }
         Ok(resp) => {
             let msg = format!("HTTP {}", resp.status());
             error!(sub_id, endpoint, status = %resp.status(), "Subscription delivery failed");
@@ -425,7 +455,7 @@ async fn deliver(
         }
         Err(e) => {
             let msg = e.to_string();
-            error!(sub_id, endpoint, err = %e, "Subscription delivery error");
+            error!(sub_id, endpoint, err = ?e, "Subscription delivery error");
             let _ = tokio::task::block_in_place(|| {
                 store.update_subscription_status(sub_id, "error", Some(&msg))
             });
@@ -444,6 +474,41 @@ mod tests {
     use tempfile::TempDir;
 
     // ── parse_subscription_criteria (pure validator) ─────────────────────────
+
+    // ── matches_criteria (event matching) ────────────────────────────────────
+
+    #[test]
+    fn matches_criteria_empty_query_matches_imaging_study() {
+        // "ImagingStudy?" must match any study/patient — empty query has no
+        // constraints. Regression for the validator-tightening interaction:
+        // create_subscription now requires "?", so this is the form clients
+        // send when they want "all ImagingStudy changes".
+        assert!(matches_criteria("ImagingStudy?", "1.2.3", "P001"));
+    }
+
+    #[test]
+    fn matches_criteria_empty_query_matches_patient_when_patient_id_present() {
+        assert!(matches_criteria("Patient?", "1.2.3", "P001"));
+    }
+
+    #[test]
+    fn matches_criteria_empty_query_patient_rejects_empty_id() {
+        // Patient criteria implicitly requires patient_id to be non-empty.
+        assert!(!matches_criteria("Patient?", "1.2.3", ""));
+    }
+
+    #[test]
+    fn matches_criteria_imaging_study_id_filter() {
+        assert!(matches_criteria("ImagingStudy?_id=1.2.3", "1.2.3", "P001"));
+        assert!(!matches_criteria("ImagingStudy?_id=9.9.9", "1.2.3", "P001"));
+    }
+
+    #[test]
+    fn matches_criteria_trailing_ampersand_tolerated() {
+        // A stray trailing `&` produces an empty pair after split. It must not
+        // poison the match.
+        assert!(matches_criteria("ImagingStudy?_id=1.2.3&", "1.2.3", "P001"));
+    }
 
     #[test]
     fn criteria_validator_rejects_bare_resource_name() {

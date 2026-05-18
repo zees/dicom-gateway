@@ -855,6 +855,7 @@ fn sanitize_uid(uid: &str) -> String {
 
 // ── FHIR Subscription persistence ────────────────────────────────────────────
 
+#[derive(Clone)]
 pub struct SubscriptionRow {
     pub id:            String,
     pub status:        String,
