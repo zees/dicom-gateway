@@ -4,30 +4,47 @@ This section names the components, actors, assets, and trust boundaries that the
 
 ## Components
 
-```
-                  +---------------------+
-   DICOM SCU ---->| DIMSE SCP frontend  |---+
-   (PACS, mod.)  +---------------------+    |
-                                            |       +-------------------+
-   DICOMWeb ---->+---------------------+    +------>| Backend           |
-   client        | DICOMWeb frontend   |---->       | dispatch          |
-   (browser,    +---------------------+    +------>| (config-selected) |
-    workflow)                               |       +---------+---------+
-                                            |                 |
-   FHIR client ->+---------------------+    |        +--------+--------+--------+
-   (EMR, hook)   | FHIR frontend       |---+         |        |                 |
-                  +---------------------+              v        v                 v
-                                                  +-------+ +-------+      +--------------+
-                                                  | DIMSE | | DICOM |      | Local        |
-                                                  |  SCU  | |  Web  |      | Archive      |
-                                                  +---+---+ +---+---+      | (SQLite + FS)|
-                                                      |         |           +------+-------+
-                                                      v         v                  |
-                                                +-----------+ +----------+         |
-                                                | Upstream  | | Upstream |   +-----+------+
-                                                | PACS      | | DICOMWeb |   | FHIR push  |
-                                                | (SCP)     | | server   |   | (optional) |
-                                                +-----------+ +----------+   +------------+
+```mermaid
+flowchart LR
+    subgraph clients["External clients"]
+        scu["DICOM SCU<br/>(PACS, modality)"]
+        web["DICOMWeb client<br/>(browser, workflow)"]
+        fhirC["FHIR client<br/>(EMR, hook)"]
+    end
+
+    subgraph broker["Broker process"]
+        scp["DIMSE SCP<br/>frontend"]
+        webF["DICOMWeb<br/>frontend"]
+        fhirF["FHIR<br/>frontend"]
+        dispatch{{"Backend dispatch<br/>(config-selected)"}}
+        scuB["DIMSE SCU"]
+        webB["DICOMWeb<br/>client"]
+        archive[("Local Archive<br/>SQLite + FS")]
+    end
+
+    subgraph upstream["Upstream"]
+        pacs["Upstream PACS<br/>(SCP)"]
+        webU["Upstream DICOMWeb<br/>server"]
+        fhirU["FHIR push<br/>(optional)"]
+        sub["FHIR subscriber<br/>(rest-hook target)"]
+    end
+
+    scu --> scp
+    web --> webF
+    fhirC --> fhirF
+
+    scp --> dispatch
+    webF --> dispatch
+    fhirF --> dispatch
+
+    dispatch --> scuB
+    dispatch --> webB
+    dispatch --> archive
+
+    scuB --> pacs
+    webB --> webU
+    archive -.->|push| fhirU
+    archive -.->|deliver| sub
 ```
 
 The frontends parse incoming requests; the backend dispatch selects, per request type, which backend handles it. The "Operation mapping" table in the [README](../../README.md) is the canonical reference for which frontend operation goes to which backend operation.
