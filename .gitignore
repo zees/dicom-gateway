@@ -26,3 +26,5 @@ dicom-broker.log
 dicom-archive/
 tmp/
 .licenseheader.txt
+
+.claude/
