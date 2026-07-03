@@ -1,6 +1,6 @@
 [package]
 name = "dicom-broker"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 description = "DICOM-to-DICOMWeb broker service"
 
@@ -14,21 +14,20 @@ path = "src/bin/config_gui/mod.rs"
 
 [dependencies]
 # DICOM Upper Layer (association / PDU)
-dicom-ul = { version = "0.9", features = ["sync-tls"] }
+dicom-ul = { version = "0.10", features = ["sync-tls"] }
 # DICOM objects, elements, transfer syntaxes
-dicom-object = "0.9"
-dicom-core = "0.9"
-dicom-encoding = "0.9"
-dicom-transfer-syntax-registry = "0.9"
-dicom-dictionary-std = { version = "0.9", features = ["sop-class"] }
+dicom-object = "0.10"
+dicom-core = "0.10"
+dicom-encoding = "0.10"
+dicom-transfer-syntax-registry = "0.10"
+dicom-dictionary-std = { version = "0.10", features = ["sop-class"] }
 
-# DICOMweb client (QIDO-RS); brings reqwest 0.13 (rustls), serde_json
-dicom-web = "0.5"
 # DICOMweb JSON serialisation (shared between client and server paths)
-dicom-json = "0.9"
+dicom-json = "0.10"
 
-# HTTP client for WADO-RS (reqwest already transitive via dicom-web, but we need it directly)
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream", "json"] }
+# HTTP client for WADO-RS / QIDO-RS / STOW-RS (own clients in src/dicomweb/client/*)
+# "query" was previously unified in transitively via dicom-web (now removed).
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream", "json", "query"] }
 futures-util = "0.3"
 
 # Async runtime
@@ -93,6 +92,3 @@ wiremock = "0.6.5"
 
 [target.'cfg(windows)'.dependencies]
 windows-service = "0.8"
-
-[patch.crates-io]
-dicom-ul = { path = "dicom-ul-patched" }

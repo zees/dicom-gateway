@@ -88,7 +88,7 @@ fn is_filter_value(value: &str) -> bool {
 
 /// Extract QIDO-RS filter parameters from a C-FIND identifier dataset.
 ///
-/// Returns `(Tag, value)` pairs for use with [`dicom_web::QidoRequest::with_filter`].
+/// Returns `(Tag, value)` pairs used as QIDO-RS query filters.
 /// Tags whose value is empty or `"*"` are omitted (they request the attribute without filtering).
 pub fn cfind_to_qido_params(identifier: &InMemDicomObject) -> Vec<(Tag, String)> {
     let tags_to_check = [

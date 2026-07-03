@@ -19,13 +19,14 @@ use std::sync::Arc;
 use anyhow::{anyhow, Result};
 use dicom_ul::{
     association::{
-        server::{ServerAssociation, ServerAssociationOptions},
+        server::{Negotiation, ServerAssociation, ServerAssociationOptions},
         Association, CloseSocket, SyncAssociation,
     },
     pdu::{
         writer::write_pdu,
         AssociationRJ, AssociationRJResult, AssociationRJServiceProviderPresentationReason,
-        AssociationRJSource, Pdu, UserIdentityType,
+        AssociationRJSource, Pdu, RequestorRoles, UserIdentity, UserIdentityType,
+        UserVariableItem,
     },
 };
 use tracing::{debug, error, info, warn};
@@ -82,6 +83,7 @@ pub async fn handle_connection(
     let mut opts = ServerAssociationOptions::new()
         .ae_access_control(access_ctrl)
         .ae_title(config.frontend.scp.ae_title.as_str())
+        .with_negotiation(BrokerRoleNegotiation)
         .with_abstract_syntax(STUDY_ROOT_FIND)
         .with_abstract_syntax(PATIENT_ROOT_FIND)
         .with_abstract_syntax(STUDY_ROOT_GET)
@@ -115,8 +117,49 @@ pub async fn handle_connection(
     run_association(assoc, peer, peer_ip, config, backend, guard, token).await
 }
 
-fn extract_jwt_from_assoc<S>(assoc: &ServerAssociation<S>) -> Option<String> {
-    assoc.user_identity()
+/// Role negotiation handler for the C-GET SCP association.
+///
+/// Confirms (echoes) whatever SCU/SCP roles the requestor proposed for each SOP
+/// class. This is required so C-GET SCUs (e.g. pynetdicom >= 2.0) get their SCP
+/// role confirmed in the Association-AC for the storage sub-operation SOP classes.
+/// It is the parsed, native (dicom-ul >= 0.10) equivalent of the raw 0x54
+/// role-selection echo that the former `dicom-ul-patched` fork carried.
+#[derive(Debug, Default, Copy, Clone)]
+struct BrokerRoleNegotiation;
+
+impl Negotiation for BrokerRoleNegotiation {
+    fn negotiate_roles(
+        &self,
+        _sop_class_uid: &str,
+        scu_role: bool,
+        scp_role: bool,
+    ) -> Option<RequestorRoles> {
+        Some(RequestorRoles {
+            scu: scu_role,
+            scp: scp_role,
+        })
+    }
+}
+
+/// Return the peer's negotiated User Identity sub-item, if any.
+///
+/// Reads it from the public `Association::user_variables()` accessor (dicom-ul >= 0.10),
+/// replacing the `user_identity()` getter the former `dicom-ul-patched` fork added.
+fn user_identity_from<S>(assoc: &ServerAssociation<S>) -> Option<&UserIdentity>
+where
+    S: Read + Write + CloseSocket,
+{
+    assoc.user_variables().iter().find_map(|v| match v {
+        UserVariableItem::UserIdentityItem(id) => Some(id),
+        _ => None,
+    })
+}
+
+fn extract_jwt_from_assoc<S>(assoc: &ServerAssociation<S>) -> Option<String>
+where
+    S: Read + Write + CloseSocket,
+{
+    user_identity_from(assoc)
         .filter(|id| id.identity_type() == UserIdentityType::Jwt)
         .and_then(|id| {
             let bytes = id.primary_field();
@@ -863,5 +906,50 @@ mod tests {
         let guard = broker.register_scp_assoc("127.0.0.1:0".to_string());
         handle_connection(stream, &test_config(), &backend, None, guard).await.unwrap();
         scu.join().unwrap();
+    }
+
+    /// Regression guard for the removed `dicom-ul-patched` role-selection echo.
+    ///
+    /// A strict C-GET SCU (e.g. pynetdicom >= 2.0) proposes the Storage **SCP**
+    /// role for the sub-operation SOP classes and requires the acceptor to
+    /// confirm it in the Association-AC. `BrokerRoleNegotiation` restores that
+    /// behaviour natively on dicom-ul 0.10 (replacing the fork's raw 0x54 echo).
+    /// Without `.with_negotiation(BrokerRoleNegotiation)` in `handle_connection`,
+    /// the AC would carry no role item and `requestor_roles_for(...).scp` would
+    /// default to `false` — so this test fails, pinning the behaviour.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cget_scp_role_is_confirmed_in_ac() {
+        use dicom_ul::association::Association;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let scu = std::thread::spawn(move || {
+            // Propose the Storage SCP role, as a C-GET SCU does to receive the
+            // sub-operation C-STOREs.
+            let assoc = ClientAssociationOptions::new()
+                .calling_ae_title("TEST-SCU")
+                .called_ae_title("BROKER")
+                .with_presentation_context(CT_STORAGE, vec![IMPLICIT_VR_LE])
+                .with_role_selection(CT_STORAGE, false, true)
+                .establish(format!("127.0.0.1:{}", addr.port()))
+                .unwrap();
+            let scp_confirmed = assoc.requestor_roles_for(CT_STORAGE).scp;
+            let _ = assoc.release();
+            scp_confirmed
+        });
+
+        let stream = tokio::task::spawn_blocking(move || listener.accept().unwrap().0)
+            .await.unwrap();
+        let (backend, _) = test_backend(true, vec![], false, vec![]);
+        let broker = test_broker();
+        let guard = broker.register_scp_assoc("127.0.0.1:0".to_string());
+        handle_connection(stream, &test_config(), &backend, None, guard).await.unwrap();
+
+        let scp_confirmed = scu.join().unwrap();
+        assert!(
+            scp_confirmed,
+            "acceptor must confirm the proposed Storage SCP role in the Association-AC",
+        );
     }
 }

@@ -94,10 +94,8 @@ fn main() -> Result<()> {
                     | Some("-h") | Some("--help") | Some("-V") | Some("--version")
             );
 
-        if !has_subcommand {
-            if service::try_dispatch() {
-                return Ok(());
-            }
+        if !has_subcommand && service::try_dispatch() {
+            return Ok(());
         }
     }
 
