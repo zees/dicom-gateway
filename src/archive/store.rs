@@ -35,6 +35,7 @@ use crate::dimse::scp::mapping::{
     TAG_PLAN_INTENT, TAG_QUERY_RETRIEVE_LEVEL, TAG_ROWS,
     TAG_RT_PLAN_DATE, TAG_RT_PLAN_GEOMETRY, TAG_RT_PLAN_LABEL, TAG_RT_PLAN_NAME, TAG_RT_PLAN_TIME,
     TAG_SERIES_DATE, TAG_SERIES_DESCRIPTION, TAG_SERIES_INSTANCE_UID, TAG_SERIES_NUMBER, TAG_SERIES_TIME,
+    TAG_SPECIFIC_CHAR_SET,
     TAG_SOP_CLASS_UID, TAG_SOP_INSTANCE_UID,
     TAG_STRUCTURE_SET_DATE, TAG_STRUCTURE_SET_LABEL, TAG_STRUCTURE_SET_NAME, TAG_STRUCTURE_SET_TIME,
     TAG_STUDY_DATE, TAG_STUDY_DESCRIPTION, TAG_STUDY_ID, TAG_STUDY_INSTANCE_UID, TAG_STUDY_TIME,
@@ -674,6 +675,23 @@ pub fn requested_tags(identifier: &InMemDicomObject) -> HashSet<Tag> {
 
 // ── C-FIND response dataset builders ─────────────────────────────────────────
 
+/// Ensure a response dataset that carries non-ASCII text declares UTF-8 via
+/// SpecificCharacterSet (0008,0005). Our archived strings are stored as UTF-8
+/// (dicom-rs decodes on ingest per the source charset), so without this the
+/// encoder would fall back to the default repertoire and mangle names like
+/// "Müller" or "山田". Pure-ASCII datasets are left in the default repertoire
+/// for maximum SCU compatibility. The element sorts to the front of the dataset,
+/// so the stateful encoder switches to UTF-8 before writing any PN/LO value.
+fn declare_charset_if_non_ascii(obj: &mut InMemDicomObject) {
+    let has_non_ascii = obj.iter().any(|e| {
+        e.value().to_str().map(|s| !s.is_ascii()).unwrap_or(false)
+    });
+    if has_non_ascii {
+        obj.put(elem_str(TAG_SPECIFIC_CHAR_SET, VR::CS, "ISO_IR 192"));
+    }
+}
+
+
 pub fn study_row_to_cfind_dataset(row: &StudyRow, req: &HashSet<Tag>) -> Result<InMemDicomObject> {
     let mut obj = InMemDicomObject::new_empty();
     // Always include QR level and the primary UID
@@ -705,6 +723,7 @@ pub fn study_row_to_cfind_dataset(row: &StudyRow, req: &HashSet<Tag>) -> Result<
             .collect();
         obj.put(DataElement::new(TAG_MODALITIES_IN_STUDY, VR::CS, PrimitiveValue::Strs(mods.into())));
     }
+    declare_charset_if_non_ascii(&mut obj);
     Ok(obj)
 }
 
@@ -722,6 +741,7 @@ pub fn series_row_to_cfind_dataset(row: &SeriesRow, req: &HashSet<Tag>) -> Resul
     if req.contains(&TAG_NUM_SERIES_INSTANCES) {
         obj.put(elem_str(TAG_NUM_SERIES_INSTANCES, VR::IS, &row.number_of_series_related_instances.to_string()));
     }
+    declare_charset_if_non_ascii(&mut obj);
     Ok(obj)
 }
 
@@ -753,6 +773,7 @@ pub fn instance_row_to_cfind_dataset(row: &InstanceRow, req: &HashSet<Tag>) -> R
     if req.contains(&TAG_RT_PLAN_GEOMETRY)       { obj.put(elem_opt(TAG_RT_PLAN_GEOMETRY,       VR::CS, row.rt_plan_geometry.as_deref())); }
     if req.contains(&TAG_PLAN_INTENT)            { obj.put(elem_opt(TAG_PLAN_INTENT,            VR::CS, row.plan_intent.as_deref())); }
     if req.contains(&TAG_TREATMENT_SITE)         { obj.put(elem_opt(TAG_TREATMENT_SITE,         VR::LO, row.treatment_site.as_deref())); }
+    declare_charset_if_non_ascii(&mut obj);
     Ok(obj)
 }
 

@@ -515,6 +515,78 @@ fn find_series_reports_number_of_related_instances() {
     assert_eq!(val.trim().trim_end_matches('\0'), "2");
 }
 
+#[test]
+fn cfind_response_round_trips_non_ascii_patient_name() {
+    use crate::dimse::scp::mapping::TAG_SPECIFIC_CHAR_SET;
+    use dicom_transfer_syntax_registry::entries::IMPLICIT_VR_LITTLE_ENDIAN;
+
+    let (store, _dir) = open_temp();
+    let mut m = minimal_meta("sop.1", "1.2.3", "study.1", "series.1");
+    m.patient_name = Some("Müller^Håkon=山田".into());
+    store.store_instance(b"x", "1.2.840.10008.1.2.1", &m).unwrap();
+
+    // Stored and read back as UTF-8.
+    let rows = store.find_studies(&no_filters()).unwrap();
+    assert_eq!(rows[0].patient_name.as_deref(), Some("Müller^Håkon=山田"));
+
+    // The response dataset declares UTF-8 because it carries non-ASCII text.
+    let req: HashSet<_> = HashSet::from([TAG_PATIENT_NAME]);
+    let obj = study_row_to_cfind_dataset(&rows[0], &req).unwrap();
+    let cs = obj.element(TAG_SPECIFIC_CHAR_SET).unwrap().value().to_str().unwrap();
+    assert_eq!(cs.trim().trim_end_matches('\0'), "ISO_IR 192");
+
+    // Encode → decode (Implicit VR LE) preserves the name via the declared charset.
+    let ts = IMPLICIT_VR_LITTLE_ENDIAN.erased();
+    let mut buf = Vec::new();
+    obj.write_dataset_with_ts(&mut buf, &ts).unwrap();
+    let decoded = InMemDicomObject::read_dataset_with_ts(std::io::Cursor::new(&buf), &ts).unwrap();
+    let name = decoded.element(TAG_PATIENT_NAME).unwrap().value().to_str().unwrap();
+    assert_eq!(name.trim_end(), "Müller^Håkon=山田");
+}
+
+#[test]
+fn extract_metadata_decodes_non_ascii_name_via_charset() {
+    use crate::dimse::scp::mapping::{
+        TAG_SERIES_INSTANCE_UID as SER, TAG_SOP_CLASS_UID as SC, TAG_SOP_INSTANCE_UID as SI,
+        TAG_SPECIFIC_CHAR_SET, TAG_STUDY_INSTANCE_UID as STU,
+    };
+    use dicom_transfer_syntax_registry::entries::IMPLICIT_VR_LITTLE_ENDIAN;
+
+    // A wire dataset that declares UTF-8 and carries a non-ASCII PatientName.
+    let mut obj = InMemDicomObject::new_empty();
+    obj.put(elem_str(TAG_SPECIFIC_CHAR_SET, VR::CS, "ISO_IR 192"));
+    obj.put(elem_str(SC, VR::UI, "1.2.3"));
+    obj.put(elem_str(SI, VR::UI, "1.2.3.4"));
+    obj.put(elem_str(STU, VR::UI, "1.2.3.5"));
+    obj.put(elem_str(SER, VR::UI, "1.2.3.6"));
+    obj.put(elem_str(TAG_PATIENT_NAME, VR::PN, "Müller^Hans"));
+
+    // Serialize and re-read so the decoder actually applies the declared charset.
+    let ts = IMPLICIT_VR_LITTLE_ENDIAN.erased();
+    let mut buf = Vec::new();
+    obj.write_dataset_with_ts(&mut buf, &ts).unwrap();
+    let decoded = InMemDicomObject::read_dataset_with_ts(std::io::Cursor::new(&buf), &ts).unwrap();
+
+    let meta = extract_instance_metadata(&decoded).unwrap();
+    assert_eq!(meta.patient_name.as_deref(), Some("Müller^Hans"));
+}
+
+#[test]
+fn cfind_response_ascii_only_omits_charset() {
+    use crate::dimse::scp::mapping::TAG_SPECIFIC_CHAR_SET;
+
+    let (store, _dir) = open_temp();
+    let mut m = minimal_meta("sop.1", "1.2.3", "study.1", "series.1");
+    m.patient_name = Some("SMITH^JOHN".into());
+    store.store_instance(b"x", "1.2.840.10008.1.2.1", &m).unwrap();
+
+    let rows = store.find_studies(&no_filters()).unwrap();
+    let req: HashSet<_> = HashSet::from([TAG_PATIENT_NAME]);
+    let obj = study_row_to_cfind_dataset(&rows[0], &req).unwrap();
+    // Pure ASCII → left in the default repertoire, no SpecificCharacterSet.
+    assert!(obj.element(TAG_SPECIFIC_CHAR_SET).is_err());
+}
+
 // ── dicom_to_sql_like ─────────────────────────────────────────────────────
 
 #[test]

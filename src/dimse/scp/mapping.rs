@@ -19,7 +19,6 @@ use dicom_object::InMemDicomObject;
 // ── DICOM tag constants ───────────────────────────────────────────────────────
 
 // General / patient
-#[allow(dead_code)]
 pub const TAG_SPECIFIC_CHAR_SET: Tag = Tag(0x0008, 0x0005);
 pub const TAG_QUERY_RETRIEVE_LEVEL: Tag = Tag(0x0008, 0x0052);
 pub const TAG_PATIENT_NAME: Tag = Tag(0x0010, 0x0010);
