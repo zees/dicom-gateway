@@ -1,7 +1,8 @@
 use super::*;
 use crate::dimse::scp::mapping::{
-    TAG_CONTENT_DATE, TAG_INSTANCE_NUMBER, TAG_MODALITIES_IN_STUDY, TAG_PATIENT_ID,
-    TAG_PATIENT_NAME, TAG_SERIES_INSTANCE_UID, TAG_STUDY_DATE, TAG_STUDY_INSTANCE_UID,
+    TAG_CONTENT_DATE, TAG_INSTANCE_NUMBER, TAG_MODALITIES_IN_STUDY, TAG_NUM_SERIES_INSTANCES,
+    TAG_PATIENT_AGE, TAG_PATIENT_ID, TAG_PATIENT_NAME, TAG_SERIES_INSTANCE_UID,
+    TAG_STUDY_DATE, TAG_STUDY_INSTANCE_UID,
 };
 use dicom_core::VR;
 use dicom_object::InMemDicomObject;
@@ -23,6 +24,7 @@ fn no_filters() -> CfindFilters {
         accession_number: None, study_description: None, study_id: None,
         study_instance_uid: None, modality: None, series_description: None,
         series_instance_uid: None, series_number: None,
+        series_date: None, series_time: None,
         sop_class_uid: None, sop_instance_uid: None, instance_number: None,
     }
 }
@@ -34,9 +36,11 @@ fn minimal_meta(sop_uid: &str, sop_class: &str, study_uid: &str, series_uid: &st
         study_instance_uid:    study_uid.into(),
         series_instance_uid:   series_uid.into(),
         patient_name: None, patient_id: None, patient_birth_date: None, patient_sex: None,
+        patient_age: None,
         study_date: None, study_time: None, accession_number: None,
         study_description: None, study_id: None, series_number: None,
-        series_description: None, modality: None, instance_number: None,
+        series_description: None, series_date: None, series_time: None,
+        modality: None, instance_number: None,
         content_date: None, content_time: None, image_position_patient: None,
         rows: None, cols: None, dose_type: None, dose_summation_type: None,
         dose_grid_scaling: None, structure_set_label: None, structure_set_name: None,
@@ -58,6 +62,31 @@ fn minimal_instance_row(sop_uid: &str, sop_class: &str, study_uid: &str, series_
         rt_plan_label: None, rt_plan_name: None, rt_plan_date: None,
         rt_plan_time: None, rt_plan_geometry: None, plan_intent: None, treatment_site: None,
     }
+}
+
+/// Build a minimal encodable dataset carrying the four required UIDs.
+fn minimal_dataset(sop_uid: &str, sop_class: &str, study_uid: &str, series_uid: &str) -> InMemDicomObject {
+    use crate::dimse::scp::mapping::{TAG_SOP_CLASS_UID, TAG_SOP_INSTANCE_UID};
+    let mut obj = InMemDicomObject::new_empty();
+    obj.put(elem_str(TAG_SOP_CLASS_UID, VR::UI, sop_class));
+    obj.put(elem_str(TAG_SOP_INSTANCE_UID, VR::UI, sop_uid));
+    obj.put(elem_str(TAG_STUDY_INSTANCE_UID, VR::UI, study_uid));
+    obj.put(elem_str(TAG_SERIES_INSTANCE_UID, VR::UI, series_uid));
+    obj
+}
+
+/// Encode `obj` as a bare dataset (no Part-10 meta) and write it to the exact
+/// path `store_instance` would use, mimicking a file this broker wrote earlier.
+fn write_bare_file(dir: &std::path::Path, obj: &InMemDicomObject, meta: &InstanceMetadata, explicit: bool) -> std::path::PathBuf {
+    use dicom_transfer_syntax_registry::entries::{EXPLICIT_VR_LITTLE_ENDIAN, IMPLICIT_VR_LITTLE_ENDIAN};
+    let ts = if explicit { EXPLICIT_VR_LITTLE_ENDIAN.erased() } else { IMPLICIT_VR_LITTLE_ENDIAN.erased() };
+    let mut buf = Vec::new();
+    obj.write_dataset_with_ts(&mut buf, &ts).unwrap();
+    let file_dir = dir.join(sanitize_uid(&meta.study_instance_uid)).join(sanitize_uid(&meta.series_instance_uid));
+    std::fs::create_dir_all(&file_dir).unwrap();
+    let path = file_dir.join(format!("{}.dcm", sanitize_uid(&meta.sop_instance_uid)));
+    std::fs::write(&path, &buf).unwrap();
+    path
 }
 
 // ── open / ping ───────────────────────────────────────────────────────────
@@ -99,6 +128,27 @@ fn store_upserts_on_duplicate_sop_uid() {
 
     let instances = store.get_instance("sop.1").unwrap();
     assert_eq!(instances.len(), 1, "upsert must not create duplicate instance row");
+}
+
+#[test]
+fn checkpoint_truncates_wal_and_store_stays_usable() {
+    let (store, dir) = open_temp();
+    for i in 0..3 {
+        store.store_instance(
+            b"x", "1.2.840.10008.1.2.1",
+            &minimal_meta(&format!("sop.{i}"), "1.2.3", "study.1", "series.1"),
+        ).unwrap();
+    }
+
+    store.checkpoint();
+
+    // A TRUNCATE checkpoint empties the WAL file (it may remain at 0 bytes).
+    let wal = dir.path().join("archive.db-wal");
+    if wal.exists() {
+        assert_eq!(std::fs::metadata(&wal).unwrap().len(), 0, "WAL should be truncated to 0 bytes");
+    }
+    // The store is still fully queryable after checkpointing.
+    assert_eq!(store.find_studies(&no_filters()).unwrap().len(), 1);
 }
 
 // ── find_studies ──────────────────────────────────────────────────────────
@@ -193,7 +243,56 @@ fn find_studies_date_open_start() {
     assert_eq!(rows[0].study_date.as_deref(), Some("20240101"));
 }
 
+#[test]
+fn find_studies_time_range_inclusive() {
+    let (store, _dir) = open_temp();
+    for (i, time) in ["083000", "093000", "103000"].iter().enumerate() {
+        let mut m = minimal_meta(&format!("sop.{i}"), "1.2.3", &format!("study.{i}"), &format!("s.{i}"));
+        m.study_time = Some(time.to_string());
+        store.store_instance(b"x", "1.2.840.10008.1.2.1", &m).unwrap();
+    }
+    // "090000-100000" matches 093000 only
+    let rows = store.find_studies(&CfindFilters {
+        study_time: Some("090000-100000".into()), ..no_filters()
+    }).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].study_time.as_deref(), Some("093000"));
+}
+
+#[test]
+fn find_studies_fills_study_description_from_any_instance() {
+    let (store, _dir) = open_temp();
+    // Instance from the first series lacks a Study Description; stored first to mimic
+    // the order in which the bug surfaced.
+    let m1 = minimal_meta("sop.1", "1.2.3", "study.1", "series.A");
+    let mut m2 = minimal_meta("sop.2", "1.2.3", "study.1", "series.B");
+    m2.study_description = Some("Chest CT".into());
+    store.store_instance(b"x", "1.2.840.10008.1.2.1", &m1).unwrap();
+    store.store_instance(b"x", "1.2.840.10008.1.2.1", &m2).unwrap();
+
+    let rows = store.find_studies(&no_filters()).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].study_description.as_deref(), Some("Chest CT"));
+}
+
 // ── find_series ───────────────────────────────────────────────────────────
+
+#[test]
+fn find_series_dedups_and_fills_description() {
+    let (store, _dir) = open_temp();
+    // Two instances in the same series; only the second carries a description.
+    let m1 = minimal_meta("sop.1", "1.2.3", "study.1", "series.A");
+    let mut m2 = minimal_meta("sop.2", "1.2.3", "study.1", "series.A");
+    m2.series_description = Some("Recon".into());
+    store.store_instance(b"x", "1.2.840.10008.1.2.1", &m1).unwrap();
+    store.store_instance(b"x", "1.2.840.10008.1.2.1", &m2).unwrap();
+
+    let rows = store.find_series(&CfindFilters {
+        series_instance_uid: Some("series.A".into()), ..no_filters()
+    }).unwrap();
+    assert_eq!(rows.len(), 1, "one series must yield exactly one row");
+    assert_eq!(rows[0].series_description.as_deref(), Some("Recon"));
+}
 
 #[test]
 fn find_series_by_study_uid() {
@@ -208,6 +307,38 @@ fn find_series_by_study_uid() {
     assert_eq!(rows.len(), 2);
     let uids: HashSet<_> = rows.iter().map(|r| r.series_instance_uid.as_str()).collect();
     assert!(uids.contains("series.A") && uids.contains("series.B"));
+}
+
+#[test]
+fn find_series_returns_series_date_and_time() {
+    let (store, _dir) = open_temp();
+    let mut m = minimal_meta("sop.1", "1.2.3", "study.1", "series.A");
+    m.series_date = Some("20240315".into());
+    m.series_time = Some("143000".into());
+    store.store_instance(b"x", "1.2.840.10008.1.2.1", &m).unwrap();
+
+    let rows = store.find_series(&CfindFilters {
+        series_instance_uid: Some("series.A".into()), ..no_filters()
+    }).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].series_date.as_deref(), Some("20240315"));
+    assert_eq!(rows[0].series_time.as_deref(), Some("143000"));
+}
+
+#[test]
+fn find_series_time_range_matches() {
+    let (store, _dir) = open_temp();
+    for (i, time) in ["083000", "093000", "103000"].iter().enumerate() {
+        let mut m = minimal_meta(&format!("sop.{i}"), "1.2.3", "study.1", &format!("series.{i}"));
+        m.series_time = Some(time.to_string());
+        store.store_instance(b"x", "1.2.840.10008.1.2.1", &m).unwrap();
+    }
+    // "090000-100000" matches 093000 only
+    let rows = store.find_series(&CfindFilters {
+        series_time: Some("090000-100000".into()), ..no_filters()
+    }).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].series_time.as_deref(), Some("093000"));
 }
 
 // ── find_instances ────────────────────────────────────────────────────────
@@ -330,7 +461,7 @@ fn study_row_to_cfind_dataset_includes_modalities() {
         study_instance_uid: "study.1".into(),
         modalities_in_study: Some("CT,MR".into()),
         patient_name: None, patient_id: None, patient_birth_date: None,
-        patient_sex: None, study_date: None, study_time: None,
+        patient_sex: None, patient_age: None, study_date: None, study_time: None,
         accession_number: None, study_description: None, study_id: None,
     };
     let req: HashSet<_> = HashSet::from([TAG_MODALITIES_IN_STUDY]);
@@ -348,6 +479,8 @@ fn series_row_to_cfind_dataset_includes_study_uid() {
         study_instance_uid:  "study.1".into(),
         modality: Some("CT".into()),
         series_description: None, series_number: None,
+        series_date: None, series_time: None,
+        number_of_series_related_instances: 0,
     };
     let obj = series_row_to_cfind_dataset(&row, &HashSet::new()).unwrap();
     // study_instance_uid is always included
@@ -358,6 +491,146 @@ fn series_row_to_cfind_dataset_includes_study_uid() {
     let val2 = obj.element(TAG_SERIES_INSTANCE_UID).unwrap()
         .value().to_str().unwrap();
     assert_eq!(val2.as_ref(), "series.1");
+}
+
+#[test]
+fn study_row_to_cfind_dataset_computes_patient_age() {
+    // No stored PatientAge → derive from birth date and study date.
+    let row = StudyRow {
+        study_instance_uid: "study.1".into(),
+        patient_birth_date: Some("19800115".into()),
+        study_date: Some("20240315".into()),
+        patient_age: None,
+        modalities_in_study: None,
+        patient_name: None, patient_id: None, patient_sex: None,
+        study_time: None, accession_number: None, study_description: None, study_id: None,
+    };
+    let req: HashSet<_> = HashSet::from([TAG_PATIENT_AGE]);
+    let obj = study_row_to_cfind_dataset(&row, &req).unwrap();
+    let val = obj.element(TAG_PATIENT_AGE).unwrap().value().to_str().unwrap();
+    assert_eq!(val.trim().trim_end_matches('\0'), "044Y");
+}
+
+#[test]
+fn study_row_to_cfind_dataset_prefers_stored_patient_age() {
+    // A stored PatientAge wins over any derivable value.
+    let row = StudyRow {
+        study_instance_uid: "study.1".into(),
+        patient_birth_date: Some("19800115".into()),
+        study_date: Some("20240315".into()),
+        patient_age: Some("040Y".into()),
+        modalities_in_study: None,
+        patient_name: None, patient_id: None, patient_sex: None,
+        study_time: None, accession_number: None, study_description: None, study_id: None,
+    };
+    let req: HashSet<_> = HashSet::from([TAG_PATIENT_AGE]);
+    let obj = study_row_to_cfind_dataset(&row, &req).unwrap();
+    let val = obj.element(TAG_PATIENT_AGE).unwrap().value().to_str().unwrap();
+    assert_eq!(val.trim().trim_end_matches('\0'), "040Y");
+}
+
+#[test]
+fn compute_patient_age_handles_birthday_boundary() {
+    // Birthday already passed in the reference year.
+    assert_eq!(compute_patient_age(Some("19800115"), Some("20240315")).as_deref(), Some("044Y"));
+    // Birthday not yet reached → one year less.
+    assert_eq!(compute_patient_age(Some("19800615"), Some("20240315")).as_deref(), Some("043Y"));
+    // Missing or malformed inputs yield nothing.
+    assert_eq!(compute_patient_age(None, Some("20240315")), None);
+    assert_eq!(compute_patient_age(Some("1980"), Some("20240315")), None);
+}
+
+#[test]
+fn find_series_reports_number_of_related_instances() {
+    let (store, _dir) = open_temp();
+    // Series A has two instances, series B has one.
+    store.store_instance(b"x", "1.2.840.10008.1.2.1", &minimal_meta("sop.1", "1.2.3", "study.1", "series.A")).unwrap();
+    store.store_instance(b"x", "1.2.840.10008.1.2.1", &minimal_meta("sop.2", "1.2.3", "study.1", "series.A")).unwrap();
+    store.store_instance(b"x", "1.2.840.10008.1.2.1", &minimal_meta("sop.3", "1.2.3", "study.1", "series.B")).unwrap();
+
+    let rows = store.find_series(&CfindFilters {
+        series_instance_uid: Some("series.A".into()), ..no_filters()
+    }).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].number_of_series_related_instances, 2);
+
+    // And it surfaces in the response dataset as (0020,1209).
+    let req: HashSet<_> = HashSet::from([TAG_NUM_SERIES_INSTANCES]);
+    let obj = series_row_to_cfind_dataset(&rows[0], &req).unwrap();
+    let val = obj.element(TAG_NUM_SERIES_INSTANCES).unwrap().value().to_str().unwrap();
+    assert_eq!(val.trim().trim_end_matches('\0'), "2");
+}
+
+#[test]
+fn cfind_response_round_trips_non_ascii_patient_name() {
+    use crate::dimse::scp::mapping::TAG_SPECIFIC_CHAR_SET;
+    use dicom_transfer_syntax_registry::entries::IMPLICIT_VR_LITTLE_ENDIAN;
+
+    let (store, _dir) = open_temp();
+    let mut m = minimal_meta("sop.1", "1.2.3", "study.1", "series.1");
+    m.patient_name = Some("Müller^Håkon=山田".into());
+    store.store_instance(b"x", "1.2.840.10008.1.2.1", &m).unwrap();
+
+    // Stored and read back as UTF-8.
+    let rows = store.find_studies(&no_filters()).unwrap();
+    assert_eq!(rows[0].patient_name.as_deref(), Some("Müller^Håkon=山田"));
+
+    // The response dataset declares UTF-8 because it carries non-ASCII text.
+    let req: HashSet<_> = HashSet::from([TAG_PATIENT_NAME]);
+    let obj = study_row_to_cfind_dataset(&rows[0], &req).unwrap();
+    let cs = obj.element(TAG_SPECIFIC_CHAR_SET).unwrap().value().to_str().unwrap();
+    assert_eq!(cs.trim().trim_end_matches('\0'), "ISO_IR 192");
+
+    // Encode → decode (Implicit VR LE) preserves the name via the declared charset.
+    let ts = IMPLICIT_VR_LITTLE_ENDIAN.erased();
+    let mut buf = Vec::new();
+    obj.write_dataset_with_ts(&mut buf, &ts).unwrap();
+    let decoded = InMemDicomObject::read_dataset_with_ts(std::io::Cursor::new(&buf), &ts).unwrap();
+    let name = decoded.element(TAG_PATIENT_NAME).unwrap().value().to_str().unwrap();
+    assert_eq!(name.trim_end(), "Müller^Håkon=山田");
+}
+
+#[test]
+fn extract_metadata_decodes_non_ascii_name_via_charset() {
+    use crate::dimse::scp::mapping::{
+        TAG_SERIES_INSTANCE_UID as SER, TAG_SOP_CLASS_UID as SC, TAG_SOP_INSTANCE_UID as SI,
+        TAG_SPECIFIC_CHAR_SET, TAG_STUDY_INSTANCE_UID as STU,
+    };
+    use dicom_transfer_syntax_registry::entries::IMPLICIT_VR_LITTLE_ENDIAN;
+
+    // A wire dataset that declares UTF-8 and carries a non-ASCII PatientName.
+    let mut obj = InMemDicomObject::new_empty();
+    obj.put(elem_str(TAG_SPECIFIC_CHAR_SET, VR::CS, "ISO_IR 192"));
+    obj.put(elem_str(SC, VR::UI, "1.2.3"));
+    obj.put(elem_str(SI, VR::UI, "1.2.3.4"));
+    obj.put(elem_str(STU, VR::UI, "1.2.3.5"));
+    obj.put(elem_str(SER, VR::UI, "1.2.3.6"));
+    obj.put(elem_str(TAG_PATIENT_NAME, VR::PN, "Müller^Hans"));
+
+    // Serialize and re-read so the decoder actually applies the declared charset.
+    let ts = IMPLICIT_VR_LITTLE_ENDIAN.erased();
+    let mut buf = Vec::new();
+    obj.write_dataset_with_ts(&mut buf, &ts).unwrap();
+    let decoded = InMemDicomObject::read_dataset_with_ts(std::io::Cursor::new(&buf), &ts).unwrap();
+
+    let meta = extract_instance_metadata(&decoded).unwrap();
+    assert_eq!(meta.patient_name.as_deref(), Some("Müller^Hans"));
+}
+
+#[test]
+fn cfind_response_ascii_only_omits_charset() {
+    use crate::dimse::scp::mapping::TAG_SPECIFIC_CHAR_SET;
+
+    let (store, _dir) = open_temp();
+    let mut m = minimal_meta("sop.1", "1.2.3", "study.1", "series.1");
+    m.patient_name = Some("SMITH^JOHN".into());
+    store.store_instance(b"x", "1.2.840.10008.1.2.1", &m).unwrap();
+
+    let rows = store.find_studies(&no_filters()).unwrap();
+    let req: HashSet<_> = HashSet::from([TAG_PATIENT_NAME]);
+    let obj = study_row_to_cfind_dataset(&rows[0], &req).unwrap();
+    // Pure ASCII → left in the default repertoire, no SpecificCharacterSet.
+    assert!(obj.element(TAG_SPECIFIC_CHAR_SET).is_err());
 }
 
 // ── dicom_to_sql_like ─────────────────────────────────────────────────────
@@ -399,4 +672,130 @@ fn sanitize_uid_keeps_alphanumeric_and_dots() {
 #[test]
 fn sanitize_uid_removes_special_chars() {
     assert_eq!(sanitize_uid("1.2/3\\4 5"), "1.2345");
+}
+
+// ── reconcile_with_filesystem ─────────────────────────────────────────────
+
+#[test]
+fn store_instance_writes_part10_and_reads_back_bare() {
+    // store_instance must persist a self-describing Part-10 file, and
+    // read_instance_bytes must return exactly the original dataset payload.
+    let (store, _dir) = open_temp();
+    let obj = minimal_dataset("sop.1", "1.2.3", "study.1", "series.1");
+    let meta = minimal_meta("sop.1", "1.2.3", "study.1", "series.1");
+    use dicom_transfer_syntax_registry::entries::EXPLICIT_VR_LITTLE_ENDIAN;
+    let mut dataset = Vec::new();
+    obj.write_dataset_with_ts(&mut dataset, &EXPLICIT_VR_LITTLE_ENDIAN.erased()).unwrap();
+    store.store_instance(&dataset, "1.2.840.10008.1.2.1", &meta).unwrap();
+
+    let path = store.get_instance("sop.1").unwrap()[0].file_path.clone();
+    let on_disk = std::fs::read(&path).unwrap();
+    // Standard Part-10: 128-byte preamble then the DICM magic.
+    assert_eq!(&on_disk[128..132], b"DICM");
+    assert!(on_disk.len() > 132 + dataset.len(), "meta group must be present");
+    // Round-trip: the retrieval path recovers the exact dataset bytes.
+    assert_eq!(read_instance_bytes(&path).unwrap(), dataset);
+}
+
+#[test]
+fn reconcile_reads_transfer_syntax_from_part10_meta() {
+    // A Part-10 file written by store_instance, then the DB is wiped: reconcile
+    // must re-index it, reading the TS from the File Meta group (no inference).
+    let (store, _dir) = open_temp();
+    let obj = minimal_dataset("sop.p", "1.2.3", "study.p", "series.p");
+    let meta = minimal_meta("sop.p", "1.2.3", "study.p", "series.p");
+    use dicom_transfer_syntax_registry::entries::IMPLICIT_VR_LITTLE_ENDIAN;
+    let mut dataset = Vec::new();
+    obj.write_dataset_with_ts(&mut dataset, &IMPLICIT_VR_LITTLE_ENDIAN.erased()).unwrap();
+    store.store_instance(&dataset, "1.2.840.10008.1.2", &meta).unwrap();
+    // Wipe the index, leaving only the Part-10 file on disk.
+    store.delete_instance("sop.p").unwrap();
+    assert!(store.get_instance("sop.p").unwrap().is_empty());
+
+    let stats = store.reconcile_with_filesystem().unwrap();
+    assert_eq!((stats.added, stats.pruned, stats.errors), (1, 0, 0));
+    let stored = store.get_instance("sop.p").unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].transfer_syntax, "1.2.840.10008.1.2");
+}
+
+#[test]
+fn reconcile_indexes_legacy_bare_files_into_empty_db() {
+    // Files on disk in the pre-Part-10 bare-dataset format, DB knows nothing.
+    let (store, dir) = open_temp();
+    let meta = minimal_meta("sop.1", "1.2.840.10008.5.1.4.1.1.2", "study.1", "series.1");
+    let obj = minimal_dataset("sop.1", "1.2.840.10008.5.1.4.1.1.2", "study.1", "series.1");
+    write_bare_file(dir.path(), &obj, &meta, /* explicit */ true);
+
+    assert!(store.find_studies(&no_filters()).unwrap().is_empty());
+    let stats = store.reconcile_with_filesystem().unwrap();
+    assert_eq!((stats.added, stats.pruned, stats.errors), (1, 0, 0));
+
+    let studies = store.find_studies(&no_filters()).unwrap();
+    assert_eq!(studies.len(), 1);
+    assert_eq!(studies[0].study_instance_uid, "study.1");
+    // Transfer syntax inferred as Explicit VR LE and recorded for retrieval.
+    let stored = store.get_instance("sop.1").unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].transfer_syntax, "1.2.840.10008.1.2.1");
+}
+
+#[test]
+fn reconcile_infers_implicit_vr_le() {
+    let (store, dir) = open_temp();
+    let meta = minimal_meta("sop.i", "1.2.3", "study.i", "series.i");
+    let obj = minimal_dataset("sop.i", "1.2.3", "study.i", "series.i");
+    write_bare_file(dir.path(), &obj, &meta, /* explicit */ false);
+
+    assert_eq!(store.reconcile_with_filesystem().unwrap().added, 1);
+    let stored = store.get_instance("sop.i").unwrap();
+    assert_eq!(stored[0].transfer_syntax, "1.2.840.10008.1.2");
+}
+
+#[test]
+fn reconcile_prunes_rows_whose_files_are_gone() {
+    let (store, _dir) = open_temp();
+    store.store_instance(b"real-bytes-ignored", "1.2.840.10008.1.2.1",
+        &minimal_meta("sop.gone", "1.2.3", "study.1", "series.1")).unwrap();
+    // Delete the file behind the row, leaving the DB stale.
+    let path = store.get_instance("sop.gone").unwrap()[0].file_path.clone();
+    std::fs::remove_file(&path).unwrap();
+
+    let stats = store.reconcile_with_filesystem().unwrap();
+    assert_eq!((stats.added, stats.pruned, stats.errors), (0, 1, 0));
+    assert!(store.get_instance("sop.gone").unwrap().is_empty());
+}
+
+#[test]
+fn reconcile_is_noop_when_index_matches_disk() {
+    // A file stored normally: file on disk AND row in DB. Reconcile must not
+    // touch it (path already indexed → skipped without decoding the bytes).
+    let (store, _dir) = open_temp();
+    let obj = minimal_dataset("sop.1", "1.2.3", "study.1", "series.1");
+    let meta = minimal_meta("sop.1", "1.2.3", "study.1", "series.1");
+    // Encode real bytes so store_instance writes a decodable file.
+    use dicom_transfer_syntax_registry::entries::EXPLICIT_VR_LITTLE_ENDIAN;
+    let mut buf = Vec::new();
+    obj.write_dataset_with_ts(&mut buf, &EXPLICIT_VR_LITTLE_ENDIAN.erased()).unwrap();
+    store.store_instance(&buf, "1.2.840.10008.1.2.1", &meta).unwrap();
+
+    let stats = store.reconcile_with_filesystem().unwrap();
+    assert_eq!((stats.added, stats.pruned, stats.errors), (0, 0, 0));
+    assert_eq!(store.find_studies(&no_filters()).unwrap().len(), 1);
+}
+
+#[test]
+fn reconcile_counts_undecodable_file_as_error() {
+    let (store, dir) = open_temp();
+    // A good file plus a junk .dcm that cannot be decoded.
+    let meta = minimal_meta("sop.ok", "1.2.3", "study.1", "series.1");
+    let obj = minimal_dataset("sop.ok", "1.2.3", "study.1", "series.1");
+    write_bare_file(dir.path(), &obj, &meta, true);
+    let junk_dir = dir.path().join("study.1").join("series.1");
+    std::fs::write(junk_dir.join("garbage.dcm"), b"not a dicom dataset at all").unwrap();
+
+    let stats = store.reconcile_with_filesystem().unwrap();
+    assert_eq!(stats.added, 1);
+    assert_eq!(stats.errors, 1);
+    assert!(store.get_instance("sop.ok").unwrap().len() == 1);
 }

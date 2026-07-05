@@ -186,6 +186,7 @@ pub fn study_return_attrs() -> Vec<(u16, u16, Vec<u8>)> {
         (0x0008, 0x1030, encode_empty()), // StudyDescription
         (0x0010, 0x0030, encode_empty()), // PatientBirthDate
         (0x0010, 0x0040, encode_empty()), // PatientSex
+        (0x0010, 0x1010, encode_empty()), // PatientAge
         (0x0020, 0x1206, encode_empty()), // NumberOfStudyRelatedSeries
         (0x0020, 0x1208, encode_empty()), // NumberOfStudyRelatedInstances
     ]
@@ -193,6 +194,8 @@ pub fn study_return_attrs() -> Vec<(u16, u16, Vec<u8>)> {
 
 pub fn series_return_attrs() -> Vec<(u16, u16, Vec<u8>)> {
     vec![
+        (0x0008, 0x0021, encode_empty()), // SeriesDate
+        (0x0008, 0x0031, encode_empty()), // SeriesTime
         (0x0008, 0x0060, encode_empty()), // Modality
         (0x0008, 0x103E, encode_empty()), // SeriesDescription
         (0x0020, 0x0011, encode_empty()), // SeriesNumber

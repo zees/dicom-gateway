@@ -95,12 +95,7 @@ pub fn study_row_to_imaging_study(
         value: Some(format!("urn:oid:{}", row.study_instance_uid)),
     });
 
-    study.started = row.study_date.as_deref().and_then(parse_dicom_date).map(|date| {
-        match row.study_time.as_deref().and_then(parse_dicom_time) {
-            Some(time) => format!("{date}T{time}"),
-            None => date,
-        }
-    });
+    study.started = dicom_datetime_to_fhir(row.study_date.as_deref(), row.study_time.as_deref());
 
     if let Some(url) = endpoint_url {
         study.endpoint.push(Reference { reference: Some(url.to_string()) });
@@ -130,6 +125,7 @@ pub fn series_row_to_imaging_series(
         number: row.series_number.clone(),
         description: row.series_description.clone(),
         number_of_instances: Some(n),
+        started: dicom_datetime_to_fhir(row.series_date.as_deref(), row.series_time.as_deref()),
         instance: instances,
     }
 }
@@ -145,8 +141,10 @@ pub fn series_row_to_summary(row: &SeriesRow) -> ImagingStudySeries {
         },
         number: row.series_number.clone(),
         description: row.series_description.clone(),
-        // Instance count not loaded in search results
-        number_of_instances: None,
+        // Individual instances aren't loaded for search results, but find_series
+        // returns the count (NumberOfSeriesRelatedInstances) via COUNT(*).
+        number_of_instances: u32::try_from(row.number_of_series_related_instances).ok(),
+        started: dicom_datetime_to_fhir(row.series_date.as_deref(), row.series_time.as_deref()),
         instance: vec![],
     }
 }
@@ -218,6 +216,17 @@ fn parse_dicom_time(tm: &str) -> Option<String> {
     }
 }
 
+/// Combine a DICOM date (DA) and optional time (TM) into a FHIR `dateTime` string.
+/// Returns `None` if the date is missing or unparseable; drops the time component
+/// alone if only it fails to parse (FHIR `dateTime` permits date-only precision).
+fn dicom_datetime_to_fhir(date: Option<&str>, time: Option<&str>) -> Option<String> {
+    let date = date.and_then(parse_dicom_date)?;
+    match time.and_then(parse_dicom_time) {
+        Some(time) => Some(format!("{date}T{time}")),
+        None => Some(date),
+    }
+}
+
 /// Map a DICOM sex code (`M`, `F`, `O`) to a FHIR gender string.
 fn map_dicom_sex(sex: &str) -> String {
     match sex.trim() {
@@ -284,5 +293,45 @@ mod tests {
         assert_eq!(map_dicom_sex("F"), "female");
         assert_eq!(map_dicom_sex("O"), "other");
         assert_eq!(map_dicom_sex("X"), "unknown");
+    }
+
+    #[test]
+    fn datetime_combines_date_and_time() {
+        assert_eq!(
+            dicom_datetime_to_fhir(Some("20240315"), Some("143022")),
+            Some("2024-03-15T14:30:22".into())
+        );
+        // Time-only failure degrades to date precision, not None.
+        assert_eq!(
+            dicom_datetime_to_fhir(Some("20240315"), Some("bad")),
+            Some("2024-03-15".into())
+        );
+        // No usable date → no dateTime.
+        assert_eq!(dicom_datetime_to_fhir(None, Some("143022")), None);
+    }
+
+    fn series_row(date: Option<&str>, time: Option<&str>) -> SeriesRow {
+        SeriesRow {
+            series_instance_uid: "series.1".into(),
+            study_instance_uid: "study.1".into(),
+            modality: Some("CT".into()),
+            series_description: None,
+            series_number: None,
+            series_date: date.map(str::to_string),
+            series_time: time.map(str::to_string),
+            number_of_series_related_instances: 3,
+        }
+    }
+
+    #[test]
+    fn series_summary_sets_started_from_series_date_time() {
+        let s = series_row_to_summary(&series_row(Some("20240315"), Some("143022")));
+        assert_eq!(s.started.as_deref(), Some("2024-03-15T14:30:22"));
+    }
+
+    #[test]
+    fn series_summary_started_absent_when_no_series_date() {
+        let s = series_row_to_summary(&series_row(None, None));
+        assert!(s.started.is_none());
     }
 }

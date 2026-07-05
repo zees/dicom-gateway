@@ -17,23 +17,29 @@
 
 use anyhow::{anyhow, Context, Result};
 use dicom_core::{DataElement, PrimitiveValue, Tag, VR};
+use dicom_object::meta::{FileMetaTable, FileMetaTableBuilder};
 use dicom_object::InMemDicomObject;
+use dicom_transfer_syntax_registry::entries::{EXPLICIT_VR_LITTLE_ENDIAN, IMPLICIT_VR_LITTLE_ENDIAN};
+use dicom_transfer_syntax_registry::{TransferSyntaxIndex, TransferSyntaxRegistry};
 use rusqlite::Connection;
 use std::{
-    collections::{HashSet, VecDeque},
-    path::PathBuf,
+    collections::{HashMap, HashSet, VecDeque},
+    io::Cursor,
+    path::{Path, PathBuf},
     sync::{Condvar, Mutex},
 };
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::dimse::scp::mapping::{
     TAG_ACCESSION_NUMBER, TAG_COLUMNS, TAG_CONTENT_DATE, TAG_CONTENT_TIME,
     TAG_DOSE_GRID_SCALING, TAG_DOSE_SUMMATION_TYPE, TAG_DOSE_TYPE,
     TAG_IMAGE_POSITION_PATIENT, TAG_INSTANCE_NUMBER, TAG_MODALITIES_IN_STUDY, TAG_MODALITY,
-    TAG_PATIENT_BIRTH_DATE, TAG_PATIENT_ID, TAG_PATIENT_NAME, TAG_PATIENT_SEX,
+    TAG_NUM_SERIES_INSTANCES,
+    TAG_PATIENT_AGE, TAG_PATIENT_BIRTH_DATE, TAG_PATIENT_ID, TAG_PATIENT_NAME, TAG_PATIENT_SEX,
     TAG_PLAN_INTENT, TAG_QUERY_RETRIEVE_LEVEL, TAG_ROWS,
     TAG_RT_PLAN_DATE, TAG_RT_PLAN_GEOMETRY, TAG_RT_PLAN_LABEL, TAG_RT_PLAN_NAME, TAG_RT_PLAN_TIME,
-    TAG_SERIES_DESCRIPTION, TAG_SERIES_INSTANCE_UID, TAG_SERIES_NUMBER,
+    TAG_SERIES_DATE, TAG_SERIES_DESCRIPTION, TAG_SERIES_INSTANCE_UID, TAG_SERIES_NUMBER, TAG_SERIES_TIME,
+    TAG_SPECIFIC_CHAR_SET,
     TAG_SOP_CLASS_UID, TAG_SOP_INSTANCE_UID,
     TAG_STRUCTURE_SET_DATE, TAG_STRUCTURE_SET_LABEL, TAG_STRUCTURE_SET_NAME, TAG_STRUCTURE_SET_TIME,
     TAG_STUDY_DATE, TAG_STUDY_DESCRIPTION, TAG_STUDY_ID, TAG_STUDY_INSTANCE_UID, TAG_STUDY_TIME,
@@ -58,9 +64,12 @@ CREATE TABLE IF NOT EXISTS instances (
     patient_id              TEXT,
     patient_birth_date      TEXT,
     patient_sex             TEXT,
+    patient_age             TEXT,
     series_instance_uid     TEXT NOT NULL,
     series_number           TEXT,
     series_description      TEXT,
+    series_date             TEXT,
+    series_time             TEXT,
     modality                TEXT,
     instance_number         TEXT,
     content_date            TEXT,
@@ -106,6 +115,9 @@ CREATE TABLE IF NOT EXISTS fhir_subscriptions (
 /// Run for existing databases to add new columns. Each statement is executed
 /// individually; errors (e.g. "duplicate column name") are silently ignored.
 const MIGRATE_ADD_COLUMNS: &[&str] = &[
+    "ALTER TABLE instances ADD COLUMN patient_age TEXT",
+    "ALTER TABLE instances ADD COLUMN series_date TEXT",
+    "ALTER TABLE instances ADD COLUMN series_time TEXT",
     "ALTER TABLE instances ADD COLUMN content_date TEXT",
     "ALTER TABLE instances ADD COLUMN content_time TEXT",
     "ALTER TABLE instances ADD COLUMN image_position_patient TEXT",
@@ -217,6 +229,7 @@ pub struct StudyRow {
     pub patient_id: Option<String>,
     pub patient_birth_date: Option<String>,
     pub patient_sex: Option<String>,
+    pub patient_age: Option<String>,
     pub study_date: Option<String>,
     pub study_time: Option<String>,
     pub accession_number: Option<String>,
@@ -231,6 +244,9 @@ pub struct SeriesRow {
     pub modality: Option<String>,
     pub series_description: Option<String>,
     pub series_number: Option<String>,
+    pub series_date: Option<String>,
+    pub series_time: Option<String>,
+    pub number_of_series_related_instances: i64,
 }
 
 pub struct InstanceRow {
@@ -279,6 +295,7 @@ pub struct InstanceMetadata {
     pub patient_id: Option<String>,
     pub patient_birth_date: Option<String>,
     pub patient_sex: Option<String>,
+    pub patient_age: Option<String>,
     pub study_date: Option<String>,
     pub study_time: Option<String>,
     pub accession_number: Option<String>,
@@ -286,6 +303,8 @@ pub struct InstanceMetadata {
     pub study_id: Option<String>,
     pub series_number: Option<String>,
     pub series_description: Option<String>,
+    pub series_date: Option<String>,
+    pub series_time: Option<String>,
     pub modality: Option<String>,
     pub instance_number: Option<String>,
     pub content_date: Option<String>,
@@ -328,6 +347,8 @@ pub struct CfindFilters {
     pub series_description: Option<String>,
     pub series_instance_uid: Option<String>,
     pub series_number: Option<String>,
+    pub series_date: Option<String>,
+    pub series_time: Option<String>,
     pub sop_class_uid: Option<String>,
     pub sop_instance_uid: Option<String>,
     pub instance_number: Option<String>,
@@ -379,11 +400,27 @@ impl ArchiveStore {
             .with_context(|| format!("Cannot create directory: {}", file_dir.display()))?;
 
         let file_path = file_dir.join(format!("{}.dcm", sanitize_uid(&meta.sop_instance_uid)));
-        std::fs::write(&file_path, raw_bytes)
+        // Persist as a self-describing Part-10 file (preamble + File Meta +
+        // dataset) so the transfer syntax lives on disk and the file is readable
+        // by any DICOM tool. The dataset bytes are copied verbatim — no re-encode.
+        let part10 = wrap_part10(raw_bytes, transfer_syntax, &meta.sop_class_uid, &meta.sop_instance_uid)?;
+        std::fs::write(&file_path, &part10)
             .with_context(|| format!("Cannot write DICOM file: {}", file_path.display()))?;
         debug!(path = %file_path.display(), "DICOM file written");
 
         let file_path_str = file_path.to_string_lossy().to_string();
+        self.insert_row(&file_path_str, transfer_syntax, meta)?;
+
+        info!(sop_instance = %meta.sop_instance_uid, study = %meta.study_instance_uid,
+              "Instance stored in archive");
+        Ok(())
+    }
+
+    /// Insert (or replace) a single instance row pointing at `file_path`. Unlike
+    /// [`store_instance`](Self::store_instance) this performs no filesystem write —
+    /// it is used both by `store_instance` (after it writes the file) and by the
+    /// startup reconcile, which indexes files already on disk.
+    fn insert_row(&self, file_path: &str, transfer_syntax: &str, meta: &InstanceMetadata) -> Result<()> {
         let conn = self.db.get()?;
         conn.execute(
             "INSERT OR REPLACE INTO instances (
@@ -396,13 +433,15 @@ impl ArchiveStore {
                 dose_type, dose_summation_type, dose_grid_scaling,
                 structure_set_label, structure_set_name, structure_set_date, structure_set_time,
                 rt_plan_label, rt_plan_name, rt_plan_date, rt_plan_time,
-                rt_plan_geometry, plan_intent, treatment_site
+                rt_plan_geometry, plan_intent, treatment_site,
+                series_date, series_time, patient_age
             ) VALUES (
                 ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,
-                ?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,?38
+                ?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,?38,
+                ?39,?40,?41
             )",
             rusqlite::params![
-                meta.sop_instance_uid, meta.sop_class_uid, transfer_syntax, file_path_str,
+                meta.sop_instance_uid, meta.sop_class_uid, transfer_syntax, file_path,
                 meta.study_instance_uid, meta.study_date, meta.study_time,
                 meta.accession_number, meta.study_description, meta.study_id,
                 meta.patient_name, meta.patient_id, meta.patient_birth_date, meta.patient_sex,
@@ -415,12 +454,108 @@ impl ArchiveStore {
                 meta.structure_set_date, meta.structure_set_time,
                 meta.rt_plan_label, meta.rt_plan_name, meta.rt_plan_date, meta.rt_plan_time,
                 meta.rt_plan_geometry, meta.plan_intent, meta.treatment_site,
+                meta.series_date, meta.series_time, meta.patient_age,
             ],
         ).context("Failed to insert instance into archive DB")?;
-
-        info!(sop_instance = %meta.sop_instance_uid, study = %meta.study_instance_uid,
-              "Instance stored in archive");
         Ok(())
+    }
+
+    /// Delete the row for a single SOP Instance UID. Used by the reconcile prune
+    /// pass when a file has disappeared from disk.
+    fn delete_instance(&self, sop_instance_uid: &str) -> Result<()> {
+        let conn = self.db.get()?;
+        conn.execute(
+            "DELETE FROM instances WHERE sop_instance_uid = ?1",
+            rusqlite::params![sop_instance_uid],
+        )?;
+        Ok(())
+    }
+
+    // ── Startup reconcile ────────────────────────────────────────────────────
+
+    /// Reconcile the `instances` table against the `.dcm` files on disk.
+    ///
+    /// Two-way sync used at startup so a lost, empty, or stale database is
+    /// rebuilt from whatever this broker previously wrote to `self.dir`:
+    /// * files present on disk but missing from the DB are indexed (added);
+    /// * DB rows whose file has disappeared are pruned.
+    ///
+    /// Files are stored as bare datasets (no Part-10 meta), so the transfer
+    /// syntax is not recorded in the file; it is inferred (Explicit vs Implicit
+    /// VR LE) — see [`decode_bare_dataset`]. Per-file failures are logged and
+    /// counted in [`ReconcileStats::errors`] without aborting the scan.
+    pub fn reconcile_with_filesystem(&self) -> Result<ReconcileStats> {
+        let mut stats = ReconcileStats::default();
+
+        // 1. Snapshot the current index: sop_uid -> file_path, plus the set of
+        //    already-indexed paths (so unchanged files are skipped without decoding).
+        let indexed: HashMap<String, String> = {
+            let conn = self.db.get()?;
+            let mut stmt = conn.prepare("SELECT sop_instance_uid, file_path FROM instances")?;
+            let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
+            rows.collect::<Result<HashMap<_, _>, _>>()?
+        };
+        let indexed_paths: HashSet<&str> = indexed.values().map(String::as_str).collect();
+
+        // 2. Prune: any indexed row whose file no longer exists on disk.
+        for (sop_uid, file_path) in &indexed {
+            if !Path::new(file_path).exists() {
+                self.delete_instance(sop_uid)?;
+                debug!(sop_instance = %sop_uid, path = %file_path, "Pruned missing archive file");
+                stats.pruned += 1;
+            }
+        }
+
+        // 3. Add: any *.dcm on disk not already indexed by path.
+        for file_path in walk_dcm_files(&self.dir) {
+            let path_str = file_path.to_string_lossy();
+            if indexed_paths.contains(path_str.as_ref()) {
+                continue; // already indexed and its file exists — nothing to do
+            }
+            match self.index_existing_file(&file_path) {
+                Ok(()) => stats.added += 1,
+                Err(e) => {
+                    warn!(path = %file_path.display(), error = %e, "Failed to index archive file");
+                    stats.errors += 1;
+                }
+            }
+        }
+
+        info!(added = stats.added, pruned = stats.pruned, errors = stats.errors,
+              dir = %self.dir.display(), "Archive reconcile complete");
+        Ok(stats)
+    }
+
+    /// Read a stored `.dcm` file, determine its transfer syntax, extract its
+    /// metadata, and insert a DB row pointing at the existing path (no rewrite).
+    /// Handles both current Part-10 files (TS read from the File Meta group) and
+    /// legacy bare-dataset files (TS inferred).
+    fn index_existing_file(&self, path: &Path) -> Result<()> {
+        let bytes = std::fs::read(path)
+            .with_context(|| format!("Cannot read archive file: {}", path.display()))?;
+        let (obj, ts) = decode_stored_dataset(&bytes)?;
+        let meta = extract_instance_metadata(&obj)?;
+        self.insert_row(&path.to_string_lossy(), &ts, &meta)?;
+        debug!(path = %path.display(), ts = %ts, "Indexed existing archive file");
+        Ok(())
+    }
+
+    /// Fold the write-ahead log into the main database file and truncate it,
+    /// leaving the archive in a clean, fully-durable state at shutdown. The DB
+    /// runs in WAL mode, and nothing closes the pooled connections on some exit
+    /// paths (config-change `exec()`/`exit()`, or a detached blocking task), so
+    /// SQLite may never delete the `-wal`/`-shm` files on its own. A `TRUNCATE`
+    /// checkpoint here guarantees all committed data lands in the `.db` file and
+    /// the WAL is emptied. Best-effort: a partial checkpoint (e.g. a reader still
+    /// active) is logged, not treated as a fatal error.
+    pub fn checkpoint(&self) {
+        match self.db.get() {
+            Ok(conn) => match conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);") {
+                Ok(()) => debug!("Archive WAL checkpointed (TRUNCATE) on shutdown"),
+                Err(e) => warn!(error = %e, "Archive WAL checkpoint on shutdown failed"),
+            },
+            Err(e) => warn!(error = %e, "Could not acquire connection for shutdown checkpoint"),
+        }
     }
 
     // ── C-FIND queries ─────────────────────────────────────────────────────────
@@ -432,8 +567,8 @@ impl ArchiveStore {
         add_text_filter("patient_id", &f.patient_id, &mut wheres, &mut params);
         add_text_filter("patient_birth_date", &f.patient_birth_date, &mut wheres, &mut params);
         add_text_filter("patient_sex", &f.patient_sex, &mut wheres, &mut params);
-        add_date_filter("study_date", &f.study_date, &mut wheres, &mut params);
-        add_text_filter("study_time", &f.study_time, &mut wheres, &mut params);
+        add_range_filter("study_date", &f.study_date, &mut wheres, &mut params);
+        add_range_filter("study_time", &f.study_time, &mut wheres, &mut params);
         add_text_filter("accession_number", &f.accession_number, &mut wheres, &mut params);
         add_text_filter("study_description", &f.study_description, &mut wheres, &mut params);
         add_text_filter("study_id", &f.study_id, &mut wheres, &mut params);
@@ -441,10 +576,16 @@ impl ArchiveStore {
         add_text_filter("modality", &f.modality, &mut wheres, &mut params);
 
         let where_str = if wheres.is_empty() { "1".to_string() } else { wheres.join(" AND ") };
+        // Bare columns under GROUP BY yield an arbitrary row's value in SQLite, which
+        // drops study-level attributes when some instances in the study omit them.
+        // MAX() ignores NULLs, so any populated value wins for the group.
         let sql = format!(
-            "SELECT study_instance_uid, patient_name, patient_id, patient_birth_date,
-             patient_sex, study_date, study_time, accession_number, study_description,
-             study_id, GROUP_CONCAT(DISTINCT modality) AS modalities_in_study
+            "SELECT study_instance_uid,
+             MAX(patient_name), MAX(patient_id), MAX(patient_birth_date), MAX(patient_sex),
+             MAX(study_date), MAX(study_time), MAX(accession_number),
+             MAX(study_description), MAX(study_id),
+             GROUP_CONCAT(DISTINCT modality) AS modalities_in_study,
+             MAX(patient_age)
              FROM instances WHERE {} GROUP BY study_instance_uid",
             where_str
         );
@@ -464,6 +605,7 @@ impl ArchiveStore {
                 study_description: row.get(8)?,
                 study_id: row.get(9)?,
                 modalities_in_study: row.get(10)?,
+                patient_age: row.get(11)?,
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
@@ -479,11 +621,19 @@ impl ArchiveStore {
         add_text_filter("series_description", &f.series_description, &mut wheres, &mut params);
         add_text_filter("series_instance_uid", &f.series_instance_uid, &mut wheres, &mut params);
         add_text_filter("series_number", &f.series_number, &mut wheres, &mut params);
+        add_range_filter("series_date", &f.series_date, &mut wheres, &mut params);
+        add_range_filter("series_time", &f.series_time, &mut wheres, &mut params);
 
         let where_str = if wheres.is_empty() { "1".to_string() } else { wheres.join(" AND ") };
+        // Group by series and aggregate the rest: DISTINCT would emit duplicate rows
+        // for one series when its instances disagree (e.g. some carry a description,
+        // some don't). MAX() de-dups and fills each field from any instance that has it.
         let sql = format!(
-            "SELECT DISTINCT series_instance_uid, study_instance_uid, modality,
-             series_description, series_number FROM instances WHERE {}",
+            "SELECT series_instance_uid,
+             MAX(study_instance_uid), MAX(modality),
+             MAX(series_description), MAX(series_number),
+             MAX(series_date), MAX(series_time), COUNT(*)
+             FROM instances WHERE {} GROUP BY series_instance_uid",
             where_str
         );
 
@@ -496,6 +646,9 @@ impl ArchiveStore {
                 modality: row.get(2)?,
                 series_description: row.get(3)?,
                 series_number: row.get(4)?,
+                series_date: row.get(5)?,
+                series_time: row.get(6)?,
+                number_of_series_related_instances: row.get(7)?,
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
@@ -615,6 +768,8 @@ pub fn cfind_to_archive_filters(identifier: &InMemDicomObject) -> CfindFilters {
         series_description: tag_filter_value(identifier, TAG_SERIES_DESCRIPTION),
         series_instance_uid:tag_filter_value(identifier, TAG_SERIES_INSTANCE_UID),
         series_number:      tag_filter_value(identifier, TAG_SERIES_NUMBER),
+        series_date:        tag_filter_value(identifier, TAG_SERIES_DATE),
+        series_time:        tag_filter_value(identifier, TAG_SERIES_TIME),
         sop_class_uid:      tag_filter_value(identifier, TAG_SOP_CLASS_UID),
         sop_instance_uid:   tag_filter_value(identifier, TAG_SOP_INSTANCE_UID),
         instance_number:    tag_filter_value(identifier, TAG_INSTANCE_NUMBER),
@@ -635,6 +790,23 @@ pub fn requested_tags(identifier: &InMemDicomObject) -> HashSet<Tag> {
 
 // ── C-FIND response dataset builders ─────────────────────────────────────────
 
+/// Ensure a response dataset that carries non-ASCII text declares UTF-8 via
+/// SpecificCharacterSet (0008,0005). Our archived strings are stored as UTF-8
+/// (dicom-rs decodes on ingest per the source charset), so without this the
+/// encoder would fall back to the default repertoire and mangle names like
+/// "Müller" or "山田". Pure-ASCII datasets are left in the default repertoire
+/// for maximum SCU compatibility. The element sorts to the front of the dataset,
+/// so the stateful encoder switches to UTF-8 before writing any PN/LO value.
+fn declare_charset_if_non_ascii(obj: &mut InMemDicomObject) {
+    let has_non_ascii = obj.iter().any(|e| {
+        e.value().to_str().map(|s| !s.is_ascii()).unwrap_or(false)
+    });
+    if has_non_ascii {
+        obj.put(elem_str(TAG_SPECIFIC_CHAR_SET, VR::CS, "ISO_IR 192"));
+    }
+}
+
+
 pub fn study_row_to_cfind_dataset(row: &StudyRow, req: &HashSet<Tag>) -> Result<InMemDicomObject> {
     let mut obj = InMemDicomObject::new_empty();
     // Always include QR level and the primary UID
@@ -645,6 +817,12 @@ pub fn study_row_to_cfind_dataset(row: &StudyRow, req: &HashSet<Tag>) -> Result<
     if req.contains(&TAG_PATIENT_ID)         { obj.put(elem_opt(TAG_PATIENT_ID,         VR::LO, row.patient_id.as_deref())); }
     if req.contains(&TAG_PATIENT_BIRTH_DATE) { obj.put(elem_opt(TAG_PATIENT_BIRTH_DATE, VR::DA, row.patient_birth_date.as_deref())); }
     if req.contains(&TAG_PATIENT_SEX)        { obj.put(elem_opt(TAG_PATIENT_SEX,        VR::CS, row.patient_sex.as_deref())); }
+    if req.contains(&TAG_PATIENT_AGE) {
+        // Prefer a stored PatientAge; otherwise derive it from birth date and study date.
+        let age = row.patient_age.clone()
+            .or_else(|| compute_patient_age(row.patient_birth_date.as_deref(), row.study_date.as_deref()));
+        obj.put(elem_opt(TAG_PATIENT_AGE, VR::AS, age.as_deref()));
+    }
     if req.contains(&TAG_STUDY_DATE)         { obj.put(elem_opt(TAG_STUDY_DATE,         VR::DA, row.study_date.as_deref())); }
     if req.contains(&TAG_STUDY_TIME)         { obj.put(elem_opt(TAG_STUDY_TIME,         VR::TM, row.study_time.as_deref())); }
     if req.contains(&TAG_ACCESSION_NUMBER)   { obj.put(elem_opt(TAG_ACCESSION_NUMBER,   VR::SH, row.accession_number.as_deref())); }
@@ -660,6 +838,7 @@ pub fn study_row_to_cfind_dataset(row: &StudyRow, req: &HashSet<Tag>) -> Result<
             .collect();
         obj.put(DataElement::new(TAG_MODALITIES_IN_STUDY, VR::CS, PrimitiveValue::Strs(mods.into())));
     }
+    declare_charset_if_non_ascii(&mut obj);
     Ok(obj)
 }
 
@@ -672,6 +851,12 @@ pub fn series_row_to_cfind_dataset(row: &SeriesRow, req: &HashSet<Tag>) -> Resul
     if req.contains(&TAG_MODALITY)           { obj.put(elem_opt(TAG_MODALITY,           VR::CS, row.modality.as_deref())); }
     if req.contains(&TAG_SERIES_DESCRIPTION) { obj.put(elem_opt(TAG_SERIES_DESCRIPTION, VR::LO, row.series_description.as_deref())); }
     if req.contains(&TAG_SERIES_NUMBER)      { obj.put(elem_opt(TAG_SERIES_NUMBER,      VR::IS, row.series_number.as_deref())); }
+    if req.contains(&TAG_SERIES_DATE)        { obj.put(elem_opt(TAG_SERIES_DATE,        VR::DA, row.series_date.as_deref())); }
+    if req.contains(&TAG_SERIES_TIME)        { obj.put(elem_opt(TAG_SERIES_TIME,        VR::TM, row.series_time.as_deref())); }
+    if req.contains(&TAG_NUM_SERIES_INSTANCES) {
+        obj.put(elem_str(TAG_NUM_SERIES_INSTANCES, VR::IS, &row.number_of_series_related_instances.to_string()));
+    }
+    declare_charset_if_non_ascii(&mut obj);
     Ok(obj)
 }
 
@@ -703,6 +888,7 @@ pub fn instance_row_to_cfind_dataset(row: &InstanceRow, req: &HashSet<Tag>) -> R
     if req.contains(&TAG_RT_PLAN_GEOMETRY)       { obj.put(elem_opt(TAG_RT_PLAN_GEOMETRY,       VR::CS, row.rt_plan_geometry.as_deref())); }
     if req.contains(&TAG_PLAN_INTENT)            { obj.put(elem_opt(TAG_PLAN_INTENT,            VR::CS, row.plan_intent.as_deref())); }
     if req.contains(&TAG_TREATMENT_SITE)         { obj.put(elem_opt(TAG_TREATMENT_SITE,         VR::LO, row.treatment_site.as_deref())); }
+    declare_charset_if_non_ascii(&mut obj);
     Ok(obj)
 }
 
@@ -718,6 +904,7 @@ pub fn extract_instance_metadata(obj: &InMemDicomObject) -> Result<InstanceMetad
         patient_id:              optional_str(obj, TAG_PATIENT_ID),
         patient_birth_date:      optional_str(obj, TAG_PATIENT_BIRTH_DATE),
         patient_sex:             optional_str(obj, TAG_PATIENT_SEX),
+        patient_age:             optional_str(obj, TAG_PATIENT_AGE),
         study_date:              optional_str(obj, TAG_STUDY_DATE),
         study_time:              optional_str(obj, TAG_STUDY_TIME),
         accession_number:        optional_str(obj, TAG_ACCESSION_NUMBER),
@@ -725,6 +912,8 @@ pub fn extract_instance_metadata(obj: &InMemDicomObject) -> Result<InstanceMetad
         study_id:                optional_str(obj, TAG_STUDY_ID),
         series_number:           optional_str(obj, TAG_SERIES_NUMBER),
         series_description:      optional_str(obj, TAG_SERIES_DESCRIPTION),
+        series_date:             optional_str(obj, TAG_SERIES_DATE),
+        series_time:             optional_str(obj, TAG_SERIES_TIME),
         modality:                optional_str(obj, TAG_MODALITY),
         instance_number:         optional_str(obj, TAG_INSTANCE_NUMBER),
         content_date:            optional_str(obj, TAG_CONTENT_DATE),
@@ -761,6 +950,21 @@ fn optional_str(obj: &InMemDicomObject, tag: Tag) -> Option<String> {
     let s = obj.element(tag).ok()?.value().to_str().ok()?;
     let t = s.trim().trim_end_matches('\0');
     if t.is_empty() { None } else { Some(t.to_string()) }
+}
+
+/// Derive a DICOM PatientAge (VR AS, `nnnY`) from a birth date and reference
+/// date, both DICOM DA (`YYYYMMDD`). Returns `None` if either is missing or
+/// unparseable, or the computed age is out of the 0–999 year range.
+fn compute_patient_age(birth_date: Option<&str>, ref_date: Option<&str>) -> Option<String> {
+    use chrono::{Datelike, NaiveDate};
+    let parse = |s: &str| NaiveDate::parse_from_str(s.trim(), "%Y%m%d").ok();
+    let birth = birth_date.and_then(parse)?;
+    let refd = ref_date.and_then(parse)?;
+    let mut years = refd.year() - birth.year();
+    if (refd.month(), refd.day()) < (birth.month(), birth.day()) {
+        years -= 1; // birthday not yet reached in the reference year
+    }
+    if (0..=999).contains(&years) { Some(format!("{years:03}Y")) } else { None }
 }
 
 // ── Dataset element builders ──────────────────────────────────────────────────
@@ -802,7 +1006,10 @@ fn add_text_filter(
     params.push(pattern);
 }
 
-fn add_date_filter(
+// Range matching for DICOM DA (YYYYMMDD) and TM (HHMMSS) values. Both are
+// zero-padded and lexicographically ordered, so SQL BETWEEN/<=/>= work directly.
+// Non-range values fall through to the LIKE/exact text matcher.
+fn add_range_filter(
     field: &str,
     val: &Option<String>,
     wheres: &mut Vec<String>,
@@ -851,6 +1058,144 @@ fn dicom_to_sql_like(value: &str) -> (String, bool) {
 
 fn sanitize_uid(uid: &str) -> String {
     uid.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '.').collect()
+}
+
+// ── Startup reconcile helpers ─────────────────────────────────────────────────
+
+/// Result of a [`ArchiveStore::reconcile_with_filesystem`] pass.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ReconcileStats {
+    /// Files found on disk and newly indexed in the DB.
+    pub added: usize,
+    /// DB rows removed because their file no longer exists.
+    pub pruned: usize,
+    /// Files that could not be read/decoded (logged, scan continued).
+    pub errors: usize,
+}
+
+/// Wrap a bare dataset (already encoded in `transfer_syntax`) into a Part-10
+/// byte stream: 128-byte preamble + `DICM` + File Meta group + the dataset
+/// copied verbatim. No re-encoding of the dataset occurs, so the exact stored
+/// bytes (including any encapsulated pixel data) are preserved.
+fn wrap_part10(
+    dataset: &[u8],
+    transfer_syntax: &str,
+    sop_class_uid: &str,
+    sop_instance_uid: &str,
+) -> Result<Vec<u8>> {
+    let meta = FileMetaTableBuilder::new()
+        .media_storage_sop_class_uid(sop_class_uid)
+        .media_storage_sop_instance_uid(sop_instance_uid)
+        .transfer_syntax(transfer_syntax)
+        .build()
+        .context("Failed to build DICOM File Meta")?;
+    let mut out = Vec::with_capacity(132 + dataset.len() + 64);
+    out.extend_from_slice(&[0u8; 128]); // preamble
+    out.extend_from_slice(b"DICM");
+    meta.write(&mut out).context("Failed to write DICOM File Meta")?;
+    out.extend_from_slice(dataset);
+    Ok(out)
+}
+
+/// If `bytes` is a Part-10 stream (128-byte preamble + `DICM` + File Meta
+/// group), parse the header and return `(transfer_syntax_uid, dataset_offset)`.
+/// Returns `None` for a legacy bare dataset (no preamble/`DICM`), so files
+/// written before the Part-10 switch are handled transparently.
+fn parse_part10_header(bytes: &[u8]) -> Option<(String, usize)> {
+    if bytes.len() < 132 || &bytes[128..132] != b"DICM" {
+        return None;
+    }
+    // `FileMetaTable::from_reader` expects the reader positioned at `DICM`.
+    let mut cursor = Cursor::new(&bytes[128..]);
+    let meta = FileMetaTable::from_reader(&mut cursor).ok()?;
+    Some((meta.transfer_syntax().to_string(), 128 + cursor.position() as usize))
+}
+
+/// Read a stored archive file and return just the bare dataset bytes (the
+/// in-message representation the retrieval paths expect). Part-10 files are
+/// unwrapped; legacy bare files are returned unchanged.
+pub fn read_instance_bytes(path: &Path) -> Result<Vec<u8>> {
+    let bytes = std::fs::read(path)
+        .with_context(|| format!("Cannot read archive file: {}", path.display()))?;
+    Ok(match parse_part10_header(&bytes) {
+        Some((_, offset)) => bytes[offset..].to_vec(),
+        None => bytes,
+    })
+}
+
+/// Decode a stored archive file into an object plus its transfer syntax UID,
+/// used by the reconcile indexer. For Part-10 files the transfer syntax is read
+/// authoritatively from the File Meta group; for legacy bare files it is
+/// inferred via [`decode_bare_dataset`].
+fn decode_stored_dataset(bytes: &[u8]) -> Result<(InMemDicomObject, String)> {
+    match parse_part10_header(bytes) {
+        Some((ts_uid, offset)) => {
+            let fallback = IMPLICIT_VR_LITTLE_ENDIAN.erased();
+            let ts_obj = TransferSyntaxRegistry.get(&ts_uid).unwrap_or(&fallback);
+            let obj = InMemDicomObject::read_dataset_with_ts(Cursor::new(&bytes[offset..]), ts_obj)
+                .map_err(|e| anyhow!("Failed to decode Part-10 dataset ({ts_uid}): {e}"))?;
+            Ok((obj, ts_uid))
+        }
+        None => {
+            let (obj, ts) = decode_bare_dataset(bytes)?;
+            Ok((obj, ts.to_string()))
+        }
+    }
+}
+
+/// Decode a *legacy* bare DICOM dataset (no Part-10 file-meta header) whose
+/// transfer syntax is unknown — as written by this broker before the Part-10
+/// storage switch. New files carry their transfer syntax in the File Meta
+/// group and never reach this path.
+///
+/// The broker only stored uncompressed datasets (DIMSE negotiates Explicit /
+/// Implicit VR LE; DICOMWeb STOW datasets whose non-pixel elements are always
+/// Explicit VR LE), so we try Explicit VR LE first, then Implicit VR LE, and
+/// accept the first that both decodes and carries the four required UIDs.
+/// Explicit-first plus that validation makes a wrong guess very unlikely.
+/// Returns the parsed object and the inferred transfer-syntax UID.
+fn decode_bare_dataset(bytes: &[u8]) -> Result<(InMemDicomObject, &'static str)> {
+    let candidates = [
+        (EXPLICIT_VR_LITTLE_ENDIAN.erased(), EXPLICIT_VR_LITTLE_ENDIAN.uid()),
+        (IMPLICIT_VR_LITTLE_ENDIAN.erased(), IMPLICIT_VR_LITTLE_ENDIAN.uid()),
+    ];
+    let mut last_err: Option<anyhow::Error> = None;
+    for (ts_obj, ts_uid) in &candidates {
+        match InMemDicomObject::read_dataset_with_ts(std::io::Cursor::new(bytes), ts_obj) {
+            // Require the mandatory UIDs to be present so a mis-decode under the
+            // wrong syntax (which yields garbage) is rejected in favour of the next.
+            Ok(obj) if extract_instance_metadata(&obj).is_ok() => return Ok((obj, ts_uid)),
+            Ok(_) => last_err = Some(anyhow!("decoded as {ts_uid} but required UIDs missing")),
+            Err(e) => last_err = Some(anyhow!("decode as {ts_uid} failed: {e}")),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow!("could not decode dataset")))
+}
+
+/// Recursively collect every `*.dcm` file under `root` (skipping the SQLite
+/// database files). Errors reading a directory are logged and skipped rather
+/// than aborting the whole walk.
+fn walk_dcm_files(root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(e) => {
+                warn!(path = %dir.display(), error = %e, "Cannot read archive directory");
+                continue;
+            }
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("dcm") {
+                out.push(path);
+            }
+        }
+    }
+    out
 }
 
 // ── FHIR Subscription persistence ────────────────────────────────────────────

@@ -29,7 +29,7 @@ pub use app_state::AppState;
 use anyhow::{anyhow, Result};
 use clap::{Parser, Subcommand};
 use std::{path::{Path, PathBuf}, sync::{atomic::{AtomicBool, Ordering}, Arc}};
-use tracing::info;
+use tracing::{info, warn};
 use tracing_subscriber::{fmt, EnvFilter, Layer, layer::SubscriberExt, util::SubscriberInitExt};
 use x509_parser::{extensions::GeneralName, prelude::parse_x509_certificate};
 
@@ -131,6 +131,10 @@ fn main() -> Result<()> {
                 None
             };
 
+            // Keep a broker handle past run_frontend (which consumes its own
+            // clone) so we can flush the archive DB after the runtime stops.
+            let broker_for_shutdown = Arc::clone(&broker);
+
             let rt = tokio::runtime::Runtime::new()?;
             let result = rt.block_on(async {
                 let restart_requested_for_watcher = Arc::clone(&restart_requested);
@@ -169,6 +173,12 @@ fn main() -> Result<()> {
                 let _ = handle.join();
             }
 
+            // Frontends have stopped; flush the WAL into the main DB before we
+            // potentially exec()/exit() on restart (which skip Drop entirely).
+            if let Some(store) = broker_for_shutdown.archive_store.get() {
+                store.checkpoint();
+            }
+
             if restart_requested.load(Ordering::SeqCst) {
                 info!("Restarting after graceful shutdown");
                 restart_process();
@@ -193,7 +203,7 @@ pub async fn run_frontend(
     stop_rx: tokio::sync::watch::Receiver<bool>,
     broker: Arc<BrokerState>,
 ) -> Result<()> {
-    match config.frontend.mode {
+    let result = match config.frontend.mode {
         FrontendMode::Dimse => {
             let backend = Arc::new(build_scp_backend(&config, &broker)?);
             info!("Frontend: DIMSE SCP");
@@ -222,6 +232,7 @@ pub async fn run_frontend(
                         crate::archive::store::ArchiveStore::open(dir)
                     })?);
                     broker.set_archive_store(Arc::clone(&store));
+                    spawn_archive_reconcile(&store);
                     Backend::LocalArchive(store)
                 }
                 BackendMode::DicomWeb => {
@@ -260,6 +271,7 @@ pub async fn run_frontend(
                 crate::archive::store::ArchiveStore::open(arc_cfg.dir.clone())
             })?);
             broker.set_archive_store(Arc::clone(&store));
+            spawn_archive_reconcile(&store);
             info!(dir = %arc_cfg.dir.display(), "Backend: local archive (shared)");
 
             let fe_cfg = config.frontend.dicomweb.clone()
@@ -304,7 +316,15 @@ pub async fn run_frontend(
                 dicomweb::server::run(&fe_cfg, &frontend_cfg, fhir_mount.as_deref(), http_state, stop_rx),
             ).map(|_| ())
         }
+    };
+
+    // Frontends have stopped; flush the archive WAL into the main DB so the
+    // database is left clean on every entry point — including the Windows
+    // service, which does not pass through main()'s shutdown handling.
+    if let Some(store) = broker.archive_store.get() {
+        tokio::task::block_in_place(|| store.checkpoint());
     }
+    result
 }
 
 // ── Config file watcher ───────────────────────────────────────────────────────
@@ -362,6 +382,22 @@ fn restart_process() -> ! {
     }
 }
 
+/// Spawn a background task that reconciles the archive DB against the `.dcm`
+/// files on disk, self-healing a lost, empty, or stale index at startup. Runs
+/// off the frontends' critical path, so servers begin accepting requests
+/// immediately while the scan proceeds concurrently.
+fn spawn_archive_reconcile(store: &Arc<archive::store::ArchiveStore>) {
+    let store = Arc::clone(store);
+    tokio::spawn(async move {
+        match tokio::task::spawn_blocking(move || store.reconcile_with_filesystem()).await {
+            Ok(Ok(stats)) => info!(added = stats.added, pruned = stats.pruned,
+                                   errors = stats.errors, "Archive reconcile complete"),
+            Ok(Err(e)) => warn!(error = %e, "Archive reconcile failed"),
+            Err(e)     => warn!(error = %e, "Archive reconcile task panicked"),
+        }
+    });
+}
+
 /// Build the backend for the DIMSE SCP frontend from config.
 fn build_scp_backend(config: &config::Config, broker: &Arc<BrokerState>) -> Result<Backend> {
     match config.backend.mode {
@@ -393,6 +429,7 @@ fn build_scp_backend(config: &config::Config, broker: &Arc<BrokerState>) -> Resu
                 crate::archive::store::ArchiveStore::open(arc_cfg.dir.clone())
             })?);
             broker.set_archive_store(Arc::clone(&store));
+            spawn_archive_reconcile(&store);
             Ok(Backend::LocalArchive(store))
         }
     }

@@ -401,8 +401,10 @@ impl BackendTrait for Backend {
                 let (tx, rx) = mpsc::channel(4);
                 tokio::task::spawn_blocking(move || {
                     for si in stored {
-                        let result = std::fs::read(&si.file_path)
-                            .map_err(|e| anyhow!("Cannot read archive file: {e}"))
+                        // Files are stored as Part-10; return the bare dataset
+                        // bytes the message paths expect (legacy bare files pass
+                        // through unchanged).
+                        let result = crate::archive::store::read_instance_bytes(&si.file_path)
                             .map(|bytes| InstanceData {
                                 sop_class_uid: si.sop_class_uid,
                                 sop_instance_uid: si.sop_instance_uid,

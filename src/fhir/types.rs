@@ -103,6 +103,8 @@ pub struct ImagingStudySeries {
     pub description: Option<String>,
     #[serde(rename = "numberOfInstances", skip_serializing_if = "Option::is_none")]
     pub number_of_instances: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub started: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub instance: Vec<ImagingStudyInstance>,
 }

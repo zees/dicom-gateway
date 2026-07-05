@@ -19,13 +19,13 @@ use dicom_object::InMemDicomObject;
 // ── DICOM tag constants ───────────────────────────────────────────────────────
 
 // General / patient
-#[allow(dead_code)]
 pub const TAG_SPECIFIC_CHAR_SET: Tag = Tag(0x0008, 0x0005);
 pub const TAG_QUERY_RETRIEVE_LEVEL: Tag = Tag(0x0008, 0x0052);
 pub const TAG_PATIENT_NAME: Tag = Tag(0x0010, 0x0010);
 pub const TAG_PATIENT_ID: Tag = Tag(0x0010, 0x0020);
 pub const TAG_PATIENT_BIRTH_DATE: Tag = Tag(0x0010, 0x0030);
 pub const TAG_PATIENT_SEX: Tag = Tag(0x0010, 0x0040);
+pub const TAG_PATIENT_AGE: Tag = Tag(0x0010, 0x1010);
 
 // Study
 pub const TAG_STUDY_DATE: Tag = Tag(0x0008, 0x0020);
@@ -39,13 +39,13 @@ pub const TAG_STUDY_ID: Tag = Tag(0x0020, 0x0010);
 //pub const TAG_NUM_STUDY_INSTANCES: Tag = Tag(0x0020, 0x1208);
 
 // Series
-//pub const TAG_SERIES_DATE: Tag = Tag(0x0008, 0x0021);
-//pub const TAG_SERIES_TIME: Tag = Tag(0x0008, 0x0031);
+pub const TAG_SERIES_DATE: Tag = Tag(0x0008, 0x0021);
+pub const TAG_SERIES_TIME: Tag = Tag(0x0008, 0x0031);
 pub const TAG_MODALITY: Tag = Tag(0x0008, 0x0060);
 pub const TAG_SERIES_DESCRIPTION: Tag = Tag(0x0008, 0x103E);
 pub const TAG_SERIES_INSTANCE_UID: Tag = Tag(0x0020, 0x000E);
 pub const TAG_SERIES_NUMBER: Tag = Tag(0x0020, 0x0011);
-//pub const TAG_NUM_SERIES_INSTANCES: Tag = Tag(0x0020, 0x1209);
+pub const TAG_NUM_SERIES_INSTANCES: Tag = Tag(0x0020, 0x1209);
 
 // Instance
 pub const TAG_SOP_CLASS_UID: Tag = Tag(0x0008, 0x0016);

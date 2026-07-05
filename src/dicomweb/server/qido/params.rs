@@ -60,6 +60,10 @@ pub struct SeriesQueryParams {
     pub series_number: Option<String>,
     #[serde(rename = "SeriesDescription")]
     pub series_description: Option<String>,
+    #[serde(rename = "SeriesDate")]
+    pub series_date: Option<String>,
+    #[serde(rename = "SeriesTime")]
+    pub series_time: Option<String>,
     #[serde(rename = "PerformedProcedureStepStartDate")]
     pub performed_procedure_step_start_date: Option<String>,
 }
@@ -96,6 +100,15 @@ pub fn build_study_identifier(params: &StudyQueryParams) -> Vec<u8> {
 
     elements.extend(study_return_attrs());
 
+    push_charset_if_non_ascii(&mut elements, &[
+        params.patient_name.as_deref(),
+        params.patient_id.as_deref(),
+        params.accession_number.as_deref(),
+        params.referring_physician_name.as_deref(),
+        params.study_description.as_deref(),
+        params.study_id.as_deref(),
+    ]);
+
     encode_identifier_dataset(&elements)
 }
 
@@ -105,6 +118,8 @@ pub fn build_series_identifier(study_uid: &str, params: &SeriesQueryParams) -> V
     elements.push((0x0008, 0x0052, encode_str("SERIES")));
     elements.push((0x0020, 0x000D, encode_uid(study_uid)));
 
+    push_str(&mut elements, 0x0008, 0x0021, params.series_date.as_deref());
+    push_str(&mut elements, 0x0008, 0x0031, params.series_time.as_deref());
     push_str(&mut elements, 0x0008, 0x0060, params.modality.as_deref());
     push_str(&mut elements, 0x0008, 0x103E, params.series_description.as_deref());
     push_uid(&mut elements, 0x0020, 0x000E, params.series_instance_uid.as_deref());
@@ -116,6 +131,10 @@ pub fn build_series_identifier(study_uid: &str, params: &SeriesQueryParams) -> V
     elements.push((0x0008, 0x0050, encode_empty())); // AccessionNumber
     elements.push((0x0010, 0x0010, encode_empty())); // PatientName
     elements.push((0x0010, 0x0020, encode_empty())); // PatientID
+
+    push_charset_if_non_ascii(&mut elements, &[
+        params.series_description.as_deref(),
+    ]);
 
     encode_identifier_dataset(&elements)
 }
@@ -147,6 +166,16 @@ fn push_str(out: &mut Vec<(u16, u16, Vec<u8>)>, g: u16, e: u16, value: Option<&s
         Some(v) => encode_str(v),
         None    => encode_empty(),
     }));
+}
+
+/// QIDO query values arrive as UTF-8 (percent-decoded HTTP params) and are
+/// written verbatim by `encode_str`. If any is non-ASCII, the identifier must
+/// declare UTF-8 via SpecificCharacterSet (0008,0005) so the C-FIND decoder
+/// interprets those bytes correctly; it sorts to the front of the dataset.
+fn push_charset_if_non_ascii(out: &mut Vec<(u16, u16, Vec<u8>)>, values: &[Option<&str>]) {
+    if values.iter().flatten().any(|v| !v.is_ascii()) {
+        out.push((0x0008, 0x0005, encode_str("ISO_IR 192")));
+    }
 }
 
 fn push_uid(out: &mut Vec<(u16, u16, Vec<u8>)>, g: u16, e: u16, value: Option<&str>) {
@@ -231,6 +260,48 @@ mod tests {
         };
         let bytes = build_series_identifier("1.2.3", &params);
         assert_eq!(tag_str(&decode(&bytes), Tag(0x0008, 0x0060)), "CT");
+    }
+
+    #[test]
+    fn study_identifier_declares_utf8_for_non_ascii_name() {
+        let params = StudyQueryParams {
+            patient_name: Some("Müller".to_string()),
+            ..Default::default()
+        };
+        let obj = decode(&build_study_identifier(&params));
+        assert_eq!(tag_str(&obj, Tag(0x0008, 0x0005)), "ISO_IR 192");
+        // And the name decodes back intact via the declared charset.
+        assert_eq!(tag_str(&obj, Tag(0x0010, 0x0010)), "Müller");
+    }
+
+    #[test]
+    fn study_identifier_ascii_name_omits_charset() {
+        let params = StudyQueryParams {
+            patient_name: Some("SMITH".to_string()),
+            ..Default::default()
+        };
+        let obj = decode(&build_study_identifier(&params));
+        assert!(obj.element(Tag(0x0008, 0x0005)).is_err());
+    }
+
+    #[test]
+    fn series_identifier_series_date_param_sets_tag() {
+        let params = SeriesQueryParams {
+            series_date: Some("20240315".to_string()),
+            ..Default::default()
+        };
+        let bytes = build_series_identifier("1.2.3", &params);
+        assert_eq!(tag_str(&decode(&bytes), Tag(0x0008, 0x0021)), "20240315");
+    }
+
+    #[test]
+    fn series_identifier_requests_series_date_time_as_return_keys() {
+        // With no SeriesDate/SeriesTime filter, the tags must still be present
+        // (empty) so QIDO responses carry them back.
+        let bytes = build_series_identifier("1.2.3", &SeriesQueryParams::default());
+        let obj = decode(&bytes);
+        assert!(obj.element(Tag(0x0008, 0x0021)).is_ok(), "SeriesDate return key missing");
+        assert!(obj.element(Tag(0x0008, 0x0031)).is_ok(), "SeriesTime return key missing");
     }
 
     #[test]
