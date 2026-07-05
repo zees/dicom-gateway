@@ -540,6 +540,24 @@ impl ArchiveStore {
         Ok(())
     }
 
+    /// Fold the write-ahead log into the main database file and truncate it,
+    /// leaving the archive in a clean, fully-durable state at shutdown. The DB
+    /// runs in WAL mode, and nothing closes the pooled connections on some exit
+    /// paths (config-change `exec()`/`exit()`, or a detached blocking task), so
+    /// SQLite may never delete the `-wal`/`-shm` files on its own. A `TRUNCATE`
+    /// checkpoint here guarantees all committed data lands in the `.db` file and
+    /// the WAL is emptied. Best-effort: a partial checkpoint (e.g. a reader still
+    /// active) is logged, not treated as a fatal error.
+    pub fn checkpoint(&self) {
+        match self.db.get() {
+            Ok(conn) => match conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);") {
+                Ok(()) => debug!("Archive WAL checkpointed (TRUNCATE) on shutdown"),
+                Err(e) => warn!(error = %e, "Archive WAL checkpoint on shutdown failed"),
+            },
+            Err(e) => warn!(error = %e, "Could not acquire connection for shutdown checkpoint"),
+        }
+    }
+
     // ── C-FIND queries ─────────────────────────────────────────────────────────
 
     pub fn find_studies(&self, f: &CfindFilters) -> Result<Vec<StudyRow>> {

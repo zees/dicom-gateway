@@ -130,6 +130,27 @@ fn store_upserts_on_duplicate_sop_uid() {
     assert_eq!(instances.len(), 1, "upsert must not create duplicate instance row");
 }
 
+#[test]
+fn checkpoint_truncates_wal_and_store_stays_usable() {
+    let (store, dir) = open_temp();
+    for i in 0..3 {
+        store.store_instance(
+            b"x", "1.2.840.10008.1.2.1",
+            &minimal_meta(&format!("sop.{i}"), "1.2.3", "study.1", "series.1"),
+        ).unwrap();
+    }
+
+    store.checkpoint();
+
+    // A TRUNCATE checkpoint empties the WAL file (it may remain at 0 bytes).
+    let wal = dir.path().join("archive.db-wal");
+    if wal.exists() {
+        assert_eq!(std::fs::metadata(&wal).unwrap().len(), 0, "WAL should be truncated to 0 bytes");
+    }
+    // The store is still fully queryable after checkpointing.
+    assert_eq!(store.find_studies(&no_filters()).unwrap().len(), 1);
+}
+
 // ── find_studies ──────────────────────────────────────────────────────────
 
 #[test]

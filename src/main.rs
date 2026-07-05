@@ -131,6 +131,10 @@ fn main() -> Result<()> {
                 None
             };
 
+            // Keep a broker handle past run_frontend (which consumes its own
+            // clone) so we can flush the archive DB after the runtime stops.
+            let broker_for_shutdown = Arc::clone(&broker);
+
             let rt = tokio::runtime::Runtime::new()?;
             let result = rt.block_on(async {
                 let restart_requested_for_watcher = Arc::clone(&restart_requested);
@@ -169,6 +173,12 @@ fn main() -> Result<()> {
                 let _ = handle.join();
             }
 
+            // Frontends have stopped; flush the WAL into the main DB before we
+            // potentially exec()/exit() on restart (which skip Drop entirely).
+            if let Some(store) = broker_for_shutdown.archive_store.get() {
+                store.checkpoint();
+            }
+
             if restart_requested.load(Ordering::SeqCst) {
                 info!("Restarting after graceful shutdown");
                 restart_process();
@@ -193,7 +203,7 @@ pub async fn run_frontend(
     stop_rx: tokio::sync::watch::Receiver<bool>,
     broker: Arc<BrokerState>,
 ) -> Result<()> {
-    match config.frontend.mode {
+    let result = match config.frontend.mode {
         FrontendMode::Dimse => {
             let backend = Arc::new(build_scp_backend(&config, &broker)?);
             info!("Frontend: DIMSE SCP");
@@ -306,7 +316,15 @@ pub async fn run_frontend(
                 dicomweb::server::run(&fe_cfg, &frontend_cfg, fhir_mount.as_deref(), http_state, stop_rx),
             ).map(|_| ())
         }
+    };
+
+    // Frontends have stopped; flush the archive WAL into the main DB so the
+    // database is left clean on every entry point — including the Windows
+    // service, which does not pass through main()'s shutdown handling.
+    if let Some(store) = broker.archive_store.get() {
+        tokio::task::block_in_place(|| store.checkpoint());
     }
+    result
 }
 
 // ── Config file watcher ───────────────────────────────────────────────────────
