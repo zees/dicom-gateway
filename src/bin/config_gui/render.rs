@@ -19,7 +19,7 @@ impl eframe::App for ConfigApp {
         // ── Startup file selection screen ─────────────────────────────────────
         if let Some(files) = self.startup_files.take() {
             let mut chosen: Option<std::path::PathBuf> = None;
-            egui::CentralPanel::default().show_inside(ui, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
                 ui.add_space(40.0);
                 ui.vertical_centered(|ui| {
                     ui.heading("Select configuration file");
@@ -53,7 +53,7 @@ impl eframe::App for ConfigApp {
 
         let ctx = ui.ctx().clone();
         // ── Top bar: file path ────────────────────────────────────────────────
-        egui::Panel::top("top_bar").show_inside(ui, |ui| {
+        egui::Panel::top("top_bar").show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label("Config file:");
                 ui.monospace(self.config_path.display().to_string());
@@ -69,7 +69,7 @@ impl eframe::App for ConfigApp {
         });
 
         // ── Bottom bar: save / reload / status ────────────────────────────────
-        egui::Panel::bottom("bottom_bar").show_inside(ui, |ui| {
+        egui::Panel::bottom("bottom_bar").show(ui, |ui| {
             ui.horizontal(|ui| {
                 if ui.button("💾  Save").clicked() { self.save(); }
                 ui.separator();
@@ -83,7 +83,7 @@ impl eframe::App for ConfigApp {
         });
 
         // ── Log panel: full-width strip above the save bar ────────────────────
-        egui::Panel::bottom("log_panel").show_inside(ui, |ui| {
+        egui::Panel::bottom("log_panel").show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.heading("Logging");
                 ui.separator();
@@ -104,7 +104,7 @@ impl eframe::App for ConfigApp {
         egui::Panel::left("frontend_panel")
             .resizable(true)
             .default_size(ctx.content_rect().width() / 2.0)
-            .show_inside(ui, |ui| {
+            .show(ui, |ui| {
                 ui.heading("Frontend");
                 ui.separator();
                 egui::ScrollArea::vertical().id_salt("fe_scroll").show(ui, |ui| {
@@ -286,7 +286,7 @@ impl eframe::App for ConfigApp {
             });
 
         // ── Central panel: Backend + Move destinations + Logging ──────────────
-        egui::CentralPanel::default().show_inside(ui, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
             ui.heading("Backend");
             ui.separator();
             egui::ScrollArea::vertical().id_salt("be_scroll").show(ui, |ui| {

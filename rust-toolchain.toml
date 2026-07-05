@@ -1,0 +1,6 @@
+# Pin the Rust toolchain for reproducible builds.
+#
+# Minimum required is 1.95 (libsqlite3-sys 0.38, pulled in by rusqlite 0.40,
+# uses the `cfg_select!` macro stabilized in Rust 1.95.0). We pin 1.96.0.
+[toolchain]
+channel = "1.96.0"

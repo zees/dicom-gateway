@@ -14,7 +14,6 @@
 
 use anyhow::Result;
 use jsonwebtoken::{encode, Header, EncodingKey};
-use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Sha256, Digest};
 
@@ -40,8 +39,8 @@ pub enum AuthError {
 // Called from dicom-broker-config GUI binary, not from the main binary.
 #[allow(dead_code)]
 pub fn generate_secret_key() -> String {
-    let mut key = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut key);
+    // ThreadRng (used by `random()`) is a CSPRNG, suitable for key material.
+    let key: [u8; 32] = rand::random();
     hex::encode(key)
 }
 

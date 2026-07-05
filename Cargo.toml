@@ -1,6 +1,6 @@
 [package]
 name = "dicom-broker"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 description = "DICOM-to-DICOMWeb broker service"
 
@@ -14,21 +14,20 @@ path = "src/bin/config_gui/mod.rs"
 
 [dependencies]
 # DICOM Upper Layer (association / PDU)
-dicom-ul = { version = "0.9", features = ["sync-tls"] }
+dicom-ul = { version = "0.10", features = ["sync-tls"] }
 # DICOM objects, elements, transfer syntaxes
-dicom-object = "0.9"
-dicom-core = "0.9"
-dicom-encoding = "0.9"
-dicom-transfer-syntax-registry = "0.9"
-dicom-dictionary-std = { version = "0.9", features = ["sop-class"] }
+dicom-object = "0.10"
+dicom-core = "0.10"
+dicom-encoding = "0.10"
+dicom-transfer-syntax-registry = "0.10"
+dicom-dictionary-std = { version = "0.10", features = ["sop-class"] }
 
-# DICOMweb client (QIDO-RS); brings reqwest 0.13 (rustls), serde_json
-dicom-web = "0.5"
 # DICOMweb JSON serialisation (shared between client and server paths)
-dicom-json = "0.9"
+dicom-json = "0.10"
 
-# HTTP client for WADO-RS (reqwest already transitive via dicom-web, but we need it directly)
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream", "json"] }
+# HTTP client for WADO-RS / QIDO-RS / STOW-RS (own clients in src/dicomweb/client/*)
+# "query" was previously unified in transitively via dicom-web (now removed).
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream", "json", "query"] }
 futures-util = "0.3"
 
 # Async runtime
@@ -37,7 +36,7 @@ tokio = { version = "1", features = ["full"] }
 # Serialization / config
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-toml = "0.8"
+toml = "1"
 
 # Logging
 tracing = "0.1"
@@ -51,28 +50,31 @@ clap = { version = "4", features = ["derive"] }
 # HTTP server (DICOMWeb frontend)
 axum = "0.8"
 axum-server = { version = "0.8", features = ["tls-rustls"] }
-tower-http = { version = "0.6", features = ["cors", "trace"] }
+tower-http = { version = "0.7", features = ["cors", "trace"] }
 multer = "3"
 
 # TLS (shared between DICOMWeb HTTPS and DICOM-TLS)
 rustls = { version = "0.23", default-features = false, features = ["logging", "tls12", "std"] }
 rustls-pemfile = "2"
 rustls-native-certs = "0.8"
-x509-parser = "0.16"
+x509-parser = "0.18"
 base64 = "0.22"
 
 # Authentication
-jsonwebtoken = "9"
-sha2 = "0.10"
+# v10 requires an explicit crypto backend; reuse aws-lc-rs (already pulled in by rustls).
+jsonwebtoken = { version = "10", features = ["aws_lc_rs"] }
+sha2 = "0.11"
 hex = "0.4"
-rand = "0.8"
+rand = "0.10"
 
 # Error handling
 thiserror = "2"
 
 # Utilities
 anyhow = "1"
-rusqlite = { version = "0.39", features = ["bundled"] }
+# 0.40 pulls libsqlite3-sys 0.38, whose build script uses `cfg_select!`
+# (stable since Rust 1.95 — see rust-toolchain.toml pinning 1.96).
+rusqlite = { version = "0.40", features = ["bundled"] }
 uuid = { version = "1", features = ["v4"] }
 
 # TUI (terminal UI — used when stdout is a TTY)
@@ -80,8 +82,8 @@ ratatui = "0.30"
 crossterm = { version = "0.29", features = ["event-stream"] }
 
 # Config GUI (dicom-broker-config binary)
-eframe = { version = "0.34", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
-egui = "0.34"
+eframe = { version = "0.35", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+egui = "0.35"
 toml_edit = "0.25"
 rfd = "0.17"
 rcgen = "0.14"
@@ -93,6 +95,3 @@ wiremock = "0.6.5"
 
 [target.'cfg(windows)'.dependencies]
 windows-service = "0.8"
-
-[patch.crates-io]
-dicom-ul = { path = "dicom-ul-patched" }
