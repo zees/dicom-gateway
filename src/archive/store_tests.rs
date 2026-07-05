@@ -193,7 +193,40 @@ fn find_studies_date_open_start() {
     assert_eq!(rows[0].study_date.as_deref(), Some("20240101"));
 }
 
+#[test]
+fn find_studies_fills_study_description_from_any_instance() {
+    let (store, _dir) = open_temp();
+    // Instance from the first series lacks a Study Description; stored first to mimic
+    // the order in which the bug surfaced.
+    let m1 = minimal_meta("sop.1", "1.2.3", "study.1", "series.A");
+    let mut m2 = minimal_meta("sop.2", "1.2.3", "study.1", "series.B");
+    m2.study_description = Some("Chest CT".into());
+    store.store_instance(b"x", "1.2.840.10008.1.2.1", &m1).unwrap();
+    store.store_instance(b"x", "1.2.840.10008.1.2.1", &m2).unwrap();
+
+    let rows = store.find_studies(&no_filters()).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].study_description.as_deref(), Some("Chest CT"));
+}
+
 // ── find_series ───────────────────────────────────────────────────────────
+
+#[test]
+fn find_series_dedups_and_fills_description() {
+    let (store, _dir) = open_temp();
+    // Two instances in the same series; only the second carries a description.
+    let m1 = minimal_meta("sop.1", "1.2.3", "study.1", "series.A");
+    let mut m2 = minimal_meta("sop.2", "1.2.3", "study.1", "series.A");
+    m2.series_description = Some("Recon".into());
+    store.store_instance(b"x", "1.2.840.10008.1.2.1", &m1).unwrap();
+    store.store_instance(b"x", "1.2.840.10008.1.2.1", &m2).unwrap();
+
+    let rows = store.find_series(&CfindFilters {
+        series_instance_uid: Some("series.A".into()), ..no_filters()
+    }).unwrap();
+    assert_eq!(rows.len(), 1, "one series must yield exactly one row");
+    assert_eq!(rows[0].series_description.as_deref(), Some("Recon"));
+}
 
 #[test]
 fn find_series_by_study_uid() {

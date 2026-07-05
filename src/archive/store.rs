@@ -441,10 +441,15 @@ impl ArchiveStore {
         add_text_filter("modality", &f.modality, &mut wheres, &mut params);
 
         let where_str = if wheres.is_empty() { "1".to_string() } else { wheres.join(" AND ") };
+        // Bare columns under GROUP BY yield an arbitrary row's value in SQLite, which
+        // drops study-level attributes when some instances in the study omit them.
+        // MAX() ignores NULLs, so any populated value wins for the group.
         let sql = format!(
-            "SELECT study_instance_uid, patient_name, patient_id, patient_birth_date,
-             patient_sex, study_date, study_time, accession_number, study_description,
-             study_id, GROUP_CONCAT(DISTINCT modality) AS modalities_in_study
+            "SELECT study_instance_uid,
+             MAX(patient_name), MAX(patient_id), MAX(patient_birth_date), MAX(patient_sex),
+             MAX(study_date), MAX(study_time), MAX(accession_number),
+             MAX(study_description), MAX(study_id),
+             GROUP_CONCAT(DISTINCT modality) AS modalities_in_study
              FROM instances WHERE {} GROUP BY study_instance_uid",
             where_str
         );
@@ -481,9 +486,14 @@ impl ArchiveStore {
         add_text_filter("series_number", &f.series_number, &mut wheres, &mut params);
 
         let where_str = if wheres.is_empty() { "1".to_string() } else { wheres.join(" AND ") };
+        // Group by series and aggregate the rest: DISTINCT would emit duplicate rows
+        // for one series when its instances disagree (e.g. some carry a description,
+        // some don't). MAX() de-dups and fills each field from any instance that has it.
         let sql = format!(
-            "SELECT DISTINCT series_instance_uid, study_instance_uid, modality,
-             series_description, series_number FROM instances WHERE {}",
+            "SELECT series_instance_uid,
+             MAX(study_instance_uid), MAX(modality),
+             MAX(series_description), MAX(series_number)
+             FROM instances WHERE {} GROUP BY series_instance_uid",
             where_str
         );
 
