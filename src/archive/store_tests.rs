@@ -1,7 +1,8 @@
 use super::*;
 use crate::dimse::scp::mapping::{
-    TAG_CONTENT_DATE, TAG_INSTANCE_NUMBER, TAG_MODALITIES_IN_STUDY, TAG_PATIENT_ID,
-    TAG_PATIENT_NAME, TAG_SERIES_INSTANCE_UID, TAG_STUDY_DATE, TAG_STUDY_INSTANCE_UID,
+    TAG_CONTENT_DATE, TAG_INSTANCE_NUMBER, TAG_MODALITIES_IN_STUDY, TAG_NUM_SERIES_INSTANCES,
+    TAG_PATIENT_AGE, TAG_PATIENT_ID, TAG_PATIENT_NAME, TAG_SERIES_INSTANCE_UID,
+    TAG_STUDY_DATE, TAG_STUDY_INSTANCE_UID,
 };
 use dicom_core::VR;
 use dicom_object::InMemDicomObject;
@@ -35,6 +36,7 @@ fn minimal_meta(sop_uid: &str, sop_class: &str, study_uid: &str, series_uid: &st
         study_instance_uid:    study_uid.into(),
         series_instance_uid:   series_uid.into(),
         patient_name: None, patient_id: None, patient_birth_date: None, patient_sex: None,
+        patient_age: None,
         study_date: None, study_time: None, accession_number: None,
         study_description: None, study_id: None, series_number: None,
         series_description: None, series_date: None, series_time: None,
@@ -413,7 +415,7 @@ fn study_row_to_cfind_dataset_includes_modalities() {
         study_instance_uid: "study.1".into(),
         modalities_in_study: Some("CT,MR".into()),
         patient_name: None, patient_id: None, patient_birth_date: None,
-        patient_sex: None, study_date: None, study_time: None,
+        patient_sex: None, patient_age: None, study_date: None, study_time: None,
         accession_number: None, study_description: None, study_id: None,
     };
     let req: HashSet<_> = HashSet::from([TAG_MODALITIES_IN_STUDY]);
@@ -432,6 +434,7 @@ fn series_row_to_cfind_dataset_includes_study_uid() {
         modality: Some("CT".into()),
         series_description: None, series_number: None,
         series_date: None, series_time: None,
+        number_of_series_related_instances: 0,
     };
     let obj = series_row_to_cfind_dataset(&row, &HashSet::new()).unwrap();
     // study_instance_uid is always included
@@ -442,6 +445,74 @@ fn series_row_to_cfind_dataset_includes_study_uid() {
     let val2 = obj.element(TAG_SERIES_INSTANCE_UID).unwrap()
         .value().to_str().unwrap();
     assert_eq!(val2.as_ref(), "series.1");
+}
+
+#[test]
+fn study_row_to_cfind_dataset_computes_patient_age() {
+    // No stored PatientAge → derive from birth date and study date.
+    let row = StudyRow {
+        study_instance_uid: "study.1".into(),
+        patient_birth_date: Some("19800115".into()),
+        study_date: Some("20240315".into()),
+        patient_age: None,
+        modalities_in_study: None,
+        patient_name: None, patient_id: None, patient_sex: None,
+        study_time: None, accession_number: None, study_description: None, study_id: None,
+    };
+    let req: HashSet<_> = HashSet::from([TAG_PATIENT_AGE]);
+    let obj = study_row_to_cfind_dataset(&row, &req).unwrap();
+    let val = obj.element(TAG_PATIENT_AGE).unwrap().value().to_str().unwrap();
+    assert_eq!(val.trim().trim_end_matches('\0'), "044Y");
+}
+
+#[test]
+fn study_row_to_cfind_dataset_prefers_stored_patient_age() {
+    // A stored PatientAge wins over any derivable value.
+    let row = StudyRow {
+        study_instance_uid: "study.1".into(),
+        patient_birth_date: Some("19800115".into()),
+        study_date: Some("20240315".into()),
+        patient_age: Some("040Y".into()),
+        modalities_in_study: None,
+        patient_name: None, patient_id: None, patient_sex: None,
+        study_time: None, accession_number: None, study_description: None, study_id: None,
+    };
+    let req: HashSet<_> = HashSet::from([TAG_PATIENT_AGE]);
+    let obj = study_row_to_cfind_dataset(&row, &req).unwrap();
+    let val = obj.element(TAG_PATIENT_AGE).unwrap().value().to_str().unwrap();
+    assert_eq!(val.trim().trim_end_matches('\0'), "040Y");
+}
+
+#[test]
+fn compute_patient_age_handles_birthday_boundary() {
+    // Birthday already passed in the reference year.
+    assert_eq!(compute_patient_age(Some("19800115"), Some("20240315")).as_deref(), Some("044Y"));
+    // Birthday not yet reached → one year less.
+    assert_eq!(compute_patient_age(Some("19800615"), Some("20240315")).as_deref(), Some("043Y"));
+    // Missing or malformed inputs yield nothing.
+    assert_eq!(compute_patient_age(None, Some("20240315")), None);
+    assert_eq!(compute_patient_age(Some("1980"), Some("20240315")), None);
+}
+
+#[test]
+fn find_series_reports_number_of_related_instances() {
+    let (store, _dir) = open_temp();
+    // Series A has two instances, series B has one.
+    store.store_instance(b"x", "1.2.840.10008.1.2.1", &minimal_meta("sop.1", "1.2.3", "study.1", "series.A")).unwrap();
+    store.store_instance(b"x", "1.2.840.10008.1.2.1", &minimal_meta("sop.2", "1.2.3", "study.1", "series.A")).unwrap();
+    store.store_instance(b"x", "1.2.840.10008.1.2.1", &minimal_meta("sop.3", "1.2.3", "study.1", "series.B")).unwrap();
+
+    let rows = store.find_series(&CfindFilters {
+        series_instance_uid: Some("series.A".into()), ..no_filters()
+    }).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].number_of_series_related_instances, 2);
+
+    // And it surfaces in the response dataset as (0020,1209).
+    let req: HashSet<_> = HashSet::from([TAG_NUM_SERIES_INSTANCES]);
+    let obj = series_row_to_cfind_dataset(&rows[0], &req).unwrap();
+    let val = obj.element(TAG_NUM_SERIES_INSTANCES).unwrap().value().to_str().unwrap();
+    assert_eq!(val.trim().trim_end_matches('\0'), "2");
 }
 
 // ── dicom_to_sql_like ─────────────────────────────────────────────────────

@@ -30,7 +30,8 @@ use crate::dimse::scp::mapping::{
     TAG_ACCESSION_NUMBER, TAG_COLUMNS, TAG_CONTENT_DATE, TAG_CONTENT_TIME,
     TAG_DOSE_GRID_SCALING, TAG_DOSE_SUMMATION_TYPE, TAG_DOSE_TYPE,
     TAG_IMAGE_POSITION_PATIENT, TAG_INSTANCE_NUMBER, TAG_MODALITIES_IN_STUDY, TAG_MODALITY,
-    TAG_PATIENT_BIRTH_DATE, TAG_PATIENT_ID, TAG_PATIENT_NAME, TAG_PATIENT_SEX,
+    TAG_NUM_SERIES_INSTANCES,
+    TAG_PATIENT_AGE, TAG_PATIENT_BIRTH_DATE, TAG_PATIENT_ID, TAG_PATIENT_NAME, TAG_PATIENT_SEX,
     TAG_PLAN_INTENT, TAG_QUERY_RETRIEVE_LEVEL, TAG_ROWS,
     TAG_RT_PLAN_DATE, TAG_RT_PLAN_GEOMETRY, TAG_RT_PLAN_LABEL, TAG_RT_PLAN_NAME, TAG_RT_PLAN_TIME,
     TAG_SERIES_DATE, TAG_SERIES_DESCRIPTION, TAG_SERIES_INSTANCE_UID, TAG_SERIES_NUMBER, TAG_SERIES_TIME,
@@ -58,6 +59,7 @@ CREATE TABLE IF NOT EXISTS instances (
     patient_id              TEXT,
     patient_birth_date      TEXT,
     patient_sex             TEXT,
+    patient_age             TEXT,
     series_instance_uid     TEXT NOT NULL,
     series_number           TEXT,
     series_description      TEXT,
@@ -108,6 +110,7 @@ CREATE TABLE IF NOT EXISTS fhir_subscriptions (
 /// Run for existing databases to add new columns. Each statement is executed
 /// individually; errors (e.g. "duplicate column name") are silently ignored.
 const MIGRATE_ADD_COLUMNS: &[&str] = &[
+    "ALTER TABLE instances ADD COLUMN patient_age TEXT",
     "ALTER TABLE instances ADD COLUMN series_date TEXT",
     "ALTER TABLE instances ADD COLUMN series_time TEXT",
     "ALTER TABLE instances ADD COLUMN content_date TEXT",
@@ -221,6 +224,7 @@ pub struct StudyRow {
     pub patient_id: Option<String>,
     pub patient_birth_date: Option<String>,
     pub patient_sex: Option<String>,
+    pub patient_age: Option<String>,
     pub study_date: Option<String>,
     pub study_time: Option<String>,
     pub accession_number: Option<String>,
@@ -237,6 +241,7 @@ pub struct SeriesRow {
     pub series_number: Option<String>,
     pub series_date: Option<String>,
     pub series_time: Option<String>,
+    pub number_of_series_related_instances: i64,
 }
 
 pub struct InstanceRow {
@@ -285,6 +290,7 @@ pub struct InstanceMetadata {
     pub patient_id: Option<String>,
     pub patient_birth_date: Option<String>,
     pub patient_sex: Option<String>,
+    pub patient_age: Option<String>,
     pub study_date: Option<String>,
     pub study_time: Option<String>,
     pub accession_number: Option<String>,
@@ -407,11 +413,11 @@ impl ArchiveStore {
                 structure_set_label, structure_set_name, structure_set_date, structure_set_time,
                 rt_plan_label, rt_plan_name, rt_plan_date, rt_plan_time,
                 rt_plan_geometry, plan_intent, treatment_site,
-                series_date, series_time
+                series_date, series_time, patient_age
             ) VALUES (
                 ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,
                 ?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,?38,
-                ?39,?40
+                ?39,?40,?41
             )",
             rusqlite::params![
                 meta.sop_instance_uid, meta.sop_class_uid, transfer_syntax, file_path_str,
@@ -427,7 +433,7 @@ impl ArchiveStore {
                 meta.structure_set_date, meta.structure_set_time,
                 meta.rt_plan_label, meta.rt_plan_name, meta.rt_plan_date, meta.rt_plan_time,
                 meta.rt_plan_geometry, meta.plan_intent, meta.treatment_site,
-                meta.series_date, meta.series_time,
+                meta.series_date, meta.series_time, meta.patient_age,
             ],
         ).context("Failed to insert instance into archive DB")?;
 
@@ -462,7 +468,8 @@ impl ArchiveStore {
              MAX(patient_name), MAX(patient_id), MAX(patient_birth_date), MAX(patient_sex),
              MAX(study_date), MAX(study_time), MAX(accession_number),
              MAX(study_description), MAX(study_id),
-             GROUP_CONCAT(DISTINCT modality) AS modalities_in_study
+             GROUP_CONCAT(DISTINCT modality) AS modalities_in_study,
+             MAX(patient_age)
              FROM instances WHERE {} GROUP BY study_instance_uid",
             where_str
         );
@@ -482,6 +489,7 @@ impl ArchiveStore {
                 study_description: row.get(8)?,
                 study_id: row.get(9)?,
                 modalities_in_study: row.get(10)?,
+                patient_age: row.get(11)?,
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
@@ -508,7 +516,7 @@ impl ArchiveStore {
             "SELECT series_instance_uid,
              MAX(study_instance_uid), MAX(modality),
              MAX(series_description), MAX(series_number),
-             MAX(series_date), MAX(series_time)
+             MAX(series_date), MAX(series_time), COUNT(*)
              FROM instances WHERE {} GROUP BY series_instance_uid",
             where_str
         );
@@ -524,6 +532,7 @@ impl ArchiveStore {
                 series_number: row.get(4)?,
                 series_date: row.get(5)?,
                 series_time: row.get(6)?,
+                number_of_series_related_instances: row.get(7)?,
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
@@ -675,6 +684,12 @@ pub fn study_row_to_cfind_dataset(row: &StudyRow, req: &HashSet<Tag>) -> Result<
     if req.contains(&TAG_PATIENT_ID)         { obj.put(elem_opt(TAG_PATIENT_ID,         VR::LO, row.patient_id.as_deref())); }
     if req.contains(&TAG_PATIENT_BIRTH_DATE) { obj.put(elem_opt(TAG_PATIENT_BIRTH_DATE, VR::DA, row.patient_birth_date.as_deref())); }
     if req.contains(&TAG_PATIENT_SEX)        { obj.put(elem_opt(TAG_PATIENT_SEX,        VR::CS, row.patient_sex.as_deref())); }
+    if req.contains(&TAG_PATIENT_AGE) {
+        // Prefer a stored PatientAge; otherwise derive it from birth date and study date.
+        let age = row.patient_age.clone()
+            .or_else(|| compute_patient_age(row.patient_birth_date.as_deref(), row.study_date.as_deref()));
+        obj.put(elem_opt(TAG_PATIENT_AGE, VR::AS, age.as_deref()));
+    }
     if req.contains(&TAG_STUDY_DATE)         { obj.put(elem_opt(TAG_STUDY_DATE,         VR::DA, row.study_date.as_deref())); }
     if req.contains(&TAG_STUDY_TIME)         { obj.put(elem_opt(TAG_STUDY_TIME,         VR::TM, row.study_time.as_deref())); }
     if req.contains(&TAG_ACCESSION_NUMBER)   { obj.put(elem_opt(TAG_ACCESSION_NUMBER,   VR::SH, row.accession_number.as_deref())); }
@@ -704,6 +719,9 @@ pub fn series_row_to_cfind_dataset(row: &SeriesRow, req: &HashSet<Tag>) -> Resul
     if req.contains(&TAG_SERIES_NUMBER)      { obj.put(elem_opt(TAG_SERIES_NUMBER,      VR::IS, row.series_number.as_deref())); }
     if req.contains(&TAG_SERIES_DATE)        { obj.put(elem_opt(TAG_SERIES_DATE,        VR::DA, row.series_date.as_deref())); }
     if req.contains(&TAG_SERIES_TIME)        { obj.put(elem_opt(TAG_SERIES_TIME,        VR::TM, row.series_time.as_deref())); }
+    if req.contains(&TAG_NUM_SERIES_INSTANCES) {
+        obj.put(elem_str(TAG_NUM_SERIES_INSTANCES, VR::IS, &row.number_of_series_related_instances.to_string()));
+    }
     Ok(obj)
 }
 
@@ -750,6 +768,7 @@ pub fn extract_instance_metadata(obj: &InMemDicomObject) -> Result<InstanceMetad
         patient_id:              optional_str(obj, TAG_PATIENT_ID),
         patient_birth_date:      optional_str(obj, TAG_PATIENT_BIRTH_DATE),
         patient_sex:             optional_str(obj, TAG_PATIENT_SEX),
+        patient_age:             optional_str(obj, TAG_PATIENT_AGE),
         study_date:              optional_str(obj, TAG_STUDY_DATE),
         study_time:              optional_str(obj, TAG_STUDY_TIME),
         accession_number:        optional_str(obj, TAG_ACCESSION_NUMBER),
@@ -795,6 +814,21 @@ fn optional_str(obj: &InMemDicomObject, tag: Tag) -> Option<String> {
     let s = obj.element(tag).ok()?.value().to_str().ok()?;
     let t = s.trim().trim_end_matches('\0');
     if t.is_empty() { None } else { Some(t.to_string()) }
+}
+
+/// Derive a DICOM PatientAge (VR AS, `nnnY`) from a birth date and reference
+/// date, both DICOM DA (`YYYYMMDD`). Returns `None` if either is missing or
+/// unparseable, or the computed age is out of the 0–999 year range.
+fn compute_patient_age(birth_date: Option<&str>, ref_date: Option<&str>) -> Option<String> {
+    use chrono::{Datelike, NaiveDate};
+    let parse = |s: &str| NaiveDate::parse_from_str(s.trim(), "%Y%m%d").ok();
+    let birth = birth_date.and_then(parse)?;
+    let refd = ref_date.and_then(parse)?;
+    let mut years = refd.year() - birth.year();
+    if (refd.month(), refd.day()) < (birth.month(), birth.day()) {
+        years -= 1; // birthday not yet reached in the reference year
+    }
+    if (0..=999).contains(&years) { Some(format!("{years:03}Y")) } else { None }
 }
 
 // ── Dataset element builders ──────────────────────────────────────────────────

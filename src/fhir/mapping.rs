@@ -141,8 +141,9 @@ pub fn series_row_to_summary(row: &SeriesRow) -> ImagingStudySeries {
         },
         number: row.series_number.clone(),
         description: row.series_description.clone(),
-        // Instance count not loaded in search results
-        number_of_instances: None,
+        // Individual instances aren't loaded for search results, but find_series
+        // returns the count (NumberOfSeriesRelatedInstances) via COUNT(*).
+        number_of_instances: u32::try_from(row.number_of_series_related_instances).ok(),
         started: dicom_datetime_to_fhir(row.series_date.as_deref(), row.series_time.as_deref()),
         instance: vec![],
     }
@@ -318,6 +319,7 @@ mod tests {
             series_number: None,
             series_date: date.map(str::to_string),
             series_time: time.map(str::to_string),
+            number_of_series_related_instances: 3,
         }
     }
 

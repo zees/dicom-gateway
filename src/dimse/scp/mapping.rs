@@ -26,6 +26,7 @@ pub const TAG_PATIENT_NAME: Tag = Tag(0x0010, 0x0010);
 pub const TAG_PATIENT_ID: Tag = Tag(0x0010, 0x0020);
 pub const TAG_PATIENT_BIRTH_DATE: Tag = Tag(0x0010, 0x0030);
 pub const TAG_PATIENT_SEX: Tag = Tag(0x0010, 0x0040);
+pub const TAG_PATIENT_AGE: Tag = Tag(0x0010, 0x1010);
 
 // Study
 pub const TAG_STUDY_DATE: Tag = Tag(0x0008, 0x0020);
@@ -45,7 +46,7 @@ pub const TAG_MODALITY: Tag = Tag(0x0008, 0x0060);
 pub const TAG_SERIES_DESCRIPTION: Tag = Tag(0x0008, 0x103E);
 pub const TAG_SERIES_INSTANCE_UID: Tag = Tag(0x0020, 0x000E);
 pub const TAG_SERIES_NUMBER: Tag = Tag(0x0020, 0x0011);
-//pub const TAG_NUM_SERIES_INSTANCES: Tag = Tag(0x0020, 0x1209);
+pub const TAG_NUM_SERIES_INSTANCES: Tag = Tag(0x0020, 0x1209);
 
 // Instance
 pub const TAG_SOP_CLASS_UID: Tag = Tag(0x0008, 0x0016);
