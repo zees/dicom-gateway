@@ -39,8 +39,8 @@ pub const TAG_STUDY_ID: Tag = Tag(0x0020, 0x0010);
 //pub const TAG_NUM_STUDY_INSTANCES: Tag = Tag(0x0020, 0x1208);
 
 // Series
-//pub const TAG_SERIES_DATE: Tag = Tag(0x0008, 0x0021);
-//pub const TAG_SERIES_TIME: Tag = Tag(0x0008, 0x0031);
+pub const TAG_SERIES_DATE: Tag = Tag(0x0008, 0x0021);
+pub const TAG_SERIES_TIME: Tag = Tag(0x0008, 0x0031);
 pub const TAG_MODALITY: Tag = Tag(0x0008, 0x0060);
 pub const TAG_SERIES_DESCRIPTION: Tag = Tag(0x0008, 0x103E);
 pub const TAG_SERIES_INSTANCE_UID: Tag = Tag(0x0020, 0x000E);

@@ -23,6 +23,7 @@ fn no_filters() -> CfindFilters {
         accession_number: None, study_description: None, study_id: None,
         study_instance_uid: None, modality: None, series_description: None,
         series_instance_uid: None, series_number: None,
+        series_date: None, series_time: None,
         sop_class_uid: None, sop_instance_uid: None, instance_number: None,
     }
 }
@@ -36,7 +37,8 @@ fn minimal_meta(sop_uid: &str, sop_class: &str, study_uid: &str, series_uid: &st
         patient_name: None, patient_id: None, patient_birth_date: None, patient_sex: None,
         study_date: None, study_time: None, accession_number: None,
         study_description: None, study_id: None, series_number: None,
-        series_description: None, modality: None, instance_number: None,
+        series_description: None, series_date: None, series_time: None,
+        modality: None, instance_number: None,
         content_date: None, content_time: None, image_position_patient: None,
         rows: None, cols: None, dose_type: None, dose_summation_type: None,
         dose_grid_scaling: None, structure_set_label: None, structure_set_name: None,
@@ -259,6 +261,38 @@ fn find_series_by_study_uid() {
     assert!(uids.contains("series.A") && uids.contains("series.B"));
 }
 
+#[test]
+fn find_series_returns_series_date_and_time() {
+    let (store, _dir) = open_temp();
+    let mut m = minimal_meta("sop.1", "1.2.3", "study.1", "series.A");
+    m.series_date = Some("20240315".into());
+    m.series_time = Some("143000".into());
+    store.store_instance(b"x", "1.2.840.10008.1.2.1", &m).unwrap();
+
+    let rows = store.find_series(&CfindFilters {
+        series_instance_uid: Some("series.A".into()), ..no_filters()
+    }).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].series_date.as_deref(), Some("20240315"));
+    assert_eq!(rows[0].series_time.as_deref(), Some("143000"));
+}
+
+#[test]
+fn find_series_time_range_matches() {
+    let (store, _dir) = open_temp();
+    for (i, time) in ["083000", "093000", "103000"].iter().enumerate() {
+        let mut m = minimal_meta(&format!("sop.{i}"), "1.2.3", "study.1", &format!("series.{i}"));
+        m.series_time = Some(time.to_string());
+        store.store_instance(b"x", "1.2.840.10008.1.2.1", &m).unwrap();
+    }
+    // "090000-100000" matches 093000 only
+    let rows = store.find_series(&CfindFilters {
+        series_time: Some("090000-100000".into()), ..no_filters()
+    }).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].series_time.as_deref(), Some("093000"));
+}
+
 // ── find_instances ────────────────────────────────────────────────────────
 
 #[test]
@@ -397,6 +431,7 @@ fn series_row_to_cfind_dataset_includes_study_uid() {
         study_instance_uid:  "study.1".into(),
         modality: Some("CT".into()),
         series_description: None, series_number: None,
+        series_date: None, series_time: None,
     };
     let obj = series_row_to_cfind_dataset(&row, &HashSet::new()).unwrap();
     // study_instance_uid is always included

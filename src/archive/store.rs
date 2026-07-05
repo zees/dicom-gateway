@@ -33,7 +33,7 @@ use crate::dimse::scp::mapping::{
     TAG_PATIENT_BIRTH_DATE, TAG_PATIENT_ID, TAG_PATIENT_NAME, TAG_PATIENT_SEX,
     TAG_PLAN_INTENT, TAG_QUERY_RETRIEVE_LEVEL, TAG_ROWS,
     TAG_RT_PLAN_DATE, TAG_RT_PLAN_GEOMETRY, TAG_RT_PLAN_LABEL, TAG_RT_PLAN_NAME, TAG_RT_PLAN_TIME,
-    TAG_SERIES_DESCRIPTION, TAG_SERIES_INSTANCE_UID, TAG_SERIES_NUMBER,
+    TAG_SERIES_DATE, TAG_SERIES_DESCRIPTION, TAG_SERIES_INSTANCE_UID, TAG_SERIES_NUMBER, TAG_SERIES_TIME,
     TAG_SOP_CLASS_UID, TAG_SOP_INSTANCE_UID,
     TAG_STRUCTURE_SET_DATE, TAG_STRUCTURE_SET_LABEL, TAG_STRUCTURE_SET_NAME, TAG_STRUCTURE_SET_TIME,
     TAG_STUDY_DATE, TAG_STUDY_DESCRIPTION, TAG_STUDY_ID, TAG_STUDY_INSTANCE_UID, TAG_STUDY_TIME,
@@ -61,6 +61,8 @@ CREATE TABLE IF NOT EXISTS instances (
     series_instance_uid     TEXT NOT NULL,
     series_number           TEXT,
     series_description      TEXT,
+    series_date             TEXT,
+    series_time             TEXT,
     modality                TEXT,
     instance_number         TEXT,
     content_date            TEXT,
@@ -106,6 +108,8 @@ CREATE TABLE IF NOT EXISTS fhir_subscriptions (
 /// Run for existing databases to add new columns. Each statement is executed
 /// individually; errors (e.g. "duplicate column name") are silently ignored.
 const MIGRATE_ADD_COLUMNS: &[&str] = &[
+    "ALTER TABLE instances ADD COLUMN series_date TEXT",
+    "ALTER TABLE instances ADD COLUMN series_time TEXT",
     "ALTER TABLE instances ADD COLUMN content_date TEXT",
     "ALTER TABLE instances ADD COLUMN content_time TEXT",
     "ALTER TABLE instances ADD COLUMN image_position_patient TEXT",
@@ -231,6 +235,8 @@ pub struct SeriesRow {
     pub modality: Option<String>,
     pub series_description: Option<String>,
     pub series_number: Option<String>,
+    pub series_date: Option<String>,
+    pub series_time: Option<String>,
 }
 
 pub struct InstanceRow {
@@ -286,6 +292,8 @@ pub struct InstanceMetadata {
     pub study_id: Option<String>,
     pub series_number: Option<String>,
     pub series_description: Option<String>,
+    pub series_date: Option<String>,
+    pub series_time: Option<String>,
     pub modality: Option<String>,
     pub instance_number: Option<String>,
     pub content_date: Option<String>,
@@ -328,6 +336,8 @@ pub struct CfindFilters {
     pub series_description: Option<String>,
     pub series_instance_uid: Option<String>,
     pub series_number: Option<String>,
+    pub series_date: Option<String>,
+    pub series_time: Option<String>,
     pub sop_class_uid: Option<String>,
     pub sop_instance_uid: Option<String>,
     pub instance_number: Option<String>,
@@ -396,10 +406,12 @@ impl ArchiveStore {
                 dose_type, dose_summation_type, dose_grid_scaling,
                 structure_set_label, structure_set_name, structure_set_date, structure_set_time,
                 rt_plan_label, rt_plan_name, rt_plan_date, rt_plan_time,
-                rt_plan_geometry, plan_intent, treatment_site
+                rt_plan_geometry, plan_intent, treatment_site,
+                series_date, series_time
             ) VALUES (
                 ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,
-                ?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,?38
+                ?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,?38,
+                ?39,?40
             )",
             rusqlite::params![
                 meta.sop_instance_uid, meta.sop_class_uid, transfer_syntax, file_path_str,
@@ -415,6 +427,7 @@ impl ArchiveStore {
                 meta.structure_set_date, meta.structure_set_time,
                 meta.rt_plan_label, meta.rt_plan_name, meta.rt_plan_date, meta.rt_plan_time,
                 meta.rt_plan_geometry, meta.plan_intent, meta.treatment_site,
+                meta.series_date, meta.series_time,
             ],
         ).context("Failed to insert instance into archive DB")?;
 
@@ -484,6 +497,8 @@ impl ArchiveStore {
         add_text_filter("series_description", &f.series_description, &mut wheres, &mut params);
         add_text_filter("series_instance_uid", &f.series_instance_uid, &mut wheres, &mut params);
         add_text_filter("series_number", &f.series_number, &mut wheres, &mut params);
+        add_range_filter("series_date", &f.series_date, &mut wheres, &mut params);
+        add_range_filter("series_time", &f.series_time, &mut wheres, &mut params);
 
         let where_str = if wheres.is_empty() { "1".to_string() } else { wheres.join(" AND ") };
         // Group by series and aggregate the rest: DISTINCT would emit duplicate rows
@@ -492,7 +507,8 @@ impl ArchiveStore {
         let sql = format!(
             "SELECT series_instance_uid,
              MAX(study_instance_uid), MAX(modality),
-             MAX(series_description), MAX(series_number)
+             MAX(series_description), MAX(series_number),
+             MAX(series_date), MAX(series_time)
              FROM instances WHERE {} GROUP BY series_instance_uid",
             where_str
         );
@@ -506,6 +522,8 @@ impl ArchiveStore {
                 modality: row.get(2)?,
                 series_description: row.get(3)?,
                 series_number: row.get(4)?,
+                series_date: row.get(5)?,
+                series_time: row.get(6)?,
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
@@ -625,6 +643,8 @@ pub fn cfind_to_archive_filters(identifier: &InMemDicomObject) -> CfindFilters {
         series_description: tag_filter_value(identifier, TAG_SERIES_DESCRIPTION),
         series_instance_uid:tag_filter_value(identifier, TAG_SERIES_INSTANCE_UID),
         series_number:      tag_filter_value(identifier, TAG_SERIES_NUMBER),
+        series_date:        tag_filter_value(identifier, TAG_SERIES_DATE),
+        series_time:        tag_filter_value(identifier, TAG_SERIES_TIME),
         sop_class_uid:      tag_filter_value(identifier, TAG_SOP_CLASS_UID),
         sop_instance_uid:   tag_filter_value(identifier, TAG_SOP_INSTANCE_UID),
         instance_number:    tag_filter_value(identifier, TAG_INSTANCE_NUMBER),
@@ -682,6 +702,8 @@ pub fn series_row_to_cfind_dataset(row: &SeriesRow, req: &HashSet<Tag>) -> Resul
     if req.contains(&TAG_MODALITY)           { obj.put(elem_opt(TAG_MODALITY,           VR::CS, row.modality.as_deref())); }
     if req.contains(&TAG_SERIES_DESCRIPTION) { obj.put(elem_opt(TAG_SERIES_DESCRIPTION, VR::LO, row.series_description.as_deref())); }
     if req.contains(&TAG_SERIES_NUMBER)      { obj.put(elem_opt(TAG_SERIES_NUMBER,      VR::IS, row.series_number.as_deref())); }
+    if req.contains(&TAG_SERIES_DATE)        { obj.put(elem_opt(TAG_SERIES_DATE,        VR::DA, row.series_date.as_deref())); }
+    if req.contains(&TAG_SERIES_TIME)        { obj.put(elem_opt(TAG_SERIES_TIME,        VR::TM, row.series_time.as_deref())); }
     Ok(obj)
 }
 
@@ -735,6 +757,8 @@ pub fn extract_instance_metadata(obj: &InMemDicomObject) -> Result<InstanceMetad
         study_id:                optional_str(obj, TAG_STUDY_ID),
         series_number:           optional_str(obj, TAG_SERIES_NUMBER),
         series_description:      optional_str(obj, TAG_SERIES_DESCRIPTION),
+        series_date:             optional_str(obj, TAG_SERIES_DATE),
+        series_time:             optional_str(obj, TAG_SERIES_TIME),
         modality:                optional_str(obj, TAG_MODALITY),
         instance_number:         optional_str(obj, TAG_INSTANCE_NUMBER),
         content_date:            optional_str(obj, TAG_CONTENT_DATE),

@@ -60,6 +60,10 @@ pub struct SeriesQueryParams {
     pub series_number: Option<String>,
     #[serde(rename = "SeriesDescription")]
     pub series_description: Option<String>,
+    #[serde(rename = "SeriesDate")]
+    pub series_date: Option<String>,
+    #[serde(rename = "SeriesTime")]
+    pub series_time: Option<String>,
     #[serde(rename = "PerformedProcedureStepStartDate")]
     pub performed_procedure_step_start_date: Option<String>,
 }
@@ -105,6 +109,8 @@ pub fn build_series_identifier(study_uid: &str, params: &SeriesQueryParams) -> V
     elements.push((0x0008, 0x0052, encode_str("SERIES")));
     elements.push((0x0020, 0x000D, encode_uid(study_uid)));
 
+    push_str(&mut elements, 0x0008, 0x0021, params.series_date.as_deref());
+    push_str(&mut elements, 0x0008, 0x0031, params.series_time.as_deref());
     push_str(&mut elements, 0x0008, 0x0060, params.modality.as_deref());
     push_str(&mut elements, 0x0008, 0x103E, params.series_description.as_deref());
     push_uid(&mut elements, 0x0020, 0x000E, params.series_instance_uid.as_deref());
@@ -231,6 +237,26 @@ mod tests {
         };
         let bytes = build_series_identifier("1.2.3", &params);
         assert_eq!(tag_str(&decode(&bytes), Tag(0x0008, 0x0060)), "CT");
+    }
+
+    #[test]
+    fn series_identifier_series_date_param_sets_tag() {
+        let params = SeriesQueryParams {
+            series_date: Some("20240315".to_string()),
+            ..Default::default()
+        };
+        let bytes = build_series_identifier("1.2.3", &params);
+        assert_eq!(tag_str(&decode(&bytes), Tag(0x0008, 0x0021)), "20240315");
+    }
+
+    #[test]
+    fn series_identifier_requests_series_date_time_as_return_keys() {
+        // With no SeriesDate/SeriesTime filter, the tags must still be present
+        // (empty) so QIDO responses carry them back.
+        let bytes = build_series_identifier("1.2.3", &SeriesQueryParams::default());
+        let obj = decode(&bytes);
+        assert!(obj.element(Tag(0x0008, 0x0021)).is_ok(), "SeriesDate return key missing");
+        assert!(obj.element(Tag(0x0008, 0x0031)).is_ok(), "SeriesTime return key missing");
     }
 
     #[test]

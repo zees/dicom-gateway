@@ -193,6 +193,8 @@ pub fn study_return_attrs() -> Vec<(u16, u16, Vec<u8>)> {
 
 pub fn series_return_attrs() -> Vec<(u16, u16, Vec<u8>)> {
     vec![
+        (0x0008, 0x0021, encode_empty()), // SeriesDate
+        (0x0008, 0x0031, encode_empty()), // SeriesTime
         (0x0008, 0x0060, encode_empty()), // Modality
         (0x0008, 0x103E, encode_empty()), // SeriesDescription
         (0x0020, 0x0011, encode_empty()), // SeriesNumber
