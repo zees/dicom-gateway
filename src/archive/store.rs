@@ -17,11 +17,14 @@
 
 use anyhow::{anyhow, Context, Result};
 use dicom_core::{DataElement, PrimitiveValue, Tag, VR};
+use dicom_object::meta::{FileMetaTable, FileMetaTableBuilder};
 use dicom_object::InMemDicomObject;
 use dicom_transfer_syntax_registry::entries::{EXPLICIT_VR_LITTLE_ENDIAN, IMPLICIT_VR_LITTLE_ENDIAN};
+use dicom_transfer_syntax_registry::{TransferSyntaxIndex, TransferSyntaxRegistry};
 use rusqlite::Connection;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    io::Cursor,
     path::{Path, PathBuf},
     sync::{Condvar, Mutex},
 };
@@ -397,7 +400,11 @@ impl ArchiveStore {
             .with_context(|| format!("Cannot create directory: {}", file_dir.display()))?;
 
         let file_path = file_dir.join(format!("{}.dcm", sanitize_uid(&meta.sop_instance_uid)));
-        std::fs::write(&file_path, raw_bytes)
+        // Persist as a self-describing Part-10 file (preamble + File Meta +
+        // dataset) so the transfer syntax lives on disk and the file is readable
+        // by any DICOM tool. The dataset bytes are copied verbatim — no re-encode.
+        let part10 = wrap_part10(raw_bytes, transfer_syntax, &meta.sop_class_uid, &meta.sop_instance_uid)?;
+        std::fs::write(&file_path, &part10)
             .with_context(|| format!("Cannot write DICOM file: {}", file_path.display()))?;
         debug!(path = %file_path.display(), "DICOM file written");
 
@@ -519,15 +526,17 @@ impl ArchiveStore {
         Ok(stats)
     }
 
-    /// Read a bare-dataset `.dcm` file, infer its transfer syntax, extract its
+    /// Read a stored `.dcm` file, determine its transfer syntax, extract its
     /// metadata, and insert a DB row pointing at the existing path (no rewrite).
+    /// Handles both current Part-10 files (TS read from the File Meta group) and
+    /// legacy bare-dataset files (TS inferred).
     fn index_existing_file(&self, path: &Path) -> Result<()> {
         let bytes = std::fs::read(path)
             .with_context(|| format!("Cannot read archive file: {}", path.display()))?;
-        let (obj, ts) = decode_bare_dataset(&bytes)?;
+        let (obj, ts) = decode_stored_dataset(&bytes)?;
         let meta = extract_instance_metadata(&obj)?;
-        self.insert_row(&path.to_string_lossy(), ts, &meta)?;
-        debug!(path = %path.display(), ts, "Indexed existing archive file");
+        self.insert_row(&path.to_string_lossy(), &ts, &meta)?;
+        debug!(path = %path.display(), ts = %ts, "Indexed existing archive file");
         Ok(())
     }
 
@@ -1046,10 +1055,82 @@ pub struct ReconcileStats {
     pub errors: usize,
 }
 
-/// Decode a bare DICOM dataset (no Part-10 file-meta header) whose transfer
-/// syntax is unknown, as written by [`ArchiveStore::store_instance`].
+/// Wrap a bare dataset (already encoded in `transfer_syntax`) into a Part-10
+/// byte stream: 128-byte preamble + `DICM` + File Meta group + the dataset
+/// copied verbatim. No re-encoding of the dataset occurs, so the exact stored
+/// bytes (including any encapsulated pixel data) are preserved.
+fn wrap_part10(
+    dataset: &[u8],
+    transfer_syntax: &str,
+    sop_class_uid: &str,
+    sop_instance_uid: &str,
+) -> Result<Vec<u8>> {
+    let meta = FileMetaTableBuilder::new()
+        .media_storage_sop_class_uid(sop_class_uid)
+        .media_storage_sop_instance_uid(sop_instance_uid)
+        .transfer_syntax(transfer_syntax)
+        .build()
+        .context("Failed to build DICOM File Meta")?;
+    let mut out = Vec::with_capacity(132 + dataset.len() + 64);
+    out.extend_from_slice(&[0u8; 128]); // preamble
+    out.extend_from_slice(b"DICM");
+    meta.write(&mut out).context("Failed to write DICOM File Meta")?;
+    out.extend_from_slice(dataset);
+    Ok(out)
+}
+
+/// If `bytes` is a Part-10 stream (128-byte preamble + `DICM` + File Meta
+/// group), parse the header and return `(transfer_syntax_uid, dataset_offset)`.
+/// Returns `None` for a legacy bare dataset (no preamble/`DICM`), so files
+/// written before the Part-10 switch are handled transparently.
+fn parse_part10_header(bytes: &[u8]) -> Option<(String, usize)> {
+    if bytes.len() < 132 || &bytes[128..132] != b"DICM" {
+        return None;
+    }
+    // `FileMetaTable::from_reader` expects the reader positioned at `DICM`.
+    let mut cursor = Cursor::new(&bytes[128..]);
+    let meta = FileMetaTable::from_reader(&mut cursor).ok()?;
+    Some((meta.transfer_syntax().to_string(), 128 + cursor.position() as usize))
+}
+
+/// Read a stored archive file and return just the bare dataset bytes (the
+/// in-message representation the retrieval paths expect). Part-10 files are
+/// unwrapped; legacy bare files are returned unchanged.
+pub fn read_instance_bytes(path: &Path) -> Result<Vec<u8>> {
+    let bytes = std::fs::read(path)
+        .with_context(|| format!("Cannot read archive file: {}", path.display()))?;
+    Ok(match parse_part10_header(&bytes) {
+        Some((_, offset)) => bytes[offset..].to_vec(),
+        None => bytes,
+    })
+}
+
+/// Decode a stored archive file into an object plus its transfer syntax UID,
+/// used by the reconcile indexer. For Part-10 files the transfer syntax is read
+/// authoritatively from the File Meta group; for legacy bare files it is
+/// inferred via [`decode_bare_dataset`].
+fn decode_stored_dataset(bytes: &[u8]) -> Result<(InMemDicomObject, String)> {
+    match parse_part10_header(bytes) {
+        Some((ts_uid, offset)) => {
+            let fallback = IMPLICIT_VR_LITTLE_ENDIAN.erased();
+            let ts_obj = TransferSyntaxRegistry.get(&ts_uid).unwrap_or(&fallback);
+            let obj = InMemDicomObject::read_dataset_with_ts(Cursor::new(&bytes[offset..]), ts_obj)
+                .map_err(|e| anyhow!("Failed to decode Part-10 dataset ({ts_uid}): {e}"))?;
+            Ok((obj, ts_uid))
+        }
+        None => {
+            let (obj, ts) = decode_bare_dataset(bytes)?;
+            Ok((obj, ts.to_string()))
+        }
+    }
+}
+
+/// Decode a *legacy* bare DICOM dataset (no Part-10 file-meta header) whose
+/// transfer syntax is unknown — as written by this broker before the Part-10
+/// storage switch. New files carry their transfer syntax in the File Meta
+/// group and never reach this path.
 ///
-/// The broker only stores uncompressed datasets (DIMSE negotiates Explicit /
+/// The broker only stored uncompressed datasets (DIMSE negotiates Explicit /
 /// Implicit VR LE; DICOMWeb STOW datasets whose non-pixel elements are always
 /// Explicit VR LE), so we try Explicit VR LE first, then Implicit VR LE, and
 /// accept the first that both decodes and carries the four required UIDs.

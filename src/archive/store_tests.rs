@@ -656,8 +656,51 @@ fn sanitize_uid_removes_special_chars() {
 // ── reconcile_with_filesystem ─────────────────────────────────────────────
 
 #[test]
-fn reconcile_indexes_bare_files_into_empty_db() {
-    // Files on disk (as this broker wrote them), but the DB knows nothing.
+fn store_instance_writes_part10_and_reads_back_bare() {
+    // store_instance must persist a self-describing Part-10 file, and
+    // read_instance_bytes must return exactly the original dataset payload.
+    let (store, _dir) = open_temp();
+    let obj = minimal_dataset("sop.1", "1.2.3", "study.1", "series.1");
+    let meta = minimal_meta("sop.1", "1.2.3", "study.1", "series.1");
+    use dicom_transfer_syntax_registry::entries::EXPLICIT_VR_LITTLE_ENDIAN;
+    let mut dataset = Vec::new();
+    obj.write_dataset_with_ts(&mut dataset, &EXPLICIT_VR_LITTLE_ENDIAN.erased()).unwrap();
+    store.store_instance(&dataset, "1.2.840.10008.1.2.1", &meta).unwrap();
+
+    let path = store.get_instance("sop.1").unwrap()[0].file_path.clone();
+    let on_disk = std::fs::read(&path).unwrap();
+    // Standard Part-10: 128-byte preamble then the DICM magic.
+    assert_eq!(&on_disk[128..132], b"DICM");
+    assert!(on_disk.len() > 132 + dataset.len(), "meta group must be present");
+    // Round-trip: the retrieval path recovers the exact dataset bytes.
+    assert_eq!(read_instance_bytes(&path).unwrap(), dataset);
+}
+
+#[test]
+fn reconcile_reads_transfer_syntax_from_part10_meta() {
+    // A Part-10 file written by store_instance, then the DB is wiped: reconcile
+    // must re-index it, reading the TS from the File Meta group (no inference).
+    let (store, _dir) = open_temp();
+    let obj = minimal_dataset("sop.p", "1.2.3", "study.p", "series.p");
+    let meta = minimal_meta("sop.p", "1.2.3", "study.p", "series.p");
+    use dicom_transfer_syntax_registry::entries::IMPLICIT_VR_LITTLE_ENDIAN;
+    let mut dataset = Vec::new();
+    obj.write_dataset_with_ts(&mut dataset, &IMPLICIT_VR_LITTLE_ENDIAN.erased()).unwrap();
+    store.store_instance(&dataset, "1.2.840.10008.1.2", &meta).unwrap();
+    // Wipe the index, leaving only the Part-10 file on disk.
+    store.delete_instance("sop.p").unwrap();
+    assert!(store.get_instance("sop.p").unwrap().is_empty());
+
+    let stats = store.reconcile_with_filesystem().unwrap();
+    assert_eq!((stats.added, stats.pruned, stats.errors), (1, 0, 0));
+    let stored = store.get_instance("sop.p").unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].transfer_syntax, "1.2.840.10008.1.2");
+}
+
+#[test]
+fn reconcile_indexes_legacy_bare_files_into_empty_db() {
+    // Files on disk in the pre-Part-10 bare-dataset format, DB knows nothing.
     let (store, dir) = open_temp();
     let meta = minimal_meta("sop.1", "1.2.840.10008.5.1.4.1.1.2", "study.1", "series.1");
     let obj = minimal_dataset("sop.1", "1.2.840.10008.5.1.4.1.1.2", "study.1", "series.1");

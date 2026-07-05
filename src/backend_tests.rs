@@ -98,12 +98,18 @@ async fn local_archive_store_then_retrieve_by_study_uid() {
     let dir = tempfile::tempdir().unwrap();
     let backend = archive_backend(dir.path()).await;
 
-    backend.store(&minimal_instance(), None).await.unwrap();
+    let original = minimal_instance();
+    backend.store(&original, None).await.unwrap();
 
     let id = InstanceId::Study { study_uid: "1.2.3".to_string() };
     let mut rx = backend.retrieve(&id, None).await.unwrap();
     let instance = rx.recv().await.unwrap().unwrap();
     assert_eq!(instance.sop_instance_uid, "1.2.3.4.5");
+    // The archive now persists Part-10 on disk, but retrieval must hand back the
+    // exact bare dataset bytes and transfer syntax that were stored (the message
+    // representation), i.e. the wrap-on-write / strip-on-read is lossless.
+    assert_eq!(instance.transfer_syntax, original.transfer_syntax);
+    assert_eq!(instance.bytes, original.bytes);
     assert!(rx.recv().await.is_none());
 }
 
