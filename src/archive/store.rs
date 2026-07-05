@@ -432,8 +432,8 @@ impl ArchiveStore {
         add_text_filter("patient_id", &f.patient_id, &mut wheres, &mut params);
         add_text_filter("patient_birth_date", &f.patient_birth_date, &mut wheres, &mut params);
         add_text_filter("patient_sex", &f.patient_sex, &mut wheres, &mut params);
-        add_date_filter("study_date", &f.study_date, &mut wheres, &mut params);
-        add_text_filter("study_time", &f.study_time, &mut wheres, &mut params);
+        add_range_filter("study_date", &f.study_date, &mut wheres, &mut params);
+        add_range_filter("study_time", &f.study_time, &mut wheres, &mut params);
         add_text_filter("accession_number", &f.accession_number, &mut wheres, &mut params);
         add_text_filter("study_description", &f.study_description, &mut wheres, &mut params);
         add_text_filter("study_id", &f.study_id, &mut wheres, &mut params);
@@ -812,7 +812,10 @@ fn add_text_filter(
     params.push(pattern);
 }
 
-fn add_date_filter(
+// Range matching for DICOM DA (YYYYMMDD) and TM (HHMMSS) values. Both are
+// zero-padded and lexicographically ordered, so SQL BETWEEN/<=/>= work directly.
+// Non-range values fall through to the LIKE/exact text matcher.
+fn add_range_filter(
     field: &str,
     val: &Option<String>,
     wheres: &mut Vec<String>,

@@ -194,6 +194,22 @@ fn find_studies_date_open_start() {
 }
 
 #[test]
+fn find_studies_time_range_inclusive() {
+    let (store, _dir) = open_temp();
+    for (i, time) in ["083000", "093000", "103000"].iter().enumerate() {
+        let mut m = minimal_meta(&format!("sop.{i}"), "1.2.3", &format!("study.{i}"), &format!("s.{i}"));
+        m.study_time = Some(time.to_string());
+        store.store_instance(b"x", "1.2.840.10008.1.2.1", &m).unwrap();
+    }
+    // "090000-100000" matches 093000 only
+    let rows = store.find_studies(&CfindFilters {
+        study_time: Some("090000-100000".into()), ..no_filters()
+    }).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].study_time.as_deref(), Some("093000"));
+}
+
+#[test]
 fn find_studies_fills_study_description_from_any_instance() {
     let (store, _dir) = open_temp();
     // Instance from the first series lacks a Study Description; stored first to mimic
