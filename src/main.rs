@@ -29,7 +29,7 @@ pub use app_state::AppState;
 use anyhow::{anyhow, Result};
 use clap::{Parser, Subcommand};
 use std::{path::{Path, PathBuf}, sync::{atomic::{AtomicBool, Ordering}, Arc}};
-use tracing::info;
+use tracing::{info, warn};
 use tracing_subscriber::{fmt, EnvFilter, Layer, layer::SubscriberExt, util::SubscriberInitExt};
 use x509_parser::{extensions::GeneralName, prelude::parse_x509_certificate};
 
@@ -222,6 +222,7 @@ pub async fn run_frontend(
                         crate::archive::store::ArchiveStore::open(dir)
                     })?);
                     broker.set_archive_store(Arc::clone(&store));
+                    spawn_archive_reconcile(&store);
                     Backend::LocalArchive(store)
                 }
                 BackendMode::DicomWeb => {
@@ -260,6 +261,7 @@ pub async fn run_frontend(
                 crate::archive::store::ArchiveStore::open(arc_cfg.dir.clone())
             })?);
             broker.set_archive_store(Arc::clone(&store));
+            spawn_archive_reconcile(&store);
             info!(dir = %arc_cfg.dir.display(), "Backend: local archive (shared)");
 
             let fe_cfg = config.frontend.dicomweb.clone()
@@ -362,6 +364,22 @@ fn restart_process() -> ! {
     }
 }
 
+/// Spawn a background task that reconciles the archive DB against the `.dcm`
+/// files on disk, self-healing a lost, empty, or stale index at startup. Runs
+/// off the frontends' critical path, so servers begin accepting requests
+/// immediately while the scan proceeds concurrently.
+fn spawn_archive_reconcile(store: &Arc<archive::store::ArchiveStore>) {
+    let store = Arc::clone(store);
+    tokio::spawn(async move {
+        match tokio::task::spawn_blocking(move || store.reconcile_with_filesystem()).await {
+            Ok(Ok(stats)) => info!(added = stats.added, pruned = stats.pruned,
+                                   errors = stats.errors, "Archive reconcile complete"),
+            Ok(Err(e)) => warn!(error = %e, "Archive reconcile failed"),
+            Err(e)     => warn!(error = %e, "Archive reconcile task panicked"),
+        }
+    });
+}
+
 /// Build the backend for the DIMSE SCP frontend from config.
 fn build_scp_backend(config: &config::Config, broker: &Arc<BrokerState>) -> Result<Backend> {
     match config.backend.mode {
@@ -393,6 +411,7 @@ fn build_scp_backend(config: &config::Config, broker: &Arc<BrokerState>) -> Resu
                 crate::archive::store::ArchiveStore::open(arc_cfg.dir.clone())
             })?);
             broker.set_archive_store(Arc::clone(&store));
+            spawn_archive_reconcile(&store);
             Ok(Backend::LocalArchive(store))
         }
     }

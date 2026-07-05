@@ -64,6 +64,31 @@ fn minimal_instance_row(sop_uid: &str, sop_class: &str, study_uid: &str, series_
     }
 }
 
+/// Build a minimal encodable dataset carrying the four required UIDs.
+fn minimal_dataset(sop_uid: &str, sop_class: &str, study_uid: &str, series_uid: &str) -> InMemDicomObject {
+    use crate::dimse::scp::mapping::{TAG_SOP_CLASS_UID, TAG_SOP_INSTANCE_UID};
+    let mut obj = InMemDicomObject::new_empty();
+    obj.put(elem_str(TAG_SOP_CLASS_UID, VR::UI, sop_class));
+    obj.put(elem_str(TAG_SOP_INSTANCE_UID, VR::UI, sop_uid));
+    obj.put(elem_str(TAG_STUDY_INSTANCE_UID, VR::UI, study_uid));
+    obj.put(elem_str(TAG_SERIES_INSTANCE_UID, VR::UI, series_uid));
+    obj
+}
+
+/// Encode `obj` as a bare dataset (no Part-10 meta) and write it to the exact
+/// path `store_instance` would use, mimicking a file this broker wrote earlier.
+fn write_bare_file(dir: &std::path::Path, obj: &InMemDicomObject, meta: &InstanceMetadata, explicit: bool) -> std::path::PathBuf {
+    use dicom_transfer_syntax_registry::entries::{EXPLICIT_VR_LITTLE_ENDIAN, IMPLICIT_VR_LITTLE_ENDIAN};
+    let ts = if explicit { EXPLICIT_VR_LITTLE_ENDIAN.erased() } else { IMPLICIT_VR_LITTLE_ENDIAN.erased() };
+    let mut buf = Vec::new();
+    obj.write_dataset_with_ts(&mut buf, &ts).unwrap();
+    let file_dir = dir.join(sanitize_uid(&meta.study_instance_uid)).join(sanitize_uid(&meta.series_instance_uid));
+    std::fs::create_dir_all(&file_dir).unwrap();
+    let path = file_dir.join(format!("{}.dcm", sanitize_uid(&meta.sop_instance_uid)));
+    std::fs::write(&path, &buf).unwrap();
+    path
+}
+
 // ── open / ping ───────────────────────────────────────────────────────────
 
 #[test]
@@ -626,4 +651,87 @@ fn sanitize_uid_keeps_alphanumeric_and_dots() {
 #[test]
 fn sanitize_uid_removes_special_chars() {
     assert_eq!(sanitize_uid("1.2/3\\4 5"), "1.2345");
+}
+
+// ── reconcile_with_filesystem ─────────────────────────────────────────────
+
+#[test]
+fn reconcile_indexes_bare_files_into_empty_db() {
+    // Files on disk (as this broker wrote them), but the DB knows nothing.
+    let (store, dir) = open_temp();
+    let meta = minimal_meta("sop.1", "1.2.840.10008.5.1.4.1.1.2", "study.1", "series.1");
+    let obj = minimal_dataset("sop.1", "1.2.840.10008.5.1.4.1.1.2", "study.1", "series.1");
+    write_bare_file(dir.path(), &obj, &meta, /* explicit */ true);
+
+    assert!(store.find_studies(&no_filters()).unwrap().is_empty());
+    let stats = store.reconcile_with_filesystem().unwrap();
+    assert_eq!((stats.added, stats.pruned, stats.errors), (1, 0, 0));
+
+    let studies = store.find_studies(&no_filters()).unwrap();
+    assert_eq!(studies.len(), 1);
+    assert_eq!(studies[0].study_instance_uid, "study.1");
+    // Transfer syntax inferred as Explicit VR LE and recorded for retrieval.
+    let stored = store.get_instance("sop.1").unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].transfer_syntax, "1.2.840.10008.1.2.1");
+}
+
+#[test]
+fn reconcile_infers_implicit_vr_le() {
+    let (store, dir) = open_temp();
+    let meta = minimal_meta("sop.i", "1.2.3", "study.i", "series.i");
+    let obj = minimal_dataset("sop.i", "1.2.3", "study.i", "series.i");
+    write_bare_file(dir.path(), &obj, &meta, /* explicit */ false);
+
+    assert_eq!(store.reconcile_with_filesystem().unwrap().added, 1);
+    let stored = store.get_instance("sop.i").unwrap();
+    assert_eq!(stored[0].transfer_syntax, "1.2.840.10008.1.2");
+}
+
+#[test]
+fn reconcile_prunes_rows_whose_files_are_gone() {
+    let (store, _dir) = open_temp();
+    store.store_instance(b"real-bytes-ignored", "1.2.840.10008.1.2.1",
+        &minimal_meta("sop.gone", "1.2.3", "study.1", "series.1")).unwrap();
+    // Delete the file behind the row, leaving the DB stale.
+    let path = store.get_instance("sop.gone").unwrap()[0].file_path.clone();
+    std::fs::remove_file(&path).unwrap();
+
+    let stats = store.reconcile_with_filesystem().unwrap();
+    assert_eq!((stats.added, stats.pruned, stats.errors), (0, 1, 0));
+    assert!(store.get_instance("sop.gone").unwrap().is_empty());
+}
+
+#[test]
+fn reconcile_is_noop_when_index_matches_disk() {
+    // A file stored normally: file on disk AND row in DB. Reconcile must not
+    // touch it (path already indexed → skipped without decoding the bytes).
+    let (store, _dir) = open_temp();
+    let obj = minimal_dataset("sop.1", "1.2.3", "study.1", "series.1");
+    let meta = minimal_meta("sop.1", "1.2.3", "study.1", "series.1");
+    // Encode real bytes so store_instance writes a decodable file.
+    use dicom_transfer_syntax_registry::entries::EXPLICIT_VR_LITTLE_ENDIAN;
+    let mut buf = Vec::new();
+    obj.write_dataset_with_ts(&mut buf, &EXPLICIT_VR_LITTLE_ENDIAN.erased()).unwrap();
+    store.store_instance(&buf, "1.2.840.10008.1.2.1", &meta).unwrap();
+
+    let stats = store.reconcile_with_filesystem().unwrap();
+    assert_eq!((stats.added, stats.pruned, stats.errors), (0, 0, 0));
+    assert_eq!(store.find_studies(&no_filters()).unwrap().len(), 1);
+}
+
+#[test]
+fn reconcile_counts_undecodable_file_as_error() {
+    let (store, dir) = open_temp();
+    // A good file plus a junk .dcm that cannot be decoded.
+    let meta = minimal_meta("sop.ok", "1.2.3", "study.1", "series.1");
+    let obj = minimal_dataset("sop.ok", "1.2.3", "study.1", "series.1");
+    write_bare_file(dir.path(), &obj, &meta, true);
+    let junk_dir = dir.path().join("study.1").join("series.1");
+    std::fs::write(junk_dir.join("garbage.dcm"), b"not a dicom dataset at all").unwrap();
+
+    let stats = store.reconcile_with_filesystem().unwrap();
+    assert_eq!(stats.added, 1);
+    assert_eq!(stats.errors, 1);
+    assert!(store.get_instance("sop.ok").unwrap().len() == 1);
 }

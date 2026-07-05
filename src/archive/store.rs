@@ -18,13 +18,14 @@
 use anyhow::{anyhow, Context, Result};
 use dicom_core::{DataElement, PrimitiveValue, Tag, VR};
 use dicom_object::InMemDicomObject;
+use dicom_transfer_syntax_registry::entries::{EXPLICIT_VR_LITTLE_ENDIAN, IMPLICIT_VR_LITTLE_ENDIAN};
 use rusqlite::Connection;
 use std::{
-    collections::{HashSet, VecDeque},
-    path::PathBuf,
+    collections::{HashMap, HashSet, VecDeque},
+    path::{Path, PathBuf},
     sync::{Condvar, Mutex},
 };
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::dimse::scp::mapping::{
     TAG_ACCESSION_NUMBER, TAG_COLUMNS, TAG_CONTENT_DATE, TAG_CONTENT_TIME,
@@ -401,6 +402,18 @@ impl ArchiveStore {
         debug!(path = %file_path.display(), "DICOM file written");
 
         let file_path_str = file_path.to_string_lossy().to_string();
+        self.insert_row(&file_path_str, transfer_syntax, meta)?;
+
+        info!(sop_instance = %meta.sop_instance_uid, study = %meta.study_instance_uid,
+              "Instance stored in archive");
+        Ok(())
+    }
+
+    /// Insert (or replace) a single instance row pointing at `file_path`. Unlike
+    /// [`store_instance`](Self::store_instance) this performs no filesystem write —
+    /// it is used both by `store_instance` (after it writes the file) and by the
+    /// startup reconcile, which indexes files already on disk.
+    fn insert_row(&self, file_path: &str, transfer_syntax: &str, meta: &InstanceMetadata) -> Result<()> {
         let conn = self.db.get()?;
         conn.execute(
             "INSERT OR REPLACE INTO instances (
@@ -421,7 +434,7 @@ impl ArchiveStore {
                 ?39,?40,?41
             )",
             rusqlite::params![
-                meta.sop_instance_uid, meta.sop_class_uid, transfer_syntax, file_path_str,
+                meta.sop_instance_uid, meta.sop_class_uid, transfer_syntax, file_path,
                 meta.study_instance_uid, meta.study_date, meta.study_time,
                 meta.accession_number, meta.study_description, meta.study_id,
                 meta.patient_name, meta.patient_id, meta.patient_birth_date, meta.patient_sex,
@@ -437,9 +450,84 @@ impl ArchiveStore {
                 meta.series_date, meta.series_time, meta.patient_age,
             ],
         ).context("Failed to insert instance into archive DB")?;
+        Ok(())
+    }
 
-        info!(sop_instance = %meta.sop_instance_uid, study = %meta.study_instance_uid,
-              "Instance stored in archive");
+    /// Delete the row for a single SOP Instance UID. Used by the reconcile prune
+    /// pass when a file has disappeared from disk.
+    fn delete_instance(&self, sop_instance_uid: &str) -> Result<()> {
+        let conn = self.db.get()?;
+        conn.execute(
+            "DELETE FROM instances WHERE sop_instance_uid = ?1",
+            rusqlite::params![sop_instance_uid],
+        )?;
+        Ok(())
+    }
+
+    // ── Startup reconcile ────────────────────────────────────────────────────
+
+    /// Reconcile the `instances` table against the `.dcm` files on disk.
+    ///
+    /// Two-way sync used at startup so a lost, empty, or stale database is
+    /// rebuilt from whatever this broker previously wrote to `self.dir`:
+    /// * files present on disk but missing from the DB are indexed (added);
+    /// * DB rows whose file has disappeared are pruned.
+    ///
+    /// Files are stored as bare datasets (no Part-10 meta), so the transfer
+    /// syntax is not recorded in the file; it is inferred (Explicit vs Implicit
+    /// VR LE) — see [`decode_bare_dataset`]. Per-file failures are logged and
+    /// counted in [`ReconcileStats::errors`] without aborting the scan.
+    pub fn reconcile_with_filesystem(&self) -> Result<ReconcileStats> {
+        let mut stats = ReconcileStats::default();
+
+        // 1. Snapshot the current index: sop_uid -> file_path, plus the set of
+        //    already-indexed paths (so unchanged files are skipped without decoding).
+        let indexed: HashMap<String, String> = {
+            let conn = self.db.get()?;
+            let mut stmt = conn.prepare("SELECT sop_instance_uid, file_path FROM instances")?;
+            let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
+            rows.collect::<Result<HashMap<_, _>, _>>()?
+        };
+        let indexed_paths: HashSet<&str> = indexed.values().map(String::as_str).collect();
+
+        // 2. Prune: any indexed row whose file no longer exists on disk.
+        for (sop_uid, file_path) in &indexed {
+            if !Path::new(file_path).exists() {
+                self.delete_instance(sop_uid)?;
+                debug!(sop_instance = %sop_uid, path = %file_path, "Pruned missing archive file");
+                stats.pruned += 1;
+            }
+        }
+
+        // 3. Add: any *.dcm on disk not already indexed by path.
+        for file_path in walk_dcm_files(&self.dir) {
+            let path_str = file_path.to_string_lossy();
+            if indexed_paths.contains(path_str.as_ref()) {
+                continue; // already indexed and its file exists — nothing to do
+            }
+            match self.index_existing_file(&file_path) {
+                Ok(()) => stats.added += 1,
+                Err(e) => {
+                    warn!(path = %file_path.display(), error = %e, "Failed to index archive file");
+                    stats.errors += 1;
+                }
+            }
+        }
+
+        info!(added = stats.added, pruned = stats.pruned, errors = stats.errors,
+              dir = %self.dir.display(), "Archive reconcile complete");
+        Ok(stats)
+    }
+
+    /// Read a bare-dataset `.dcm` file, infer its transfer syntax, extract its
+    /// metadata, and insert a DB row pointing at the existing path (no rewrite).
+    fn index_existing_file(&self, path: &Path) -> Result<()> {
+        let bytes = std::fs::read(path)
+            .with_context(|| format!("Cannot read archive file: {}", path.display()))?;
+        let (obj, ts) = decode_bare_dataset(&bytes)?;
+        let meta = extract_instance_metadata(&obj)?;
+        self.insert_row(&path.to_string_lossy(), ts, &meta)?;
+        debug!(path = %path.display(), ts, "Indexed existing archive file");
         Ok(())
     }
 
@@ -943,6 +1031,72 @@ fn dicom_to_sql_like(value: &str) -> (String, bool) {
 
 fn sanitize_uid(uid: &str) -> String {
     uid.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '.').collect()
+}
+
+// ── Startup reconcile helpers ─────────────────────────────────────────────────
+
+/// Result of a [`ArchiveStore::reconcile_with_filesystem`] pass.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ReconcileStats {
+    /// Files found on disk and newly indexed in the DB.
+    pub added: usize,
+    /// DB rows removed because their file no longer exists.
+    pub pruned: usize,
+    /// Files that could not be read/decoded (logged, scan continued).
+    pub errors: usize,
+}
+
+/// Decode a bare DICOM dataset (no Part-10 file-meta header) whose transfer
+/// syntax is unknown, as written by [`ArchiveStore::store_instance`].
+///
+/// The broker only stores uncompressed datasets (DIMSE negotiates Explicit /
+/// Implicit VR LE; DICOMWeb STOW datasets whose non-pixel elements are always
+/// Explicit VR LE), so we try Explicit VR LE first, then Implicit VR LE, and
+/// accept the first that both decodes and carries the four required UIDs.
+/// Explicit-first plus that validation makes a wrong guess very unlikely.
+/// Returns the parsed object and the inferred transfer-syntax UID.
+fn decode_bare_dataset(bytes: &[u8]) -> Result<(InMemDicomObject, &'static str)> {
+    let candidates = [
+        (EXPLICIT_VR_LITTLE_ENDIAN.erased(), EXPLICIT_VR_LITTLE_ENDIAN.uid()),
+        (IMPLICIT_VR_LITTLE_ENDIAN.erased(), IMPLICIT_VR_LITTLE_ENDIAN.uid()),
+    ];
+    let mut last_err: Option<anyhow::Error> = None;
+    for (ts_obj, ts_uid) in &candidates {
+        match InMemDicomObject::read_dataset_with_ts(std::io::Cursor::new(bytes), ts_obj) {
+            // Require the mandatory UIDs to be present so a mis-decode under the
+            // wrong syntax (which yields garbage) is rejected in favour of the next.
+            Ok(obj) if extract_instance_metadata(&obj).is_ok() => return Ok((obj, ts_uid)),
+            Ok(_) => last_err = Some(anyhow!("decoded as {ts_uid} but required UIDs missing")),
+            Err(e) => last_err = Some(anyhow!("decode as {ts_uid} failed: {e}")),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow!("could not decode dataset")))
+}
+
+/// Recursively collect every `*.dcm` file under `root` (skipping the SQLite
+/// database files). Errors reading a directory are logged and skipped rather
+/// than aborting the whole walk.
+fn walk_dcm_files(root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(e) => {
+                warn!(path = %dir.display(), error = %e, "Cannot read archive directory");
+                continue;
+            }
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("dcm") {
+                out.push(path);
+            }
+        }
+    }
+    out
 }
 
 // ── FHIR Subscription persistence ────────────────────────────────────────────
