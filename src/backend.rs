@@ -29,7 +29,7 @@ use tracing::warn;
 pub mod tls;
 
 use crate::{
-    archive::store::ArchiveStore,
+    archive::ArchiveStore,
     config::{aet_implied_port, DicomWebConfig, DimseClientConfig, RetrieveMethod},
     dicomweb::client::{
         echo::echo_dicomweb, qido::QidoClient, stow::StowClient, wado::WadoClient,
@@ -230,7 +230,7 @@ impl BackendTrait for Backend {
             }
 
             Backend::LocalArchive(store) => {
-                use crate::archive::store::{
+                use crate::archive::{
                     cfind_to_archive_filters, instance_row_to_cfind_dataset,
                     requested_tags, series_row_to_cfind_dataset, study_row_to_cfind_dataset,
                 };
@@ -404,7 +404,7 @@ impl BackendTrait for Backend {
                         // Files are stored as Part-10; return the bare dataset
                         // bytes the message paths expect (legacy bare files pass
                         // through unchanged).
-                        let result = crate::archive::store::read_instance_bytes(&si.file_path)
+                        let result = crate::archive::read_instance_bytes(&si.file_path)
                             .map(|bytes| InstanceData {
                                 sop_class_uid: si.sop_class_uid,
                                 sop_instance_uid: si.sop_instance_uid,
@@ -462,7 +462,7 @@ impl BackendTrait for Backend {
                 Ok(())
             }
             Backend::LocalArchive(store) => {
-                use crate::archive::store::extract_instance_metadata;
+                use crate::archive::extract_instance_metadata;
                 let store = Arc::clone(store);
                 let bytes = instance.bytes.clone();
                 let ts = instance.transfer_syntax.clone();

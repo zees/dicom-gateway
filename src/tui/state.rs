@@ -19,7 +19,7 @@ use std::{
     time::{Instant, SystemTime},
 };
 
-use crate::archive::store::ArchiveStore;
+use crate::archive::ArchiveStore;
 
 // ── DIMSE SCP per-association state ───────────────────────────────────────────
 

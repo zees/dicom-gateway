@@ -6,7 +6,7 @@ use dicom_transfer_syntax_registry::entries::IMPLICIT_VR_LITTLE_ENDIAN;
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-use crate::archive::store::ArchiveStore;
+use crate::archive::ArchiveStore;
 use crate::config::DicomWebConfig;
 use crate::dicomweb::client::{qido::QidoClient, stow::StowClient, wado::WadoClient};
 

@@ -22,7 +22,7 @@ use ratatui::{
     widgets::{Block, Borders, Clear, Paragraph, Wrap},
 };
 
-use crate::archive::store::SubscriptionRow;
+use crate::archive::SubscriptionRow;
 
 use super::state::{BrokerState, LogLevel, TransferEntry};
 

@@ -26,7 +26,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::{
     app_state::AppState,
-    archive::store::CfindFilters,
+    archive::CfindFilters,
     backend::{tls, Backend},
     config::{FhirConfig, FhirOAuthConfig},
     tui::state::SubscriptionEvent,

@@ -229,7 +229,7 @@ pub async fn run_frontend(
                     info!(dir = %arc_cfg.dir.display(), "Backend: local archive");
                     let dir = arc_cfg.dir.clone();
                     let store = Arc::new(tokio::task::block_in_place(|| {
-                        crate::archive::store::ArchiveStore::open(dir)
+                        crate::archive::ArchiveStore::open(dir)
                     })?);
                     broker.set_archive_store(Arc::clone(&store));
                     spawn_archive_reconcile(&store);
@@ -268,7 +268,7 @@ pub async fn run_frontend(
             let arc_cfg = config.archive.as_ref()
                 .ok_or_else(|| anyhow!("[archive] section missing"))?;
             let store = Arc::new(tokio::task::block_in_place(|| {
-                crate::archive::store::ArchiveStore::open(arc_cfg.dir.clone())
+                crate::archive::ArchiveStore::open(arc_cfg.dir.clone())
             })?);
             broker.set_archive_store(Arc::clone(&store));
             spawn_archive_reconcile(&store);
@@ -386,7 +386,7 @@ fn restart_process() -> ! {
 /// files on disk, self-healing a lost, empty, or stale index at startup. Runs
 /// off the frontends' critical path, so servers begin accepting requests
 /// immediately while the scan proceeds concurrently.
-fn spawn_archive_reconcile(store: &Arc<archive::store::ArchiveStore>) {
+fn spawn_archive_reconcile(store: &Arc<archive::ArchiveStore>) {
     let store = Arc::clone(store);
     tokio::spawn(async move {
         match tokio::task::spawn_blocking(move || store.reconcile_with_filesystem()).await {
@@ -426,7 +426,7 @@ fn build_scp_backend(config: &config::Config, broker: &Arc<BrokerState>) -> Resu
                 .ok_or_else(|| anyhow!("[archive] section missing"))?;
             info!(dir = %arc_cfg.dir.display(), "Backend: local archive");
             let store = Arc::new(tokio::task::block_in_place(|| {
-                crate::archive::store::ArchiveStore::open(arc_cfg.dir.clone())
+                crate::archive::ArchiveStore::open(arc_cfg.dir.clone())
             })?);
             broker.set_archive_store(Arc::clone(&store));
             spawn_archive_reconcile(&store);

@@ -24,7 +24,7 @@ use serde::Deserialize;
 
 use crate::{
     app_state::AppState,
-    archive::store::{ArchiveStore, CfindFilters},
+    archive::{ArchiveStore, CfindFilters},
     backend::Backend,
 };
 use super::{

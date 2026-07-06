@@ -12,7 +12,7 @@
  */
 //! DICOM archive rows → FHIR R4 Patient / ImagingStudy resources.
 
-use crate::archive::store::{InstanceRow, SeriesRow, StudyRow};
+use crate::archive::{InstanceRow, SeriesRow, StudyRow};
 use super::types::{
     Coding, HumanName, Identifier, ImagingStudy, ImagingStudyInstance, ImagingStudySeries,
     Patient, Reference,

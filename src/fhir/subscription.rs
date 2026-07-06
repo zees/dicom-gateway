@@ -25,7 +25,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::{
     app_state::AppState,
-    archive::store::{CfindFilters, SubscriptionRow},
+    archive::{CfindFilters, SubscriptionRow},
     backend::Backend,
     tui::state::SubscriptionEvent,
 };
@@ -91,7 +91,7 @@ fn parse_subscription_criteria(criteria: &str) -> Result<&str, String> {
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
 #[allow(clippy::result_large_err)]
-fn require_archive(state: &AppState) -> Result<Arc<crate::archive::store::ArchiveStore>, Response> {
+fn require_archive(state: &AppState) -> Result<Arc<crate::archive::ArchiveStore>, Response> {
     match state.backend.as_ref() {
         Backend::LocalArchive(store) => Ok(Arc::clone(store)),
         _ => Err(fhir_error(
@@ -353,7 +353,7 @@ pub fn start_subscription_delivery_task(
 /// Build the list of (sub_id, headers, endpoint, bundle) to deliver for one event.
 /// Called inside block_in_place.
 fn process_event(
-    store: &crate::archive::store::ArchiveStore,
+    store: &crate::archive::ArchiveStore,
     event: &SubscriptionEvent,
     endpoint_url: Option<&str>,
 ) -> anyhow::Result<PendingDeliveries> {
@@ -424,7 +424,7 @@ fn process_event(
 
 async fn deliver(
     client: &reqwest::Client,
-    store: &crate::archive::store::ArchiveStore,
+    store: &crate::archive::ArchiveStore,
     sub_id: &str,
     extra_headers: &[String],
     endpoint: &str,
@@ -468,7 +468,7 @@ async fn deliver(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::archive::store::ArchiveStore;
+    use crate::archive::ArchiveStore;
     use crate::tui::state::{BrokerConfig, BrokerState};
     use axum::body::to_bytes;
     use tempfile::TempDir;

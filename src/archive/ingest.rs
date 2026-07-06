@@ -1,0 +1,108 @@
+/*
+ * DICOM Broker: A DICOM broker translating DIMSE <-> DICOMWeb
+ * Copyright (C) 2026 IHE-RO Tooling Group
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published by
+ * the Free Software Foundation, version 3.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY. See the GNU Affero General Public License
+ * for more details (https://www.gnu.org/licenses/).
+ */
+//! The write path: persisting an incoming instance to disk as a Part-10 file
+//! and (over)writing its row in the `instances` index, plus the low-level
+//! row insert/delete primitives shared with the startup reconcile.
+
+use anyhow::{Context, Result};
+use tracing::{debug, info};
+
+use super::part10::{sanitize_uid, wrap_part10};
+use super::rows::InstanceMetadata;
+use super::ArchiveStore;
+
+impl ArchiveStore {
+    pub fn store_instance(
+        &self,
+        raw_bytes: &[u8],
+        transfer_syntax: &str,
+        meta: &InstanceMetadata,
+    ) -> Result<()> {
+        let study_dir = sanitize_uid(&meta.study_instance_uid);
+        let series_dir = sanitize_uid(&meta.series_instance_uid);
+        let file_dir = self.dir.join(&study_dir).join(&series_dir);
+        std::fs::create_dir_all(&file_dir)
+            .with_context(|| format!("Cannot create directory: {}", file_dir.display()))?;
+
+        let file_path = file_dir.join(format!("{}.dcm", sanitize_uid(&meta.sop_instance_uid)));
+        // Persist as a self-describing Part-10 file (preamble + File Meta +
+        // dataset) so the transfer syntax lives on disk and the file is readable
+        // by any DICOM tool. The dataset bytes are copied verbatim — no re-encode.
+        let part10 = wrap_part10(raw_bytes, transfer_syntax, &meta.sop_class_uid, &meta.sop_instance_uid)?;
+        std::fs::write(&file_path, &part10)
+            .with_context(|| format!("Cannot write DICOM file: {}", file_path.display()))?;
+        debug!(path = %file_path.display(), "DICOM file written");
+
+        let file_path_str = file_path.to_string_lossy().to_string();
+        self.insert_row(&file_path_str, transfer_syntax, meta)?;
+
+        info!(sop_instance = %meta.sop_instance_uid, study = %meta.study_instance_uid,
+              "Instance stored in archive");
+        Ok(())
+    }
+
+    /// Insert (or replace) a single instance row pointing at `file_path`. Unlike
+    /// [`store_instance`](Self::store_instance) this performs no filesystem write —
+    /// it is used both by `store_instance` (after it writes the file) and by the
+    /// startup reconcile, which indexes files already on disk.
+    pub(super) fn insert_row(&self, file_path: &str, transfer_syntax: &str, meta: &InstanceMetadata) -> Result<()> {
+        let conn = self.db.get()?;
+        conn.execute(
+            "INSERT OR REPLACE INTO instances (
+                sop_instance_uid, sop_class_uid, transfer_syntax, file_path,
+                study_instance_uid, study_date, study_time, accession_number,
+                study_description, study_id, patient_name, patient_id,
+                patient_birth_date, patient_sex, series_instance_uid,
+                series_number, series_description, modality, instance_number,
+                content_date, content_time, image_position_patient, rows, cols,
+                dose_type, dose_summation_type, dose_grid_scaling,
+                structure_set_label, structure_set_name, structure_set_date, structure_set_time,
+                rt_plan_label, rt_plan_name, rt_plan_date, rt_plan_time,
+                rt_plan_geometry, plan_intent, treatment_site,
+                series_date, series_time, patient_age
+            ) VALUES (
+                ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,
+                ?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,?38,
+                ?39,?40,?41
+            )",
+            rusqlite::params![
+                meta.sop_instance_uid, meta.sop_class_uid, transfer_syntax, file_path,
+                meta.study_instance_uid, meta.study_date, meta.study_time,
+                meta.accession_number, meta.study_description, meta.study_id,
+                meta.patient_name, meta.patient_id, meta.patient_birth_date, meta.patient_sex,
+                meta.series_instance_uid, meta.series_number, meta.series_description,
+                meta.modality, meta.instance_number,
+                meta.content_date, meta.content_time, meta.image_position_patient,
+                meta.rows, meta.cols,
+                meta.dose_type, meta.dose_summation_type, meta.dose_grid_scaling,
+                meta.structure_set_label, meta.structure_set_name,
+                meta.structure_set_date, meta.structure_set_time,
+                meta.rt_plan_label, meta.rt_plan_name, meta.rt_plan_date, meta.rt_plan_time,
+                meta.rt_plan_geometry, meta.plan_intent, meta.treatment_site,
+                meta.series_date, meta.series_time, meta.patient_age,
+            ],
+        ).context("Failed to insert instance into archive DB")?;
+        Ok(())
+    }
+
+    /// Delete the row for a single SOP Instance UID. Used by the reconcile prune
+    /// pass when a file has disappeared from disk.
+    pub(super) fn delete_instance(&self, sop_instance_uid: &str) -> Result<()> {
+        let conn = self.db.get()?;
+        conn.execute(
+            "DELETE FROM instances WHERE sop_instance_uid = ?1",
+            rusqlite::params![sop_instance_uid],
+        )?;
+        Ok(())
+    }
+}
