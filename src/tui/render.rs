@@ -105,6 +105,31 @@ fn render_title(frame: &mut Frame, state: &GatewayState, area: Rect) {
 // ── Compact config strip ──────────────────────────────────────────────────────
 
 fn render_config_strip(frame: &mut Frame, state: &GatewayState, area: Rect) {
+    // Only the active (configured) components are shown; inactive ones are hidden
+    // and their column space is redistributed among the remaining panes.
+    type PaneFn = fn(&mut Frame, &GatewayState, Rect);
+    let mut frontends: Vec<PaneFn> = Vec::new();
+    if state.cfg.dimse_scp.is_some() {
+        frontends.push(render_scp_compact);
+    }
+    if state.cfg.dicomweb_frontend.is_some() {
+        frontends.push(render_dw_server_compact);
+    }
+    if state.cfg.fhir_frontend_path.is_some() || state.cfg.fhir_remote_endpoint.is_some() {
+        frontends.push(render_fhir_compact);
+    }
+
+    let mut backends: Vec<PaneFn> = Vec::new();
+    if state.cfg.dimse_scu.is_some() {
+        backends.push(render_scu_compact);
+    }
+    if state.cfg.dicomweb_backend.is_some() {
+        backends.push(render_dw_client_compact);
+    }
+    if state.cfg.archive.is_some() {
+        backends.push(render_archive_compact);
+    }
+
     // Split vertically: 1-row section labels + 4-row pane boxes.
     let [label_row, panes_area] = Layout::default()
         .direction(Direction::Vertical)
@@ -151,88 +176,70 @@ fn render_config_strip(frame: &mut Frame, state: &GatewayState, area: Rect) {
         .collect();
     frame.render_widget(Paragraph::new(sep_lines), sep_area);
 
-    let [scp_a, dw_srv_a, fhir_a] = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Ratio(1, 3),
-            Constraint::Ratio(1, 3),
-            Constraint::Ratio(1, 3),
-        ])
-        .areas(fe_area);
+    render_pane_row(frame, state, fe_area, &frontends);
+    render_pane_row(frame, state, be_area, &backends);
+}
 
-    let [scu_a, dw_cli_a, arc_a] = Layout::default()
+/// Lay out `panes` as equal-width columns across `area` and render each one.
+fn render_pane_row(
+    frame: &mut Frame,
+    state: &GatewayState,
+    area: Rect,
+    panes: &[fn(&mut Frame, &GatewayState, Rect)],
+) {
+    if panes.is_empty() {
+        return;
+    }
+    let constraints: Vec<Constraint> = (0..panes.len())
+        .map(|_| Constraint::Ratio(1, panes.len() as u32))
+        .collect();
+    let areas = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Ratio(1, 3),
-            Constraint::Ratio(1, 3),
-            Constraint::Ratio(1, 3),
-        ])
-        .areas(be_area);
-
-    render_scp_compact(frame, state, scp_a);
-    render_dw_server_compact(frame, state, dw_srv_a);
-    render_fhir_compact(frame, state, fhir_a);
-    render_scu_compact(frame, state, scu_a);
-    render_dw_client_compact(frame, state, dw_cli_a);
-    render_archive_compact(frame, state, arc_a);
+        .constraints(constraints)
+        .split(area);
+    for (render_pane, pane_area) in panes.iter().zip(areas.iter()) {
+        render_pane(frame, state, *pane_area);
+    }
 }
 
 fn render_scp_compact(frame: &mut Frame, state: &GatewayState, area: Rect) {
-    let configured = state.cfg.dimse_scp.is_some();
     let tls_label = if state.cfg.dimse_tls { " TLS" } else { "" };
     let block = Block::default()
         .title(format!(" DIMSE SCP{tls_label} "))
-        .borders(Borders::ALL)
-        .style(border_style(configured));
+        .borders(Borders::ALL);
 
     let assoc_count = state.scp_assocs.lock().unwrap_or_else(|e| e.into_inner()).len();
-    let lines: Vec<Line> = if let Some(addr) = &state.cfg.dimse_scp {
-        vec![
-            Line::from(format!(" {addr}")),
-            Line::from(format!(" {assoc_count} assoc")),
-        ]
-    } else {
-        vec![
-            Line::from(Span::styled(" not configured", Style::default().fg(Color::DarkGray))),
-            Line::from(""),
-        ]
-    };
+    let addr = state.cfg.dimse_scp.as_deref().unwrap_or_default();
+    let lines = vec![
+        Line::from(format!(" {addr}")),
+        Line::from(format!(" {assoc_count} assoc")),
+    ];
 
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
 fn render_dw_server_compact(frame: &mut Frame, state: &GatewayState, area: Rect) {
-    let configured = state.cfg.dicomweb_frontend.is_some();
     let tls_label = if state.cfg.dicomweb_tls { " TLS" } else { "" };
     let block = Block::default()
         .title(format!(" DICOMWeb server{tls_label} "))
-        .borders(Borders::ALL)
-        .style(border_style(configured));
+        .borders(Borders::ALL);
 
     let active = state.http_active.load(Ordering::Relaxed);
-    let lines: Vec<Line> = if let Some(addr) = &state.cfg.dicomweb_frontend {
-        let dw_path = state.cfg.dicomweb_frontend_path.as_deref().unwrap_or("/dicomweb");
-        vec![
-            Line::from(format!(" {addr}")),
-            Line::from(format!(" {dw_path} | {active} req")),
-        ]
-    } else {
-        vec![
-            Line::from(Span::styled(" not configured", Style::default().fg(Color::DarkGray))),
-            Line::from(""),
-        ]
-    };
+    let addr = state.cfg.dicomweb_frontend.as_deref().unwrap_or_default();
+    let dw_path = state.cfg.dicomweb_frontend_path.as_deref().unwrap_or("/dicomweb");
+    let lines = vec![
+        Line::from(format!(" {addr}")),
+        Line::from(format!(" {dw_path} | {active} req")),
+    ];
 
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
 fn render_fhir_compact(frame: &mut Frame, state: &GatewayState, area: Rect) {
-    let configured = state.cfg.fhir_frontend_path.is_some() || state.cfg.fhir_remote_endpoint.is_some();
     let tls_label = if state.cfg.dicomweb_tls { " TLS" } else { "" };
     let block = Block::default()
         .title(format!(" FHIR R4{tls_label} "))
-        .borders(Borders::ALL)
-        .style(border_style(configured));
+        .borders(Borders::ALL);
 
     let lines: Vec<Line> = if let Some(path) = &state.cfg.fhir_frontend_path {
         vec![
@@ -245,81 +252,54 @@ fn render_fhir_compact(frame: &mut Frame, state: &GatewayState, area: Rect) {
             Line::from(Span::styled(" Patient, ImagingStudy", Style::default().fg(Color::DarkGray))),
         ]
     } else {
-        vec![
-            Line::from(Span::styled(" not configured", Style::default().fg(Color::DarkGray))),
-            Line::from(""),
-        ]
+        vec![Line::from(""), Line::from("")]
     };
 
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
 fn render_scu_compact(frame: &mut Frame, state: &GatewayState, area: Rect) {
-    let configured = state.cfg.dimse_scu.is_some();
     let block = Block::default()
         .title(" DIMSE SCU ")
-        .borders(Borders::ALL)
-        .style(border_style(configured));
+        .borders(Borders::ALL);
 
     let active = state.scu_active.load(Ordering::Relaxed);
-    let lines: Vec<Line> = if let Some(info) = &state.cfg.dimse_scu {
-        vec![
-            Line::from(format!(" {info}")),
-            Line::from(format!(" {active} ops")),
-        ]
-    } else {
-        vec![
-            Line::from(Span::styled(" not configured", Style::default().fg(Color::DarkGray))),
-            Line::from(""),
-        ]
-    };
+    let info = state.cfg.dimse_scu.as_deref().unwrap_or_default();
+    let lines = vec![
+        Line::from(format!(" {info}")),
+        Line::from(format!(" {active} ops")),
+    ];
 
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
 fn render_dw_client_compact(frame: &mut Frame, state: &GatewayState, area: Rect) {
-    let configured = state.cfg.dicomweb_backend.is_some();
     let block = Block::default()
         .title(" DICOMWeb client ")
-        .borders(Borders::ALL)
-        .style(border_style(configured));
+        .borders(Borders::ALL);
 
     let active = state.dw_backend_active.load(Ordering::Relaxed);
-    let lines: Vec<Line> = if let Some(url) = &state.cfg.dicomweb_backend {
-        vec![
-            Line::from(format!(" {url}")),
-            Line::from(format!(" {active} ops")),
-        ]
-    } else {
-        vec![
-            Line::from(Span::styled(" not configured", Style::default().fg(Color::DarkGray))),
-            Line::from(""),
-        ]
-    };
+    let url = state.cfg.dicomweb_backend.as_deref().unwrap_or_default();
+    let lines = vec![
+        Line::from(format!(" {url}")),
+        Line::from(format!(" {active} ops")),
+    ];
 
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
 fn render_archive_compact(frame: &mut Frame, state: &GatewayState, area: Rect) {
-    let configured = state.cfg.archive.is_some();
     let jwt_label = if state.cfg.auth_enabled { " JWT" } else { "" };
     let block = Block::default()
         .title(format!(" Archive{jwt_label} "))
-        .borders(Borders::ALL)
-        .style(border_style(configured));
+        .borders(Borders::ALL);
 
     let active = state.archive_active.load(Ordering::Relaxed);
-    let lines: Vec<Line> = if let Some(dir) = &state.cfg.archive {
-        vec![
-            Line::from(format!(" {dir}")),
-            Line::from(format!(" {active} ops")),
-        ]
-    } else {
-        vec![
-            Line::from(Span::styled(" not configured", Style::default().fg(Color::DarkGray))),
-            Line::from(""),
-        ]
-    };
+    let dir = state.cfg.archive.as_deref().unwrap_or_default();
+    let lines = vec![
+        Line::from(format!(" {dir}")),
+        Line::from(format!(" {active} ops")),
+    ];
 
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
@@ -820,10 +800,6 @@ fn wrapped_line_count(text: &str, width: usize) -> u16 {
         return 1;
     }
     ((chars - 1) / width + 1) as u16
-}
-
-fn border_style(active: bool) -> Style {
-    if active { Style::default() } else { Style::default().fg(Color::DarkGray) }
 }
 
 fn fmt_system_time(t: std::time::SystemTime) -> String {
