@@ -2,30 +2,30 @@
 
 <#
 .SYNOPSIS
-    Installs and starts the DicomBroker Windows service.
+    Installs and starts the DicomGateway Windows service.
 
 .PARAMETER ConfigPath
     Full path to the config.toml file.
     Defaults to config.toml in the same directory as this script.
 
 .PARAMETER BinaryPath
-    Full path to dicom-broker.exe.
-    Defaults to dicom-broker.exe in the same directory as this script.
+    Full path to dicom-gateway.exe.
+    Defaults to dicom-gateway.exe in the same directory as this script.
 
 .EXAMPLE
     .\install-service.ps1
-    .\install-service.ps1 -ConfigPath C:\DicomBroker\config.toml
+    .\install-service.ps1 -ConfigPath C:\DicomGateway\config.toml
 #>
 
 param(
     [string]$ConfigPath = (Join-Path $PSScriptRoot "config.toml"),
-    [string]$BinaryPath = (Join-Path $PSScriptRoot "dicom-broker.exe")
+    [string]$BinaryPath = (Join-Path $PSScriptRoot "dicom-gateway.exe")
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-$ServiceName = "DicomBroker"
+$ServiceName = "DicomGateway"
 $StartupDelay = 5   # seconds to wait before checking service health
 
 # ── Validate inputs ───────────────────────────────────────────────────────────

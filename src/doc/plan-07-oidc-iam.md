@@ -5,13 +5,13 @@
 The current `src/auth.rs` implements a minimal self-contained IAM: tokens are
 HMAC-SHA256 JWTs signed with a locally stored secret key, then validated by
 comparing the SHA-256 hash of the presented token against pre-registered hashes.
-This is sufficient for testing but puts the broker in charge of key management
+This is sufficient for testing but puts the gateway in charge of key management
 and client provisioning — responsibility that belongs to a real IAM.
 
 The goal is to replace this with OIDC-compliant JWT validation against any
 standards-compliant OIDC provider, so that:
-- Tokens are issued and signed by the IAM, not the broker.
-- The broker verifies the signature cryptographically, not by hash comparison.
+- Tokens are issued and signed by the IAM, not the gateway.
+- The gateway verifies the signature cryptographically, not by hash comparison.
 - Client/user management moves entirely to the IAM.
 
 ---
@@ -31,13 +31,13 @@ Because the implementation is based purely on OIDC standards (discovery document
 | **Microsoft Entra ID** | SaaS | Enterprise / Azure environments |
 | **Google Identity** | SaaS | If Google Workspace is already in use |
 
-The broker only needs: an `issuer_url` that exposes
+The gateway only needs: an `issuer_url` that exposes
 `/.well-known/openid-configuration`, standard RS256/ES256 signed JWTs, and an
 `audience` claim. All providers above satisfy this.
 
 ## Approach: Local JWKS Verification (preferred over token introspection)
 
-The provider signs JWTs with an asymmetric key (RS256 or ES256). The broker
+The provider signs JWTs with an asymmetric key (RS256 or ES256). The gateway
 fetches the public keys once from the OIDC discovery document and caches them
 with a short TTL. Each incoming token is verified locally — no per-request
 round-trip to the IAM server. This is the standard pattern used by resource
@@ -92,7 +92,7 @@ Remove `AuthConfig` and `ClientAuthConfig`. Add:
 pub struct OidcConfig {
     /// OIDC issuer base URL, e.g. "https://keycloak.example.com/realms/myrealm"
     pub issuer_url: String,
-    /// Expected `aud` claim value (the broker's client_id in the IAM).
+    /// Expected `aud` claim value (the gateway's client_id in the IAM).
     pub audience: String,
     /// JWT claim whose value becomes the caller's identity (default: "sub").
     #[serde(default = "default_identity_claim")]
@@ -105,7 +105,7 @@ TOML section becomes:
 ```toml
 [auth]
 issuer_url = "https://keycloak.example.com/realms/myrealm"
-audience   = "dicom-broker"
+audience   = "dicom-gateway"
 identity_claim = "preferred_username"   # optional
 ```
 
@@ -141,7 +141,7 @@ and `exp` automatically.
 ```rust
 pub struct AppState {
     pub backend:  Arc<Backend>,
-    pub broker:   Arc<BrokerState>,
+    pub gateway:   Arc<GatewayState>,
     pub oidc:     Option<Arc<OidcState>>,   // replaces `auth`
     pub send_requests: ...,
     pub send_request_ttl_secs: u64,
@@ -212,10 +212,10 @@ No new crates. Crates to possibly remove:
 Example using Keycloak (quickest to spin up locally):
 
 1. `docker run -p 8080:8080 -e KC_BOOTSTRAP_ADMIN_USERNAME=admin -e KC_BOOTSTRAP_ADMIN_PASSWORD=admin quay.io/keycloak/keycloak start-dev`
-2. Create realm, client (`dicom-broker`, confidential), and a test user.
+2. Create realm, client (`dicom-gateway`, confidential), and a test user.
 3. Obtain an access token via client-credentials or password grant.
-4. Configure broker: `issuer_url = "http://localhost:8080/realms/myrealm"`, `audience = "dicom-broker"`.
-5. `curl -H "Authorization: Bearer <token>" http://localhost:<broker-port>/wado/...` → 200.
+4. Configure gateway: `issuer_url = "http://localhost:8080/realms/myrealm"`, `audience = "dicom-gateway"`.
+5. `curl -H "Authorization: Bearer <token>" http://localhost:<gateway-port>/wado/...` → 200.
 6. Present an expired or tampered token → 401.
 7. Omit `[auth]` section in config → all requests pass without a token.
 8. DIMSE: connect with JWT UserIdentity → association accepted; no identity → rejected.

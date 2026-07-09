@@ -2,7 +2,7 @@
 
 ## 1.1 Content and Transfer
 
-Not applicable. The DICOM Broker does not create or originate DICOM objects. It acts as a transparent protocol bridge; datasets are forwarded between frontends and backends without modification of image content.
+Not applicable. The DICOM Gateway does not create or originate DICOM objects. It acts as a transparent protocol bridge; datasets are forwarded between frontends and backends without modification of image content.
 
 ### 1.1.1 Structured Reporting Root Template IDs
 
@@ -10,7 +10,7 @@ Not applicable.
 
 ## 1.2 DIMSE Services
 
-The following table lists the DIMSE services implemented by the DICOM Broker. The broker operates simultaneously as SCP (receiving) on its DIMSE frontend and as SCU (sending) on its DIMSE backend. Both roles may be active at the same time in different operating modes.
+The following table lists the DIMSE services implemented by the DICOM Gateway. The gateway operates simultaneously as SCP (receiving) on its DIMSE frontend and as SCU (sending) on its DIMSE backend. Both roles may be active at the same time in different operating modes.
 
 | Service | SCU | SCP |
 |---------|-----|-----|
@@ -85,8 +85,8 @@ Not implemented.
 
 ## 1.6 De-identification Profiles
 
-Not implemented. The DICOM Broker does not de-identify datasets.
+Not implemented. The DICOM Gateway does not de-identify datasets.
 
 ## 1.7 Specific Character Sets
 
-The broker does not restrict or validate the Specific Character Set (0008,0005) attribute. Character set handling is delegated to the underlying `dicom-rs` library for parsing and the peer system for encoding. Only the Default Character Repertoire (ISO-IR 6, i.e., no explicit character set declaration) is tested.
+The gateway does not restrict or validate the Specific Character Set (0008,0005) attribute. Character set handling is delegated to the underlying `dicom-rs` library for parsing and the peer system for encoding. Only the Default Character Repertoire (ISO-IR 6, i.e., no explicit character set declaration) is tested.

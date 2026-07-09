@@ -1,5 +1,5 @@
 /*
- * DICOM Broker: A DICOM broker translating DIMSE <-> DICOMWeb
+ * DICOM Gateway: A DICOM gateway translating DIMSE <-> DICOMWeb
  * Copyright (C) 2026 IHE-RO Tooling Group
  *
  * This program is free software: you can redistribute it and/or modify
@@ -36,7 +36,7 @@ use super::{
     client::STUDY_ROOT_FIND,
     encode::{encode_command_dataset, encode_empty, encode_uid, encode_us, parse_command_response},
 };
-use crate::error::{BrokerError, Result};
+use crate::error::{GatewayError, Result};
 
 // ─── SOP-class lookup ─────────────────────────────────────────────────────────
 
@@ -48,7 +48,7 @@ pub fn find_study_root_pc<S: Read + Write + CloseSocket>(assoc: &ClientAssociati
         .iter()
         .find(|pc| pc.abstract_syntax == STUDY_ROOT_FIND)
         .map(|pc| pc.id)
-        .ok_or(BrokerError::NoPresentationContext(STUDY_ROOT_FIND))
+        .ok_or(GatewayError::NoPresentationContext(STUDY_ROOT_FIND))
 }
 
 // ─── Command building ─────────────────────────────────────────────────────────
@@ -69,7 +69,7 @@ fn build_cfind_rq(sop_class: &str, message_id: u16) -> Vec<u8> {
 fn collect_pdata<S: Read + Write + CloseSocket>(assoc: &mut ClientAssociation<S>, want: PDataValueType) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
     loop {
-        match assoc.receive().map_err(|e| BrokerError::Dimse(e.to_string()))? {
+        match assoc.receive().map_err(|e| GatewayError::Dimse(e.to_string()))? {
             Pdu::PData { data } => {
                 for item in data {
                     if item.value_type == want {
@@ -82,14 +82,14 @@ fn collect_pdata<S: Read + Write + CloseSocket>(assoc: &mut ClientAssociation<S>
             }
             other => {
                 warn!(pdu = ?other, "Unexpected PDU while collecting P-DATA");
-                return Err(BrokerError::UnexpectedPdu);
+                return Err(GatewayError::UnexpectedPdu);
             }
         }
     }
 }
 
 fn send<S: Read + Write + CloseSocket>(assoc: &mut ClientAssociation<S>, pdu: Pdu) -> Result<()> {
-    assoc.send(&pdu).map_err(|e| BrokerError::Dimse(e.to_string()))
+    assoc.send(&pdu).map_err(|e| GatewayError::Dimse(e.to_string()))
 }
 
 // ─── Dataset parsing ──────────────────────────────────────────────────────────
@@ -99,7 +99,7 @@ fn parse_identifier(data: Vec<u8>, ts_uid: &str) -> Result<InMemDicomObject> {
     let ts = TransferSyntaxRegistry.get(ts_uid).unwrap_or(&fallback);
     debug!(ts_uid, "Parsing identifier dataset");
     InMemDicomObject::read_dataset_with_ts(Cursor::new(data), ts)
-        .map_err(|e| BrokerError::DicomParse(e.to_string()))
+        .map_err(|e| GatewayError::DicomParse(e.to_string()))
 }
 
 // ─── Public API ───────────────────────────────────────────────────────────────
@@ -152,7 +152,7 @@ pub fn execute_cfind<S: Read + Write + CloseSocket>(
     loop {
         let cmd_bytes = collect_pdata(assoc, PDataValueType::Command)?;
         let (status, has_dataset) =
-            parse_command_response(&cmd_bytes).map_err(|e| BrokerError::DicomParse(e.to_string()))?;
+            parse_command_response(&cmd_bytes).map_err(|e| GatewayError::DicomParse(e.to_string()))?;
 
         debug!(status = format!("0x{status:04X}"), has_dataset, "C-FIND-RSP");
 
@@ -168,7 +168,7 @@ pub fn execute_cfind<S: Read + Write + CloseSocket>(
             0xFE00 => { debug!("C-FIND cancelled by PACS"); break; }
             _ => {
                 warn!(status = format!("0x{status:04X}"), "C-FIND returned non-success status");
-                return Err(BrokerError::DimseStatus(status));
+                return Err(GatewayError::DimseStatus(status));
             }
         }
     }

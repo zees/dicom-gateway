@@ -4,8 +4,8 @@
 
 | Platform | Service manager | Binary |
 |---|---|---|
-| Linux | systemd | `dicom-broker` |
-| Windows | Service Control Manager | `dicom-broker.exe` |
+| Linux | systemd | `dicom-gateway` |
+| Windows | Service Control Manager | `dicom-gateway.exe` |
 | Any (interactive) | — | run with `run` subcommand |
 
 ## Typical network layout
@@ -18,7 +18,7 @@ graph LR
         VIEW["Web viewer<br/>HTTPS :8443"]
     end
 
-    subgraph Server running dicom-broker
+    subgraph Server running dicom-gateway
         SCP["DIMSE SCP<br/>:2762 / :11112"]
         HTTP["DICOMWeb HTTP(S)<br/>:8080 / :8443"]
         ARC["Local archive<br/>/var/lib/…"]
@@ -48,7 +48,7 @@ graph LR
 
 | Platform | Typical path |
 |---|---|
-| Linux | `/etc/dicom-broker/config.toml` |
-| Windows | `C:\ProgramData\DicomBroker\config.toml` |
+| Linux | `/etc/dicom-gateway/config.toml` |
+| Windows | `C:\ProgramData\DicomGateway\config.toml` |
 
 See [../configuration.md](../configuration.md) and [INSTALL.md](../../INSTALL.md) for setup details.

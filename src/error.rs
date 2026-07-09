@@ -1,5 +1,5 @@
 /*
- * DICOM Broker: A DICOM broker translating DIMSE <-> DICOMWeb
+ * DICOM Gateway: A DICOM gateway translating DIMSE <-> DICOMWeb
  * Copyright (C) 2026 IHE-RO Tooling Group
  *
  * This program is free software: you can redistribute it and/or modify
@@ -16,10 +16,10 @@ use axum::{
 };
 use thiserror::Error;
 
-pub type Result<T> = std::result::Result<T, BrokerError>;
+pub type Result<T> = std::result::Result<T, GatewayError>;
 
 #[derive(Debug, Error)]
-pub enum BrokerError {
+pub enum GatewayError {
     #[error("Configuration error: {0}")]
     Config(String),
 
@@ -51,12 +51,12 @@ pub enum BrokerError {
     Io(#[from] std::io::Error),
 }
 
-impl IntoResponse for BrokerError {
+impl IntoResponse for GatewayError {
     fn into_response(self) -> Response {
         let status = match &self {
-            BrokerError::Config(_) => StatusCode::INTERNAL_SERVER_ERROR,
-            BrokerError::NoPresentationContext(_) => StatusCode::SERVICE_UNAVAILABLE,
-            BrokerError::DicomParse(_) => StatusCode::BAD_REQUEST,
+            GatewayError::Config(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            GatewayError::NoPresentationContext(_) => StatusCode::SERVICE_UNAVAILABLE,
+            GatewayError::DicomParse(_) => StatusCode::BAD_REQUEST,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };
         (status, self.to_string()).into_response()

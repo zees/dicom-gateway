@@ -4,7 +4,7 @@
 
 DICOM Supplement 248 (April 2026, Public Comment) adds **SEND-RS** ("Server-Enabled Network Delivery by RESTful Services") to DICOMweb. This is the DICOMweb equivalent of DIMSE's C-MOVE operation: a client asks an origin server to push matching DICOM instances to a third-party destination URL. The supplement is still in public comment, so no final normative text exists yet, but it is stable enough to plan against.
 
-The dicom-broker is a natural fit for the **Origin Server** role: it already supports find (QIDO-RS), retrieve (WADO-RS), and store (STOW-RS) across all three backends. SEND-RS is a composition of find + retrieve + STOW-to-destination.
+The dicom-gateway is a natural fit for the **Origin Server** role: it already supports find (QIDO-RS), retrieve (WADO-RS), and store (STOW-RS) across all three backends. SEND-RS is a composition of find + retrieve + STOW-to-destination.
 
 ---
 
@@ -200,7 +200,7 @@ ae_title = "WORKSTATION"
 host = "192.168.1.20"
 port = 11112
 
-# New: SEND-RS proxy — broker delegates to a remote origin server
+# New: SEND-RS proxy — gateway delegates to a remote origin server
 [[move_destinations]]
 ae_title = "CLOUD_PACS"
 send_rs_url = "https://cloud.pacs.example.org/wado/studies"
@@ -211,7 +211,7 @@ Changes to `MoveDestinationConfig` in `src/config.rs`:
 - Add `send_rs_url: Option<String>`
 - Validation: require **at least one** of `(host + port)` or `send_rs_url` — both may be present simultaneously
 
-When both are configured the broker gains mixed-mechanism capability (Sup 248, C.4.2.3.1.1.5 and C.4.2.3.1.1.7):
+When both are configured the gateway gains mixed-mechanism capability (Sup 248, C.4.2.3.1.1.5 and C.4.2.3.1.1.7):
 - prefer one transport (e.g. STOW, configurable)
 - retry a failed sub-operation with the other transport
 - maintain a single unified set of sub-op counters across both transports
@@ -222,7 +222,7 @@ Also add optional `send_request_ttl_secs: u64` to `[frontend]` (default 3600).
 
 ### Step 7 — C-MOVE Proxy Option (stretch goal, not blocking)
 
-This implements PS3.4 Section C.4.2.3.1.2. Whether the broker handles C-MOVE itself or proxies via SEND-RS is controlled per-destination by the presence of `send_rs_url` in `[[move_destinations]]`.
+This implements PS3.4 Section C.4.2.3.1.2. Whether the gateway handles C-MOVE itself or proxies via SEND-RS is controlled per-destination by the presence of `send_rs_url` in `[[move_destinations]]`.
 
 C-MOVE handler dispatch in `src/dimse/scp/handler.rs`:
 
@@ -241,7 +241,7 @@ Incoming C-MOVE-RQ
 
 Additional requirements:
 - Transaction UID generation: derive a deterministic DICOM UID from the incoming DIMSE Message ID + association parameters, or generate a random one
-- The broker acts as both C-MOVE SCP (toward the SCU) and SEND-RS User Agent (toward the origin server)
+- The gateway acts as both C-MOVE SCP (toward the SCU) and SEND-RS User Agent (toward the origin server)
 - Sub-operation counters reported back on the DIMSE association come directly from the SEND-RS polling responses (Annex @, Table @.1-1 maps directly to C-MOVE-RSP fields)
 
 ### Step 8 — DCS (Conformance Statement) updates
@@ -285,7 +285,7 @@ Update `doc/dcs/` to add:
    - `Backend::Test::send()` returning a configurable result
    - HTTP handler tests: 202 on first POST, 200 on GET after completion, 409 on duplicate UID
 
-2. Integration smoke test (requires running broker + a local STOW-RS receiver):
+2. Integration smoke test (requires running gateway + a local STOW-RS receiver):
    ```bash
    # Issue a Send Transaction (async)
    curl -X POST "http://localhost:8080/dicomweb/studies/send-requests/1.2.3.99?destination=http%3A%2F%2Flocalhost%3A8081%2Fwado%2Fstudies" -H "Accept: application/dicom+json"

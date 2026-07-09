@@ -6,7 +6,7 @@ use dicom_transfer_syntax_registry::entries::IMPLICIT_VR_LITTLE_ENDIAN;
 
 use crate::app_state::AppState;
 use crate::backend::{Backend, InstanceData};
-use crate::tui::state::{BrokerConfig, BrokerState};
+use crate::tui::state::{GatewayConfig, GatewayState};
 
 use super::build_router;
 
@@ -26,7 +26,7 @@ async fn start_test_server(
         retrieve_result: Arc::new(Mutex::new(retrieve_result)),
         store_calls: Arc::clone(&store_calls),
     };
-    let broker = BrokerState::new(BrokerConfig {
+    let gateway = GatewayState::new(GatewayConfig {
         config_name: "test".to_string(),
         dimse_scp: None,
         dicomweb_frontend: None,
@@ -41,7 +41,7 @@ async fn start_test_server(
         fhir_frontend_path: None,
         fhir_remote_endpoint: None,
     });
-    let state = Arc::new(AppState::new(backend, broker, None, 3600));
+    let state = Arc::new(AppState::new(backend, gateway, None, 3600));
     let router = build_router(state, "/dicomweb", None);
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -1,5 +1,5 @@
 /*
- * DICOM Broker: A DICOM broker translating DIMSE <-> DICOMWeb
+ * DICOM Gateway: A DICOM gateway translating DIMSE <-> DICOMWeb
  * Copyright (C) 2026 IHE-RO Tooling Group
  *
  * This program is free software: you can redistribute it and/or modify
@@ -469,7 +469,7 @@ async fn deliver(
 mod tests {
     use super::*;
     use crate::archive::ArchiveStore;
-    use crate::tui::state::{BrokerConfig, BrokerState};
+    use crate::tui::state::{GatewayConfig, GatewayState};
     use axum::body::to_bytes;
     use tempfile::TempDir;
 
@@ -567,7 +567,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let store = ArchiveStore::open(dir.path().to_path_buf()).unwrap();
         let backend = Backend::LocalArchive(Arc::new(store));
-        let broker = BrokerState::new(BrokerConfig {
+        let gateway = GatewayState::new(GatewayConfig {
             config_name: "test".to_string(),
             dimse_scp: None,
             dicomweb_frontend: None,
@@ -582,7 +582,7 @@ mod tests {
             fhir_frontend_path: None,
             fhir_remote_endpoint: None,
         });
-        let state = Arc::new(AppState::new(backend, broker, None, 3600));
+        let state = Arc::new(AppState::new(backend, gateway, None, 3600));
         (state, dir)
     }
 

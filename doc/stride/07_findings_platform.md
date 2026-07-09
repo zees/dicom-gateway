@@ -4,14 +4,14 @@ This section consolidates the threats that cut across the frontends and backends
 
 ## STRIDE Profile
 
-| STRIDE | Dictionary refs | Manifestation in the broker |
+| STRIDE | Dictionary refs | Manifestation in the gateway |
 |---|---|---|
-| Spoofing | `S14`, `S15`, `S17` | `secret_key` and any backend `client_secret` are stored in plaintext in `config.toml`. A read of the config file is equivalent to forging valid JWTs or to authenticating as the broker to its FHIR backend. |
+| Spoofing | `S14`, `S15`, `S17` | `secret_key` and any backend `client_secret` are stored in plaintext in `config.toml`. A read of the config file is equivalent to forging valid JWTs or to authenticating as the gateway to its FHIR backend. |
 | Tampering | `T2`, `T7`, `T16` | The same `config.toml` defines every security control. Write access to it is equivalent to disabling auth, redirecting backends, or substituting CAs. There is no signature, integrity tag, or change log on the configuration. |
-| Repudiation | `R4`, `R7` | The broker does not journal configuration changes — restarts pick up whatever the file currently says. There is no per-operator audit trail; on Windows the LocalSystem service account is the single principal. |
+| Repudiation | `R4`, `R7` | The gateway does not journal configuration changes — restarts pick up whatever the file currently says. There is no per-operator audit trail; on Windows the LocalSystem service account is the single principal. |
 | Information Disclosure | `I3`, `I5`, `I11`, `I20` | Logs go to stderr and (by default) to a timestamped file under `logs/`. The arc42 crosscutting chapter states that PHI is not logged — only DICOM tags, UIDs, and counts — which is supported by spot-checks of the codebase. Bearer tokens travel in HTTP headers, which are not normally logged, but there is no explicit redaction middleware. |
-| Denial of Service | `D1`, `D7`, `D11` | The broker is a single process per host. Configuration changes require a restart, which is itself a brief outage. Resource limits on file descriptors, memory, and threads come from the OS, not from the broker. |
-| Elevation of Privilege | `E1`, `E11`, `E14` | On Windows, the service installer registers the broker with `account_name: None`, which resolves to **LocalSystem**. On Linux, the documented install creates a dedicated `dicom-broker` system user. Any code-execution vulnerability in the broker process inherits whichever of these the deployment uses. |
+| Denial of Service | `D1`, `D7`, `D11` | The gateway is a single process per host. Configuration changes require a restart, which is itself a brief outage. Resource limits on file descriptors, memory, and threads come from the OS, not from the gateway. |
+| Elevation of Privilege | `E1`, `E11`, `E14` | On Windows, the service installer registers the gateway with `account_name: None`, which resolves to **LocalSystem**. On Linux, the documented install creates a dedicated `dicom-gateway` system user. Any code-execution vulnerability in the gateway process inherits whichever of these the deployment uses. |
 
 ## Details
 
@@ -25,9 +25,9 @@ The mitigation in a typical hardened deployment is to restrict the file's permis
 
 ### Configuration file path resolution
 
-The broker reads its configuration from the path given as `--config` on the command line (default `config.toml` in the working directory). On Windows, `install-service.ps1` registers the absolute path as part of the service launch arguments. On Linux, the systemd unit references `/etc/dicom-broker/config.toml` by convention.
+The gateway reads its configuration from the path given as `--config` on the command line (default `config.toml` in the working directory). On Windows, `install-service.ps1` registers the absolute path as part of the service launch arguments. On Linux, the systemd unit references `/etc/dicom-gateway/config.toml` by convention.
 
-There is no built-in support for splitting secrets out of the main file (e.g., `[auth] secret_key_file = "/run/secrets/dicom-broker.key"`). Adding such a knob would let operators put secrets in a tmpfs-backed location managed by `systemd-creds`, Docker secrets, or equivalent — a small improvement against `I3`.
+There is no built-in support for splitting secrets out of the main file (e.g., `[auth] secret_key_file = "/run/secrets/dicom-gateway.key"`). Adding such a knob would let operators put secrets in a tmpfs-backed location managed by `systemd-creds`, Docker secrets, or equivalent — a small improvement against `I3`.
 
 ### Token comparison is not constant-time
 
@@ -35,11 +35,11 @@ There is no built-in support for splitting secrets out of the main file (e.g., `
 
 ### JWT algorithm pinning
 
-`src/auth.rs` uses `jsonwebtoken::Header::default()` (HS256) for token generation. The validation path is hash-based, not JWT-validation-based, so the classic `alg: none` family of JWT pitfalls does not apply here — tokens are opaque to the broker, with only their SHA-256 being load-bearing. This is, in effect, a safer choice than verifying JWTs in the request path would have been.
+`src/auth.rs` uses `jsonwebtoken::Header::default()` (HS256) for token generation. The validation path is hash-based, not JWT-validation-based, so the classic `alg: none` family of JWT pitfalls does not apply here — tokens are opaque to the gateway, with only their SHA-256 being load-bearing. This is, in effect, a safer choice than verifying JWTs in the request path would have been.
 
 ### Logging
 
-The broker uses `tracing` throughout. By documented convention (arc42 crosscutting concepts), PHI is not logged: only DICOM tags, UIDs, and counts. Spot-checks of `src/push.rs`, `src/dimse/`, `src/dicomweb/`, and `src/fhir/` are consistent with that policy.
+The gateway uses `tracing` throughout. By documented convention (arc42 crosscutting concepts), PHI is not logged: only DICOM tags, UIDs, and counts. Spot-checks of `src/push.rs`, `src/dimse/`, `src/dicomweb/`, and `src/fhir/` are consistent with that policy.
 
 What the log *does* contain is enough to drive operations:
 
@@ -54,18 +54,18 @@ There is no token-redaction middleware. Bearer tokens travel in HTTP headers and
 
 ### Service installation
 
-On **Windows**, `install-service.ps1` and `src/service.rs::install` register the broker under the name `DicomBroker` with `account_name: None`, which Windows interprets as **LocalSystem**. This is the most-privileged local account on the host. A code-execution vulnerability in the broker process — for example via the `dicom-ul-patched` parser ([§3](03_findings_dimse.md)) — would run as SYSTEM. Operators who can use a less-privileged service account (`NetworkService`, or a domain service account with minimal local rights) should configure that explicitly; the installer should at minimum document the LocalSystem default prominently.
+On **Windows**, `install-service.ps1` and `src/service.rs::install` register the gateway under the name `DicomGateway` with `account_name: None`, which Windows interprets as **LocalSystem**. This is the most-privileged local account on the host. A code-execution vulnerability in the gateway process — for example via the `dicom-ul-patched` parser ([§3](03_findings_dimse.md)) — would run as SYSTEM. Operators who can use a less-privileged service account (`NetworkService`, or a domain service account with minimal local rights) should configure that explicitly; the installer should at minimum document the LocalSystem default prominently.
 
-On **Linux**, the [INSTALL.md](../../INSTALL.md) procedure creates a dedicated `dicom-broker` system user and runs the systemd unit as that user. This is the right default. The remaining concern is the ownership and mode of `/etc/dicom-broker/config.toml` and of the archive directory — both should be `chown root:dicom-broker`, mode `0640` for the config and `0750` for the archive, with the broker user as the owner-or-group depending on whether the broker needs to write the file. The install documentation should call this out explicitly.
+On **Linux**, the [INSTALL.md](../../INSTALL.md) procedure creates a dedicated `dicom-gateway` system user and runs the systemd unit as that user. This is the right default. The remaining concern is the ownership and mode of `/etc/dicom-gateway/config.toml` and of the archive directory — both should be `chown root:dicom-gateway`, mode `0640` for the config and `0750` for the archive, with the gateway user as the owner-or-group depending on whether the gateway needs to write the file. The install documentation should call this out explicitly.
 
 ### Dependency posture
 
-The broker's security depends on a small set of upstream crates:
+The gateway's security depends on a small set of upstream crates:
 
 - `rustls` for TLS, with `aws-lc-rs` underneath — both actively maintained, both with established disclosure processes.
 - `axum` and `tower-http` for the HTTP frontend — well-trodden, frequent releases.
 - `reqwest` for outbound HTTP — wraps `hyper` / `rustls`.
-- `rusqlite` (bundled SQLite) for the archive — bundled SQLite means the broker's SQLite version is pinned at compile time.
+- `rusqlite` (bundled SQLite) for the archive — bundled SQLite means the gateway's SQLite version is pinned at compile time.
 - `jsonwebtoken`, `sha2`, `rand` for credential primitives.
 - `dicom-*` crates for DICOM object handling, plus the vendored `dicom-ul-patched`.
 

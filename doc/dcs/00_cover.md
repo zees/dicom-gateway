@@ -5,12 +5,12 @@
 | Field | Value |
 |-------|-------|
 | **Manufacturer** | IHE-RO Tooling Group |
-| **Product Name** | DICOM Broker |
+| **Product Name** | DICOM Gateway |
 | **Product Version** | 0.5.0 |
 | **Internal Version Number** | 0.5.0 |
 | **Release Date of Conformance Statement** | 2026-05-04 |
 | **Contact** | Christof Schadt |
-| **Source Repository** | https://git.christofschadt.de/IHE-RO-Tooling/dicom-broker |
+| **Source Repository** | https://git.christofschadt.de/IHE-RO-Tooling/dicom-gateway |
 | **License** | GNU Affero General Public License v3 (AGPLv3) |
 
 ## Disclaimer
@@ -19,7 +19,7 @@ This Conformance Statement is provided to facilitate integration planning with o
 
 Conformance with this Conformance Statement does not guarantee interoperability with all DICOM implementations. Interoperability also depends on the conformance of peer systems and site-specific configuration.
 
-The DICOM Broker is open-source software. It is distributed in the hope that it will be useful, but **without any warranty**, without even the implied warranty of merchantability or fitness for a particular purpose. See the GNU Affero General Public License version 3 for details.
+The DICOM Gateway is open-source software. It is distributed in the hope that it will be useful, but **without any warranty**, without even the implied warranty of merchantability or fitness for a particular purpose. See the GNU Affero General Public License version 3 for details.
 
 ---
 

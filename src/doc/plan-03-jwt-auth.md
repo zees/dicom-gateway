@@ -33,7 +33,7 @@ Validation path: hash the presented token → look up in `clients[]` → accept 
 |------|---------|
 | `src/auth.rs` | Token generation, hashing, validation |
 | `src/dicomweb/server/auth.rs` | Axum Bearer-token middleware + `AuthToken` extension type |
-| `src/dimse/auth.rs` | `BrokerAccessControl` implementing `AccessControl` trait |
+| `src/dimse/auth.rs` | `GatewayAccessControl` implementing `AccessControl` trait |
 
 ## Files to Modify
 
@@ -46,7 +46,7 @@ Validation path: hash the presented token → look up in `clients[]` → accept 
 | `src/main.rs` | Pass `config.auth.clone()` to all `AppState::new()` call sites |
 | `src/dicomweb/server/mod.rs` | `pub mod auth;`, add `require_auth` layer to `dicomweb_routes` |
 | `src/dimse/mod.rs` | `pub mod auth;` |
-| `src/dimse/scp/handler.rs` | Wire `BrokerAccessControl`, extract JWT from association, thread token through handlers |
+| `src/dimse/scp/handler.rs` | Wire `GatewayAccessControl`, extract JWT from association, thread token through handlers |
 | `src/dimse/scu/client.rs` | Add `token: Option<&str>` to all 9 `establish_association*` functions |
 | `src/dicomweb/client/qido.rs` | Add `token` parameter, add `Authorization` header to reqwest calls |
 | `src/dicomweb/client/wado.rs` | Same |
@@ -98,7 +98,7 @@ Add to `Config`: `pub auth: Option<AuthConfig>`
 ### 3. `src/auth.rs` — core logic
 
 ```rust
-pub struct BrokerClaims { pub sub: String, pub iat: u64 }
+pub struct GatewayClaims { pub sub: String, pub iat: u64 }
 
 pub fn generate_secret_key() -> String               // 32 random bytes → hex
 pub fn generate_token(secret_key_hex: &str, ae_title: &str) -> anyhow::Result<String>
@@ -149,13 +149,13 @@ Top-level `/health` remains unauthenticated.
 ### 7. `src/dimse/auth.rs` — DIMSE access control
 
 ```rust
-pub struct BrokerAccessControl { auth: Option<Arc<AuthConfig>> }
+pub struct GatewayAccessControl { auth: Option<Arc<AuthConfig>> }
 
-impl BrokerAccessControl {
+impl GatewayAccessControl {
     pub fn new(auth: Option<Arc<AuthConfig>>) -> Self { ... }
 }
 
-impl AccessControl for BrokerAccessControl {
+impl AccessControl for GatewayAccessControl {
     fn check_access(&self, _, _, _, user_identity: Option<&UserIdentity>)
         -> Result<(), AssociationRJServiceUserReason>
     {
@@ -180,7 +180,7 @@ impl AccessControl for BrokerAccessControl {
 
 Wire-up in `src/dimse/scp/handler.rs` `handle_connection()`:
 ```rust
-let access_ctrl = BrokerAccessControl::new(
+let access_ctrl = GatewayAccessControl::new(
     config.auth.as_ref().map(|a| Arc::new(a.clone()))
 );
 let mut opts = ServerAssociationOptions::new()
@@ -194,13 +194,13 @@ Note: `ae_access_control()` is a consuming builder that changes the type paramet
 
 ## Token Forwarding
 
-Forwarding is **only active when `[auth]` is configured** (i.e. the broker validated the token). When auth is disabled, no token is forwarded in either direction.
+Forwarding is **only active when `[auth]` is configured** (i.e. the gateway validated the token). When auth is disabled, no token is forwarded in either direction.
 
 ### Direction 1: DIMSE → DICOMWeb backend
 
 ```
 Inbound A-ASSOCIATE-RQ (JWT in UserIdentity type 5)
-  → validated by BrokerAccessControl (step 7)
+  → validated by GatewayAccessControl (step 7)
   → association established
   → JWT extracted from assoc.user_identity()
   → threaded through run_association() → handle_cfind/cget/cmove/cstore()
@@ -419,7 +419,7 @@ ui.separator();
 ui.heading("Authentication");
 if let Some((idx, token)) = show_auth_panel(ui, &mut self.auth) {
     let ae = self.auth.clients[idx].ae_title.clone();
-    let hash = dicom_broker::auth::hash_token(&token);
+    let hash = dicom_gateway::auth::hash_token(&token);
     self.auth.clients[idx].token_hash = hash;
     self.token_dialog = Some(TokenDialogState { ae_title: ae, token });
 }
@@ -441,8 +441,8 @@ securitySchemes:
     scheme: bearer
     bearerFormat: JWT
     description: >
-      JWT issued by the dicom-broker-config GUI. Only enforced when the
-      `[auth]` section is present in the broker configuration. When auth
+      JWT issued by the dicom-gateway-config GUI. Only enforced when the
+      `[auth]` section is present in the gateway configuration. When auth
       is not configured, all requests are accepted without a token.
       When a DIMSE backend is active, the validated token is transparently
       forwarded to the backend as a PS3.7 User Identity Negotiation sub-item
@@ -493,15 +493,15 @@ operation** (all `get:` and `post:` blocks under `/studies`, `/studies/{…}/ser
 
 **8.4.1 Secure Use and User Identity Profiles** — replace entire paragraph:
 
-> *Before:* "User Identity Negotiation (PS3.7 Annex D) is not implemented. The broker accepts any calling AE title (subject to optional allowlist filtering in archive mode)."
+> *Before:* "User Identity Negotiation (PS3.7 Annex D) is not implemented. The gateway accepts any calling AE title (subject to optional allowlist filtering in archive mode)."
 >
-> *After:* "User Identity Negotiation (PS3.7 Annex D.3.3.7) is supported on both inbound and outbound DIMSE associations when the optional `[auth]` configuration section is present. On inbound associations, the broker requires `IdentityType = 5 (JWT)` in the User Identity sub-item; associations presenting no User Identity item or an unsupported identity type are rejected with A-ASSOCIATE-RJ (Service User, No Reason Given). On outbound associations to a DIMSE backend, the broker forwards the validated JWT as a User Identity sub-item (type 5) in the A-ASSOCIATE-RQ. When `[auth]` is absent, inbound User Identity sub-items are silently ignored and outbound associations carry no User Identity sub-item."
+> *After:* "User Identity Negotiation (PS3.7 Annex D.3.3.7) is supported on both inbound and outbound DIMSE associations when the optional `[auth]` configuration section is present. On inbound associations, the gateway requires `IdentityType = 5 (JWT)` in the User Identity sub-item; associations presenting no User Identity item or an unsupported identity type are rejected with A-ASSOCIATE-RJ (Service User, No Reason Given). On outbound associations to a DIMSE backend, the gateway forwards the validated JWT as a User Identity sub-item (type 5) in the A-ASSOCIATE-RQ. When `[auth]` is absent, inbound User Identity sub-items are silently ignored and outbound associations carry no User Identity sub-item."
 
 **8.5.1 Association Initiation** — replace:
 
 > *Before:* "User identity negotiation is not performed on outbound associations."
 >
-> *After:* "When `[auth]` is configured and the backend is a DIMSE SCP, the broker includes a User Identity sub-item (`IdentityType = 5, JWT`) in the outbound A-ASSOCIATE-RQ. The JWT is the same token that was received on the inbound interface — either via `Authorization: Bearer` header (DICOMWeb frontend) or via an inbound DIMSE User Identity sub-item. When `[auth]` is absent, or the backend is not DIMSE, no User Identity sub-item is sent."
+> *After:* "When `[auth]` is configured and the backend is a DIMSE SCP, the gateway includes a User Identity sub-item (`IdentityType = 5, JWT`) in the outbound A-ASSOCIATE-RQ. The JWT is the same token that was received on the inbound interface — either via `Authorization: Bearer` header (DICOMWeb frontend) or via an inbound DIMSE User Identity sub-item. When `[auth]` is absent, or the backend is not DIMSE, no User Identity sub-item is sent."
 
 **8.5.2 Association Acceptance** — replace:
 
@@ -511,7 +511,7 @@ operation** (all `get:` and `post:` blocks under `/studies`, `/studies/{…}/ser
 
 **8.6 Web Services Security Features** — replace last two bullet points about HTTP auth:
 
-> *Before:* "HTTP authentication (Basic Auth, Bearer token, OAuth 2.0) is not implemented. If authentication is required, a reverse proxy (e.g., nginx) must be placed in front of the broker."
+> *Before:* "HTTP authentication (Basic Auth, Bearer token, OAuth 2.0) is not implemented. If authentication is required, a reverse proxy (e.g., nginx) must be placed in front of the gateway."
 >
 > *After:* "HTTP Bearer token authentication is supported and enforced when `[auth]` is configured. All DICOMWeb endpoints require an `Authorization: Bearer <token>` header; requests without a valid token receive `401 Unauthorized`. The `/health` endpoint (top-level, outside the DICOMWeb mount path) is always exempt and suitable for load-balancer health checks. When `[auth]` is absent, all requests are accepted without authentication."
 
@@ -528,7 +528,7 @@ When the optional `[auth]` configuration section is present, both the DIMSE SCP
 and DICOMWeb HTTP frontends enforce token-based authentication.
 
 **Token issuance:** Tokens are HMAC-SHA256 signed JWTs (RFC 7519) generated by
-the `dicom-broker-config` GUI. Claims: `sub` (registered AE title label),
+the `dicom-gateway-config` GUI. Claims: `sub` (registered AE title label),
 `iat` (issue timestamp). No expiry (`exp`) is set; tokens are valid indefinitely
 until manually revoked.
 
@@ -540,16 +540,16 @@ be recovered. A lost token must be regenerated, which invalidates the previous o
 against stored hashes. JWT signature is not re-verified at validation time;
 the signing key is used only at issuance.
 
-**Inbound delivery paths (client → broker):**
+**Inbound delivery paths (client → gateway):**
 
 | Interface | Mechanism |
 |-----------|-----------|
 | DICOMWeb HTTP | `Authorization: Bearer <token>` request header |
 | DIMSE SCP | PS3.7 Annex D.3.3.7 User Identity Negotiation, `IdentityType = 5 (JWT)`, token UTF-8 encoded in the primary field |
 
-**Token forwarding (broker → backend):**
+**Token forwarding (gateway → backend):**
 
-After successful validation, the broker transparently forwards the token to the
+After successful validation, the gateway transparently forwards the token to the
 backend using the native protocol of that backend:
 
 | Inbound | Backend | Forwarding mechanism |
@@ -596,4 +596,4 @@ no token is propagated to the backend.
    - Configure DICOMWeb backend; send DIMSE association with valid JWT in UserIdentity
    - Capture the outbound HTTP request; verify `Authorization: Bearer <token>` header matches the presented JWT
 
-6. **GUI smoke test**: Launch `dicom-broker-config`, add a client, generate token, verify the dialog appears, close, save config, reload — confirm hash is preserved and plaintext token is gone.
+6. **GUI smoke test**: Launch `dicom-gateway-config`, add a client, generate token, verify the dialog appears, close, save config, reload — confirm hash is preserved and plaintext token is gone.

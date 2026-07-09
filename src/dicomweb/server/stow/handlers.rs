@@ -1,5 +1,5 @@
 /*
- * DICOM Broker: A DICOM broker translating DIMSE <-> DICOMWeb
+ * DICOM Gateway: A DICOM gateway translating DIMSE <-> DICOMWeb
  * Copyright (C) 2026 IHE-RO Tooling Group
  *
  * This program is free software: you can redistribute it and/or modify
@@ -32,7 +32,7 @@ use tracing::{error, info, warn};
 use crate::{
     backend::{BackendTrait, InstanceData},
     dicomweb::server::auth::AuthToken,
-    error::BrokerError,
+    error::GatewayError,
     tui::state::{SubscriptionEvent, TransferEntry},
     AppState,
 };
@@ -49,7 +49,7 @@ struct StowInstance {
 async fn parse_instances(
     content_type: &str,
     body: Bytes,
-) -> Result<Vec<StowInstance>, BrokerError> {
+) -> Result<Vec<StowInstance>, GatewayError> {
     use dicom_core::Tag;
     const STUDY_UID:  Tag = Tag(0x0020, 0x000D);
     const SERIES_UID: Tag = Tag(0x0020, 0x000E);
@@ -63,7 +63,7 @@ async fn parse_instances(
             part.strip_prefix("boundary=")
                 .map(|b| b.trim_matches('"').to_string())
         })
-        .ok_or_else(|| BrokerError::Config("Missing boundary in Content-Type".to_string()))?;
+        .ok_or_else(|| GatewayError::Config("Missing boundary in Content-Type".to_string()))?;
 
     let stream = once(async move { Ok::<Bytes, std::io::Error>(body) });
     let mut mp = multer::Multipart::new(stream, boundary);
@@ -73,15 +73,15 @@ async fn parse_instances(
     while let Some(field) = mp
         .next_field()
         .await
-        .map_err(|e| BrokerError::Config(format!("Multipart read error: {e}")))?
+        .map_err(|e| GatewayError::Config(format!("Multipart read error: {e}")))?
     {
         let part = field
             .bytes()
             .await
-            .map_err(|e| BrokerError::Config(format!("Failed to read part: {e}")))?;
+            .map_err(|e| GatewayError::Config(format!("Failed to read part: {e}")))?;
 
         let dicom_obj = from_reader(Cursor::new(&part))
-            .map_err(|e| BrokerError::DicomParse(format!("Not a valid DICOM file: {e}")))?;
+            .map_err(|e| GatewayError::DicomParse(format!("Not a valid DICOM file: {e}")))?;
 
         let sop_class = dicom_obj
             .meta()
@@ -106,7 +106,7 @@ async fn parse_instances(
         let mut dataset_bytes = Vec::new();
         inner
             .write_dataset_with_ts(&mut dataset_bytes, &ts)
-            .map_err(|e| BrokerError::DicomParse(format!("Failed to encode dataset: {e}")))?;
+            .map_err(|e| GatewayError::DicomParse(format!("Failed to encode dataset: {e}")))?;
 
         instances.push(StowInstance {
             sop_class_uid: sop_class,
@@ -171,13 +171,13 @@ pub async fn store_instances(
         match state.backend.store(&data, token).await {
             Ok(()) => {
                 info!(sop_instance = %instance.sop_instance_uid, "STOW-RS: stored instance");
-                state.broker.emit_subscription_event(SubscriptionEvent {
+                state.gateway.emit_subscription_event(SubscriptionEvent {
                     study_uid:  instance.study_instance_uid.clone(),
                     series_uid: instance.series_instance_uid.clone(),
                     sop_uid:    instance.sop_instance_uid.clone(),
                 });
-                state.broker.push_incoming(TransferEntry {
-                    seq: state.broker.next_seq(),
+                state.gateway.push_incoming(TransferEntry {
+                    seq: state.gateway.next_seq(),
                     sop_instance_uid: instance.sop_instance_uid.clone(),
                     sop_class_uid: instance.sop_class_uid,
                     study_instance_uid: instance.study_instance_uid,

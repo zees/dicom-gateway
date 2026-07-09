@@ -1,5 +1,5 @@
 /*
- * DICOM Broker: A DICOM broker translating DIMSE <-> DICOMWeb
+ * DICOM Gateway: A DICOM gateway translating DIMSE <-> DICOMWeb
  * Copyright (C) 2026 IHE-RO Tooling Group
  *
  * This program is free software: you can redistribute it and/or modify
@@ -27,7 +27,7 @@ use dicom_ul::{
 use tracing::debug;
 
 use super::encode::{build_c_store_rq, parse_command_response};
-use crate::error::{BrokerError, Result};
+use crate::error::{GatewayError, Result};
 
 // ─── PC lookup ───────────────────────────────────────────────────────────────
 
@@ -89,7 +89,7 @@ pub fn execute_cstore<S: Read + Write + CloseSocket>(
                     },
                 ],
             })
-            .map_err(|e| BrokerError::Dimse(e.to_string()))?;
+            .map_err(|e| GatewayError::Dimse(e.to_string()))?;
     } else {
         assoc
             .send(&Pdu::PData {
@@ -100,7 +100,7 @@ pub fn execute_cstore<S: Read + Write + CloseSocket>(
                     data: cmd,
                 }],
             })
-            .map_err(|e| BrokerError::Dimse(e.to_string()))?;
+            .map_err(|e| GatewayError::Dimse(e.to_string()))?;
 
         let mut pdata = assoc.send_pdata(pc_id);
         pdata.write_all(&dataset_bytes)?;
@@ -109,7 +109,7 @@ pub fn execute_cstore<S: Read + Write + CloseSocket>(
 
     let rsp_pdu = assoc
         .receive()
-        .map_err(|e| BrokerError::Dimse(e.to_string()))?;
+        .map_err(|e| GatewayError::Dimse(e.to_string()))?;
 
     let cmd_bytes = match rsp_pdu {
         Pdu::PData { data } => data
@@ -118,14 +118,14 @@ pub fn execute_cstore<S: Read + Write + CloseSocket>(
             .map(|v| v.data)
             .unwrap_or_default(),
         other => {
-            return Err(BrokerError::Dimse(format!(
+            return Err(GatewayError::Dimse(format!(
                 "Expected PData for C-STORE-RSP, got {other:?}"
             )));
         }
     };
 
     let (status, _) = parse_command_response(&cmd_bytes)
-        .map_err(|e| BrokerError::DicomParse(e.to_string()))?;
+        .map_err(|e| GatewayError::DicomParse(e.to_string()))?;
     debug!(status = format!("0x{status:04X}"), sop_instance, "C-STORE-RSP");
 
     match status {
@@ -134,6 +134,6 @@ pub fn execute_cstore<S: Read + Write + CloseSocket>(
             debug!(status = format!("0x{status:04X}"), "C-STORE warning");
             Ok(())
         }
-        _ => Err(BrokerError::DimseStatus(status)),
+        _ => Err(GatewayError::DimseStatus(status)),
     }
 }

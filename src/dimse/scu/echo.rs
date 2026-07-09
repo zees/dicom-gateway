@@ -1,5 +1,5 @@
 /*
- * DICOM Broker: A DICOM broker translating DIMSE <-> DICOMWeb
+ * DICOM Gateway: A DICOM gateway translating DIMSE <-> DICOMWeb
  * Copyright (C) 2026 IHE-RO Tooling Group
  *
  * This program is free software: you can redistribute it and/or modify
@@ -23,7 +23,7 @@ use dicom_ul::{
 };
 
 use crate::dimse::{build_cecho_rq_command, STATUS_SUCCESS, VERIFICATION_SOP_CLASS};
-use crate::error::{BrokerError, Result};
+use crate::error::{GatewayError, Result};
 
 fn find_verification_pc<S: Read + Write + CloseSocket>(assoc: &ClientAssociation<S>) -> Result<u8> {
     assoc
@@ -31,17 +31,17 @@ fn find_verification_pc<S: Read + Write + CloseSocket>(assoc: &ClientAssociation
         .iter()
         .find(|pc| pc.abstract_syntax == VERIFICATION_SOP_CLASS)
         .map(|pc| pc.id)
-        .ok_or(BrokerError::NoPresentationContext(VERIFICATION_SOP_CLASS))
+        .ok_or(GatewayError::NoPresentationContext(VERIFICATION_SOP_CLASS))
 }
 
 fn send<S: Read + Write + CloseSocket>(assoc: &mut ClientAssociation<S>, pdu: Pdu) -> Result<()> {
-    assoc.send(&pdu).map_err(|e| BrokerError::Dimse(e.to_string()))
+    assoc.send(&pdu).map_err(|e| GatewayError::Dimse(e.to_string()))
 }
 
 fn collect_command<S: Read + Write + CloseSocket>(assoc: &mut ClientAssociation<S>) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
     loop {
-        match assoc.receive().map_err(|e| BrokerError::Dimse(e.to_string()))? {
+        match assoc.receive().map_err(|e| GatewayError::Dimse(e.to_string()))? {
             Pdu::PData { data } => {
                 for item in data {
                     if item.value_type == PDataValueType::Command {
@@ -52,7 +52,7 @@ fn collect_command<S: Read + Write + CloseSocket>(assoc: &mut ClientAssociation<
                     }
                 }
             }
-            _ => return Err(BrokerError::UnexpectedPdu),
+            _ => return Err(GatewayError::UnexpectedPdu),
         }
     }
 }
@@ -78,9 +78,9 @@ pub fn execute_cecho<S: Read + Write + CloseSocket>(
 
     let rsp = collect_command(assoc)?;
     let parsed = crate::dimse::DimseCommand::parse(&rsp)
-        .map_err(|e| BrokerError::DicomParse(e.to_string()))?;
+        .map_err(|e| GatewayError::DicomParse(e.to_string()))?;
     if parsed.status != STATUS_SUCCESS {
-        return Err(BrokerError::DimseStatus(parsed.status));
+        return Err(GatewayError::DimseStatus(parsed.status));
     }
 
     Ok(())

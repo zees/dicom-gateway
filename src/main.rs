@@ -1,5 +1,5 @@
 /*
- * DICOM Broker: A DICOM broker translating DIMSE <-> DICOMWeb
+ * DICOM Gateway: A DICOM gateway translating DIMSE <-> DICOMWeb
  * Copyright (C) 2026 IHE-RO Tooling Group
  *
  * This program is free software: you can redistribute it and/or modify
@@ -36,14 +36,14 @@ use x509_parser::{extensions::GeneralName, prelude::parse_x509_certificate};
 use backend::Backend;
 use config::{BackendMode, FrontendMode};
 use dicomweb::client::{qido::QidoClient, stow::StowClient, wado::WadoClient};
-use tui::{BrokerConfig, BrokerState, state::FrontendTlsCertInfo};
+use tui::{GatewayConfig, GatewayState, state::FrontendTlsCertInfo};
 
 // ── CLI definition ────────────────────────────────────────────────────────────
 
 #[derive(Parser)]
 #[command(
-    name = "dicom-broker",
-    about = "DICOM broker — configurable DIMSE/DICOMWeb frontend and backend",
+    name = "dicom-gateway",
+    about = "DICOM gateway — configurable DIMSE/DICOMWeb frontend and backend",
     version
 )]
 struct Cli {
@@ -104,19 +104,19 @@ fn main() -> Result<()> {
 
     let use_tui = tui::is_tty() && !cli.no_tui;
 
-    // Build BrokerConfig from the loaded configuration.
-    let broker_cfg = build_broker_config(&config, &cli.config);
-    let broker = BrokerState::new(broker_cfg);
+    // Build GatewayConfig from the loaded configuration.
+    let gateway_cfg = build_gateway_config(&config, &cli.config);
+    let gateway = GatewayState::new(gateway_cfg);
 
-    init_logging(&config.log, &cli.config, use_tui, Arc::clone(&broker))?;
+    init_logging(&config.log, &cli.config, use_tui, Arc::clone(&gateway))?;
 
     match cli.command.unwrap_or(Command::Run) {
         Command::Run => {
             if !use_tui {
-                println!("DICOM Broker");
+                println!("DICOM Gateway");
                 println!("============");
             }
-            info!(version = env!("CARGO_PKG_VERSION"), "Starting DICOM Broker");
+            info!(version = env!("CARGO_PKG_VERSION"), "Starting DICOM Gateway");
 
             let restart_requested = Arc::new(AtomicBool::new(false));
 
@@ -126,14 +126,14 @@ fn main() -> Result<()> {
             let stop_tx = Arc::new(stop_tx);
 
             let tui_handle = if use_tui {
-                Some(tui::start_tui(Arc::clone(&broker), stop_rx.clone(), Arc::clone(&stop_tx)))
+                Some(tui::start_tui(Arc::clone(&gateway), stop_rx.clone(), Arc::clone(&stop_tx)))
             } else {
                 None
             };
 
-            // Keep a broker handle past run_frontend (which consumes its own
+            // Keep a gateway handle past run_frontend (which consumes its own
             // clone) so we can flush the archive DB after the runtime stops.
-            let broker_for_shutdown = Arc::clone(&broker);
+            let gateway_for_shutdown = Arc::clone(&gateway);
 
             let rt = tokio::runtime::Runtime::new()?;
             let result = rt.block_on(async {
@@ -165,7 +165,7 @@ fn main() -> Result<()> {
                     restart_requested_for_watcher,
                 );
 
-                run_frontend(config, stop_rx, broker).await
+                run_frontend(config, stop_rx, gateway).await
             });
 
             // Wait for the TUI thread to finish terminal cleanup before exiting.
@@ -175,7 +175,7 @@ fn main() -> Result<()> {
 
             // Frontends have stopped; flush the WAL into the main DB before we
             // potentially exec()/exit() on restart (which skip Drop entirely).
-            if let Some(store) = broker_for_shutdown.archive_store.get() {
+            if let Some(store) = gateway_for_shutdown.archive_store.get() {
                 store.checkpoint();
             }
 
@@ -201,13 +201,13 @@ fn main() -> Result<()> {
 pub async fn run_frontend(
     config: config::Config,
     stop_rx: tokio::sync::watch::Receiver<bool>,
-    broker: Arc<BrokerState>,
+    gateway: Arc<GatewayState>,
 ) -> Result<()> {
     let result = match config.frontend.mode {
         FrontendMode::Dimse => {
-            let backend = Arc::new(build_scp_backend(&config, &broker)?);
+            let backend = Arc::new(build_scp_backend(&config, &gateway)?);
             info!("Frontend: DIMSE SCP");
-            dimse::scp::run(config, backend, stop_rx, Arc::clone(&broker)).await
+            dimse::scp::run(config, backend, stop_rx, Arc::clone(&gateway)).await
         }
         FrontendMode::DicomWeb => {
             let fe_cfg = config.frontend.dicomweb.as_ref()
@@ -231,7 +231,7 @@ pub async fn run_frontend(
                     let store = Arc::new(tokio::task::block_in_place(|| {
                         crate::archive::ArchiveStore::open(dir)
                     })?);
-                    broker.set_archive_store(Arc::clone(&store));
+                    gateway.set_archive_store(Arc::clone(&store));
                     spawn_archive_reconcile(&store);
                     Backend::LocalArchive(store)
                 }
@@ -248,9 +248,9 @@ pub async fn run_frontend(
                 .filter(|f| f.mode == config::FhirMode::Local)
                 .map(|f| f.path.clone());
             let (sub_tx, sub_rx) = tokio::sync::broadcast::channel::<tui::state::SubscriptionEvent>(256);
-            broker.subscription_tx.set(sub_tx).ok();
+            gateway.subscription_tx.set(sub_tx).ok();
             let state = Arc::new(
-                AppState::new(backend, Arc::clone(&broker), config.auth.clone(), ttl)
+                AppState::new(backend, Arc::clone(&gateway), config.auth.clone(), ttl)
                     .with_fhir_endpoint(fhir_dicomweb_endpoint),
             );
             if let Some(fhir_cfg) = &config.fhir {
@@ -270,7 +270,7 @@ pub async fn run_frontend(
             let store = Arc::new(tokio::task::block_in_place(|| {
                 crate::archive::ArchiveStore::open(arc_cfg.dir.clone())
             })?);
-            broker.set_archive_store(Arc::clone(&store));
+            gateway.set_archive_store(Arc::clone(&store));
             spawn_archive_reconcile(&store);
             info!(dir = %arc_cfg.dir.display(), "Backend: local archive (shared)");
 
@@ -285,11 +285,11 @@ pub async fn run_frontend(
                 .filter(|f| f.mode == config::FhirMode::Local)
                 .map(|f| f.path.clone());
             let (sub_tx, sub_rx) = tokio::sync::broadcast::channel::<tui::state::SubscriptionEvent>(256);
-            broker.subscription_tx.set(sub_tx).ok();
+            gateway.subscription_tx.set(sub_tx).ok();
             let http_state = Arc::new(
                 AppState::new(
                     Backend::LocalArchive(Arc::clone(&store)),
-                    Arc::clone(&broker),
+                    Arc::clone(&gateway),
                     config.auth.clone(),
                     fe_cfg.send_request_ttl_secs,
                 )
@@ -312,7 +312,7 @@ pub async fn run_frontend(
             );
 
             tokio::try_join!(
-                dimse::scp::run(config, scp_backend, stop_rx.clone(), Arc::clone(&broker)),
+                dimse::scp::run(config, scp_backend, stop_rx.clone(), Arc::clone(&gateway)),
                 dicomweb::server::run(&fe_cfg, &frontend_cfg, fhir_mount.as_deref(), http_state, stop_rx),
             ).map(|_| ())
         }
@@ -321,7 +321,7 @@ pub async fn run_frontend(
     // Frontends have stopped; flush the archive WAL into the main DB so the
     // database is left clean on every entry point — including the Windows
     // service, which does not pass through main()'s shutdown handling.
-    if let Some(store) = broker.archive_store.get() {
+    if let Some(store) = gateway.archive_store.get() {
         tokio::task::block_in_place(|| store.checkpoint());
     }
     result
@@ -399,7 +399,7 @@ fn spawn_archive_reconcile(store: &Arc<archive::ArchiveStore>) {
 }
 
 /// Build the backend for the DIMSE SCP frontend from config.
-fn build_scp_backend(config: &config::Config, broker: &Arc<BrokerState>) -> Result<Backend> {
+fn build_scp_backend(config: &config::Config, gateway: &Arc<GatewayState>) -> Result<Backend> {
     match config.backend.mode {
         BackendMode::DicomWeb => {
             let dw = config.dicomweb.as_ref()
@@ -428,16 +428,16 @@ fn build_scp_backend(config: &config::Config, broker: &Arc<BrokerState>) -> Resu
             let store = Arc::new(tokio::task::block_in_place(|| {
                 crate::archive::ArchiveStore::open(arc_cfg.dir.clone())
             })?);
-            broker.set_archive_store(Arc::clone(&store));
+            gateway.set_archive_store(Arc::clone(&store));
             spawn_archive_reconcile(&store);
             Ok(Backend::LocalArchive(store))
         }
     }
 }
 
-// ── BrokerConfig builder ──────────────────────────────────────────────────────
+// ── GatewayConfig builder ──────────────────────────────────────────────────────
 
-fn build_broker_config(config: &config::Config, config_path: &Path) -> BrokerConfig {
+fn build_gateway_config(config: &config::Config, config_path: &Path) -> GatewayConfig {
     let config_name = config_path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -493,7 +493,7 @@ fn build_broker_config(config: &config::Config, config_path: &Path) -> BrokerCon
     let dicomweb_tls = has_tls_material && config.frontend.dicomweb_tls_enabled();
     let frontend_tls_cert = build_frontend_tls_cert_info(config);
 
-    BrokerConfig {
+    GatewayConfig {
         config_name,
         dimse_scp,
         dicomweb_frontend,
@@ -608,14 +608,14 @@ fn make_log_path(config_path: &Path) -> Result<(std::path::PathBuf, String)> {
     let config_stem = config_path
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "dicom-broker".to_string());
+        .unwrap_or_else(|| "dicom-gateway".to_string());
 
     let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
     let fname = format!("{stamp}_{config_stem}.log");
     Ok((std::path::PathBuf::from("logs"), fname))
 }
 
-fn init_logging(log: &config::LogConfig, config_path: &Path, use_tui: bool, broker: Arc<BrokerState>) -> Result<()> {
+fn init_logging(log: &config::LogConfig, config_path: &Path, use_tui: bool, gateway: Arc<GatewayState>) -> Result<()> {
     use tracing_subscriber::fmt::time::ChronoLocal;
 
     let filter = EnvFilter::try_from_default_env()
@@ -623,7 +623,7 @@ fn init_logging(log: &config::LogConfig, config_path: &Path, use_tui: bool, brok
     let timer = || ChronoLocal::new("%Y-%m-%dT%H:%M:%S%.6f%:z".to_string());
 
     if use_tui {
-        let tui_layer = tui::log_layer::TuiLogLayer::new(Arc::clone(&broker))
+        let tui_layer = tui::log_layer::TuiLogLayer::new(Arc::clone(&gateway))
             .with_filter(filter);
 
         if log.file {

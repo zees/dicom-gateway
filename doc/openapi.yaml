@@ -1,14 +1,14 @@
 openapi: "3.0.0"
 
 info:
-  title: DICOM Broker DICOMweb API
+  title: DICOM Gateway DICOMweb API
   version: "1.0"
   description: >
     DICOMweb facade (QIDO-RS, WADO-RS, STOW-RS, SEND-RS) that proxies
     requests to a DICOM archive via DIMSE or another DICOMweb server.
     Implements a subset of DICOM PS3.18 and Supplement 248 (SEND-RS).
     Authentication is optional: when the `[auth]` section is present in the
-    broker configuration, all DICOMWeb endpoints require an
+    gateway configuration, all DICOMWeb endpoints require an
     `Authorization: Bearer <token>` header. When `[auth]` is absent, all
     requests are accepted without a token.
   license:
@@ -362,7 +362,7 @@ paths:
     post:
       summary: Start a Send Transaction for all studies matching the filter
       description: >
-        Supplement 248 SEND-RS. The broker finds matching instances, retrieves
+        Supplement 248 SEND-RS. The gateway finds matching instances, retrieves
         them, and delivers them to the `destination` STOW-RS URL asynchronously.
         Returns 202 Accepted immediately; poll the GET endpoint for progress.
       tags: [SEND-RS]
@@ -609,7 +609,7 @@ components:
       description: >
         Percent-encoded absolute STOW-RS base URL of the delivery destination
         (e.g. `https%3A%2F%2Fpacs.example.org%2Fwado%2Fstudies`).
-        Supplied by the client; not configured on the broker.
+        Supplied by the client; not configured on the gateway.
 
     # --- Path parameters ---
     StudyInstanceUIDPath:
@@ -798,7 +798,7 @@ components:
       type: string
       format: binary
       description: >
-        `multipart/related; type="application/dicom"; boundary="DICOMwebBrokerBoundary"`.
+        `multipart/related; type="application/dicom"; boundary="DICOMwebGatewayBoundary"`.
         Each part contains one DICOM file preceded by
         `Content-Type: application/dicom` and `Content-Length` headers.
 
@@ -919,8 +919,8 @@ components:
       scheme: bearer
       bearerFormat: JWT
       description: >
-        JWT issued by the dicom-broker-config GUI. Only enforced when the
-        `[auth]` section is present in the broker configuration. When auth
+        JWT issued by the dicom-gateway-config GUI. Only enforced when the
+        `[auth]` section is present in the gateway configuration. When auth
         is not configured, all requests are accepted without a token.
         When a DIMSE backend is active, the validated token is transparently
         forwarded to the backend as a PS3.7 User Identity Negotiation sub-item
@@ -957,7 +957,7 @@ components:
                 type: string
 
     InternalServerError:
-      description: Internal broker or configuration error
+      description: Internal gateway or configuration error
       content:
         application/json:
           schema:

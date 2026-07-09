@@ -1,5 +1,5 @@
 /*
- * DICOM Broker: A DICOM broker translating DIMSE <-> DICOMWeb
+ * DICOM Gateway: A DICOM gateway translating DIMSE <-> DICOMWeb
  * Copyright (C) 2026 IHE-RO Tooling Group
  *
  * This program is free software: you can redistribute it and/or modify
@@ -14,7 +14,7 @@ pub mod log_layer;
 pub mod render;
 pub mod state;
 
-pub use state::{BrokerConfig, BrokerState, ScpAssocGuard, ScpOp};
+pub use state::{GatewayConfig, GatewayState, ScpAssocGuard, ScpOp};
 
 use std::{
     io::{self, IsTerminal},
@@ -49,7 +49,7 @@ pub fn is_tty() -> bool {
 /// The caller must join the returned handle before exiting so that terminal
 /// cleanup (`disable_raw_mode`, `LeaveAlternateScreen`) runs to completion.
 pub fn start_tui(
-    state: Arc<BrokerState>,
+    state: Arc<GatewayState>,
     mut stop_rx: watch::Receiver<bool>,
     stop_tx: Arc<watch::Sender<bool>>,
 ) -> std::thread::JoinHandle<()> {
@@ -63,7 +63,7 @@ pub fn start_tui(
 }
 
 fn run_tui_loop(
-    state: Arc<BrokerState>,
+    state: Arc<GatewayState>,
     stop_rx: &mut watch::Receiver<bool>,
     stop_tx: &Arc<watch::Sender<bool>>,
 ) -> anyhow::Result<()> {
@@ -240,7 +240,7 @@ enum DialogAction { Stay, Close, Quit }
 
 /// Re-fetch the subscription list from the archive store and update selection
 /// bounds. Called once per render frame while the dialog is open.
-fn refresh_subscriptions_dialog(state: &BrokerState, dialog: &mut SubscriptionsDialogState) {
+fn refresh_subscriptions_dialog(state: &GatewayState, dialog: &mut SubscriptionsDialogState) {
     let Some(store) = state.archive_store.get() else {
         dialog.rows.clear();
         dialog.sel = 0;
@@ -268,7 +268,7 @@ fn refresh_subscriptions_dialog(state: &BrokerState, dialog: &mut SubscriptionsD
 
 fn handle_subscriptions_key(
     code: KeyCode,
-    state: &BrokerState,
+    state: &GatewayState,
     dialog: &mut SubscriptionsDialogState,
 ) -> DialogAction {
     match code {

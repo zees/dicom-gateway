@@ -6,7 +6,7 @@
             "type": "lldb",
             "request": "launch",
             "preLaunchTask": "cargo build (debug)",
-            "program": "${workspaceFolder}/target/debug/dicom-broker",
+            "program": "${workspaceFolder}/target/debug/dicom-gateway",
             "args": ["--config", "${workspaceFolder}/config.toml", "run"],
             "cwd": "${workspaceFolder}",
             "env": {
@@ -18,7 +18,7 @@
             "type": "lldb",
             "request": "launch",
             "preLaunchTask": "cargo build (debug)",
-            "program": "${workspaceFolder}/target/debug/dicom-broker",
+            "program": "${workspaceFolder}/target/debug/dicom-gateway",
             "args": ["--config", "${workspaceFolder}/config.toml", "run"],
             "cwd": "${workspaceFolder}",
             "env": {

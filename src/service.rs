@@ -1,5 +1,5 @@
 /*
- * DICOM Broker: A DICOM broker translating DIMSE <-> DICOMWeb
+ * DICOM Gateway: A DICOM gateway translating DIMSE <-> DICOMWeb
  * Copyright (C) 2026 IHE-RO Tooling Group
  *
  * This program is free software: you can redistribute it and/or modify
@@ -28,9 +28,9 @@ use windows_service::{
     service_manager::{ServiceManager, ServiceManagerAccess},
 };
 
-pub const SERVICE_NAME: &str = "DicomBroker";
-const SERVICE_DISPLAY_NAME: &str = "DICOM Broker Service";
-const SERVICE_DESCRIPTION: &str = "Brokers DICOM C-FIND requests to DICOMWeb QIDO-RS queries";
+pub const SERVICE_NAME: &str = "DicomGateway";
+const SERVICE_DISPLAY_NAME: &str = "DICOM Gateway Service";
+const SERVICE_DESCRIPTION: &str = "Gateways DICOM C-FIND requests to DICOMWeb QIDO-RS queries";
 
 // ── Service entry (called by SCM) ─────────────────────────────────────────────
 
@@ -74,12 +74,12 @@ fn run_service(_arguments: Vec<OsString>) -> Result<()> {
     let config_path = std::path::Path::new("config.toml");
     let config = crate::config::load(config_path)?;
 
-    let broker_cfg = crate::build_broker_config(&config, config_path);
-    let broker = crate::tui::BrokerState::new(broker_cfg);
+    let gateway_cfg = crate::build_gateway_config(&config, config_path);
+    let gateway = crate::tui::GatewayState::new(gateway_cfg);
 
     let rt = tokio::runtime::Runtime::new()?;
     let result = rt.block_on(async move {
-        crate::run_frontend(config, stop_rx, broker).await
+        crate::run_frontend(config, stop_rx, gateway).await
     });
 
     let exit_code = match result {

@@ -1,5 +1,5 @@
 /*
- * DICOM Broker: A DICOM broker translating DIMSE <-> DICOMWeb
+ * DICOM Gateway: A DICOM gateway translating DIMSE <-> DICOMWeb
  * Copyright (C) 2026 IHE-RO Tooling Group
  *
  * This program is free software: you can redistribute it and/or modify
@@ -36,14 +36,14 @@ struct InFlightHttpRequest {
 }
 
 struct InFlightHttpRequestInner {
-    broker: Arc<crate::tui::BrokerState>,
+    gateway: Arc<crate::tui::GatewayState>,
     finished: AtomicBool,
 }
 
 impl Drop for InFlightHttpRequest {
     fn drop(&mut self) {
         if !self.inner.finished.swap(true, Ordering::AcqRel) {
-            self.inner.broker.dec_http();
+            self.inner.gateway.dec_http();
         }
     }
 }
@@ -53,11 +53,11 @@ async fn track_http_request(
     request: axum::extract::Request,
     next: middleware::Next,
 ) -> Response {
-    state.broker.inc_http();
+    state.gateway.inc_http();
     let mut response = next.run(request).await;
     response.extensions_mut().insert(InFlightHttpRequest {
         inner: Arc::new(InFlightHttpRequestInner {
-            broker: Arc::clone(&state.broker),
+            gateway: Arc::clone(&state.gateway),
             finished: AtomicBool::new(false),
         }),
     });

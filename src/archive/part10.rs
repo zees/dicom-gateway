@@ -1,5 +1,5 @@
 /*
- * DICOM Broker: A DICOM broker translating DIMSE <-> DICOMWeb
+ * DICOM Gateway: A DICOM gateway translating DIMSE <-> DICOMWeb
  * Copyright (C) 2026 IHE-RO Tooling Group
  *
  * This program is free software: you can redistribute it and/or modify
@@ -104,11 +104,11 @@ pub(super) fn decode_stored_dataset(bytes: &[u8]) -> Result<(InMemDicomObject, S
 }
 
 /// Decode a *legacy* bare DICOM dataset (no Part-10 file-meta header) whose
-/// transfer syntax is unknown — as written by this broker before the Part-10
+/// transfer syntax is unknown — as written by this gateway before the Part-10
 /// storage switch. New files carry their transfer syntax in the File Meta
 /// group and never reach this path.
 ///
-/// The broker only stored uncompressed datasets (DIMSE negotiates Explicit /
+/// The gateway only stored uncompressed datasets (DIMSE negotiates Explicit /
 /// Implicit VR LE; DICOMWeb STOW datasets whose non-pixel elements are always
 /// Explicit VR LE), so we try Explicit VR LE first, then Implicit VR LE, and
 /// accept the first that both decodes and carries the four required UIDs.

@@ -6,7 +6,7 @@ All four network paths (DIMSE inbound, DICOMWeb inbound, DICOMWeb outbound, DIMS
 
 ## Async / Blocking boundary
 
-The broker runs on a Tokio multi-thread runtime. DIMSE I/O (`dicom-ul`) and SQLite (`rusqlite`) are synchronous and are isolated behind `spawn_blocking` or `block_in_place`. Axum handlers and backend dispatch are fully async.
+The gateway runs on a Tokio multi-thread runtime. DIMSE I/O (`dicom-ul`) and SQLite (`rusqlite`) are synchronous and are isolated behind `spawn_blocking` or `block_in_place`. Axum handlers and backend dispatch are fully async.
 
 ```
 Async executor (Tokio)
@@ -22,7 +22,7 @@ Async executor (Tokio)
 
 - `tracing` crate for structured logging throughout.
 - Log level and optional file output configured via `[log]` in `config.toml`.
-- `BrokerState` captures the last 1000 log lines and last 200 incoming/outgoing transfers in memory ring buffers, polled by the TUI every 2 s.
+- `GatewayState` captures the last 1000 log lines and last 200 incoming/outgoing transfers in memory ring buffers, polled by the TUI every 2 s.
 - No patient-identifying values are logged; only DICOM tags, UIDs, and counts.
 
 ## Error Handling

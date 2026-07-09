@@ -1,5 +1,5 @@
 /*
- * DICOM Broker: A DICOM broker translating DIMSE <-> DICOMWeb
+ * DICOM Gateway: A DICOM gateway translating DIMSE <-> DICOMWeb
  * Copyright (C) 2026 IHE-RO Tooling Group
  *
  * This program is free software: you can redistribute it and/or modify
@@ -162,7 +162,7 @@ pub(super) fn show_auth_panel(ui: &mut egui::Ui, auth: &mut AuthEdit) -> Option<
                     .hint_text("(auto-generated on save if empty)"),
             );
             if ui.small_button("Regenerate").clicked() {
-                auth.secret_key = dicom_broker::auth::generate_secret_key();
+                auth.secret_key = dicom_gateway::auth::generate_secret_key();
             }
         });
         ui.end_row();
@@ -192,7 +192,7 @@ pub(super) fn show_auth_panel(ui: &mut egui::Ui, auth: &mut AuthEdit) -> Option<
                 };
                 ui.monospace(hash_display);
                 if ui.small_button("Generate token").clicked()
-                    && let Ok(token) = dicom_broker::auth::generate_token(&auth.secret_key, &client.ae_title) {
+                    && let Ok(token) = dicom_gateway::auth::generate_token(&auth.secret_key, &client.ae_title) {
                         result = Some((i, token));
                     }
                 if ui.small_button("X").clicked() {

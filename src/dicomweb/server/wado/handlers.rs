@@ -1,5 +1,5 @@
 /*
- * DICOM Broker: A DICOM broker translating DIMSE <-> DICOMWeb
+ * DICOM Gateway: A DICOM gateway translating DIMSE <-> DICOMWeb
  * Copyright (C) 2026 IHE-RO Tooling Group
  *
  * This program is free software: you can redistribute it and/or modify
@@ -33,27 +33,27 @@ use tokio::sync::mpsc;
 use crate::{
     backend::{BackendTrait, InstanceData, InstanceId},
     dicomweb::server::auth::AuthToken,
-    error::BrokerError,
+    error::GatewayError,
     tui::state::TransferEntry,
     AppState,
 };
 
-const BOUNDARY: &str = "DICOMwebBrokerBoundary";
+const BOUNDARY: &str = "DICOMwebGatewayBoundary";
 
 async fn collect_retrieve(
     retrieve: anyhow::Result<mpsc::Receiver<anyhow::Result<InstanceData>>>,
-) -> Result<Vec<InstanceData>, BrokerError> {
-    let mut rx = retrieve.map_err(|e| BrokerError::Config(e.to_string()))?;
+) -> Result<Vec<InstanceData>, GatewayError> {
+    let mut rx = retrieve.map_err(|e| GatewayError::Config(e.to_string()))?;
     let mut results = Vec::new();
     while let Some(item) = rx.recv().await {
-        results.push(item.map_err(|e| BrokerError::Config(e.to_string()))?);
+        results.push(item.map_err(|e| GatewayError::Config(e.to_string()))?);
     }
     Ok(results)
 }
 
 // ─── Multipart response builder ───────────────────────────────────────────────
 
-fn build_multipart_response(results: Vec<InstanceData>) -> Result<Response, BrokerError> {
+fn build_multipart_response(results: Vec<InstanceData>) -> Result<Response, GatewayError> {
     let mut body: Vec<u8> = Vec::new();
 
     for result in results {
@@ -63,7 +63,7 @@ fn build_multipart_response(results: Vec<InstanceData>) -> Result<Response, Brok
             .unwrap_or(&fallback);
 
         let obj = InMemDicomObject::read_dataset_with_ts(Cursor::new(&result.bytes), ts)
-            .map_err(|e| BrokerError::DicomParse(e.to_string()))?;
+            .map_err(|e| GatewayError::DicomParse(e.to_string()))?;
 
         let file_obj = obj
             .with_meta(
@@ -72,12 +72,12 @@ fn build_multipart_response(results: Vec<InstanceData>) -> Result<Response, Brok
                     .media_storage_sop_instance_uid(&result.sop_instance_uid)
                     .transfer_syntax(&result.transfer_syntax),
             )
-            .map_err(|e| BrokerError::DicomParse(e.to_string()))?;
+            .map_err(|e| GatewayError::DicomParse(e.to_string()))?;
 
         let mut part_bytes: Vec<u8> = Vec::new();
         file_obj
             .write_all(&mut part_bytes)
-            .map_err(|e| BrokerError::DicomParse(e.to_string()))?;
+            .map_err(|e| GatewayError::DicomParse(e.to_string()))?;
 
         let part_header = format!(
             "--{BOUNDARY}\r\nContent-Type: application/dicom\r\nContent-Length: {}\r\n\r\n",
@@ -111,8 +111,8 @@ fn record_wado_outgoing(
     peer_addr: &str,
 ) {
     for result in results {
-        state.broker.push_outgoing(TransferEntry {
-            seq: state.broker.next_seq(),
+        state.gateway.push_outgoing(TransferEntry {
+            seq: state.gateway.next_seq(),
             sop_instance_uid: result.sop_instance_uid.clone(),
             sop_class_uid: result.sop_class_uid.clone(),
             study_instance_uid: study_uid.to_string(),

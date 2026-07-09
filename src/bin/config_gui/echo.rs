@@ -1,5 +1,5 @@
 /*
- * DICOM Broker: A DICOM broker translating DIMSE <-> DICOMWeb
+ * DICOM Gateway: A DICOM gateway translating DIMSE <-> DICOMWeb
  * Copyright (C) 2026 IHE-RO Tooling Group
  *
  * This program is free software: you can redistribute it and/or modify
@@ -13,7 +13,7 @@
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
-use dicom_broker::backend::tls;
+use dicom_gateway::backend::tls;
 use super::models::{DimseClientEdit, DicomWebBackendEdit};
 use super::utils::{normalize_dicomweb_endpoint, compose_dicomweb_base_url};
 

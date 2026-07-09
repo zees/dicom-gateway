@@ -1,5 +1,5 @@
 /*
- * DICOM Broker: A DICOM broker translating DIMSE <-> DICOMWeb
+ * DICOM Gateway: A DICOM gateway translating DIMSE <-> DICOMWeb
  * Copyright (C) 2026 IHE-RO Tooling Group
  *
  * This program is free software: you can redistribute it and/or modify
@@ -43,7 +43,7 @@ use super::{
     cget::CGetResult,
     encode::{build_c_move_rq, parse_command_field, parse_command_response, parse_c_store_rq_command, build_c_store_rsp},
 };
-use crate::error::{BrokerError, Result};
+use crate::error::{GatewayError, Result};
 
 // ─── Public API ───────────────────────────────────────────────────────────────
 
@@ -66,10 +66,10 @@ pub fn execute_cmove<S: Read + Write + CloseSocket>(
 ) -> Result<Vec<CGetResult>> {
     // ── 1. Bind listener BEFORE sending C-MOVE-RQ ─────────────────────────────
     let listener = std::net::TcpListener::bind(format!("0.0.0.0:{move_port}"))
-        .map_err(|e| BrokerError::Dimse(format!("C-MOVE: bind port {move_port}: {e}")))?;
+        .map_err(|e| GatewayError::Dimse(format!("C-MOVE: bind port {move_port}: {e}")))?;
     listener
         .set_nonblocking(true)
-        .map_err(|e| BrokerError::Dimse(format!("C-MOVE: set nonblocking: {e}")))?;
+        .map_err(|e| GatewayError::Dimse(format!("C-MOVE: set nonblocking: {e}")))?;
 
     debug!(port = move_port, aet = move_aet, "C-MOVE SCP listener bound");
 
@@ -103,11 +103,11 @@ pub fn execute_cmove<S: Read + Write + CloseSocket>(
                 },
             ],
         })
-        .map_err(|e| BrokerError::Dimse(format!("C-MOVE: send RQ: {e}")))?;
+        .map_err(|e| GatewayError::Dimse(format!("C-MOVE: send RQ: {e}")))?;
 
     // ── 4. Process C-MOVE-RSP messages ────────────────────────────────────────
     'recv: loop {
-        match assoc.receive().map_err(|e| BrokerError::Dimse(e.to_string()))? {
+        match assoc.receive().map_err(|e| GatewayError::Dimse(e.to_string()))? {
             Pdu::PData { data } => {
                 // Find the command PDV.
                 let cmd_bytes = data
@@ -118,7 +118,7 @@ pub fn execute_cmove<S: Read + Write + CloseSocket>(
                 let Some(cmd_bytes) = cmd_bytes else { continue 'recv };
 
                 let cmd_field = parse_command_field(&cmd_bytes)
-                    .map_err(|e| BrokerError::DicomParse(e.to_string()))?;
+                    .map_err(|e| GatewayError::DicomParse(e.to_string()))?;
 
                 // We only expect C-MOVE-RSP (0x8021) here.
                 if cmd_field != 0x8021 {
@@ -127,7 +127,7 @@ pub fn execute_cmove<S: Read + Write + CloseSocket>(
                 }
 
                 let (status, _) = parse_command_response(&cmd_bytes)
-                    .map_err(|e| BrokerError::DicomParse(e.to_string()))?;
+                    .map_err(|e| GatewayError::DicomParse(e.to_string()))?;
                 debug!(status = format!("0x{status:04X}"), "C-MOVE-RSP");
 
                 match status {
@@ -139,7 +139,7 @@ pub fn execute_cmove<S: Read + Write + CloseSocket>(
                     }
                     _ => {
                         warn!(status = format!("0x{status:04X}"), "C-MOVE non-success status");
-                        return Err(BrokerError::DimseStatus(status));
+                        return Err(GatewayError::DimseStatus(status));
                     }
                 }
             }
@@ -180,7 +180,7 @@ pub fn find_study_root_move_pc<S: Read + Write + CloseSocket>(
         .iter()
         .find(|pc| pc.abstract_syntax == STUDY_ROOT_MOVE)
         .map(|pc| pc.id)
-        .ok_or(BrokerError::NoPresentationContext(STUDY_ROOT_MOVE))
+        .ok_or(GatewayError::NoPresentationContext(STUDY_ROOT_MOVE))
 }
 
 // ─── Ephemeral C-STORE SCP ────────────────────────────────────────────────────

@@ -2,8 +2,8 @@
 
 ## Context
 
-The broker-side plan (`plan-05-send-rs.md`) adds SEND-RS Origin Server support: a client can POST
-a send-request and the broker pushes matching instances to a third-party STOW-RS destination without
+The gateway-side plan (`plan-05-send-rs.md`) adds SEND-RS Origin Server support: a client can POST
+a send-request and the gateway pushes matching instances to a third-party STOW-RS destination without
 any data flowing through the client.
 
 This plan describes the **DICOM Browser** side: extending its existing transfer capability from a
@@ -545,9 +545,9 @@ in Step 6. The `build_trans_move_spec()` function in `app/trans_move.rs` remains
    - Max 64 chars
    - Only digits and dots
 
-3. **Manual integration — SEND-RS Push** (browser + running broker + a second STOW-RS receiver):
+3. **Manual integration — SEND-RS Push** (browser + running gateway + a second STOW-RS receiver):
    ```
-   1. Set source = broker DICOMweb address
+   1. Set source = gateway DICOMweb address
    2. Add "Test Receiver" (URL http://localhost:8081/wado) to Send Destinations
    3. Open Send dialog on a study node → select Server Push → pick "Test Receiver"
    4. Click Send

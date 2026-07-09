@@ -1,6 +1,6 @@
 [scp]
-# AE title this broker advertises
-ae_title = "DICOM-BROKER"
+# AE title this gateway advertises
+ae_title = "DICOM-GATEWAY"
 # Listen address
 host = "0.0.0.0"
 # DICOM listen port
@@ -33,7 +33,7 @@ accept_any_aet = false
 #aet = "MODALITY1"
 #ip  = "127.0.0.1"
 
-# C-MOVE destinations: each entry maps an AE title to the host/port the broker
+# C-MOVE destinations: each entry maps an AE title to the host/port the gateway
 # will connect to when forwarding C-MOVE sub-operations (C-STORE SCU).
 # Add one [[move_destinations]] block per destination AE.
 #
@@ -43,9 +43,9 @@ accept_any_aet = false
 # port = 11112
 # Optional DICOM-TLS (presence of tls_server_name enables TLS):
 # tls_server_name = "workstation.example.org"
-# tls_ca_cert    = "/etc/dicom-broker/ca.pem"
-# tls_client_cert = "/etc/dicom-broker/cert.pem"
-# tls_client_key  = "/etc/dicom-broker/key.pem"
+# tls_ca_cert    = "/etc/dicom-gateway/ca.pem"
+# tls_client_cert = "/etc/dicom-gateway/cert.pem"
+# tls_client_key  = "/etc/dicom-gateway/key.pem"
 
 [log]
 # Minimum log level: trace, debug, info, warn, error

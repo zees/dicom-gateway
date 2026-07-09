@@ -1,5 +1,5 @@
 /*
- * DICOM Broker: A DICOM broker translating DIMSE <-> DICOMWeb
+ * DICOM Gateway: A DICOM gateway translating DIMSE <-> DICOMWeb
  * Copyright (C) 2026 IHE-RO Tooling Group
  *
  * This program is free software: you can redistribute it and/or modify
@@ -26,7 +26,7 @@ use crate::dimse::{
     STATUS_FAILURE_CANNOT_UNDERSTAND, STATUS_SUCCESS, STATUS_WARNING_SUBOP_INCOMPLETE,
 };
 use crate::push::{execute_push, PushDelivery};
-use crate::tui::BrokerState;
+use crate::tui::GatewayState;
 
 use super::mapping::query_level;
 use super::pdu::{decode_dataset, send_command};
@@ -41,7 +41,7 @@ pub(super) async fn handle_cmove<S>(
     backend: &Backend,
     config: &Config,
     peer_ip: &str,
-    broker: &Arc<BrokerState>,
+    gateway: &Arc<GatewayState>,
     token: Option<&str>,
 ) -> Result<()>
 where
@@ -110,7 +110,7 @@ where
     let originator_aet = assoc.peer_ae_title().trim().to_string();
     let delivery = PushDelivery::DimseCStore {
         cfg: cstore_cfg,
-        broker: Arc::clone(broker),
+        gateway: Arc::clone(gateway),
         move_originator: Some((originator_aet, cmd.message_id)),
         dest_aet: dest_aet.clone(),
         dest_addr,

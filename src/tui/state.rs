@@ -1,5 +1,5 @@
 /*
- * DICOM Broker: A DICOM broker translating DIMSE <-> DICOMWeb
+ * DICOM Gateway: A DICOM gateway translating DIMSE <-> DICOMWeb
  * Copyright (C) 2026 IHE-RO Tooling Group
  *
  * This program is free software: you can redistribute it and/or modify
@@ -57,7 +57,7 @@ pub struct ScpAssocEntry {
 
 // ── Transfer history entries ──────────────────────────────────────────────────
 
-/// A single DICOM instance that passed through the broker.
+/// A single DICOM instance that passed through the gateway.
 #[derive(Clone, Debug)]
 pub struct TransferEntry {
     pub seq:                 u64,
@@ -107,10 +107,10 @@ pub struct FrontendTlsCertInfo {
 // ── Static config info for display ───────────────────────────────────────────
 
 /// Describes which components are configured, for display in the TUI.
-pub struct BrokerConfig {
+pub struct GatewayConfig {
     /// e.g. "config.toml"
     pub config_name: String,
-    /// e.g. "0.0.0.0:11112 (BROKER)"
+    /// e.g. "0.0.0.0:11112 (GATEWAY)"
     pub dimse_scp: Option<String>,
     /// e.g. "0.0.0.0:8080"
     pub dicomweb_frontend: Option<String>,
@@ -130,7 +130,7 @@ pub struct BrokerConfig {
     pub dimse_scu: Option<String>,
     /// e.g. "https://dicomweb.example.com/wado"
     pub dicomweb_backend: Option<String>,
-    /// e.g. "/var/lib/dicom-broker/archive"
+    /// e.g. "/var/lib/dicom-gateway/archive"
     pub archive: Option<String>,
     /// True when `[auth]` is configured (JWT authentication enforced).
     pub auth_enabled: bool,
@@ -149,8 +149,8 @@ pub struct SubscriptionEvent {
 
 // ── Central observable state ──────────────────────────────────────────────────
 
-pub struct BrokerState {
-    pub cfg:               BrokerConfig,
+pub struct GatewayState {
+    pub cfg:               GatewayConfig,
     pub scp_assocs:        Mutex<Vec<ScpAssocEntry>>,
     pub http_active:       AtomicU32,
     pub scu_active:        AtomicU32,
@@ -167,8 +167,8 @@ pub struct BrokerState {
     pub archive_store:     OnceLock<Arc<ArchiveStore>>,
 }
 
-impl BrokerState {
-    pub fn new(cfg: BrokerConfig) -> Arc<Self> {
+impl GatewayState {
+    pub fn new(cfg: GatewayConfig) -> Arc<Self> {
         Arc::new(Self {
             cfg,
             scp_assocs:        Mutex::new(Vec::new()),
@@ -185,7 +185,7 @@ impl BrokerState {
         })
     }
 
-    /// Register the archive store with the broker state. No-op on second call.
+    /// Register the archive store with the gateway state. No-op on second call.
     pub fn set_archive_store(&self, store: Arc<ArchiveStore>) {
         let _ = self.archive_store.set(store);
     }
@@ -259,12 +259,12 @@ impl BrokerState {
 // ── RAII guard for a single SCP association ───────────────────────────────────
 
 pub struct ScpAssocGuard {
-    state: Arc<BrokerState>,
+    state: Arc<GatewayState>,
     pub id: u64,
 }
 
 impl ScpAssocGuard {
-    pub fn broker_state(&self) -> &Arc<BrokerState> {
+    pub fn gateway_state(&self) -> &Arc<GatewayState> {
         &self.state
     }
 

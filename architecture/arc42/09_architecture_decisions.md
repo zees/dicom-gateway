@@ -2,7 +2,7 @@
 
 ## ADR-01: BackendTrait as the single abstraction boundary
 
-**Context:** The broker must support multiple backend types (DICOMWeb, DIMSE SCU, local archive) without coupling the frontends to any specific backend.
+**Context:** The gateway must support multiple backend types (DICOMWeb, DIMSE SCU, local archive) without coupling the frontends to any specific backend.
 
 **Decision:** Define a `BackendTrait` with four operations (`echo`, `find`, `retrieve`, `store`). Backends are wrapped in a `Backend` enum that implements the trait. Frontends depend only on the trait.
 

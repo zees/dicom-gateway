@@ -1,6 +1,6 @@
-# dicom-broker — User Manual
+# dicom-gateway — User Manual
 
-A configurable DICOM broker written in Rust that bridges DIMSE and DICOMWeb transports, with optional TLS on all endpoints. It runs as a Windows Service or Linux systemd service and exposes a terminal UI for live monitoring.
+A configurable DICOM gateway written in Rust that bridges DIMSE and DICOMWeb transports, with optional TLS on all endpoints. It runs as a Windows Service or Linux systemd service and exposes a terminal UI for live monitoring.
 
 ## Contents
 
@@ -16,7 +16,7 @@ A configurable DICOM broker written in Rust that bridges DIMSE and DICOMWeb tran
 
 ## Quick orientation
 
-The broker converts between DICOM protocols on the fly. Pick a **frontend** (how clients connect to the broker) and a **backend** (where the broker forwards requests). Every frontend works with every backend.
+The gateway converts between DICOM protocols on the fly. Pick a **frontend** (how clients connect to the gateway) and a **backend** (where the gateway forwards requests). Every frontend works with every backend.
 
 | Frontend | Protocols |
 |---|---|
@@ -34,10 +34,10 @@ The broker converts between DICOM protocols on the fly. Pick a **frontend** (how
 
 ## Configuration
 
-The broker is configured via a TOML file (`config.toml` by default).
+The gateway is configured via a TOML file (`config.toml` by default).
 
 ```bash
-dicom-broker --config /etc/dicom-broker/config.toml run
+dicom-gateway --config /etc/dicom-gateway/config.toml run
 ```
 
-The **Config GUI** application (`dicom-broker-config`) provides a graphical editor for the TOML file. See [Configuration Reference](03_configuration_reference.md) for the complete key reference and [the Config GUI section](03_configuration_reference.md#config-gui) for build instructions.
+The **Config GUI** application (`dicom-gateway-config`) provides a graphical editor for the TOML file. See [Configuration Reference](03_configuration_reference.md) for the complete key reference and [the Config GUI section](03_configuration_reference.md#config-gui) for build instructions.

@@ -2,7 +2,7 @@
 
 ## Context
 
-Users need visibility into which DICOM instances are flowing through the broker — which arrived (from which peer) and which were sent out (to which destination). The current TUI only shows active associations and counters; there is no per-instance transfer history. The config/status panels take too much vertical space; compressing them frees room for two new scrollable, selectable transfer lists.
+Users need visibility into which DICOM instances are flowing through the gateway — which arrived (from which peer) and which were sent out (to which destination). The current TUI only shows active associations and counters; there is no per-instance transfer history. The config/status panels take too much vertical space; compressing them frees room for two new scrollable, selectable transfer lists.
 
 ---
 
@@ -34,13 +34,13 @@ Vertical constraints (after title):
 
 ## Definitions
 
-- **Incoming**: DICOM instance successfully received by the broker via either:
+- **Incoming**: DICOM instance successfully received by the gateway via either:
   - DIMSE C-STORE (SCP path): source = peer AET + IP
   - DICOMWeb STOW-RS (HTTP server path): source = HTTP client IP (no AET; use empty string or "—")
 
-- **Outgoing**: DICOM instance successfully sent from the broker via either:
+- **Outgoing**: DICOM instance successfully sent from the gateway via either:
   - DIMSE C-STORE SCU (C-GET sub-ops, C-MOVE sub-ops): destination = peer AET + IP
-  - DICOMWeb WADO-RS (HTTP server path, broker serving instances to an HTTP client): destination = HTTP client IP (no AET; use "—")
+  - DICOMWeb WADO-RS (HTTP server path, gateway serving instances to an HTTP client): destination = HTTP client IP (no AET; use "—")
 
 ---
 
@@ -61,13 +61,13 @@ pub struct TransferEntry {
 }
 ```
 
-Add to `BrokerState`:
+Add to `GatewayState`:
 ```rust
 pub incoming: Mutex<VecDeque<TransferEntry>>,
 pub outgoing: Mutex<VecDeque<TransferEntry>>,
 ```
 
-Initialize both in `BrokerState::new()` with `VecDeque::new()`.
+Initialize both in `GatewayState::new()` with `VecDeque::new()`.
 
 Add methods:
 ```rust
@@ -81,7 +81,7 @@ pub fn push_outgoing(&self, entry: TransferEntry) { /* same, 200 cap */ }
 
 Add to `ScpAssocGuard`:
 ```rust
-pub fn broker_state(&self) -> &Arc<BrokerState> { &self.state }
+pub fn gateway_state(&self) -> &Arc<GatewayState> { &self.state }
 
 pub fn peer_info(&self) -> (String, String) {
     // returns (peer_addr, peer_aet)
@@ -143,7 +143,7 @@ Add `use crate::tui::state::TransferEntry;` to imports.
 
 ### 2c. Record outgoing C-STORE sub-ops (C-GET)
 
-Change `handle_cget` signature to accept broker state + peer info:
+Change `handle_cget` signature to accept gateway state + peer info:
 ```rust
 async fn handle_cget<S>(
     assoc: &mut ServerAssociation<S>,
@@ -152,7 +152,7 @@ async fn handle_cget<S>(
     ctx_id: u8,
     ts_uid: &str,
     backend: &Backend,
-    broker: &Arc<BrokerState>,
+    gateway: &Arc<GatewayState>,
     peer_aet: &str,
     peer_addr: &str,
 ) -> Result<()>
@@ -162,7 +162,7 @@ In `run_association()`, update call site:
 ```rust
 let (peer_addr, peer_aet) = guard.peer_info();
 handle_cget(&mut assoc, &cmd, &id_bytes, ctx_id, &ts_uid, backend,
-            guard.broker_state(), &peer_aet, &peer_addr).await
+            guard.gateway_state(), &peer_aet, &peer_addr).await
 ```
 
 Inside `handle_cget`, after each successful `do_cstore_subop()`, record outgoing:
@@ -172,7 +172,7 @@ Ok(status) => {
     // record outgoing for both DicomWeb and LocalArchive branches
     // subop/si has sop_class_uid + sop_instance_uid
     // study_uid/series_uid from request identifier or object
-    broker.push_outgoing(TransferEntry { ... });
+    gateway.push_outgoing(TransferEntry { ... });
 }
 ```
 
@@ -181,7 +181,7 @@ For the LocalArchive branch: `si.study_instance_uid` and `si.series_instance_uid
 
 ### 2d. Record outgoing C-MOVE sub-ops
 
-Add `broker: Arc<BrokerState>`, `dest_aet: String`, `dest_addr: String` to `CmoveItem`:
+Add `gateway: Arc<GatewayState>`, `dest_aet: String`, `dest_addr: String` to `CmoveItem`:
 ```rust
 struct CmoveItem {
     sop_class_uid: String,
@@ -193,7 +193,7 @@ struct CmoveItem {
 }
 ```
 
-And add `broker: Arc<BrokerState>`, `dest_aet: String`, `dest_addr: String` parameters to `run_cmove_inner()`. Inside the loop, after each successful `execute_cstore()`, call `broker.push_outgoing(...)`.
+And add `gateway: Arc<GatewayState>`, `dest_aet: String`, `dest_addr: String` parameters to `run_cmove_inner()`. Inside the loop, after each successful `execute_cstore()`, call `gateway.push_outgoing(...)`.
 
 Populate study/series UIDs for CmoveItem from the same sources as C-GET (wi.object or si.*).
 
@@ -201,7 +201,7 @@ Populate study/series UIDs for CmoveItem from the same sources as C-GET (wi.obje
 
 Location: `src/dicomweb/server/stow/handlers.rs`
 
-The axum handlers already have access to `Arc<BrokerState>` (since `http_active` is tracked there). After each instance is successfully processed and stored, extract UIDs from the already-parsed DICOM object and call `broker.push_incoming(TransferEntry { incoming: true, ... })`.
+The axum handlers already have access to `Arc<GatewayState>` (since `http_active` is tracked there). After each instance is successfully processed and stored, extract UIDs from the already-parsed DICOM object and call `gateway.push_incoming(TransferEntry { incoming: true, ... })`.
 
 The HTTP client IP comes from the axum `ConnectInfo<SocketAddr>` extractor already present (or extractable) in the handler. No AET is available; `peer_aet` is set to an empty string.
 
@@ -211,7 +211,7 @@ Study/Series UIDs: The `StowInstance` struct currently only has SOP class + SOP 
 
 Location: `src/dicomweb/server/wado/handlers.rs` (or equivalent WADO-RS retrieval handler)
 
-When the HTTP server sends an instance in a WADO-RS multipart response, record an outgoing entry. The handler already has the broker state and the HTTP client IP. For each instance part written to the response, call `broker.push_outgoing(TransferEntry { incoming: false, peer_aet: String::new(), peer_addr: client_ip, ... })`.
+When the HTTP server sends an instance in a WADO-RS multipart response, record an outgoing entry. The handler already has the gateway state and the HTTP client IP. For each instance part written to the response, call `gateway.push_outgoing(TransferEntry { incoming: false, peer_aet: String::new(), peer_addr: client_ip, ... })`.
 
 Study/Series/SOP UIDs are available from the backend response (archive row or WADO-RS client result).
 
@@ -249,7 +249,7 @@ When focus changes, clamp `incoming_sel`/`outgoing_sel` to valid range.
 
 Update title bar text:
 ```
-" dicom-broker 0.5.0  │  Tab focus  ↑↓ select/scroll  Enter details  Esc close  q quit  c cert "
+" dicom-gateway 0.5.0  │  Tab focus  ↑↓ select/scroll  Enter details  Esc close  q quit  c cert "
 ```
 
 ---
@@ -269,7 +269,7 @@ pub struct UiState {
 
 New `render()` signature:
 ```rust
-pub fn render(frame: &mut Frame, state: &BrokerState, ui: &UiState, log_scroll: u16, show_cert_dialog: bool) -> u16
+pub fn render(frame: &mut Frame, state: &GatewayState, ui: &UiState, log_scroll: u16, show_cert_dialog: bool) -> u16
 ```
 
 ### 4b. New vertical layout
@@ -406,8 +406,8 @@ Add `pub incoming: bool` to `TransferEntry` so the detail dialog can label the p
 | File | Changes |
 |------|---------|
 | `Cargo.toml` | Add `dicom-dictionary-std = "0.9"` |
-| `src/tui/state.rs` | Add `TransferEntry`, new `BrokerState` fields + methods, `ScpAssocGuard::broker_state()` + `peer_info()` |
-| `src/dimse/scp/handler.rs` | `extract_transfer_uids()` helper, record incoming after C-STORE, thread broker state through `handle_cget`/`handle_cmove`, record outgoing in both, add fields to `CmoveItem` |
+| `src/tui/state.rs` | Add `TransferEntry`, new `GatewayState` fields + methods, `ScpAssocGuard::gateway_state()` + `peer_info()` |
+| `src/dimse/scp/handler.rs` | `extract_transfer_uids()` helper, record incoming after C-STORE, thread gateway state through `handle_cget`/`handle_cmove`, record outgoing in both, add fields to `CmoveItem` |
 | `src/dicomweb/server/stow/handlers.rs` | Extend `StowInstance` with Study/Series UIDs, record incoming after each successful store |
 | `src/dicomweb/server/wado/handlers.rs` | Record outgoing for each instance part written to WADO-RS multipart response |
 | `src/tui/mod.rs` | `FocusPanel` enum, UI state variables, updated key bindings, updated render call |
@@ -424,7 +424,7 @@ Copy this plan document to `src/tui/doc/observe-instance-transfer.md` at the sta
 ## Verification
 
 1. `cargo build` — no warnings/errors
-2. Run the broker with a config that has DIMSE SCP and a backend
+2. Run the gateway with a config that has DIMSE SCP and a backend
 3. Send a C-STORE via DIMSE (`storescu`) — entry appears in Incoming list with source AET + IP
 4. POST an instance via STOW-RS (HTTP) — entry appears in Incoming list with source IP, no AET
 5. Tab to Incoming panel, navigate with ↑/↓, press Enter — detail dialog shows all UIDs + peer info

@@ -12,7 +12,7 @@ flowchart LR
         fhirC["FHIR client<br/>(EMR, hook)"]
     end
 
-    subgraph broker["Broker process"]
+    subgraph gateway["Gateway process"]
         scp["DIMSE SCP<br/>frontend"]
         webF["DICOMWeb<br/>frontend"]
         fhirF["FHIR<br/>frontend"]
@@ -58,9 +58,9 @@ A TUI (`src/tui/`) runs in-process for interactive observation; it reads ring bu
 | DIMSE SCU (modality, PACS, workstation) | Calling AE Title; optionally TLS client cert; optionally JWT via PS3.7 User Identity sub-item (type 5) | Untrusted on the wire. With JWT or DICOM-TLS configured, the asserted AE title is bound to a registered token or certificate. |
 | DICOMWeb / FHIR HTTP client | Bearer token in `Authorization` header (optional); TLS client cert (optional) | Untrusted unless `[auth]` is configured and TLS is enabled. |
 | Upstream PACS or DICOMWeb server (backend) | Server TLS cert (when TLS is on); AE title (for DIMSE) | Trusted to a level set by certificate verification and configured pinning. |
-| FHIR subscriber (rest-hook target) | URL chosen by the subscription POST author | Defines an outbound HTTP request the broker will make on its behalf. *See [§5](05_findings_fhir.md) — this is the broker's primary SSRF surface.* |
+| FHIR subscriber (rest-hook target) | URL chosen by the subscription POST author | Defines an outbound HTTP request the gateway will make on its behalf. *See [§5](05_findings_fhir.md) — this is the gateway's primary SSRF surface.* |
 | Operator | Filesystem access to `config.toml`, restart authority over the service | Fully trusted; can change every security control. |
-| Service host | Windows LocalSystem account, or Linux `dicom-broker` system user | Sets the upper bound on what a compromised broker process can do. |
+| Service host | Windows LocalSystem account, or Linux `dicom-gateway` system user | Sets the upper bound on what a compromised gateway process can do. |
 
 ## Trust Boundaries
 
@@ -71,7 +71,7 @@ Six trust boundaries are relevant for STRIDE:
 3. **Backend ↔ Remote server.** DIMSE SCU to upstream PACS; DICOMWeb client; FHIR client.
 4. **Process ↔ Local filesystem.** Reads `config.toml`; reads/writes the archive directory and SQLite database; writes logs.
 5. **Process ↔ FHIR subscriber.** Outbound HTTP to a URL supplied by a FHIR Subscription resource. Distinct from boundary 3 because the destination is *user-supplied*, not operator-supplied.
-6. **Service host ↔ Broker process.** Windows Service or systemd unit; defines the OS principal under which the process runs.
+6. **Service host ↔ Gateway process.** Windows Service or systemd unit; defines the OS principal under which the process runs.
 
 ## Assets
 
@@ -79,7 +79,7 @@ In order of patient-safety impact:
 
 1. **Integrity and authenticity of DICOM objects in transit.** RT Plan / RT Struct / pixel data that reach a treatment-delivery system must be the ones the planning system approved. This is the highest-impact asset class; the RTSEC TPS analysis ranks the same data the most safety-critical thing on the wire.
 2. **Confidentiality of PHI.** Patient name, identifiers, study metadata, and pixel data are all PHI under HIPAA and equivalent regimes.
-3. **Availability of the broker.** Frontends and backends collectively are the critical path between modality and PACS in any deployment that uses them.
+3. **Availability of the gateway.** Frontends and backends collectively are the critical path between modality and PACS in any deployment that uses them.
 4. **Authentication material.** JWT signing key (`secret_key`), client-token hashes, TLS private keys, backend OAuth client secrets.
 5. **Audit information.** Logs, ring buffers, and any future DICOM Audit Trail messages.
 6. **Operator-controlled configuration.** `config.toml` defines every security control; changing it is equivalent to changing the device's behaviour.
@@ -88,11 +88,11 @@ In order of patient-safety impact:
 
 Three flows behave differently from the rest and are referenced repeatedly later in this report:
 
-- **`RET<port>` C-MOVE auto-routing.** When a C-MOVE destination AE title matches the pattern `RET<port>`, the broker derives the destination IP from the source TCP socket and the port from the AE title, then opens a *plaintext* C-STORE association. The arc42 risk register flags this; see [architecture/arc42/11_risks_and_technical_debt.md](../../architecture/arc42/11_risks_and_technical_debt.md). Discussed in [§3](03_findings_dimse.md).
+- **`RET<port>` C-MOVE auto-routing.** When a C-MOVE destination AE title matches the pattern `RET<port>`, the gateway derives the destination IP from the source TCP socket and the port from the AE title, then opens a *plaintext* C-STORE association. The arc42 risk register flags this; see [architecture/arc42/11_risks_and_technical_debt.md](../../architecture/arc42/11_risks_and_technical_debt.md). Discussed in [§3](03_findings_dimse.md).
 
-- **FHIR Subscription delivery.** The broker accepts a `Subscription.channel.endpoint` URL from a POST request and later POSTs to it. The destination is wholly under the requester's control. Discussed in [§5](05_findings_fhir.md).
+- **FHIR Subscription delivery.** The gateway accepts a `Subscription.channel.endpoint` URL from a POST request and later POSTs to it. The destination is wholly under the requester's control. Discussed in [§5](05_findings_fhir.md).
 
-- **Bearer token forwarding.** A token presented to a frontend is forwarded transparently to the backend; the broker is, intentionally, an authentication pass-through, not a re-issuer. This influences how repudiation and token-disclosure threats are scoped throughout the analysis.
+- **Bearer token forwarding.** A token presented to a frontend is forwarded transparently to the backend; the gateway is, intentionally, an authentication pass-through, not a re-issuer. This influences how repudiation and token-disclosure threats are scoped throughout the analysis.
 
 ---
 

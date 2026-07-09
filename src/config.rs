@@ -1,5 +1,5 @@
 /*
- * DICOM Broker: A DICOM broker translating DIMSE <-> DICOMWeb
+ * DICOM Gateway: A DICOM gateway translating DIMSE <-> DICOMWeb
  * Copyright (C) 2026 IHE-RO Tooling Group
  *
  * This program is free software: you can redistribute it and/or modify
@@ -155,7 +155,7 @@ pub struct BackendConfig {
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum FhirMode {
-    /// Serve FHIR R4 Patient / ImagingStudy resources locally (the broker acts
+    /// Serve FHIR R4 Patient / ImagingStudy resources locally (the gateway acts
     /// as a FHIR server).  Requires a DICOMweb HTTP frontend.
     #[default]
     Local,
@@ -208,7 +208,7 @@ pub struct Config {
     /// DIMSE SCU backend / DICOMWeb-frontend outbound DIMSE config.
     pub dimse_client: Option<DimseClientConfig>,
     /// Named C-MOVE destinations.  Each entry maps an AE title to the
-    /// host/port the broker connects to when forwarding C-MOVE sub-operations.
+    /// host/port the gateway connects to when forwarding C-MOVE sub-operations.
     #[serde(default)]
     pub move_destinations: Vec<MoveDestinationConfig>,
     #[serde(default)]
@@ -306,12 +306,12 @@ pub struct AllowedCaller {
     pub aet: Option<String>,
 }
 
-/// A named C-MOVE destination: maps an AE title to the host/port the broker
+/// A named C-MOVE destination: maps an AE title to the host/port the gateway
 /// connects to for C-STORE sub-operations, and optionally to a STOW-RS URL for
 /// the Alternative Sub-operation Mechanism (Supplement 248, C.4.2.3.1.1).
 ///
 /// At least one of (`host` + `port`) or `send_rs_url` must be present.
-/// When both are configured, the broker gains mixed-mechanism capability:
+/// When both are configured, the gateway gains mixed-mechanism capability:
 /// it can deliver via C-STORE, via STOW-RS, or retry a failed sub-operation
 /// using the other transport.
 #[derive(Debug, Clone, Deserialize)]
@@ -324,7 +324,7 @@ pub struct MoveDestinationConfig {
     pub port: Option<u16>,
     /// STOW-RS base URL of the destination for the Alternative Sub-operation
     /// Mechanism or C-MOVE Proxy Option (Supplement 248, C.4.2.3.1.1 / C.4.2.3.1.2).
-    /// When set, the broker may deliver via STOW-RS instead of (or in addition to) C-STORE.
+    /// When set, the gateway may deliver via STOW-RS instead of (or in addition to) C-STORE.
     pub send_rs_url: Option<String>,
     /// SNI hostname for DICOM-TLS. When set, an encrypted connection is used.
     pub tls_server_name: Option<String>,
@@ -429,7 +429,7 @@ pub struct LogConfig {
 
 // ── Defaults ──────────────────────────────────────────────────────────────────
 
-fn default_ae_title() -> String { "DICOM-BROKER".to_string() }
+fn default_ae_title() -> String { "DICOM-GATEWAY".to_string() }
 fn default_host() -> String { "0.0.0.0".to_string() }
 fn default_port() -> u16 { 11112 }
 fn default_max_pdu() -> u32 { 65535 }
@@ -547,7 +547,7 @@ mod tests {
         let cfg = parse("");
         assert_eq!(cfg.frontend.mode, FrontendMode::Dimse);
         assert_eq!(cfg.backend.mode, BackendMode::Archive);
-        assert_eq!(cfg.frontend.scp.ae_title, "DICOM-BROKER");
+        assert_eq!(cfg.frontend.scp.ae_title, "DICOM-GATEWAY");
         assert_eq!(cfg.frontend.scp.port, 11112);
         assert_eq!(cfg.frontend.scp.max_pdu_length, 65535);
         assert_eq!(cfg.frontend.scp.max_associations, 10);
@@ -731,7 +731,7 @@ mode = "foobar""#).is_err());
     #[test]
     fn scp_config_defaults_match_spec() {
         let scp = ScpConfig::default();
-        assert_eq!(scp.ae_title, "DICOM-BROKER");
+        assert_eq!(scp.ae_title, "DICOM-GATEWAY");
         assert_eq!(scp.host, "0.0.0.0");
         assert_eq!(scp.port, 11112);
         assert_eq!(scp.max_pdu_length, 65535);

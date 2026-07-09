@@ -11,11 +11,11 @@
 | TLS | `rustls` (via `tokio-rustls` and `reqwest`) | No OpenSSL; works on all target platforms without dynamic linking |
 | HTTP server | `axum` | Ergonomic, Tokio-native, type-safe routing |
 | Config | TOML + `serde` | Human-editable, well-typed, single file |
-| Observability | Shared `BrokerState` (`Arc<Mutex<…>>`) + `tracing` subscriber | TUI and logs both read from the same in-process ring buffers |
+| Observability | Shared `GatewayState` (`Arc<Mutex<…>>`) + `tracing` subscriber | TUI and logs both read from the same in-process ring buffers |
 | TUI | `ratatui` | Terminal UI without external process; live view of associations and transfers |
 
 ## Guiding Principles
 
 - **Frontend/backend independence** — any frontend works with any backend; the `BackendTrait` is the only contract between them.
-- **Zero external services** — the broker is a single binary with an optional SQLite archive; no sidecar processes required.
+- **Zero external services** — the gateway is a single binary with an optional SQLite archive; no sidecar processes required.
 - **Explicit over implicit** — TLS is opt-in per interface; AE filtering is opt-in; all defaults are safe but permissive.

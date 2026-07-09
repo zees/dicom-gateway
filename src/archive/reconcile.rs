@@ -1,5 +1,5 @@
 /*
- * DICOM Broker: A DICOM broker translating DIMSE <-> DICOMWeb
+ * DICOM Gateway: A DICOM gateway translating DIMSE <-> DICOMWeb
  * Copyright (C) 2026 IHE-RO Tooling Group
  *
  * This program is free software: you can redistribute it and/or modify
@@ -12,7 +12,7 @@
  */
 //! Startup reconciliation: a two-way sync between the `instances` index and the
 //! `.dcm` files on disk, so a lost, empty, or stale database is rebuilt from
-//! whatever the broker previously wrote to its archive directory.
+//! whatever the gateway previously wrote to its archive directory.
 
 use anyhow::{Context, Result};
 use std::{
@@ -30,7 +30,7 @@ impl ArchiveStore {
     /// Reconcile the `instances` table against the `.dcm` files on disk.
     ///
     /// Two-way sync used at startup so a lost, empty, or stale database is
-    /// rebuilt from whatever this broker previously wrote to `self.dir`:
+    /// rebuilt from whatever this gateway previously wrote to `self.dir`:
     /// * files present on disk but missing from the DB are indexed (added);
     /// * DB rows whose file has disappeared are pruned.
     ///

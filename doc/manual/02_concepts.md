@@ -2,7 +2,7 @@
 
 ## System Context
 
-The broker sits between DICOM clients (PACS workstations, viewers, modalities) and one of three backend targets. A client can speak either the DIMSE wire protocol or the DICOMWeb REST API; the broker translates on the fly regardless of which backend is configured.
+The gateway sits between DICOM clients (PACS workstations, viewers, modalities) and one of three backend targets. A client can speak either the DIMSE wire protocol or the DICOMWeb REST API; the gateway translates on the fly regardless of which backend is configured.
 
 ```mermaid
 graph LR
@@ -11,7 +11,7 @@ graph LR
         C2[Browser / viewer\nDICOMWeb REST]
     end
 
-    subgraph dicom-broker
+    subgraph dicom-gateway
         FE_DIMSE[DIMSE SCP\nfrontend]
         FE_WEB[DICOMWeb HTTP\nfrontend]
         TRAIT[[BackendTrait]]
@@ -167,7 +167,7 @@ sequenceDiagram
 
 ### SEND-RS (Supplement 248)
 
-A client instructs the broker to push matching instances to a third-party STOW-RS destination. No instance data flows through the client.
+A client instructs the gateway to push matching instances to a third-party STOW-RS destination. No instance data flows through the client.
 
 ```mermaid
 sequenceDiagram
@@ -198,7 +198,7 @@ sequenceDiagram
 
 ## C-MOVE Destination Resolution
 
-When a C-MOVE-RQ arrives, the broker looks up the `MoveDestination` AE title:
+When a C-MOVE-RQ arrives, the gateway looks up the `MoveDestination` AE title:
 
 ```mermaid
 flowchart LR
@@ -216,7 +216,7 @@ flowchart LR
     CFG -->|not found| NOTFOUND
 ```
 
-The `RET<port>` convention (e.g., `RET11112`) lets a client pull to itself without any broker-side configuration: the broker routes back to the requesting peer's IP on the given port.
+The `RET<port>` convention (e.g., `RET11112`) lets a client pull to itself without any gateway-side configuration: the gateway routes back to the requesting peer's IP on the given port.
 
 ---
 

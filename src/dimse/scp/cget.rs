@@ -1,5 +1,5 @@
 /*
- * DICOM Broker: A DICOM broker translating DIMSE <-> DICOMWeb
+ * DICOM Gateway: A DICOM gateway translating DIMSE <-> DICOMWeb
  * Copyright (C) 2026 IHE-RO Tooling Group
  *
  * This program is free software: you can redistribute it and/or modify
@@ -25,7 +25,7 @@ use crate::dimse::{
     STATUS_FAILURE_CANNOT_UNDERSTAND, STATUS_PENDING, STATUS_SUCCESS,
     STATUS_WARNING_SUBOP_INCOMPLETE,
 };
-use crate::tui::BrokerState;
+use crate::tui::GatewayState;
 use crate::tui::state::TransferEntry;
 
 use super::mapping::{cget_uids, query_level};
@@ -43,7 +43,7 @@ pub(super) async fn handle_cget<S>(
     ctx_id: u8,
     ts_uid: &str,
     backend: &Backend,
-    broker: &Arc<BrokerState>,
+    gateway: &Arc<GatewayState>,
     dest_aet: &str,
     dest_addr: &str,
     token: Option<&str>,
@@ -105,8 +105,8 @@ where
             Ok(status) => {
                 update_counters(status, &mut completed, &mut failed, &mut warnings);
                 if status == 0x0000 || status & 0xF000 == 0xB000 {
-                    broker.push_outgoing(TransferEntry {
-                        seq: broker.next_seq(),
+                    gateway.push_outgoing(TransferEntry {
+                        seq: gateway.next_seq(),
                         sop_instance_uid,
                         sop_class_uid,
                         study_instance_uid: study_uid,

@@ -1,5 +1,5 @@
 /*
- * DICOM Broker: A DICOM broker translating DIMSE <-> DICOMWeb
+ * DICOM Gateway: A DICOM gateway translating DIMSE <-> DICOMWeb
  * Copyright (C) 2026 IHE-RO Tooling Group
  *
  * This program is free software: you can redistribute it and/or modify
@@ -55,13 +55,13 @@ fn main() {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("dicom-broker config")
+            .with_title("dicom-gateway config")
             .with_inner_size([1000.0, 700.0]),
         ..Default::default()
     };
 
     eframe::run_native(
-        "dicom-broker config",
+        "dicom-gateway config",
         options,
         Box::new(move |_cc| Ok(Box::new(app))),
     )

@@ -1,6 +1,6 @@
-# dicom-broker — STRIDE Threat Analysis
+# dicom-gateway — STRIDE Threat Analysis
 
-A STRIDE-based threat analysis of the DICOM broker. Findings are mapped to entries in the AAPM RTSEC *Medical Device STRIDE Threats Dictionary* (draft 0.1.1) so that the broker's threat picture can be read in the same vocabulary used elsewhere in the RT community.
+A STRIDE-based threat analysis of the DICOM gateway. Findings are mapped to entries in the AAPM RTSEC *Medical Device STRIDE Threats Dictionary* (draft 0.1.1) so that the gateway's threat picture can be read in the same vocabulary used elsewhere in the RT community.
 
 | # | Section | Contents |
 |---|---|---|
@@ -22,8 +22,8 @@ Each finding cites the source it is derived from, either as `file:line` against 
 ## Out of Scope
 
 - Cryptographic primitives shipped by `rustls`, `aws-lc-rs`, `ring`, `sha2`, `jsonwebtoken` — assumed correct, only their *use* by this codebase is in scope.
-- Hospital-network attacks against shared infrastructure (DNS, AD, NTP) — treated as environmental assumptions, not broker findings.
-- The companion configuration GUI binary (`dicom-broker-config`) — referenced where it owns a secret-handling step but not threat-modelled here.
+- Hospital-network attacks against shared infrastructure (DNS, AD, NTP) — treated as environmental assumptions, not gateway findings.
+- The companion configuration GUI binary (`dicom-gateway-config`) — referenced where it owns a secret-handling step but not threat-modelled here.
 
 ---
 

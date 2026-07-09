@@ -1,5 +1,5 @@
 /*
- * DICOM Broker: A DICOM broker translating DIMSE <-> DICOMWeb
+ * DICOM Gateway: A DICOM gateway translating DIMSE <-> DICOMWeb
  * Copyright (C) 2026 IHE-RO Tooling Group
  *
  * This program is free software: you can redistribute it and/or modify
@@ -30,7 +30,7 @@ use crate::{
     backend::{BackendTrait, FindQuery},
     dicomweb::server::auth::AuthToken,
     dimse::scp::mapping::query_level,
-    error::{BrokerError, Result},
+    error::{GatewayError, Result},
     AppState,
 };
 use super::params::{
@@ -63,14 +63,14 @@ async fn run_cfind(
 ) -> Result<Vec<InMemDicomObject>> {
     let ts = IMPLICIT_VR_LITTLE_ENDIAN.erased();
     let identifier = InMemDicomObject::read_dataset_with_ts(Cursor::new(&identifier_bytes), &ts)
-        .map_err(|e| BrokerError::DicomParse(e.to_string()))?;
+        .map_err(|e| GatewayError::DicomParse(e.to_string()))?;
     let level = query_level(&identifier).unwrap_or_else(|| "STUDY".to_string());
     let query = FindQuery { level, identifier };
     state
         .backend
         .find(&query, token.as_deref())
         .await
-        .map_err(|e| BrokerError::Config(e.to_string()))
+        .map_err(|e| GatewayError::Config(e.to_string()))
 }
 
 // ─── Route handlers ───────────────────────────────────────────────────────────

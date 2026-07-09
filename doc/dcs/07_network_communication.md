@@ -16,9 +16,9 @@
 
 ## 7.2 Specifications
 
-### 7.2.1 DICOM-BROKER-SCP Application Entity
+### 7.2.1 DICOM-GATEWAY-SCP Application Entity
 
-#### 7.2.1.1 Sequencing of Real-World Activities for DICOM-BROKER-SCP
+#### 7.2.1.1 Sequencing of Real-World Activities for DICOM-GATEWAY-SCP
 
 The SCP processes one DIMSE command at a time per association. Multiple concurrent associations are supported up to `max_associations`. Within a single association, commands are processed sequentially. The overall sequence is:
 
@@ -27,7 +27,7 @@ The SCP processes one DIMSE command at a time per association. Multiple concurre
 3. On A-RELEASE-RQ: send A-RELEASE-RP and close.
 4. On internal error: send A-ABORT and close.
 
-#### 7.2.1.2 Association Parameters of DICOM-BROKER-SCP
+#### 7.2.1.2 Association Parameters of DICOM-GATEWAY-SCP
 
 **Association Acceptance Policy:**
 - Any calling AE title is accepted (configurable allowlist in archive mode; see 6.2.7).
@@ -48,7 +48,7 @@ The SCP processes one DIMSE command at a time per association. Multiple concurre
 
 #### 7.2.1.3 Association Initiation
 
-The DICOM-BROKER-SCP does not initiate associations for its primary role. As part of C-MOVE sub-operation forwarding, it initiates a C-STORE outbound association to the move destination (described under DIMSE SCU AE, §7.2.2).
+The DICOM-GATEWAY-SCP does not initiate associations for its primary role. As part of C-MOVE sub-operation forwarding, it initiates a C-STORE outbound association to the move destination (described under DIMSE SCU AE, §7.2.2).
 
 #### 7.2.1.4 Association Acceptance
 

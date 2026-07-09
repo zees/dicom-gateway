@@ -4,7 +4,7 @@
 
 ```mermaid
 graph TD
-    subgraph dicom-broker binary
+    subgraph dicom-gateway binary
         FE_D[DIMSE SCP frontend]
         FE_W[DICOMWeb HTTP frontend]
         PUSH[Push pipeline]
@@ -12,7 +12,7 @@ graph TD
         BE_DW[DicomWeb backend]
         BE_DM[DIMSE SCU backend]
         BE_AR[LocalArchive backend]
-        STATE[BrokerState]
+        STATE[GatewayState]
         TUI[Terminal UI]
         CFG[Config loader]
     end
@@ -72,6 +72,6 @@ Outbound DICOM associations using `dicom-ul` inside `spawn_blocking`. C-FIND, C-
 
 `ArchiveStore`: SQLite (`rusqlite` bundled) for metadata, flat files for pixel data. File layout: `{dir}/{study_uid}/{series_uid}/{sop_uid}.dcm`.
 
-### BrokerState (`src/state.rs`)
+### GatewayState (`src/state.rs`)
 
-Shared `Arc<BrokerState>` holds: active SCP associations, activity counters, a 1000-entry log ring buffer, and 200-entry incoming/outgoing transfer queues. Polled by the TUI every 2 s.
+Shared `Arc<GatewayState>` holds: active SCP associations, activity counters, a 1000-entry log ring buffer, and 200-entry incoming/outgoing transfer queues. Polled by the TUI every 2 s.

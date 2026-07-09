@@ -1,5 +1,5 @@
 /*
- * DICOM Broker: A DICOM broker translating DIMSE <-> DICOMWeb
+ * DICOM Gateway: A DICOM gateway translating DIMSE <-> DICOMWeb
  * Copyright (C) 2026 IHE-RO Tooling Group
  *
  * This program is free software: you can redistribute it and/or modify
@@ -15,14 +15,14 @@ use std::sync::Arc;
 use tracing::{Event, Level, Subscriber};
 use tracing_subscriber::{layer::Context, Layer};
 
-use super::state::{BrokerState, LogLevel};
+use super::state::{GatewayState, LogLevel};
 
 pub struct TuiLogLayer {
-    pub state: Arc<BrokerState>,
+    pub state: Arc<GatewayState>,
 }
 
 impl TuiLogLayer {
-    pub fn new(state: Arc<BrokerState>) -> Self {
+    pub fn new(state: Arc<GatewayState>) -> Self {
         Self { state }
     }
 }
