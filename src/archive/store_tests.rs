@@ -76,7 +76,7 @@ fn minimal_dataset(sop_uid: &str, sop_class: &str, study_uid: &str, series_uid: 
 }
 
 /// Encode `obj` as a bare dataset (no Part-10 meta) and write it to the exact
-/// path `store_instance` would use, mimicking a file this broker wrote earlier.
+/// path `store_instance` would use, mimicking a file this gateway wrote earlier.
 fn write_bare_file(dir: &std::path::Path, obj: &InMemDicomObject, meta: &InstanceMetadata, explicit: bool) -> std::path::PathBuf {
     use dicom_transfer_syntax_registry::entries::{EXPLICIT_VR_LITTLE_ENDIAN, IMPLICIT_VR_LITTLE_ENDIAN};
     let ts = if explicit { EXPLICIT_VR_LITTLE_ENDIAN.erased() } else { IMPLICIT_VR_LITTLE_ENDIAN.erased() };

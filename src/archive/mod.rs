@@ -1,5 +1,5 @@
 /*
- * DICOM Broker: A DICOM broker translating DIMSE <-> DICOMWeb
+ * DICOM Gateway: A DICOM gateway translating DIMSE <-> DICOMWeb
  * Copyright (C) 2026 IHE-RO Tooling Group
  *
  * This program is free software: you can redistribute it and/or modify
@@ -10,4 +10,116 @@
  * but WITHOUT ANY WARRANTY. See the GNU Affero General Public License
  * for more details (https://www.gnu.org/licenses/).
  */
-pub mod store;
+//! Local DICOM archive backed by SQLite + filesystem.
+//!
+//! All public methods are synchronous and must be called from within
+//! `tokio::task::block_in_place` (or a dedicated blocking thread).
+//!
+//! The implementation is split across focused submodules, all hanging off the
+//! [`ArchiveStore`] handle defined here:
+//!
+//! * [`pool`] — the blocking SQLite connection pool;
+//! * [`schema`] — table DDL and additive migrations;
+//! * [`rows`] — the plain data types crossing the public API;
+//! * [`ingest`] — the write path (store instance, index a row);
+//! * [`reconcile`] — startup DB ↔ filesystem sync;
+//! * [`cfind`] — C-FIND querying and filter translation;
+//! * [`response`] — building C-FIND response datasets;
+//! * [`retrieve`] — C-GET/C-MOVE file lookup;
+//! * [`metadata`] — extracting indexed attributes from a dataset;
+//! * [`part10`] — Part-10 (de)serialization of on-disk files;
+//! * [`subscriptions`] — FHIR subscription persistence.
+
+use anyhow::{Context, Result};
+use std::path::PathBuf;
+use tracing::{debug, info, warn};
+
+mod cfind;
+mod ingest;
+mod metadata;
+mod part10;
+mod pool;
+mod reconcile;
+mod response;
+mod retrieve;
+mod rows;
+mod schema;
+mod subscriptions;
+
+use pool::{open_db_connection, ConnectionPool};
+use schema::{CREATE_SCHEMA_SQL, CREATE_SUBSCRIPTIONS_SQL, MIGRATE_ADD_COLUMNS};
+
+// Public API surface, re-exported so callers use `crate::archive::*`.
+pub use cfind::{cfind_to_archive_filters, requested_tags};
+pub use metadata::extract_instance_metadata;
+pub use part10::read_instance_bytes;
+pub use response::{
+    instance_row_to_cfind_dataset, series_row_to_cfind_dataset, study_row_to_cfind_dataset,
+};
+pub use rows::*;
+
+// Re-exports used only by the test module's `use super::*`.
+#[cfg(test)]
+use cfind::dicom_to_sql_like;
+#[cfg(test)]
+use metadata::compute_patient_age;
+#[cfg(test)]
+use part10::sanitize_uid;
+#[cfg(test)]
+use response::elem_str;
+
+// ── ArchiveStore ──────────────────────────────────────────────────────────────
+
+pub struct ArchiveStore {
+    db: ConnectionPool,
+    pub dir: PathBuf,
+}
+
+impl ArchiveStore {
+    pub fn open(dir: PathBuf) -> Result<Self> {
+        std::fs::create_dir_all(&dir)
+            .with_context(|| format!("Cannot create archive directory: {}", dir.display()))?;
+
+        let db_path = dir.join("archive.db");
+        let conn = open_db_connection(&db_path)?;
+
+        conn.execute_batch(CREATE_SCHEMA_SQL)
+            .context("Failed to create archive schema")?;
+        for stmt in MIGRATE_ADD_COLUMNS {
+            let _ = conn.execute_batch(stmt); // ignore "duplicate column" errors on existing DBs
+        }
+        conn.execute_batch(CREATE_SUBSCRIPTIONS_SQL)
+            .context("Failed to create subscriptions schema")?;
+
+        info!(db = %db_path.display(), "Archive database opened");
+        Ok(Self { db: ConnectionPool::new(conn, db_path), dir })
+    }
+
+    pub fn ping(&self) -> Result<()> {
+        let conn = self.db.get()?;
+        conn.query_row("SELECT 1", [], |_| Ok(()))?;
+        Ok(())
+    }
+
+    /// Fold the write-ahead log into the main database file and truncate it,
+    /// leaving the archive in a clean, fully-durable state at shutdown. The DB
+    /// runs in WAL mode, and nothing closes the pooled connections on some exit
+    /// paths (config-change `exec()`/`exit()`, or a detached blocking task), so
+    /// SQLite may never delete the `-wal`/`-shm` files on its own. A `TRUNCATE`
+    /// checkpoint here guarantees all committed data lands in the `.db` file and
+    /// the WAL is emptied. Best-effort: a partial checkpoint (e.g. a reader still
+    /// active) is logged, not treated as a fatal error.
+    pub fn checkpoint(&self) {
+        match self.db.get() {
+            Ok(conn) => match conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);") {
+                Ok(()) => debug!("Archive WAL checkpointed (TRUNCATE) on shutdown"),
+                Err(e) => warn!(error = %e, "Archive WAL checkpoint on shutdown failed"),
+            },
+            Err(e) => warn!(error = %e, "Could not acquire connection for shutdown checkpoint"),
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "store_tests.rs"]
+mod tests;

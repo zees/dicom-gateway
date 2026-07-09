@@ -1,5 +1,5 @@
 /*
- * DICOM Broker: A DICOM broker translating DIMSE <-> DICOMWeb
+ * DICOM Gateway: A DICOM gateway translating DIMSE <-> DICOMWeb
  * Copyright (C) 2026 IHE-RO Tooling Group
  *
  * This program is free software: you can redistribute it and/or modify
@@ -26,7 +26,7 @@ use tracing::debug;
 
 use crate::backend::tls::{self, OutboundTlsPaths};
 use crate::config::DimseClientConfig;
-use crate::error::{BrokerError, Result};
+use crate::error::{GatewayError, Result};
 use crate::dimse::VERIFICATION_SOP_CLASS;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -98,7 +98,7 @@ pub fn establish_association(
         .with_presentation_context(STUDY_ROOT_FIND, vec![IMPLICIT_VR_LE, EXPLICIT_VR_LE]);
     if let Some(tok) = token { opts = opts.jwt(tok); }
     opts.establish(addr)
-        .map_err(|e| BrokerError::Dimse(e.to_string()))
+        .map_err(|e| GatewayError::Dimse(e.to_string()))
 }
 
 /// Open a DIMSE association negotiating Study Root C-GET plus a broad set of
@@ -135,7 +135,7 @@ pub fn establish_association_cget(
     if let Some(tok) = token { options = options.jwt(tok); }
     options
         .establish(addr)
-        .map_err(|e| BrokerError::Dimse(e.to_string()))
+        .map_err(|e| GatewayError::Dimse(e.to_string()))
 }
 
 /// Open a DIMSE-TLS association negotiating Study Root C-FIND.
@@ -147,7 +147,7 @@ pub fn establish_association_tls(
     token: Option<&str>,
 ) -> Result<dicom_ul::ClientAssociation<TlsStream>> {
     let addr = format!("{}:{}", cfg.host, cfg.port);
-    let tls = build_client_tls(cfg).map_err(|e| BrokerError::Dimse(e.to_string()))?;
+    let tls = build_client_tls(cfg).map_err(|e| GatewayError::Dimse(e.to_string()))?;
     let server_name = cfg.tls_server_name.as_deref().unwrap_or(cfg.host.as_str());
     debug!(
         calling = %cfg.calling_ae_title,
@@ -166,7 +166,7 @@ pub fn establish_association_tls(
         .server_name(server_name);
     if let Some(tok) = token { opts = opts.jwt(tok); }
     opts.establish_tls(addr)
-        .map_err(|e| BrokerError::Dimse(e.to_string()))
+        .map_err(|e| GatewayError::Dimse(e.to_string()))
 }
 
 /// Open a DIMSE association negotiating Study Root C-MOVE.
@@ -194,7 +194,7 @@ pub fn establish_association_cmove(
         );
     if let Some(tok) = token { opts = opts.jwt(tok); }
     opts.establish(addr)
-        .map_err(|e| BrokerError::Dimse(e.to_string()))
+        .map_err(|e| GatewayError::Dimse(e.to_string()))
 }
 
 /// Open a DIMSE-TLS association negotiating Study Root C-MOVE.
@@ -205,7 +205,7 @@ pub fn establish_association_cmove_tls(
     token: Option<&str>,
 ) -> Result<dicom_ul::ClientAssociation<TlsStream>> {
     let addr = format!("{}:{}", cfg.host, cfg.port);
-    let tls = build_client_tls(cfg).map_err(|e| BrokerError::Dimse(e.to_string()))?;
+    let tls = build_client_tls(cfg).map_err(|e| GatewayError::Dimse(e.to_string()))?;
     let server_name = cfg.tls_server_name.as_deref().unwrap_or(cfg.host.as_str());
     debug!(
         calling = %cfg.calling_ae_title,
@@ -227,7 +227,7 @@ pub fn establish_association_cmove_tls(
         .server_name(server_name);
     if let Some(tok) = token { opts = opts.jwt(tok); }
     opts.establish_tls(addr)
-        .map_err(|e| BrokerError::Dimse(e.to_string()))
+        .map_err(|e| GatewayError::Dimse(e.to_string()))
 }
 
 /// Open a DIMSE-TLS association negotiating Study Root C-GET plus storage SOP classes.
@@ -238,7 +238,7 @@ pub fn establish_association_cget_tls(
     token: Option<&str>,
 ) -> Result<dicom_ul::ClientAssociation<TlsStream>> {
     let addr = format!("{}:{}", cfg.host, cfg.port);
-    let tls = build_client_tls(cfg).map_err(|e| BrokerError::Dimse(e.to_string()))?;
+    let tls = build_client_tls(cfg).map_err(|e| GatewayError::Dimse(e.to_string()))?;
     let server_name = cfg.tls_server_name.as_deref().unwrap_or(cfg.host.as_str());
     debug!(
         calling = %cfg.calling_ae_title,
@@ -264,7 +264,7 @@ pub fn establish_association_cget_tls(
     if let Some(tok) = token { options = options.jwt(tok); }
     options
         .establish_tls(addr)
-        .map_err(|e| BrokerError::Dimse(e.to_string()))
+        .map_err(|e| GatewayError::Dimse(e.to_string()))
 }
 
 /// Open a DIMSE-TLS association for outbound C-STORE operations.
@@ -276,7 +276,7 @@ pub fn establish_association_cstore_tls(
     token: Option<&str>,
 ) -> Result<dicom_ul::ClientAssociation<TlsStream>> {
     let addr = format!("{}:{}", cfg.host, cfg.port);
-    let tls = build_client_tls(cfg).map_err(|e| BrokerError::Dimse(e.to_string()))?;
+    let tls = build_client_tls(cfg).map_err(|e| GatewayError::Dimse(e.to_string()))?;
     let server_name = cfg.tls_server_name.as_deref().unwrap_or(cfg.host.as_str());
     debug!(
         calling = %cfg.calling_ae_title,
@@ -302,7 +302,7 @@ pub fn establish_association_cstore_tls(
     if let Some(tok) = token { options = options.jwt(tok); }
     options
         .establish_tls(addr)
-        .map_err(|e| BrokerError::Dimse(e.to_string()))
+        .map_err(|e| GatewayError::Dimse(e.to_string()))
 }
 
 // ─── TLS config builder ───────────────────────────────────────────────────────
@@ -336,7 +336,7 @@ pub fn establish_association_echo(
         .with_presentation_context(VERIFICATION_SOP_CLASS, vec![IMPLICIT_VR_LE, EXPLICIT_VR_LE]);
     if let Some(tok) = token { opts = opts.jwt(tok); }
     opts.establish(addr)
-        .map_err(|e| BrokerError::Dimse(e.to_string()))
+        .map_err(|e| GatewayError::Dimse(e.to_string()))
 }
 
 /// Open a DIMSE-TLS association negotiating Verification SOP Class for C-ECHO.
@@ -345,7 +345,7 @@ pub fn establish_association_echo_tls(
     token: Option<&str>,
 ) -> Result<dicom_ul::ClientAssociation<TlsStream>> {
     let addr = format!("{}:{}", cfg.host, cfg.port);
-    let tls = build_client_tls(cfg).map_err(|e| BrokerError::Dimse(e.to_string()))?;
+    let tls = build_client_tls(cfg).map_err(|e| GatewayError::Dimse(e.to_string()))?;
     let server_name = cfg.tls_server_name.as_deref().unwrap_or(cfg.host.as_str());
     debug!(
         calling = %cfg.calling_ae_title,
@@ -365,7 +365,7 @@ pub fn establish_association_echo_tls(
         .server_name(server_name);
     if let Some(tok) = token { opts = opts.jwt(tok); }
     opts.establish_tls(addr)
-        .map_err(|e| BrokerError::Dimse(e.to_string()))
+        .map_err(|e| GatewayError::Dimse(e.to_string()))
 }
 
 /// Open a DIMSE association negotiating the given `(abstract_syntax, transfer_syntax)`
@@ -402,5 +402,5 @@ pub fn establish_association_cstore(
     if let Some(tok) = token { options = options.jwt(tok); }
     options
         .establish(addr)
-        .map_err(|e| BrokerError::Dimse(e.to_string()))
+        .map_err(|e| GatewayError::Dimse(e.to_string()))
 }

@@ -1,4 +1,4 @@
-# dicom-broker — arc42 Architecture Documentation
+# dicom-gateway — arc42 Architecture Documentation
 
 | # | Section | Contents |
 |---|---|---|

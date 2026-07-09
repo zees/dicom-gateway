@@ -2,7 +2,7 @@
 
 ## 6.1 General Configuration Parameters
 
-The broker is configured via a TOML file (default: `config.toml`). Run with `--config /path/to/config.toml`.
+The gateway is configured via a TOML file (default: `config.toml`). Run with `--config /path/to/config.toml`.
 
 | Parameter | TOML Key | Type | Default | Description |
 |-----------|----------|------|---------|-------------|
@@ -17,7 +17,7 @@ The broker is configured via a TOML file (default: `config.toml`). Run with `--c
 
 | Parameter | TOML Key | Type | Default | Description |
 |-----------|----------|------|---------|-------------|
-| SCP AE title | `frontend.scp.ae_title` | string | `"DICOM-BROKER"` | AE title of the DIMSE SCP |
+| SCP AE title | `frontend.scp.ae_title` | string | `"DICOM-GATEWAY"` | AE title of the DIMSE SCP |
 | SCP host | `frontend.scp.host` | string | `"0.0.0.0"` | Bind address |
 | SCP port | `frontend.scp.port` | integer | `11112` | TCP port |
 | Max PDU length | `frontend.scp.max_pdu_length` | integer | `65535` | Maximum PDU size in bytes |
@@ -133,7 +133,7 @@ Uses the same frontend/backend settings as the Retrieve Transaction (§6.3.2.1).
 |-----------|----------|------|---------|-------------|
 | Transaction TTL | `frontend.dicomweb.send_request_ttl_secs` | integer | `3600` | Seconds a completed transaction remains queryable before the GET endpoint returns 410 Gone. Active (Pending) transactions are never expired by TTL. |
 
-The destination URL for each send transaction is supplied by the client as the `destination` query parameter on the POST request; it is not configured on the broker.
+The destination URL for each send transaction is supplied by the client as the `destination` query parameter on the POST request; it is not configured on the gateway.
 
 Example:
 

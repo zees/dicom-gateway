@@ -1,5 +1,5 @@
 /*
- * DICOM Broker: A DICOM broker translating DIMSE <-> DICOMWeb
+ * DICOM Gateway: A DICOM gateway translating DIMSE <-> DICOMWeb
  * Copyright (C) 2026 IHE-RO Tooling Group
  *
  * This program is free software: you can redistribute it and/or modify
@@ -12,7 +12,7 @@
  */
 //! DICOM archive rows → FHIR R4 Patient / ImagingStudy resources.
 
-use crate::archive::store::{InstanceRow, SeriesRow, StudyRow};
+use crate::archive::{InstanceRow, SeriesRow, StudyRow};
 use super::types::{
     Coding, HumanName, Identifier, ImagingStudy, ImagingStudyInstance, ImagingStudySeries,
     Patient, Reference,

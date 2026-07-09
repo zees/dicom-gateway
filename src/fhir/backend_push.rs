@@ -1,5 +1,5 @@
 /*
- * DICOM Broker: A DICOM broker translating DIMSE <-> DICOMWeb
+ * DICOM Gateway: A DICOM gateway translating DIMSE <-> DICOMWeb
  * Copyright (C) 2026 IHE-RO Tooling Group
  *
  * This program is free software: you can redistribute it and/or modify
@@ -26,7 +26,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::{
     app_state::AppState,
-    archive::store::CfindFilters,
+    archive::CfindFilters,
     backend::{tls, Backend},
     config::{FhirConfig, FhirOAuthConfig},
     tui::state::SubscriptionEvent,
@@ -266,7 +266,7 @@ impl FhirPushClient {
             }
             info!(study_uid, "ImagingStudy created on FHIR server");
         } else {
-            // Replace remote with the locally-rebuilt resource (broker is source
+            // Replace remote with the locally-rebuilt resource (gateway is source
             // of truth for DICOM-derived fields) and PUT under the server's id.
             let remote_id = bundle["entry"][0]["resource"]["id"]
                 .as_str()

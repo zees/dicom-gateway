@@ -9,7 +9,7 @@ graph LR
         C2["DICOMWeb client<br/>(viewer / AI app / browser)"]
     end
 
-    subgraph dicom-broker
+    subgraph dicom-gateway
         B["Protocol bridge"]
     end
 

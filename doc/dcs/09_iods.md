@@ -4,7 +4,7 @@
 
 ### 9.1.1 Common Modules
 
-The DICOM Broker does not create or modify DICOM objects. Received datasets are forwarded to the backend without attribute modification. The following attributes are read from incoming datasets for routing and indexing purposes only:
+The DICOM Gateway does not create or modify DICOM objects. Received datasets are forwarded to the backend without attribute modification. The following attributes are read from incoming datasets for routing and indexing purposes only:
 
 | Attribute | Tag | Used For |
 |-----------|-----|----------|
@@ -20,7 +20,7 @@ Not applicable.
 
 ### 9.1.3 Common Private Modules
 
-No private attributes are added by the broker. Private attributes present in received datasets are forwarded unchanged.
+No private attributes are added by the gateway. Private attributes present in received datasets are forwarded unchanged.
 
 ### 9.1.4 Coded Values
 
@@ -28,7 +28,7 @@ Not applicable.
 
 ## 9.2 Supported Storage SOP Classes
 
-The broker accepts C-STORE and stores (or forwards) all of the following SOP classes. No IOD-specific attribute validation is performed beyond what is needed for routing.
+The gateway accepts C-STORE and stores (or forwards) all of the following SOP classes. No IOD-specific attribute validation is performed beyond what is needed for routing.
 
 | SOP Class Name | SOP Class UID |
 |---------------|--------------|

@@ -1,5 +1,5 @@
 /*
- * DICOM Broker: A DICOM broker translating DIMSE <-> DICOMWeb
+ * DICOM Gateway: A DICOM gateway translating DIMSE <-> DICOMWeb
  * Copyright (C) 2026 IHE-RO Tooling Group
  *
  * This program is free software: you can redistribute it and/or modify
@@ -18,7 +18,7 @@ use std::time::Instant;
 
 use tokio::sync::RwLock;
 
-use crate::{backend::{Backend, SendResult, SendStatus}, config::AuthConfig, tui::BrokerState};
+use crate::{backend::{Backend, SendResult, SendStatus}, config::AuthConfig, tui::GatewayState};
 
 /// State of one active or recently completed SEND-RS transaction.
 pub struct SendState {
@@ -32,7 +32,7 @@ pub struct SendState {
 #[derive(Clone)]
 pub struct AppState {
     pub backend: Arc<Backend>,
-    pub broker:  Arc<BrokerState>,
+    pub gateway:  Arc<GatewayState>,
     /// Present when `[auth]` is configured; `None` means auth is disabled.
     pub auth: Option<Arc<AuthConfig>>,
     /// In-flight and recently completed SEND-RS transactions, keyed by transaction UID.
@@ -47,13 +47,13 @@ pub struct AppState {
 impl AppState {
     pub fn new(
         backend: Backend,
-        broker: Arc<BrokerState>,
+        gateway: Arc<GatewayState>,
         auth: Option<AuthConfig>,
         send_request_ttl_secs: u64,
     ) -> Self {
         Self {
             backend: Arc::new(backend),
-            broker,
+            gateway,
             auth: auth.map(Arc::new),
             send_requests: Arc::new(RwLock::new(HashMap::new())),
             send_request_ttl_secs,

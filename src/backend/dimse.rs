@@ -1,0 +1,240 @@
+/*
+ * DICOM Gateway: A DICOM gateway translating DIMSE <-> DICOMWeb
+ * Copyright (C) 2026 IHE-RO Tooling Group
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published by
+ * the Free Software Foundation, version 3.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY. See the GNU Affero General Public License
+ * for more details (https://www.gnu.org/licenses/).
+ */
+//! DIMSE SCU backend: reach a PACS via C-ECHO / C-FIND / C-GET / C-MOVE / C-STORE.
+
+use std::io::{Read, Write};
+use std::sync::Arc;
+
+use anyhow::{anyhow, Result};
+use dicom_object::InMemDicomObject;
+use dicom_transfer_syntax_registry::entries::IMPLICIT_VR_LITTLE_ENDIAN;
+use dicom_ul::association::{CloseSocket, SyncAssociation};
+use dicom_ul::ClientAssociation;
+use tokio::sync::{mpsc, Semaphore};
+
+use crate::config::{aet_implied_port, DimseClientConfig, RetrieveMethod};
+use crate::dimse::scu::{
+    cfind::{execute_cfind, find_study_root_pc},
+    cget::{execute_cget, find_study_root_get_pc, CGetResult},
+    client::{
+        establish_association, establish_association_cget, establish_association_cget_tls,
+        establish_association_cmove, establish_association_cmove_tls,
+        establish_association_cstore, establish_association_cstore_tls,
+        establish_association_echo, establish_association_echo_tls, establish_association_tls,
+    },
+    cmove::{execute_cmove, find_study_root_move_pc},
+    cstore::{execute_cstore, find_pc_for_abstract_syntax},
+    echo::execute_cecho,
+    encode::{encode_identifier_dataset, encode_str, encode_uid},
+};
+
+use super::{vec_to_receiver, FindQuery, InstanceData, InstanceId};
+
+impl From<CGetResult> for InstanceData {
+    fn from(r: CGetResult) -> Self {
+        Self {
+            sop_class_uid: r.sop_class_uid,
+            sop_instance_uid: r.sop_instance_uid,
+            transfer_syntax: r.transfer_syntax_uid,
+            bytes: r.dataset_bytes,
+        }
+    }
+}
+
+pub(super) async fn echo(
+    config: &Arc<DimseClientConfig>,
+    semaphore: &Arc<Semaphore>,
+) -> Result<()> {
+    let _permit = semaphore.acquire().await?;
+    let cfg = Arc::clone(config);
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        if cfg.use_tls_enabled() {
+            do_echo(establish_association_echo_tls(&cfg, None)?)
+        } else {
+            do_echo(establish_association_echo(&cfg, None)?)
+        }
+    })
+    .await??;
+    Ok(())
+}
+
+pub(super) async fn find(
+    config: &Arc<DimseClientConfig>,
+    semaphore: &Arc<Semaphore>,
+    query: &FindQuery,
+    token: Option<&str>,
+) -> Result<Vec<InMemDicomObject>> {
+    let permit = Arc::clone(semaphore).acquire_owned().await?;
+    let cfg = Arc::clone(config);
+    let tok = token.map(String::from);
+    // Re-encode identifier to IMPLICIT_VR_LE bytes for execute_cfind.
+    let mut id_bytes = Vec::new();
+    let ts = IMPLICIT_VR_LITTLE_ENDIAN.erased();
+    query.identifier.write_dataset_with_ts(&mut id_bytes, &ts)
+        .map_err(|e| anyhow!("Failed to encode C-FIND identifier: {e}"))?;
+    tokio::task::spawn_blocking(move || -> Result<Vec<InMemDicomObject>> {
+        let _permit = permit;
+        if cfg.use_tls_enabled() {
+            do_cfind(establish_association_tls(&cfg, tok.as_deref())?, id_bytes)
+        } else {
+            do_cfind(establish_association(&cfg, tok.as_deref())?, id_bytes)
+        }
+    })
+    .await?
+}
+
+pub(super) async fn retrieve(
+    config: &Arc<DimseClientConfig>,
+    semaphore: &Arc<Semaphore>,
+    id: &InstanceId,
+    token: Option<&str>,
+) -> Result<mpsc::Receiver<Result<InstanceData>>> {
+    let permit = Arc::clone(semaphore).acquire_owned().await?;
+    let cfg = Arc::clone(config);
+    let tok = token.map(String::from);
+    let id_bytes = instance_id_to_bytes(id);
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let results: Vec<CGetResult> = match &cfg.retrieve_method {
+            RetrieveMethod::CGet => {
+                if cfg.use_tls_enabled() {
+                    do_cget(establish_association_cget_tls(&cfg, tok.as_deref())?, id_bytes)
+                } else {
+                    do_cget(establish_association_cget(&cfg, tok.as_deref())?, id_bytes)
+                }?
+            }
+            RetrieveMethod::CMove => {
+                let move_aet = cfg.move_aet.clone().ok_or_else(|| {
+                    anyhow!("retrieve_method = \"c_move\" requires move_aet")
+                })?;
+                let move_port = cfg.move_port
+                    .or_else(|| aet_implied_port(&move_aet))
+                    .ok_or_else(|| anyhow!(
+                        "C-MOVE: move_port not set and move_aet does not encode a port"
+                    ))?;
+                if cfg.use_tls_enabled() {
+                    do_cmove(establish_association_cmove_tls(&cfg, tok.as_deref())?, id_bytes, &move_aet, move_port)
+                } else {
+                    do_cmove(establish_association_cmove(&cfg, tok.as_deref())?, id_bytes, &move_aet, move_port)
+                }?
+            }
+        };
+        Ok(vec_to_receiver(results.into_iter().map(InstanceData::from).collect()))
+    })
+    .await?
+}
+
+pub(super) async fn store(
+    config: &Arc<DimseClientConfig>,
+    semaphore: &Arc<Semaphore>,
+    instance: &InstanceData,
+    token: Option<&str>,
+) -> Result<()> {
+    let _permit = semaphore.acquire().await?;
+    let cfg = Arc::clone(config);
+    let tok = token.map(String::from);
+    let sop_classes = vec![(
+        instance.sop_class_uid.clone(),
+        instance.transfer_syntax.clone(),
+    )];
+    let bytes = instance.bytes.clone();
+    let sop_class = instance.sop_class_uid.clone();
+    let sop_instance = instance.sop_instance_uid.clone();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        if cfg.use_tls_enabled() {
+            do_cstore_single(establish_association_cstore_tls(&cfg, &sop_classes, tok.as_deref())?, &sop_class, &sop_instance, bytes)
+        } else {
+            do_cstore_single(establish_association_cstore(&cfg, &sop_classes, tok.as_deref())?, &sop_class, &sop_instance, bytes)
+        }
+    })
+    .await??;
+    Ok(())
+}
+
+// ── Association drivers ─────────────────────────────────────────────────────────
+
+fn do_echo<S>(mut assoc: ClientAssociation<S>) -> Result<()>
+where S: Read + Write + CloseSocket, ClientAssociation<S>: SyncAssociation<S>
+{
+    execute_cecho(&mut assoc, 1)?;
+    let _ = assoc.abort();
+    Ok(())
+}
+
+fn do_cfind<S>(mut assoc: ClientAssociation<S>, id_bytes: Vec<u8>) -> Result<Vec<InMemDicomObject>>
+where S: Read + Write + CloseSocket, ClientAssociation<S>: SyncAssociation<S>
+{
+    let pc_id = find_study_root_pc(&assoc)?;
+    let results = execute_cfind(&mut assoc, pc_id, 1, id_bytes)?;
+    let _ = assoc.release();
+    Ok(results)
+}
+
+fn do_cget<S>(mut assoc: ClientAssociation<S>, id_bytes: Vec<u8>) -> Result<Vec<CGetResult>>
+where S: Read + Write + CloseSocket, ClientAssociation<S>: SyncAssociation<S>
+{
+    let pc_id = find_study_root_get_pc(&assoc)?;
+    let results = execute_cget(&mut assoc, pc_id, 1, id_bytes)?;
+    let _ = assoc.release();
+    Ok(results)
+}
+
+fn do_cmove<S>(
+    mut assoc: ClientAssociation<S>,
+    id_bytes: Vec<u8>,
+    move_aet: &str,
+    move_port: u16,
+) -> Result<Vec<CGetResult>>
+where S: Read + Write + CloseSocket, ClientAssociation<S>: SyncAssociation<S>
+{
+    let pc_id = find_study_root_move_pc(&assoc)?;
+    let results = execute_cmove(&mut assoc, pc_id, 1, id_bytes, move_aet, move_port)?;
+    let _ = assoc.release();
+    Ok(results)
+}
+
+fn do_cstore_single<S>(
+    mut assoc: ClientAssociation<S>,
+    sop_class: &str,
+    sop_instance: &str,
+    bytes: Vec<u8>,
+) -> Result<()>
+where S: Read + Write + CloseSocket, ClientAssociation<S>: SyncAssociation<S>
+{
+    let pc_id = find_pc_for_abstract_syntax(&assoc, sop_class)
+        .ok_or_else(|| anyhow!("No presentation context for {sop_class}"))?;
+    execute_cstore(&mut assoc, pc_id, sop_class, sop_instance, bytes, 1, None)?;
+    let _ = assoc.release();
+    Ok(())
+}
+
+/// Build DIMSE identifier bytes (IMPLICIT_VR_LE) from a retrieve scope.
+fn instance_id_to_bytes(id: &InstanceId) -> Vec<u8> {
+    match id {
+        InstanceId::Study { study_uid } => encode_identifier_dataset(&[
+            (0x0008, 0x0052, encode_str("STUDY")),
+            (0x0020, 0x000D, encode_uid(study_uid)),
+        ]),
+        InstanceId::Series { study_uid, series_uid } => encode_identifier_dataset(&[
+            (0x0008, 0x0052, encode_str("SERIES")),
+            (0x0020, 0x000D, encode_uid(study_uid)),
+            (0x0020, 0x000E, encode_uid(series_uid)),
+        ]),
+        InstanceId::Instance { study_uid, series_uid, sop_uid } => encode_identifier_dataset(&[
+            (0x0008, 0x0052, encode_str("IMAGE")),
+            (0x0020, 0x000D, encode_uid(study_uid)),
+            (0x0020, 0x000E, encode_uid(series_uid)),
+            (0x0008, 0x0018, encode_uid(sop_uid)),
+        ]),
+    }
+}

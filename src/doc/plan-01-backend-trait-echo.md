@@ -201,7 +201,7 @@ Note: `State(_state)` → `State(state)` (remove underscore to use the binding).
 ## Verification
 
 1. `cargo build` — no errors
-2. Broker with DICOMWeb backend: `curl /health` → 200 (backend up), 503 (backend unreachable)
-3. Broker with DIMSE backend: send C-ECHO → `STATUS_SUCCESS` (backend up), failure status (PACS unreachable)
-4. Broker with LocalArchive: `curl /health` → 200 (normal), 503 (DB unavailable)
+2. Gateway with DICOMWeb backend: `curl /health` → 200 (backend up), 503 (backend unreachable)
+3. Gateway with DIMSE backend: send C-ECHO → `STATUS_SUCCESS` (backend up), failure status (PACS unreachable)
+4. Gateway with LocalArchive: `curl /health` → 200 (normal), 503 (DB unavailable)
 5. Config GUI "Test connection" button unaffected (uses `src/bin/config_gui/echo.rs`, separate path)

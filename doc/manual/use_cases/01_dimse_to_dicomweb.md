@@ -1,6 +1,6 @@
 # Scenario 1 — DIMSE SCP → DICOMWeb backend (plain)
 
-A legacy DICOM application (modality, PACS, workstation) sends DIMSE requests to the broker, which translates and forwards them to a DICOMWeb server.
+A legacy DICOM application (modality, PACS, workstation) sends DIMSE requests to the gateway, which translates and forwards them to a DICOMWeb server.
 
 **Typical use**: bridging a legacy PACS or modality to a cloud VNA or cloud PACS that only exposes a DICOMWeb API.
 
@@ -11,7 +11,7 @@ A legacy DICOM application (modality, PACS, workstation) sends DIMSE requests to
 ```mermaid
 flowchart LR
     client["Legacy DICOM App<br/>(modality / PACS)"]
-    subgraph broker["dicom-broker"]
+    subgraph gateway["dicom-gateway"]
         fe["DIMSE SCP<br/>frontend"]
         be["DICOMWeb<br/>backend"]
         fe --> be
@@ -34,7 +34,7 @@ mode = "dimse"
 mode = "dicom_web"
 
 [frontend.scp]
-ae_title = "BROKER"
+ae_title = "GATEWAY"
 host = "0.0.0.0"
 port = 11112
 
@@ -49,7 +49,7 @@ level = "info"
 
 | Setting | Value | Notes |
 |---|---|---|
-| `frontend.scp.ae_title` | `"BROKER"` | Configure this AE title in the calling modality/PACS |
+| `frontend.scp.ae_title` | `"GATEWAY"` | Configure this AE title in the calling modality/PACS |
 | `frontend.scp.port` | `11112` | Standard DICOM port; open this in your firewall |
 | `dicomweb.base_url` | DICOMWeb server URL | Must not have a trailing slash |
 
@@ -57,23 +57,23 @@ level = "info"
 
 ## Config GUI setup
 
-> _**[Screenshot needed]** — Config GUI Broker tab: frontend mode = DIMSE, backend mode = DICOMWeb, AE title, host, port filled in._
+> _**[Screenshot needed]** — Config GUI Gateway tab: frontend mode = DIMSE, backend mode = DICOMWeb, AE title, host, port filled in._
 
-1. Open `dicom-broker-config`.
+1. Open `dicom-gateway-config`.
 2. Set **Frontend mode** to `DIMSE`.
 3. Set **Backend mode** to `DICOMWeb`.
 4. Under **DIMSE SCP**, enter the AE title, bind address (`0.0.0.0`), and port (`11112`).
 5. Under **DICOMWeb backend**, enter the base URL of the DICOMWeb server.
-6. Save and restart the broker.
+6. Save and restart the gateway.
 
 ---
 
 ## Verification
 
-From a DICOM client, send a C-ECHO to the broker:
+From a DICOM client, send a C-ECHO to the gateway:
 
 ```
-echoscu -aet CALLER -aec BROKER <broker-host> 11112
+echoscu -aet CALLER -aec GATEWAY <gateway-host> 11112
 ```
 
 Expected: `C-ECHO-RSP STATUS_SUCCESS`.
@@ -81,8 +81,8 @@ Expected: `C-ECHO-RSP STATUS_SUCCESS`.
 Then perform a C-FIND at study level:
 
 ```
-findscu -aet CALLER -aec BROKER -S -k QueryRetrieveLevel=STUDY \
-        -k PatientID=* <broker-host> 11112
+findscu -aet CALLER -aec GATEWAY -S -k QueryRetrieveLevel=STUDY \
+        -k PatientID=* <gateway-host> 11112
 ```
 
 Expected: results matching the DICOMWeb server's study list.

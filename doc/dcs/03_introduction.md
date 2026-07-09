@@ -8,11 +8,11 @@
 
 ## 3.2 Audience
 
-This Conformance Statement is intended for system integrators, PACS administrators, and clinical informaticists who need to evaluate the interoperability of the DICOM Broker with other DICOM-compliant systems. The reader is expected to be familiar with the DICOM Standard (PS3.1 through PS3.18) and with TCP/IP networking.
+This Conformance Statement is intended for system integrators, PACS administrators, and clinical informaticists who need to evaluate the interoperability of the DICOM Gateway with other DICOM-compliant systems. The reader is expected to be familiar with the DICOM Standard (PS3.1 through PS3.18) and with TCP/IP networking.
 
 ## 3.3 Remarks
 
-The DICOM Broker is a configurable protocol bridge. Its exact conformance profile depends on the operating mode selected by site configuration:
+The DICOM Gateway is a configurable protocol bridge. Its exact conformance profile depends on the operating mode selected by site configuration:
 
 - **DIMSE SCP frontend** (`frontend.mode = "dimse"` or `"both"`): accepts inbound DIMSE associations.
 - **DICOMWeb HTTP frontend** (`frontend.mode = "dicomweb"` or `"both"`): exposes HTTP QIDO-RS, WADO-RS, STOW-RS endpoints.

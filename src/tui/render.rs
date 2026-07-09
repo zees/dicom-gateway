@@ -1,5 +1,5 @@
 /*
- * DICOM Broker: A DICOM broker translating DIMSE <-> DICOMWeb
+ * DICOM Gateway: A DICOM gateway translating DIMSE <-> DICOMWeb
  * Copyright (C) 2026 IHE-RO Tooling Group
  *
  * This program is free software: you can redistribute it and/or modify
@@ -22,9 +22,9 @@ use ratatui::{
     widgets::{Block, Borders, Clear, Paragraph, Wrap},
 };
 
-use crate::archive::store::SubscriptionRow;
+use crate::archive::SubscriptionRow;
 
-use super::state::{BrokerState, LogLevel, TransferEntry};
+use super::state::{GatewayState, LogLevel, TransferEntry};
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum FocusPanel {
@@ -57,7 +57,7 @@ pub struct SubscriptionsDialogState {
 
 pub fn render(
     frame: &mut Frame,
-    state: &BrokerState,
+    state: &GatewayState,
     ui: &UiState,
     log_scroll: u16,
     show_cert_dialog: bool,
@@ -90,9 +90,9 @@ pub fn render(
     log_max_scroll
 }
 
-fn render_title(frame: &mut Frame, state: &BrokerState, area: Rect) {
+fn render_title(frame: &mut Frame, state: &GatewayState, area: Rect) {
     let text = format!(
-        " dicom-broker {} · {}  │  Tab focus  ↑↓ select/scroll  Enter details  s subs  c cert  Esc close  q quit",
+        " dicom-gateway {} · {}  │  Tab focus  ↑↓ select/scroll  Enter details  s subs  c cert  Esc close  q quit",
         env!("CARGO_PKG_VERSION"),
         state.cfg.config_name,
     );
@@ -104,7 +104,7 @@ fn render_title(frame: &mut Frame, state: &BrokerState, area: Rect) {
 
 // ── Compact config strip ──────────────────────────────────────────────────────
 
-fn render_config_strip(frame: &mut Frame, state: &BrokerState, area: Rect) {
+fn render_config_strip(frame: &mut Frame, state: &GatewayState, area: Rect) {
     // Split vertically: 1-row section labels + 4-row pane boxes.
     let [label_row, panes_area] = Layout::default()
         .direction(Direction::Vertical)
@@ -177,7 +177,7 @@ fn render_config_strip(frame: &mut Frame, state: &BrokerState, area: Rect) {
     render_archive_compact(frame, state, arc_a);
 }
 
-fn render_scp_compact(frame: &mut Frame, state: &BrokerState, area: Rect) {
+fn render_scp_compact(frame: &mut Frame, state: &GatewayState, area: Rect) {
     let configured = state.cfg.dimse_scp.is_some();
     let tls_label = if state.cfg.dimse_tls { " TLS" } else { "" };
     let block = Block::default()
@@ -201,7 +201,7 @@ fn render_scp_compact(frame: &mut Frame, state: &BrokerState, area: Rect) {
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
-fn render_dw_server_compact(frame: &mut Frame, state: &BrokerState, area: Rect) {
+fn render_dw_server_compact(frame: &mut Frame, state: &GatewayState, area: Rect) {
     let configured = state.cfg.dicomweb_frontend.is_some();
     let tls_label = if state.cfg.dicomweb_tls { " TLS" } else { "" };
     let block = Block::default()
@@ -226,7 +226,7 @@ fn render_dw_server_compact(frame: &mut Frame, state: &BrokerState, area: Rect) 
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
-fn render_fhir_compact(frame: &mut Frame, state: &BrokerState, area: Rect) {
+fn render_fhir_compact(frame: &mut Frame, state: &GatewayState, area: Rect) {
     let configured = state.cfg.fhir_frontend_path.is_some() || state.cfg.fhir_remote_endpoint.is_some();
     let tls_label = if state.cfg.dicomweb_tls { " TLS" } else { "" };
     let block = Block::default()
@@ -254,7 +254,7 @@ fn render_fhir_compact(frame: &mut Frame, state: &BrokerState, area: Rect) {
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
-fn render_scu_compact(frame: &mut Frame, state: &BrokerState, area: Rect) {
+fn render_scu_compact(frame: &mut Frame, state: &GatewayState, area: Rect) {
     let configured = state.cfg.dimse_scu.is_some();
     let block = Block::default()
         .title(" DIMSE SCU ")
@@ -277,7 +277,7 @@ fn render_scu_compact(frame: &mut Frame, state: &BrokerState, area: Rect) {
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
-fn render_dw_client_compact(frame: &mut Frame, state: &BrokerState, area: Rect) {
+fn render_dw_client_compact(frame: &mut Frame, state: &GatewayState, area: Rect) {
     let configured = state.cfg.dicomweb_backend.is_some();
     let block = Block::default()
         .title(" DICOMWeb client ")
@@ -300,7 +300,7 @@ fn render_dw_client_compact(frame: &mut Frame, state: &BrokerState, area: Rect) 
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
-fn render_archive_compact(frame: &mut Frame, state: &BrokerState, area: Rect) {
+fn render_archive_compact(frame: &mut Frame, state: &GatewayState, area: Rect) {
     let configured = state.cfg.archive.is_some();
     let jwt_label = if state.cfg.auth_enabled { " JWT" } else { "" };
     let block = Block::default()
@@ -326,7 +326,7 @@ fn render_archive_compact(frame: &mut Frame, state: &BrokerState, area: Rect) {
 
 // ── Transfer panels ───────────────────────────────────────────────────────────
 
-fn render_transfer_panels(frame: &mut Frame, state: &BrokerState, ui: &UiState, area: Rect) {
+fn render_transfer_panels(frame: &mut Frame, state: &GatewayState, ui: &UiState, area: Rect) {
     let [incoming_area, outgoing_area] = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
@@ -350,7 +350,7 @@ fn render_transfer_panels(frame: &mut Frame, state: &BrokerState, ui: &UiState, 
 
 fn render_transfer_panel(
     frame: &mut Frame,
-    state: &BrokerState,
+    state: &GatewayState,
     area: Rect,
     title: &str,
     focused: bool,
@@ -511,7 +511,7 @@ fn render_subscriptions_dialog(frame: &mut Frame, dialog: &SubscriptionsDialogSt
             Style::default().fg(Color::DarkGray),
         )));
         lines.push(Line::from(Span::styled(
-            "  (FHIR Subscription resources are stored only when the broker hosts /fhir.)",
+            "  (FHIR Subscription resources are stored only when the gateway hosts /fhir.)",
             Style::default().fg(Color::DarkGray),
         )));
     } else {
@@ -613,7 +613,7 @@ fn truncate(s: &str, max: usize) -> String {
 
 // ── Certificate dialog ────────────────────────────────────────────────────────
 
-fn render_cert_dialog(frame: &mut Frame, state: &BrokerState) {
+fn render_cert_dialog(frame: &mut Frame, state: &GatewayState) {
     let popup = centered_rect(85, 70, frame.area());
     frame.render_widget(Clear, popup);
 
@@ -702,7 +702,7 @@ fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
 
 // ── Log panel ─────────────────────────────────────────────────────────────────
 
-fn render_logs_panel(frame: &mut Frame, state: &BrokerState, area: Rect, scroll: u16) -> u16 {
+fn render_logs_panel(frame: &mut Frame, state: &GatewayState, area: Rect, scroll: u16) -> u16 {
     let block = Block::default().title(" Logs ").borders(Borders::ALL);
     let inner = block.inner(area);
 

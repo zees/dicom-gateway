@@ -1,0 +1,106 @@
+/*
+ * DICOM Gateway: A DICOM gateway translating DIMSE <-> DICOMWeb
+ * Copyright (C) 2026 IHE-RO Tooling Group
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published by
+ * the Free Software Foundation, version 3.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY. See the GNU Affero General Public License
+ * for more details (https://www.gnu.org/licenses/).
+ */
+//! SQLite schema DDL for the local archive: the `instances` table (one row per
+//! stored SOP Instance), the `fhir_subscriptions` table, and the additive
+//! column migrations applied to pre-existing databases.
+
+pub(super) const CREATE_SCHEMA_SQL: &str = "
+CREATE TABLE IF NOT EXISTS instances (
+    sop_instance_uid        TEXT NOT NULL PRIMARY KEY,
+    sop_class_uid           TEXT NOT NULL,
+    transfer_syntax         TEXT NOT NULL,
+    file_path               TEXT NOT NULL,
+    study_instance_uid      TEXT NOT NULL,
+    study_date              TEXT,
+    study_time              TEXT,
+    accession_number        TEXT,
+    study_description       TEXT,
+    study_id                TEXT,
+    patient_name            TEXT,
+    patient_id              TEXT,
+    patient_birth_date      TEXT,
+    patient_sex             TEXT,
+    patient_age             TEXT,
+    series_instance_uid     TEXT NOT NULL,
+    series_number           TEXT,
+    series_description      TEXT,
+    series_date             TEXT,
+    series_time             TEXT,
+    modality                TEXT,
+    instance_number         TEXT,
+    content_date            TEXT,
+    content_time            TEXT,
+    image_position_patient  TEXT,
+    rows                    TEXT,
+    cols                    TEXT,
+    dose_type               TEXT,
+    dose_summation_type     TEXT,
+    dose_grid_scaling       TEXT,
+    structure_set_label     TEXT,
+    structure_set_name      TEXT,
+    structure_set_date      TEXT,
+    structure_set_time      TEXT,
+    rt_plan_label           TEXT,
+    rt_plan_name            TEXT,
+    rt_plan_date            TEXT,
+    rt_plan_time            TEXT,
+    rt_plan_geometry        TEXT,
+    plan_intent             TEXT,
+    treatment_site          TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_study_uid   ON instances(study_instance_uid);
+CREATE INDEX IF NOT EXISTS idx_series_uid  ON instances(series_instance_uid);
+CREATE INDEX IF NOT EXISTS idx_patient_id  ON instances(patient_id);
+CREATE INDEX IF NOT EXISTS idx_study_date  ON instances(study_date);
+";
+
+pub(super) const CREATE_SUBSCRIPTIONS_SQL: &str = "
+CREATE TABLE IF NOT EXISTS fhir_subscriptions (
+    id            TEXT NOT NULL PRIMARY KEY,
+    status        TEXT NOT NULL DEFAULT 'requested',
+    criteria      TEXT NOT NULL,
+    reason        TEXT NOT NULL DEFAULT '',
+    endpoint      TEXT NOT NULL,
+    payload_type  TEXT NOT NULL DEFAULT 'application/fhir+json',
+    headers       TEXT NOT NULL DEFAULT '[]',
+    created_at    INTEGER NOT NULL,
+    error_message TEXT
+);
+";
+
+/// Run for existing databases to add new columns. Each statement is executed
+/// individually; errors (e.g. "duplicate column name") are silently ignored.
+pub(super) const MIGRATE_ADD_COLUMNS: &[&str] = &[
+    "ALTER TABLE instances ADD COLUMN patient_age TEXT",
+    "ALTER TABLE instances ADD COLUMN series_date TEXT",
+    "ALTER TABLE instances ADD COLUMN series_time TEXT",
+    "ALTER TABLE instances ADD COLUMN content_date TEXT",
+    "ALTER TABLE instances ADD COLUMN content_time TEXT",
+    "ALTER TABLE instances ADD COLUMN image_position_patient TEXT",
+    "ALTER TABLE instances ADD COLUMN rows TEXT",
+    "ALTER TABLE instances ADD COLUMN cols TEXT",
+    "ALTER TABLE instances ADD COLUMN dose_type TEXT",
+    "ALTER TABLE instances ADD COLUMN dose_summation_type TEXT",
+    "ALTER TABLE instances ADD COLUMN dose_grid_scaling TEXT",
+    "ALTER TABLE instances ADD COLUMN structure_set_label TEXT",
+    "ALTER TABLE instances ADD COLUMN structure_set_name TEXT",
+    "ALTER TABLE instances ADD COLUMN structure_set_date TEXT",
+    "ALTER TABLE instances ADD COLUMN structure_set_time TEXT",
+    "ALTER TABLE instances ADD COLUMN rt_plan_label TEXT",
+    "ALTER TABLE instances ADD COLUMN rt_plan_name TEXT",
+    "ALTER TABLE instances ADD COLUMN rt_plan_date TEXT",
+    "ALTER TABLE instances ADD COLUMN rt_plan_time TEXT",
+    "ALTER TABLE instances ADD COLUMN rt_plan_geometry TEXT",
+    "ALTER TABLE instances ADD COLUMN plan_intent TEXT",
+    "ALTER TABLE instances ADD COLUMN treatment_site TEXT",
+];

@@ -1,6 +1,6 @@
 # Scenario 3 — DICOMWeb HTTP frontend → DIMSE SCU backend (plain)
 
-A DICOMWeb-capable client (viewer, AI application, web frontend) queries the broker via REST; the broker translates and forwards to a legacy DIMSE-only PACS.
+A DICOMWeb-capable client (viewer, AI application, web frontend) queries the gateway via REST; the gateway translates and forwards to a legacy DIMSE-only PACS.
 
 **Typical use**: modernising access to a legacy PACS — a web viewer or AI tool speaks DICOMWeb while the PACS only understands DIMSE.
 
@@ -11,7 +11,7 @@ A DICOMWeb-capable client (viewer, AI application, web frontend) queries the bro
 ```mermaid
 flowchart LR
     client["DICOMWeb Client<br/>(viewer / AI app)"]
-    subgraph broker["dicom-broker"]
+    subgraph gateway["dicom-gateway"]
         fe["DICOMWeb HTTP<br/>frontend"]
         be["DIMSE SCU<br/>backend"]
         fe --> be
@@ -40,7 +40,7 @@ path = "/dicomweb"
 [dimse_client]
 host             = "pacs.example.org"
 port             = 11112
-calling_ae_title = "BROKER"
+calling_ae_title = "GATEWAY"
 called_ae_title  = "PACS"
 max_connections  = 10
 
@@ -56,39 +56,39 @@ level = "info"
 | `frontend.dicomweb.path` | `"/dicomweb"` | URL prefix; full base URL is `http://<host>:8080/dicomweb` |
 | `dimse_client.host` | PACS hostname or IP | |
 | `dimse_client.called_ae_title` | PACS AE title | Must match the AE title registered in the PACS |
-| `dimse_client.calling_ae_title` | `"BROKER"` | Register this AE title in the PACS as an allowed SCU |
+| `dimse_client.calling_ae_title` | `"GATEWAY"` | Register this AE title in the PACS as an allowed SCU |
 
 ---
 
 ## Config GUI setup
 
-> _**[Screenshot needed]** — Config GUI Broker tab: frontend mode = DICOMWeb, backend mode = DIMSE, bind address, DIMSE client host/port/AE titles filled in._
+> _**[Screenshot needed]** — Config GUI Gateway tab: frontend mode = DICOMWeb, backend mode = DIMSE, bind address, DIMSE client host/port/AE titles filled in._
 
-1. Open `dicom-broker-config`.
+1. Open `dicom-gateway-config`.
 2. Set **Frontend mode** to `DICOMWeb`.
 3. Set **Backend mode** to `DIMSE`.
 4. Under **DICOMWeb frontend**, enter the bind address and URL path.
 5. Under **DIMSE client**, enter the PACS host, port, calling AE title, and called AE title.
-6. Save and restart the broker.
+6. Save and restart the gateway.
 
 ---
 
 ## Retrieve method: C-GET vs C-MOVE
 
-By default the broker uses **C-GET** to retrieve instances from the PACS. Some older PACS systems do not support C-GET; in that case, switch to C-MOVE:
+By default the gateway uses **C-GET** to retrieve instances from the PACS. Some older PACS systems do not support C-GET; in that case, switch to C-MOVE:
 
 ```toml
 [dimse_client]
 host             = "pacs.example.org"
 port             = 11112
-calling_ae_title = "BROKER"
+calling_ae_title = "GATEWAY"
 called_ae_title  = "PACS"
 retrieve_method  = "c_move"
-move_aet         = "BROKER_MOVE"   # AE title for the local C-STORE listener
+move_aet         = "GATEWAY_MOVE"   # AE title for the local C-STORE listener
 move_port        = 11113           # TCP port for the local C-STORE listener
 ```
 
-The broker opens a second listener (`BROKER_MOVE` on port 11113) to receive the C-STORE sub-operations from the PACS. Register both `BROKER` and `BROKER_MOVE` in the PACS as known AEs.
+The gateway opens a second listener (`GATEWAY_MOVE` on port 11113) to receive the C-STORE sub-operations from the PACS. Register both `GATEWAY` and `GATEWAY_MOVE` in the PACS as known AEs.
 
 Alternatively, use the `RET<port>` convention in `move_aet`:
 
@@ -119,5 +119,5 @@ curl -s "http://localhost:8080/dicomweb/studies/<StudyInstanceUID>" \
 ## Notes
 
 - There is no TLS on either side in this scenario. See [Scenario 4](04_dicomweb_to_dimse_tls.md) for an end-to-end encrypted variant.
-- The broker opens one outbound DIMSE association per C-STORE; `max_connections` limits the total concurrent associations.
+- The gateway opens one outbound DIMSE association per C-STORE; `max_connections` limits the total concurrent associations.
 - SEND-RS (Supplement 248) is available on the DICOMWeb frontend: `POST /dicomweb/studies/send-requests/<tx_uid>?destination=<url>`.

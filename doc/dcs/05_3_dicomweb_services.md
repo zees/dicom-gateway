@@ -30,7 +30,7 @@ Not implemented.
 
 #### 5.3.2.2.1 User Agent
 
-The broker sends HTTP GET requests to the upstream DICOMWeb server for study, series, or instance retrieval. The `Accept` header is not explicitly set; default server behaviour is assumed.
+The gateway sends HTTP GET requests to the upstream DICOMWeb server for study, series, or instance retrieval. The `Accept` header is not explicitly set; default server behaviour is assumed.
 
 | Resource | HTTP Method | URL Pattern |
 |----------|-------------|-------------|
@@ -42,7 +42,7 @@ The response body is a `multipart/related` stream. Each part is parsed as a DICO
 
 #### 5.3.2.2.2 Origin Server
 
-The broker exposes the following WADO-RS endpoints under the configured base path (default `/dicomweb`):
+The gateway exposes the following WADO-RS endpoints under the configured base path (default `/dicomweb`):
 
 | Resource | HTTP Method | URL Pattern |
 |----------|-------------|-------------|
@@ -66,7 +66,7 @@ The broker exposes the following WADO-RS endpoints under the configured base pat
 
 #### 5.3.2.3.1 User Agent
 
-The broker sends individual instances to the upstream DICOMWeb server as:
+The gateway sends individual instances to the upstream DICOMWeb server as:
 
 ```
 POST {base_url}/studies
@@ -77,7 +77,7 @@ The body is the raw dataset bytes as received from the frontend. The server's re
 
 #### 5.3.2.3.2 Origin Server
 
-The broker accepts `POST {path}/studies` requests.
+The gateway accepts `POST {path}/studies` requests.
 
 **Request:** `Content-Type: multipart/related; type="application/dicom"; boundary=<boundary>`
 
@@ -100,7 +100,7 @@ Response body: `application/json` object `{"succeeded": [...UIDs...], "failed": 
 
 #### 5.3.2.4.1 User Agent
 
-The broker sends HTTP GET requests with filter parameters encoded as URL query string parameters in the 8-digit DICOM tag format (`{group:04X}{element:04X}={value}`, e.g., `00100020=P001`). The `Accept: application/dicom+json` header is included.
+The gateway sends HTTP GET requests with filter parameters encoded as URL query string parameters in the 8-digit DICOM tag format (`{group:04X}{element:04X}={value}`, e.g., `00100020=P001`). The `Accept: application/dicom+json` header is included.
 
 | Resource | HTTP Method | URL Pattern |
 |----------|-------------|-------------|
@@ -114,7 +114,7 @@ The JSON response array is parsed; each element is deserialized into a `InMemDic
 
 #### 5.3.2.4.2 Origin Server
 
-The broker exposes the following QIDO-RS search endpoints:
+The gateway exposes the following QIDO-RS search endpoints:
 
 | Resource | HTTP Method | URL Pattern |
 |----------|-------------|-------------|
@@ -167,7 +167,7 @@ SEND-RS is defined in DICOM Supplement 248 (DICOMweb Send, April 2026 Public Com
 
 #### 5.3.2.5.1 Origin Server
 
-The broker implements the **Origin Server** role for SEND-RS. On receipt of a Send Transaction request the broker:
+The gateway implements the **Origin Server** role for SEND-RS. On receipt of a Send Transaction request the gateway:
 
 1. Resolves the matching instances using the same QIDO-RS search logic (§5.3.2.4).
 2. Retrieves each instance from the active backend (§5.3.2.2).
@@ -231,12 +231,12 @@ All responses carry `Content-Type: application/dicom+json`. The JSON object cont
 
 #### 5.3.2.5.2 User Agent
 
-Not implemented. The broker does not currently issue SEND-RS requests to remote origin servers. The C-MOVE Proxy Option (Supplement 248, §C.4.2.3.1.2) — which would translate an incoming C-MOVE-RQ into a SEND-RS POST — is deferred (see §5.2, C-MOVE Proxy Option).
+Not implemented. The gateway does not currently issue SEND-RS requests to remote origin servers. The C-MOVE Proxy Option (Supplement 248, §C.4.2.3.1.2) — which would translate an incoming C-MOVE-RQ into a SEND-RS POST — is deferred (see §5.2, C-MOVE Proxy Option).
 
 #### 5.3.2.5.3 Limitations
 
 - Cancellation of Send Transactions (Supplement 248, open issue 3) is not implemented.
-- The broker makes no attempt to resume a failed transaction; each POST creates a new send attempt.
+- The gateway makes no attempt to resume a failed transaction; each POST creates a new send attempt.
 - Concurrent delivery is not implemented; instances are sent one at a time to the destination.
 - The `OPTIONS` capabilities response (§8.9 / Annex H) does not yet advertise SEND-RS support.
 

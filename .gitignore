@@ -17,7 +17,7 @@ target/
 #  option (not recommended) you can uncomment the following to ignore the entire idea folder.
 #.idea/
 
-dicom-broker.log
+dicom-gateway.log
 
 dicom-archive/
 tmp/

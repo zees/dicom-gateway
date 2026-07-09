@@ -1,5 +1,5 @@
 /*
- * DICOM Broker: A DICOM broker translating DIMSE <-> DICOMWeb
+ * DICOM Gateway: A DICOM gateway translating DIMSE <-> DICOMWeb
  * Copyright (C) 2026 IHE-RO Tooling Group
  *
  * This program is free software: you can redistribute it and/or modify
@@ -22,7 +22,7 @@ use tracing::{error, info, warn};
 use crate::{
     backend::Backend,
     config::Config,
-    tui::BrokerState,
+    tui::GatewayState,
 };
 use super::handler::{handle_connection, reject_connection};
 
@@ -30,7 +30,7 @@ pub async fn run(
     config: Config,
     backend: Arc<Backend>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
-    broker: Arc<BrokerState>,
+    gateway: Arc<GatewayState>,
 ) -> Result<()> {
     let bind_addr = format!("{}:{}", config.frontend.scp.host, config.frontend.scp.port);
     let listener = TcpListener::bind(&bind_addr)
@@ -96,7 +96,7 @@ pub async fn run(
                         let config = Arc::clone(&config);
                         let backend = Arc::clone(&backend);
                         let tls = tls_config.clone();
-                        let guard = broker.register_scp_assoc(peer_addr.to_string());
+                        let guard = gateway.register_scp_assoc(peer_addr.to_string());
 
                         tokio::spawn(async move {
                             let _permit = permit;

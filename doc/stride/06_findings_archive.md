@@ -4,14 +4,14 @@ The local archive backend (`src/archive/`) is a SQLite database (metadata, subsc
 
 ## STRIDE Profile
 
-| STRIDE | Dictionary refs | Manifestation in the broker |
+| STRIDE | Dictionary refs | Manifestation in the gateway |
 |---|---|---|
-| Spoofing | `S1`, `S14` | The SQLite file's identity is its filesystem path. A process able to write to the archive directory can replace it. There is no integrity check (no signing, no hash-on-open) — the broker trusts the file it opens. |
+| Spoofing | `S1`, `S14` | The SQLite file's identity is its filesystem path. A process able to write to the archive directory can replace it. There is no integrity check (no signing, no hash-on-open) — the gateway trusts the file it opens. |
 | Tampering | `T1`, `T2`, `T11` | SQL queries are parameterised throughout `src/archive/store.rs` (rusqlite `?N` bind parameters). DICOM SOP/Series/Study UIDs are passed through `sanitize_uid` before being interpolated into filesystem paths, which closes path-traversal at the source. Files are written with `std::fs::write` (truncating, not appending), so a colliding SOP UID overwrites silently — see Repudiation below. |
 | Repudiation | `R5` | `INSERT OR REPLACE` is used on the instance table; a re-stored object overwrites the previous one with no historical trace. The on-disk `.dcm` file is overwritten the same way. There is no per-row audit column and no append-only journal independent of SQLite's WAL. |
 | Information Disclosure | `I1`, `I2`, `I3`, `I21` | Both the SQLite file and every `.dcm` file are PHI at rest. File mode is inherited from the process umask; there is no explicit `chmod` in the create path. A backup taken without encryption is, in effect, a clear copy of every patient stored. |
-| Denial of Service | `D2`, `D9`, `D10` | SQLite scales poorly under heavy concurrent write load (documented). The broker has no built-in backup, no encryption-at-rest, and therefore no encryption-key management — ransomware (`D9`) and accidental loss (`D10`) are entirely operator concerns. |
-| Elevation of Privilege | `E2`, `E9` | A process with write access to the archive directory can substitute or modify objects that the broker will later serve as authoritative. Filesystem ACLs are the only barrier; the broker does not detect tampering on read. |
+| Denial of Service | `D2`, `D9`, `D10` | SQLite scales poorly under heavy concurrent write load (documented). The gateway has no built-in backup, no encryption-at-rest, and therefore no encryption-key management — ransomware (`D9`) and accidental loss (`D10`) are entirely operator concerns. |
+| Elevation of Privilege | `E2`, `E9` | A process with write access to the archive directory can substitute or modify objects that the gateway will later serve as authoritative. Filesystem ACLs are the only barrier; the gateway does not detect tampering on read. |
 
 ## Details
 
@@ -29,11 +29,11 @@ A small mitigation: log overwrites at warning level with the previous and new in
 
 The archive directory is created with `std::fs::create_dir_all`, which respects the process umask but does not explicitly set a mode. On a default Linux umask (`022`), the resulting directory and the files inside it are world-readable. On Windows under LocalSystem, the parent directory's ACL determines the result; LocalSystem-owned files placed in user-writable directories may be readable by any local user depending on inherited ACLs.
 
-For `I1`, `I2`, and `I3`, the install procedure should explicitly set restrictive permissions on the archive root and require the broker process user to own it. See [§7](07_findings_platform.md) for the deployment-side concerns.
+For `I1`, `I2`, and `I3`, the install procedure should explicitly set restrictive permissions on the archive root and require the gateway process user to own it. See [§7](07_findings_platform.md) for the deployment-side concerns.
 
 ### No encryption-at-rest, no integrity tag
 
-The broker treats the archive as a trusted store. There is no application-level encryption, no per-object MAC, and no signed manifest. Confidentiality at rest is entirely a property of the filesystem. For deployments where the broker host might be backed up to media that leave the controlled environment, encryption-at-rest is the operator's responsibility — typically via full-disk encryption or filesystem-level encryption — and this should be called out in deployment guidance.
+The gateway treats the archive as a trusted store. There is no application-level encryption, no per-object MAC, and no signed manifest. Confidentiality at rest is entirely a property of the filesystem. For deployments where the gateway host might be backed up to media that leave the controlled environment, encryption-at-rest is the operator's responsibility — typically via full-disk encryption or filesystem-level encryption — and this should be called out in deployment guidance.
 
 ### Subscriptions table holds Bearer-bearing endpoints
 

@@ -1,27 +1,27 @@
 #!/usr/bin/env bash
-# Installs and starts the DicomBroker systemd service.
+# Installs and starts the DicomGateway systemd service.
 #
 # Usage:
 #   sudo ./install-service.sh
 #   sudo ./install-service.sh --config /path/to/config.toml
-#   sudo ./install-service.sh --binary /path/to/dicom-broker --config /path/to/config.toml
+#   sudo ./install-service.sh --binary /path/to/dicom-gateway --config /path/to/config.toml
 #
 # Options:
-#   --binary PATH   Path to the dicom-broker binary (default: dicom-broker in the same dir)
+#   --binary PATH   Path to the dicom-gateway binary (default: dicom-gateway in the same dir)
 #   --config PATH   Path to config.toml (default: config.toml in the same dir)
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-BINARY_PATH="$SCRIPT_DIR/dicom-broker"
+BINARY_PATH="$SCRIPT_DIR/dicom-gateway"
 CONFIG_PATH="$SCRIPT_DIR/config.toml"
 
-SERVICE_NAME="dicom-broker"
-SERVICE_USER="dicom-broker"
-INSTALL_BIN="/usr/local/bin/dicom-broker"
-INSTALL_CONFIG_DIR="/etc/dicom-broker"
+SERVICE_NAME="dicom-gateway"
+SERVICE_USER="dicom-gateway"
+INSTALL_BIN="/usr/local/bin/dicom-gateway"
+INSTALL_CONFIG_DIR="/etc/dicom-gateway"
 INSTALL_CONFIG="$INSTALL_CONFIG_DIR/config.toml"
-UNIT_FILE="/etc/systemd/system/dicom-broker.service"
+UNIT_FILE="/etc/systemd/system/dicom-gateway.service"
 
 # ── Parse arguments ───────────────────────────────────────────────────────────
 
@@ -96,7 +96,7 @@ chmod 640 "$INSTALL_CONFIG"
 echo "Writing $UNIT_FILE..."
 cat > "$UNIT_FILE" <<EOF
 [Unit]
-Description=DICOM broker service
+Description=DICOM gateway service
 After=network.target
 
 [Service]

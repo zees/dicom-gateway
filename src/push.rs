@@ -1,5 +1,5 @@
 /*
- * DICOM Broker: A DICOM broker translating DIMSE <-> DICOMWeb
+ * DICOM Gateway: A DICOM gateway translating DIMSE <-> DICOMWeb
  * Copyright (C) 2026 IHE-RO Tooling Group
  *
  * This program is free software: you can redistribute it and/or modify
@@ -42,7 +42,7 @@ use crate::{
         },
         cstore::execute_cstore,
     },
-    tui::{state::TransferEntry, BrokerState},
+    tui::{state::TransferEntry, GatewayState},
 };
 
 const STUDY_UID_TAG:  Tag = Tag(0x0020, 0x000D);
@@ -61,7 +61,7 @@ pub enum PushDelivery {
     /// Forward each instance to a DICOM destination via C-STORE.
     DimseCStore {
         cfg: DimseClientConfig,
-        broker: Arc<BrokerState>,
+        gateway: Arc<GatewayState>,
         /// `Some((aet, msg_id))` when acting as a C-MOVE SCP sub-operation;
         /// `None` for SEND-RS origin-server use.
         move_originator: Option<(String, u16)>,
@@ -110,7 +110,7 @@ pub async fn execute_push(
             push_stow(backend, matches, level, &client, token, &mut result, &mut on_progress).await;
         }
 
-        PushDelivery::DimseCStore { cfg, broker, move_originator, dest_aet, dest_addr } => {
+        PushDelivery::DimseCStore { cfg, gateway, move_originator, dest_aet, dest_addr } => {
             // Phase 1: collect all instances (needed to know SOP classes for association
             // negotiation and to avoid opening a connection when nothing will be sent).
             let (instances, drain_failed) =
@@ -139,7 +139,7 @@ pub async fn execute_push(
                         match establish_association_cstore_tls(&cfg, &sop_pairs, tok.as_deref()) {
                             Ok(assoc) => push_dimse(
                                 instances, assoc,
-                                &broker, orig, &dest_aet, &dest_addr,
+                                &gateway, orig, &dest_aet, &dest_addr,
                                 &mut result, &mut on_progress,
                             ),
                             Err(e) => {
@@ -154,7 +154,7 @@ pub async fn execute_push(
                         match establish_association_cstore(&cfg, &sop_pairs, tok.as_deref()) {
                             Ok(assoc) => push_dimse(
                                 instances, assoc,
-                                &broker, orig, &dest_aet, &dest_addr,
+                                &gateway, orig, &dest_aet, &dest_addr,
                                 &mut result, &mut on_progress,
                             ),
                             Err(e) => {
@@ -297,7 +297,7 @@ async fn drain_retrieves(
 fn push_dimse<S: Read + Write + CloseSocket>(
     instances: Vec<InstanceData>,
     mut assoc: ClientAssociation<S>,
-    broker: &Arc<BrokerState>,
+    gateway: &Arc<GatewayState>,
     move_originator: Option<(&str, u16)>,
     dest_aet: &str,
     dest_addr: &str,
@@ -356,8 +356,8 @@ fn push_dimse<S: Read + Write + CloseSocket>(
             Ok(()) => {
                 info!(sop = %sop_inst, "execute_push: delivered via C-STORE");
                 result.completed += 1;
-                broker.push_outgoing(TransferEntry {
-                    seq: broker.next_seq(),
+                gateway.push_outgoing(TransferEntry {
+                    seq: gateway.next_seq(),
                     sop_instance_uid: sop_inst,
                     sop_class_uid: sop_class,
                     study_instance_uid: study_uid,

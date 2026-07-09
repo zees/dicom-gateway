@@ -4,8 +4,8 @@
 
 Plan 01 introduced `BackendTrait` with `echo()` and established the pattern. This plan extends the trait to cover the three data operations — **find**, **retrieve**, **store** — and replaces the hardwired match arms in all handlers with trait method calls. Once all three backends implement the full trait, the previously-rejected DIMSE SCP → DIMSE SCU combination becomes valid, enabling:
 
-- **C-GET ↔ C-MOVE bridging**: client sends C-GET, broker fetches via C-MOVE from downstream PACS (or vice versa), controlled by the existing `retrieve_method` config
-- **TLS termination**: legacy DIMSE clients connect plain to the broker; the broker's SCU leg connects to the downstream PACS over TLS
+- **C-GET ↔ C-MOVE bridging**: client sends C-GET, gateway fetches via C-MOVE from downstream PACS (or vice versa), controlled by the existing `retrieve_method` config
+- **TLS termination**: legacy DIMSE clients connect plain to the gateway; the gateway's SCU leg connects to the downstream PACS over TLS
 
 ## Prerequisites
 
@@ -154,7 +154,7 @@ BackendMode::Dimse => {
 }
 ```
 
-This works because `BackendTrait::retrieve()` already handles the `retrieve_method` config (C-GET vs C-MOVE), so the broker transparently bridges between the two retrieval methods in either direction.
+This works because `BackendTrait::retrieve()` already handles the `retrieve_method` config (C-GET vs C-MOVE), so the gateway transparently bridges between the two retrieval methods in either direction.
 
 ---
 
@@ -196,9 +196,9 @@ Document the DIMSE-to-DIMSE use cases:
 1. `cargo build` — no errors
 2. All existing frontend/backend combinations continue to work (regression)
 3. New DIMSE→DIMSE combination:
-   - Start broker with DIMSE SCP frontend + DIMSE SCU backend pointing at a PACS
+   - Start gateway with DIMSE SCP frontend + DIMSE SCU backend pointing at a PACS
    - Send C-FIND → results returned from downstream PACS
-   - Send C-GET to broker → broker fetches via C-MOVE if `retrieve_method = cmove` (bridging)
-   - Send C-MOVE to broker → broker fetches via C-GET if `retrieve_method = cget` (bridging)
-   - Send C-STORE to broker → forwarded to downstream PACS via SCU
-4. TLS: configure DIMSE SCU backend with TLS; plain DIMSE client can still reach broker
+   - Send C-GET to gateway → gateway fetches via C-MOVE if `retrieve_method = cmove` (bridging)
+   - Send C-MOVE to gateway → gateway fetches via C-GET if `retrieve_method = cget` (bridging)
+   - Send C-STORE to gateway → forwarded to downstream PACS via SCU
+4. TLS: configure DIMSE SCU backend with TLS; plain DIMSE client can still reach gateway

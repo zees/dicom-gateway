@@ -1,8 +1,8 @@
-# Plan: Standalone egui Config GUI (`dicom-broker-config`)
+# Plan: Standalone egui Config GUI (`dicom-gateway-config`)
 
 ## Context
 
-The dicom-broker already has a file-watcher (`spawn_config_watcher` in `src/main.rs`) that polls `config.toml` every 2 s, detects mtime changes, and restarts itself via `exec()`. The goal is a companion desktop app that lets the user edit `config.toml` through a form-based GUI and saves back to disk — the broker picks up the change automatically.
+The dicom-gateway already has a file-watcher (`spawn_config_watcher` in `src/main.rs`) that polls `config.toml` every 2 s, detects mtime changes, and restarts itself via `exec()`. The goal is a companion desktop app that lets the user edit `config.toml` through a form-based GUI and saves back to disk — the gateway picks up the change automatically.
 
 No HTTP API, no WASM. The GUI is a separate binary in the same Cargo workspace, sharing the existing `src/config.rs` module for reading/validating, and using `toml_edit` for comment-preserving round-trip writes.
 
@@ -12,7 +12,7 @@ No HTTP API, no WASM. The GUI is a separate binary in the same Cargo workspace, 
 
 ```toml
 [[bin]]
-name = "dicom-broker-config"
+name = "dicom-gateway-config"
 path = "src/bin/config_gui.rs"
 
 [dependencies]
@@ -35,7 +35,7 @@ rfd = "0.15"         # native file-picker dialog (for directory/cert path fields
 | `src/bin/config_gui.rs` | Create — entire GUI binary |
 | `src/config.rs` | Read-only — reuse `Config`, all section structs, `validate()` |
 
-No changes to any existing broker source files.
+No changes to any existing gateway source files.
 
 ---
 
@@ -127,21 +127,21 @@ fn main() {
     let app = ConfigApp::load_or_default(path);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("dicom-broker config")
+            .with_title("dicom-gateway config")
             .with_inner_size([700.0, 900.0]),
         ..Default::default()
     };
-    eframe::run_native("dicom-broker config", options, Box::new(|_cc| Ok(Box::new(app)))).unwrap();
+    eframe::run_native("dicom-gateway config", options, Box::new(|_cc| Ok(Box::new(app)))).unwrap();
 }
 ```
 
 ---
 
-## Workflow with the running broker
+## Workflow with the running gateway
 
 1. User edits config in the GUI and clicks **Save** → `config.toml` written to disk.
-2. Broker's `spawn_config_watcher` detects the mtime change within 2 s.
-3. Broker calls `restart_process()` → seamless restart with new config.
+2. Gateway's `spawn_config_watcher` detects the mtime change within 2 s.
+3. Gateway calls `restart_process()` → seamless restart with new config.
 4. No IPC, no signals needed.
 
 ---
@@ -150,21 +150,21 @@ fn main() {
 
 ### Build
 ```bash
-cargo build --bin dicom-broker-config
+cargo build --bin dicom-gateway-config
 ```
 
 ### Run
 ```bash
-./target/debug/dicom-broker-config config.toml
+./target/debug/dicom-gateway-config config.toml
 # or without argument — defaults to ./config.toml
-./target/debug/dicom-broker-config
+./target/debug/dicom-gateway-config
 ```
 
 ### End-to-end test
-1. Start `dicom-broker` (it will log "Config file changed — restarting" when config is saved).
-2. Open `dicom-broker-config` pointing at the same `config.toml`.
+1. Start `dicom-gateway` (it will log "Config file changed — restarting" when config is saved).
+2. Open `dicom-gateway-config` pointing at the same `config.toml`.
 3. Change the SCP AE title, click Save.
-4. Within ~2 s observe the broker log the restart message and come back up with the new AE title.
+4. Within ~2 s observe the gateway log the restart message and come back up with the new AE title.
 5. Reopen the GUI, verify the new value is shown.
 
 ### Validation error path
@@ -174,8 +174,8 @@ cargo build --bin dicom-broker-config
 
 ## Key constraints / decisions
 
-- **No changes to broker source** — only `Cargo.toml` and the new `src/bin/config_gui.rs`.
+- **No changes to gateway source** — only `Cargo.toml` and the new `src/bin/config_gui.rs`.
 - **`toml_edit`** is mandatory for round-trip; plain `toml::to_string` would wipe comments.
 - **`rfd`** provides native file-picker; if it's too heavy, replace Browse buttons with plain text inputs — the feature is purely convenience.
-- The GUI does **not** restart the broker itself; it relies on the broker's own watcher.
+- The GUI does **not** restart the gateway itself; it relies on the gateway's own watcher.
 - All Edit structs use `String` fields to keep input handling simple; convert to typed values only at save time.

@@ -1,8 +1,8 @@
 # Scenario 6 — DICOMWeb HTTPS proxy
 
-The broker acts as a transparent DICOMWeb gateway, adding TLS termination, JWT authentication, or URL-path rewriting in front of a DICOMWeb server.
+The gateway acts as a transparent DICOMWeb gateway, adding TLS termination, JWT authentication, or URL-path rewriting in front of a DICOMWeb server.
 
-**Typical use**: a DICOMWeb server that only listens on an internal network, or that lacks authentication support, can be exposed safely through the broker.
+**Typical use**: a DICOMWeb server that only listens on an internal network, or that lacks authentication support, can be exposed safely through the gateway.
 
 ---
 
@@ -11,7 +11,7 @@ The broker acts as a transparent DICOMWeb gateway, adding TLS termination, JWT a
 ```mermaid
 flowchart LR
     client["DICOMWeb Client<br/>(viewer / AI app)"]
-    subgraph broker["dicom-broker"]
+    subgraph gateway["dicom-gateway"]
         fe["DICOMWeb HTTPS<br/>frontend"]
         be["DICOMWeb<br/>backend"]
         fe --> be
@@ -29,8 +29,8 @@ flowchart LR
 ```toml
 [frontend]
 mode     = "dicom_web"
-tls_cert = "/etc/dicom-broker/cert.pem"
-tls_key  = "/etc/dicom-broker/key.pem"
+tls_cert = "/etc/dicom-gateway/cert.pem"
+tls_key  = "/etc/dicom-gateway/key.pem"
 
 [backend]
 mode = "dicom_web"
@@ -50,7 +50,7 @@ level = "info"
 
 | Setting | Value | Notes |
 |---|---|---|
-| `frontend.tls_cert` / `tls_key` | Broker cert + key | Serves HTTPS to DICOMWeb clients |
+| `frontend.tls_cert` / `tls_key` | Gateway cert + key | Serves HTTPS to DICOMWeb clients |
 | `dicomweb.base_url` | Upstream server URL | The internal DICOMWeb server; `https://` auto-enables TLS |
 
 ---
@@ -80,33 +80,33 @@ See [Authentication](../04_authentication.md) for token generation instructions.
 [dicomweb]
 base_url        = "https://upstream-pacs.example.org/wado"
 tls_ca_cert     = "/etc/certs/upstream-ca.pem"   # custom CA for upstream
-tls_client_cert = "/etc/certs/broker.pem"         # mutual TLS to upstream
-tls_client_key  = "/etc/certs/broker.key"
+tls_client_cert = "/etc/certs/gateway.pem"         # mutual TLS to upstream
+tls_client_key  = "/etc/certs/gateway.key"
 ```
 
 ---
 
 ## Config GUI setup
 
-> _**[Screenshot needed]** — Config GUI Broker tab: frontend mode = DICOMWeb, backend mode = DICOMWeb, upstream base URL filled in._
+> _**[Screenshot needed]** — Config GUI Gateway tab: frontend mode = DICOMWeb, backend mode = DICOMWeb, upstream base URL filled in._
 
-> _**[Screenshot needed]** — Config GUI TLS tab: broker cert/key paths, upstream TLS CA cert path._
+> _**[Screenshot needed]** — Config GUI TLS tab: gateway cert/key paths, upstream TLS CA cert path._
 
-1. Open `dicom-broker-config`.
+1. Open `dicom-gateway-config`.
 2. Set both **Frontend mode** and **Backend mode** to `DICOMWeb`.
 3. Under **DICOMWeb frontend**, set bind address `0.0.0.0:8443` and path `/dicomweb`.
 4. Under **DICOMWeb backend**, set the upstream server's base URL.
-5. Navigate to the **TLS** tab. Enter the broker certificate and key paths.
+5. Navigate to the **TLS** tab. Enter the gateway certificate and key paths.
 6. Optionally add a custom CA cert for the upstream server if it uses a private CA.
 7. Optionally configure authentication in the **Auth** tab.
-8. Save and restart the broker.
+8. Save and restart the gateway.
 
 ---
 
 ## Verification
 
 ```bash
-# QIDO-RS through the broker
+# QIDO-RS through the gateway
 curl -sk "https://localhost:8443/dicomweb/studies" | python3 -m json.tool
 
 # With JWT
@@ -119,6 +119,6 @@ curl -sk -H "Authorization: Bearer $TOKEN" \
 
 ## Notes
 
-- The broker rewrites the URL path: requests arriving at `<frontend.path>/<resource>` are forwarded to `<dicomweb.base_url>/<resource>`. The path prefix itself is stripped.
-- SEND-RS (Supplement 248) is fully supported in proxy mode: a client can POST a send-request and the broker will pull from the upstream DICOMWeb server and push to the specified STOW-RS destination.
+- The gateway rewrites the URL path: requests arriving at `<frontend.path>/<resource>` are forwarded to `<dicomweb.base_url>/<resource>`. The path prefix itself is stripped.
+- SEND-RS (Supplement 248) is fully supported in proxy mode: a client can POST a send-request and the gateway will pull from the upstream DICOMWeb server and push to the specified STOW-RS destination.
 - This scenario does not add caching; every request is forwarded to the upstream server.

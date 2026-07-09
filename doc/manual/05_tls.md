@@ -1,6 +1,6 @@
 # TLS
 
-The broker supports TLS on all endpoints. A single certificate covers both frontends; individual backends have independent TLS settings.
+The gateway supports TLS on all endpoints. A single certificate covers both frontends; individual backends have independent TLS settings.
 
 ---
 
@@ -89,8 +89,8 @@ tls_client_key  = "/etc/certs/me.key"
 ```bash
 openssl req -x509 -newkey rsa:4096 -days 365 -nodes \
   -keyout key.pem -out cert.pem \
-  -subj "/CN=dicom-broker" \
-  -addext "subjectAltName=IP:127.0.0.1,DNS:dicom-broker.example.org"
+  -subj "/CN=dicom-gateway" \
+  -addext "subjectAltName=IP:127.0.0.1,DNS:dicom-gateway.example.org"
 ```
 
 > _**[Screenshot needed]** — Config GUI TLS tab: certificate path field, key path field, TLS version selector, per-frontend enable/disable toggles._

@@ -1,9 +1,9 @@
 # Configuration Reference
 
-The broker is configured via a TOML file (`config.toml` by default).
+The gateway is configured via a TOML file (`config.toml` by default).
 
 ```bash
-dicom-broker --config /path/to/config.toml run
+dicom-gateway --config /path/to/config.toml run
 ```
 
 See [Use Cases](use_cases/index.md) for complete per-scenario configuration examples.
@@ -27,7 +27,7 @@ Used when `frontend.mode = "dimse"` or `"both"`.
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `ae_title` | string | `"DICOM-BROKER"` | AE title the broker advertises |
+| `ae_title` | string | `"DICOM-GATEWAY"` | AE title the gateway advertises |
 | `host` | string | `"0.0.0.0"` | Listener bind address |
 | `port` | integer | `11112` | Listener TCP port (2762 is the IANA well-known port for DICOM-TLS) |
 | `max_pdu_length` | integer | `65535` | Maximum PDU size in bytes |
@@ -105,7 +105,7 @@ Required when `backend.mode = "archive"`.
 
 ## `[[move_destinations]]` — C-MOVE routing
 
-C-MOVE is only supported on the DIMSE SCP frontend. When a C-MOVE-RQ arrives, the broker retrieves the requested instances from the backend and pushes them to the move destination via C-STORE SCU. One block per named destination; the AE title is matched case-insensitively against the `MoveDestination` field of incoming C-MOVE-RQ.
+C-MOVE is only supported on the DIMSE SCP frontend. When a C-MOVE-RQ arrives, the gateway retrieves the requested instances from the backend and pushes them to the move destination via C-STORE SCU. One block per named destination; the AE title is matched case-insensitively against the `MoveDestination` field of incoming C-MOVE-RQ.
 
 | Key | Type | Description |
 |---|---|---|
@@ -131,17 +131,17 @@ port    = 11112
 # tls_client_key   = "/etc/certs/me.key"
 ```
 
-Multiple destinations can be configured; the broker matches the AE title case-insensitively.
+Multiple destinations can be configured; the gateway matches the AE title case-insensitively.
 
 ### Auto-routing — `RET<port>`
 
-When the `MoveDestination` AE title starts with `RET` followed by a decimal port number (e.g., `RET11112`), the broker automatically routes the transfer back to the requesting host without requiring a named destination entry:
+When the `MoveDestination` AE title starts with `RET` followed by a decimal port number (e.g., `RET11112`), the gateway automatically routes the transfer back to the requesting host without requiring a named destination entry:
 
 - **Host**: IP address of the incoming TCP connection
 - **Port**: the number after `RET`
 - **TLS**: disabled
 
-This allows a client to pull images to itself using an AE title like `RET104` without any broker-side configuration change.
+This allows a client to pull images to itself using an AE title like `RET104` without any gateway-side configuration change.
 
 ---
 
@@ -156,17 +156,17 @@ This allows a client to pull images to itself using an AE title like `RET104` wi
 
 ## Config GUI
 
-The `dicom-broker-config` graphical application provides a point-and-click editor for `config.toml`. It also handles JWT token generation (plaintext shown once, hash stored). Build with:
+The `dicom-gateway-config` graphical application provides a point-and-click editor for `config.toml`. It also handles JWT token generation (plaintext shown once, hash stored). Build with:
 
 ```bash
-cargo build --release --bin dicom-broker-config
+cargo build --release --bin dicom-gateway-config
 ```
 
-### Broker Configuration tab
+### Gateway Configuration tab
 
-![Broker Configuration](images/config_broker.png)
+![Gateway Configuration](images/config_gateway.png)
 
-> _**[Screenshot]** — The Broker Configuration tab shows frontend/backend mode selection, AE title, host and port fields, and backend URL._
+> _**[Screenshot]** — The Gateway Configuration tab shows frontend/backend mode selection, AE title, host and port fields, and backend URL._
 
 ### Archive Configuration tab
 

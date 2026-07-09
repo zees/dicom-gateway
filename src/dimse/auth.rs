@@ -1,5 +1,5 @@
 /*
- * DICOM Broker: A DICOM broker translating DIMSE <-> DICOMWeb
+ * DICOM Gateway: A DICOM gateway translating DIMSE <-> DICOMWeb
  * Copyright (C) 2026 IHE-RO Tooling Group
  *
  * This program is free software: you can redistribute it and/or modify
@@ -26,17 +26,17 @@ use crate::{auth, config::AuthConfig};
 /// When `auth` is `Some`, associations must present a JWT via PS3.7 D.3.3.7
 /// User Identity Negotiation (`IdentityType = 5`).
 /// When `auth` is `None`, all associations are accepted (pass-through).
-pub struct BrokerAccessControl {
+pub struct GatewayAccessControl {
     auth: Option<Arc<AuthConfig>>,
 }
 
-impl BrokerAccessControl {
+impl GatewayAccessControl {
     pub fn new(auth: Option<Arc<AuthConfig>>) -> Self {
         Self { auth }
     }
 }
 
-impl AccessControl for BrokerAccessControl {
+impl AccessControl for GatewayAccessControl {
     fn check_access(
         &self,
         _this_ae_title: &str,

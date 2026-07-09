@@ -1,5 +1,5 @@
 /*
- * DICOM Broker: A DICOM broker translating DIMSE <-> DICOMWeb
+ * DICOM Gateway: A DICOM gateway translating DIMSE <-> DICOMWeb
  * Copyright (C) 2026 IHE-RO Tooling Group
  *
  * This program is free software: you can redistribute it and/or modify
@@ -12,7 +12,7 @@
  */
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use dicom_broker::config::{self, BackendMode, FhirMode, FrontendMode, FrontendTlsVersionMode, RetrieveMethod};
+use dicom_gateway::config::{self, BackendMode, FhirMode, FrontendMode, FrontendTlsVersionMode, RetrieveMethod};
 use toml_edit::{value, Array, DocumentMut, Item, Table};
 use super::models::*;
 use super::utils::{
@@ -494,7 +494,7 @@ impl ConfigApp {
         // [auth] + [[auth.clients]]
         if self.auth.enabled {
             if self.auth.secret_key.trim().is_empty() {
-                self.auth.secret_key = dicom_broker::auth::generate_secret_key();
+                self.auth.secret_key = dicom_gateway::auth::generate_secret_key();
             }
             let auth = doc["auth"].or_insert(Item::Table(Table::new()));
             let t = auth.as_table_mut().unwrap();
@@ -715,7 +715,7 @@ impl ConfigApp {
         let (prefix, host_hint) = self.frontend_tls_prefix_and_host_hint(target);
         let mut details = CertDetailsEdit {
             common_name: prefix.to_string(),
-            organization: "dicom-broker".to_string(),
+            organization: "dicom-gateway".to_string(),
             san_dns_csv: "localhost".to_string(),
             san_ip_csv: "127.0.0.1,::1".to_string(),
             valid_from_ymd: "2026-01-01".to_string(),

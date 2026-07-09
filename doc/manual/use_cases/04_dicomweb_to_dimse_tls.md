@@ -11,7 +11,7 @@ Fully encrypted end-to-end: HTTPS inbound from the client, DICOM-TLS outbound to
 ```mermaid
 flowchart LR
     client["DICOMWeb Client<br/>(viewer / AI app)"]
-    subgraph broker["dicom-broker"]
+    subgraph gateway["dicom-gateway"]
         fe["DICOMWeb HTTPS<br/>frontend"]
         be["DIMSE-TLS SCU<br/>backend"]
         fe --> be
@@ -29,8 +29,8 @@ flowchart LR
 ```toml
 [frontend]
 mode     = "dicom_web"
-tls_cert = "/etc/dicom-broker/cert.pem"
-tls_key  = "/etc/dicom-broker/key.pem"
+tls_cert = "/etc/dicom-gateway/cert.pem"
+tls_key  = "/etc/dicom-gateway/key.pem"
 
 [backend]
 mode = "dimse"
@@ -42,7 +42,7 @@ path = "/dicomweb"
 [dimse_client]
 host             = "pacs.example.org"
 port             = 2762
-calling_ae_title = "BROKER"
+calling_ae_title = "GATEWAY"
 called_ae_title  = "PACS"
 tls_server_name  = "pacs.example.org"   # presence enables DICOM-TLS
 # tls_ca_cert    = "/etc/certs/ca.pem"  # optional: custom CA (default: OS trust store)
@@ -70,13 +70,13 @@ level = "info"
 
 > _**[Screenshot needed]** — Config GUI DIMSE client section: tls_server_name field filled with PACS hostname._
 
-1. Open `dicom-broker-config`.
+1. Open `dicom-gateway-config`.
 2. Set **Frontend mode** to `DICOMWeb` and enter bind address `0.0.0.0:8443`.
 3. Set **Backend mode** to `DIMSE` and enter PACS host, port `2762`, AE titles.
 4. Navigate to the **TLS** tab.
-5. Enter the broker certificate and key paths (for the frontend HTTPS).
+5. Enter the gateway certificate and key paths (for the frontend HTTPS).
 6. Enter the PACS TLS server name (SNI) in the DIMSE client section. Optionally add a custom CA cert for the PACS.
-7. Save and restart the broker.
+7. Save and restart the gateway.
 
 ---
 
@@ -84,7 +84,7 @@ level = "info"
 
 | Where | Certificate | Purpose |
 |---|---|---|
-| Broker frontend | Broker's own cert + key | Served to DICOMWeb clients over HTTPS |
+| Gateway frontend | Gateway's own cert + key | Served to DICOMWeb clients over HTTPS |
 | DIMSE backend | PACS CA cert (optional) | Verify the PACS's TLS certificate |
 | DIMSE backend | Client cert + key (optional) | Mutual TLS to the PACS |
 
@@ -98,7 +98,7 @@ curl -sk "https://localhost:8443/dicomweb/studies?PatientID=*" | python3 -m json
 
 # With proper CA trust
 curl --cacert /path/to/ca.pem \
-     "https://dicom-broker.example.org:8443/dicomweb/studies?PatientID=*"
+     "https://dicom-gateway.example.org:8443/dicomweb/studies?PatientID=*"
 ```
 
 ---
@@ -107,4 +107,4 @@ curl --cacert /path/to/ca.pem \
 
 - If the PACS's DICOM-TLS certificate is signed by an internal CA not in the OS trust store, add `tls_ca_cert = "/path/to/pacs-ca.pem"` under `[dimse_client]`.
 - For mutual TLS to the PACS, add `tls_client_cert` and `tls_client_key` under `[dimse_client]`.
-- The broker uses a single shared certificate for both frontends. To serve a different certificate on only one frontend, use the `tls_dimse_enabled` / `tls_dicomweb_enabled` flags — but note that both frontends still share the same `tls_cert` / `tls_key` values.
+- The gateway uses a single shared certificate for both frontends. To serve a different certificate on only one frontend, use the `tls_dimse_enabled` / `tls_dicomweb_enabled` flags — but note that both frontends still share the same `tls_cert` / `tls_key` values.

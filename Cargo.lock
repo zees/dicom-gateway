@@ -1062,7 +1062,45 @@ dependencies = [
 ]
 
 [[package]]
-name = "dicom-broker"
+name = "dicom-core"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9cc2f5e27e1395515510d3c71ad3d86f8f3c1597b23659f7df8cc933f94b92a2"
+dependencies = [
+ "chrono",
+ "either",
+ "itertools",
+ "num-traits",
+ "safe-transmute",
+ "smallvec",
+ "snafu",
+]
+
+[[package]]
+name = "dicom-dictionary-std"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fd658dbe4102706148f924227cc5107677a9b0341c2efa2aa041b2c9c7d23d00"
+dependencies = [
+ "dicom-core",
+ "once_cell",
+]
+
+[[package]]
+name = "dicom-encoding"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "31c6ac3cbc66644aa0f4727130b34c548ac470ba8678202dbfc0be11f9169264"
+dependencies = [
+ "byteordered",
+ "dicom-core",
+ "dicom-dictionary-std",
+ "encoding",
+ "snafu",
+]
+
+[[package]]
+name = "dicom-gateway"
 version = "0.6.0"
 dependencies = [
  "anyhow",
@@ -1111,44 +1149,6 @@ dependencies = [
  "windows-service",
  "wiremock",
  "x509-parser",
-]
-
-[[package]]
-name = "dicom-core"
-version = "0.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9cc2f5e27e1395515510d3c71ad3d86f8f3c1597b23659f7df8cc933f94b92a2"
-dependencies = [
- "chrono",
- "either",
- "itertools",
- "num-traits",
- "safe-transmute",
- "smallvec",
- "snafu",
-]
-
-[[package]]
-name = "dicom-dictionary-std"
-version = "0.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fd658dbe4102706148f924227cc5107677a9b0341c2efa2aa041b2c9c7d23d00"
-dependencies = [
- "dicom-core",
- "once_cell",
-]
-
-[[package]]
-name = "dicom-encoding"
-version = "0.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "31c6ac3cbc66644aa0f4727130b34c548ac470ba8678202dbfc0be11f9169264"
-dependencies = [
- "byteordered",
- "dicom-core",
- "dicom-dictionary-std",
- "encoding",
- "snafu",
 ]
 
 [[package]]

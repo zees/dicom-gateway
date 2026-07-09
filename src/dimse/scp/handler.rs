@@ -1,5 +1,5 @@
 /*
- * DICOM Broker: A DICOM broker translating DIMSE <-> DICOMWeb
+ * DICOM Gateway: A DICOM gateway translating DIMSE <-> DICOMWeb
  * Copyright (C) 2026 IHE-RO Tooling Group
  *
  * This program is free software: you can redistribute it and/or modify
@@ -34,7 +34,7 @@ use tracing::{debug, error, info, warn};
 use crate::{
     backend::Backend,
     config::Config,
-    dimse::auth::BrokerAccessControl,
+    dimse::auth::GatewayAccessControl,
     tui::{ScpAssocGuard, ScpOp},
     tui::state::{SubscriptionEvent, TransferEntry},
 };
@@ -76,14 +76,14 @@ pub async fn handle_connection(
 
     info!(peer = %peer, "Accepted DICOM connection");
 
-    let access_ctrl = BrokerAccessControl::new(
+    let access_ctrl = GatewayAccessControl::new(
         config.auth.as_ref().map(|a| Arc::new(a.clone()))
     );
 
     let mut opts = ServerAssociationOptions::new()
         .ae_access_control(access_ctrl)
         .ae_title(config.frontend.scp.ae_title.as_str())
-        .with_negotiation(BrokerRoleNegotiation)
+        .with_negotiation(GatewayRoleNegotiation)
         .with_abstract_syntax(STUDY_ROOT_FIND)
         .with_abstract_syntax(PATIENT_ROOT_FIND)
         .with_abstract_syntax(STUDY_ROOT_GET)
@@ -125,9 +125,9 @@ pub async fn handle_connection(
 /// It is the parsed, native (dicom-ul >= 0.10) equivalent of the raw 0x54
 /// role-selection echo that the former `dicom-ul-patched` fork carried.
 #[derive(Debug, Default, Copy, Clone)]
-struct BrokerRoleNegotiation;
+struct GatewayRoleNegotiation;
 
-impl Negotiation for BrokerRoleNegotiation {
+impl Negotiation for GatewayRoleNegotiation {
     fn negotiate_roles(
         &self,
         _sop_class_uid: &str,
@@ -250,7 +250,7 @@ where
                 let (peer_addr, peer_aet) = guard.peer_info();
                 if let Err(e) = handle_cget(
                     &mut assoc, &cmd, &id_bytes, ctx_id, &ts_uid, backend,
-                    guard.broker_state(), &peer_aet, &peer_addr, token.as_deref(),
+                    guard.gateway_state(), &peer_aet, &peer_addr, token.as_deref(),
                 ).await {
                     error!(error = %e, "C-GET processing error");
                     let rsp = build_cget_rsp_command(
@@ -267,7 +267,7 @@ where
                 guard.set_op(ScpOp::CMove);
                 if let Err(e) = handle_cmove(
                     &mut assoc, &cmd, &id_bytes, ctx_id, &ts_uid, backend, config, &peer_ip,
-                    guard.broker_state(), token.as_deref(),
+                    guard.gateway_state(), token.as_deref(),
                 ).await {
                     error!(error = %e, "C-MOVE processing error");
                     let rsp = build_cmove_rsp_command(
@@ -308,7 +308,7 @@ where
                 }
                 // Fire-and-forget: record transfer after response is sent.
                 if let Ok((study_uid, series_uid)) = store_result {
-                    let bs = Arc::clone(guard.broker_state());
+                    let bs = Arc::clone(guard.gateway_state());
                     let (peer_addr, peer_aet) = guard.peer_info();
                     let sop_instance_uid = cmd.affected_sop_instance.clone();
                     let sop_class_uid    = cmd.affected_sop_class.clone();
@@ -404,7 +404,7 @@ mod tests {
         build_c_move_rq, encode_identifier_dataset, encode_str, encode_uid,
         parse_c_store_rq_command, build_c_store_rsp,
     };
-    use crate::tui::state::{BrokerConfig, BrokerState};
+    use crate::tui::state::{GatewayConfig, GatewayState};
     use crate::config::{DimseClientConfig, MoveDestinationConfig, RetrieveMethod};
     use dicom_ul::association::server::ServerAssociationOptions;
 
@@ -433,8 +433,8 @@ mod tests {
         toml::from_str("").expect("empty TOML → default Config")
     }
 
-    fn test_broker() -> Arc<BrokerState> {
-        BrokerState::new(BrokerConfig {
+    fn test_gateway() -> Arc<GatewayState> {
+        GatewayState::new(GatewayConfig {
             config_name: "test".to_string(),
             dimse_scp: None,
             dicomweb_frontend: None,
@@ -456,7 +456,7 @@ mod tests {
             host: "127.0.0.1".to_string(),
             port,
             calling_ae_title: "TEST-SCU".to_string(),
-            called_ae_title: "BROKER".to_string(),
+            called_ae_title: "GATEWAY".to_string(),
             max_connections: 1,
             use_tls: Some(false),
             tls_server_name: None,
@@ -485,8 +485,8 @@ mod tests {
         let stream = tokio::task::spawn_blocking(move || listener.accept().unwrap().0)
             .await.unwrap();
         let (backend, _) = test_backend(true, vec![], false, vec![]);
-        let broker = test_broker();
-        let guard = broker.register_scp_assoc("127.0.0.1:0".to_string());
+        let gateway = test_gateway();
+        let guard = gateway.register_scp_assoc("127.0.0.1:0".to_string());
         handle_connection(stream, &test_config(), &backend, None, guard).await.unwrap();
         scu.join().unwrap();
     }
@@ -514,8 +514,8 @@ mod tests {
             false,
             vec![],
         );
-        let broker = test_broker();
-        let guard = broker.register_scp_assoc("127.0.0.1:0".to_string());
+        let gateway = test_gateway();
+        let guard = gateway.register_scp_assoc("127.0.0.1:0".to_string());
         handle_connection(stream, &test_config(), &backend, None, guard).await.unwrap();
         scu.join().unwrap();
     }
@@ -529,7 +529,7 @@ mod tests {
             // Connect using raw dicom-ul so we can inspect the response status directly.
             let mut assoc = ClientAssociationOptions::new()
                 .calling_ae_title("TEST-SCU")
-                .called_ae_title("BROKER")
+                .called_ae_title("GATEWAY")
                 .with_presentation_context(STUDY_ROOT_FIND, vec![IMPLICIT_VR_LE])
                 .establish(format!("127.0.0.1:{}", addr.port()))
                 .unwrap();
@@ -573,8 +573,8 @@ mod tests {
         let stream = tokio::task::spawn_blocking(move || listener.accept().unwrap().0)
             .await.unwrap();
         let (backend, _) = test_backend(true, vec![], true, vec![]); // find_fail = true
-        let broker = test_broker();
-        let guard = broker.register_scp_assoc("127.0.0.1:0".to_string());
+        let gateway = test_gateway();
+        let guard = gateway.register_scp_assoc("127.0.0.1:0".to_string());
         handle_connection(stream, &test_config(), &backend, None, guard).await.unwrap();
         scu.join().unwrap();
     }
@@ -603,8 +603,8 @@ mod tests {
         let stream = tokio::task::spawn_blocking(move || listener.accept().unwrap().0)
             .await.unwrap();
         let (backend, store_calls) = test_backend(true, vec![], false, vec![]);
-        let broker = test_broker();
-        let guard = broker.register_scp_assoc("127.0.0.1:0".to_string());
+        let gateway = test_gateway();
+        let guard = gateway.register_scp_assoc("127.0.0.1:0".to_string());
         handle_connection(stream, &test_config(), &backend, None, guard).await.unwrap();
         scu.join().unwrap();
 
@@ -638,7 +638,7 @@ mod tests {
     fn run_cmove_scu(scp_port: u16, dest_aet: &str, study_uid: &str) -> u16 {
         let mut assoc = ClientAssociationOptions::new()
             .calling_ae_title("TEST-SCU")
-            .called_ae_title("BROKER")
+            .called_ae_title("GATEWAY")
             .with_presentation_context(STUDY_ROOT_MOVE, vec![IMPLICIT_VR_LE])
             .establish(format!("127.0.0.1:{scp_port}"))
             .unwrap();
@@ -752,8 +752,8 @@ mod tests {
 
         let stream = tokio::task::spawn_blocking(move || listener.accept().unwrap().0).await.unwrap();
         let (backend, _) = test_backend(true, vec![], false, vec![]);
-        let broker = test_broker();
-        let guard = broker.register_scp_assoc("127.0.0.1:0".to_string());
+        let gateway = test_gateway();
+        let guard = gateway.register_scp_assoc("127.0.0.1:0".to_string());
         handle_connection(stream, &test_config(), &backend, None, guard).await.unwrap();
         scu.join().unwrap();
     }
@@ -770,9 +770,9 @@ mod tests {
 
         let stream = tokio::task::spawn_blocking(move || listener.accept().unwrap().0).await.unwrap();
         let (backend, _) = test_backend(true, vec![], false, vec![]);
-        let broker = test_broker();
-        let guard = broker.register_scp_assoc("127.0.0.1:0".to_string());
-        // Dest exists in config but retrieve is empty — broker never connects to it.
+        let gateway = test_gateway();
+        let guard = gateway.register_scp_assoc("127.0.0.1:0".to_string());
+        // Dest exists in config but retrieve is empty — gateway never connects to it.
         let cfg = config_with_dest("DEST-SCP", "127.0.0.1", 19999);
         handle_connection(stream, &cfg, &backend, None, guard).await.unwrap();
         scu.join().unwrap();
@@ -796,8 +796,8 @@ mod tests {
             InstanceData { sop_class_uid: CT_STORAGE.to_string(), sop_instance_uid: "1.2.3.4.101".to_string(), transfer_syntax: IMPLICIT_VR_LE.to_string(), bytes: vec![] },
         ];
         let (backend, _) = test_backend(true, vec![], false, instances);
-        let broker = test_broker();
-        let guard = broker.register_scp_assoc("127.0.0.1:0".to_string());
+        let gateway = test_gateway();
+        let guard = gateway.register_scp_assoc("127.0.0.1:0".to_string());
         let cfg = config_with_dest("DEST-SCP", "127.0.0.1", dest_port);
         handle_connection(stream, &cfg, &backend, None, guard).await.unwrap();
 
@@ -824,8 +824,8 @@ mod tests {
             InstanceData { sop_class_uid: CT_STORAGE.to_string(), sop_instance_uid: "1.2.3.4.200".to_string(), transfer_syntax: IMPLICIT_VR_LE.to_string(), bytes: vec![] },
         ];
         let (backend, _) = test_backend(true, vec![], false, instances);
-        let broker = test_broker();
-        let guard = broker.register_scp_assoc("127.0.0.1:0".to_string());
+        let gateway = test_gateway();
+        let guard = gateway.register_scp_assoc("127.0.0.1:0".to_string());
         handle_connection(stream, &test_config(), &backend, None, guard).await.unwrap();
 
         scu.join().unwrap();
@@ -848,8 +848,8 @@ mod tests {
             InstanceData { sop_class_uid: CT_STORAGE.to_string(), sop_instance_uid: "1.2.3.4.300".to_string(), transfer_syntax: IMPLICIT_VR_LE.to_string(), bytes: vec![] },
         ];
         let (backend, _) = test_backend(true, vec![], false, instances);
-        let broker = test_broker();
-        let guard = broker.register_scp_assoc("127.0.0.1:0".to_string());
+        let gateway = test_gateway();
+        let guard = gateway.register_scp_assoc("127.0.0.1:0".to_string());
         let mut cfg = test_config();
         cfg.move_destinations = vec![MoveDestinationConfig {
             ae_title: "CLOUD-ONLY".to_string(),
@@ -902,8 +902,8 @@ mod tests {
             },
         ];
         let (backend, _) = test_backend(true, vec![], false, instances);
-        let broker = test_broker();
-        let guard = broker.register_scp_assoc("127.0.0.1:0".to_string());
+        let gateway = test_gateway();
+        let guard = gateway.register_scp_assoc("127.0.0.1:0".to_string());
         handle_connection(stream, &test_config(), &backend, None, guard).await.unwrap();
         scu.join().unwrap();
     }
@@ -912,9 +912,9 @@ mod tests {
     ///
     /// A strict C-GET SCU (e.g. pynetdicom >= 2.0) proposes the Storage **SCP**
     /// role for the sub-operation SOP classes and requires the acceptor to
-    /// confirm it in the Association-AC. `BrokerRoleNegotiation` restores that
+    /// confirm it in the Association-AC. `GatewayRoleNegotiation` restores that
     /// behaviour natively on dicom-ul 0.10 (replacing the fork's raw 0x54 echo).
-    /// Without `.with_negotiation(BrokerRoleNegotiation)` in `handle_connection`,
+    /// Without `.with_negotiation(GatewayRoleNegotiation)` in `handle_connection`,
     /// the AC would carry no role item and `requestor_roles_for(...).scp` would
     /// default to `false` — so this test fails, pinning the behaviour.
     #[tokio::test(flavor = "multi_thread")]
@@ -929,7 +929,7 @@ mod tests {
             // sub-operation C-STOREs.
             let assoc = ClientAssociationOptions::new()
                 .calling_ae_title("TEST-SCU")
-                .called_ae_title("BROKER")
+                .called_ae_title("GATEWAY")
                 .with_presentation_context(CT_STORAGE, vec![IMPLICIT_VR_LE])
                 .with_role_selection(CT_STORAGE, false, true)
                 .establish(format!("127.0.0.1:{}", addr.port()))
@@ -942,8 +942,8 @@ mod tests {
         let stream = tokio::task::spawn_blocking(move || listener.accept().unwrap().0)
             .await.unwrap();
         let (backend, _) = test_backend(true, vec![], false, vec![]);
-        let broker = test_broker();
-        let guard = broker.register_scp_assoc("127.0.0.1:0".to_string());
+        let gateway = test_gateway();
+        let guard = gateway.register_scp_assoc("127.0.0.1:0".to_string());
         handle_connection(stream, &test_config(), &backend, None, guard).await.unwrap();
 
         let scp_confirmed = scu.join().unwrap();

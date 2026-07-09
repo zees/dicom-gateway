@@ -1,5 +1,5 @@
 /*
- * DICOM Broker: A DICOM broker translating DIMSE <-> DICOMWeb
+ * DICOM Gateway: A DICOM gateway translating DIMSE <-> DICOMWeb
  * Copyright (C) 2026 IHE-RO Tooling Group
  *
  * This program is free software: you can redistribute it and/or modify
@@ -20,7 +20,7 @@ use sha2::{Sha256, Digest};
 use crate::config::AuthConfig;
 
 #[derive(Debug, Serialize, Deserialize)]
-struct BrokerClaims {
+struct GatewayClaims {
     sub: String,
     iat: u64,
 }
@@ -36,7 +36,7 @@ pub enum AuthError {
 }
 
 /// Generate a cryptographically random 32-byte secret key, returned as hex.
-// Called from dicom-broker-config GUI binary, not from the main binary.
+// Called from dicom-gateway-config GUI binary, not from the main binary.
 #[allow(dead_code)]
 pub fn generate_secret_key() -> String {
     // ThreadRng (used by `random()`) is a CSPRNG, suitable for key material.
@@ -47,13 +47,13 @@ pub fn generate_secret_key() -> String {
 /// Generate an HMAC-SHA256 signed JWT for the given AE title.
 ///
 /// `secret_key_hex` must be 64 hex characters (32 bytes).
-// Called from dicom-broker-config GUI binary, not from the main binary.
+// Called from dicom-gateway-config GUI binary, not from the main binary.
 #[allow(dead_code)]
 pub fn generate_token(secret_key_hex: &str, ae_title: &str) -> Result<String> {
     let key_bytes = hex::decode(secret_key_hex)
         .map_err(|e| anyhow::anyhow!("Invalid secret key hex: {e}"))?;
     let key = EncodingKey::from_secret(&key_bytes);
-    let claims = BrokerClaims {
+    let claims = GatewayClaims {
         sub: ae_title.to_string(),
         iat: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

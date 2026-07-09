@@ -2,14 +2,14 @@
 
 ## 8.1 Introduction
 
-The DICOM Broker supports encrypted transport for all network interfaces using TLS. Both DICOM-TLS (PS3.15) for the DIMSE SCP/SCU and HTTPS for the DICOMWeb HTTP server and client are supported. Authentication is limited to certificate-based mutual TLS (mTLS) by default. Optionally, JWT Bearer token authentication can be enabled via the `[auth]` configuration section, covering both the DICOMWeb HTTP frontend and the DIMSE SCP frontend.
+The DICOM Gateway supports encrypted transport for all network interfaces using TLS. Both DICOM-TLS (PS3.15) for the DIMSE SCP/SCU and HTTPS for the DICOMWeb HTTP server and client are supported. Authentication is limited to certificate-based mutual TLS (mTLS) by default. Optionally, JWT Bearer token authentication can be enabled via the `[auth]` configuration section, covering both the DICOMWeb HTTP frontend and the DIMSE SCP frontend.
 
 ## 8.2 External Network Requirements
 
-- The broker and its peers must be reachable over TCP/IP.
-- For DICOM-TLS, the broker's certificate must be trusted by the connecting SCU, and vice versa for mTLS.
+- The gateway and its peers must be reachable over TCP/IP.
+- For DICOM-TLS, the gateway's certificate must be trusted by the connecting SCU, and vice versa for mTLS.
 - For HTTPS, standard PKI trust chains apply. A custom CA certificate can be provided when using self-signed certificates.
-- No time synchronization (NTP) requirement is enforced by the broker itself.
+- No time synchronization (NTP) requirement is enforced by the gateway itself.
 
 ## 8.3 TCP Port Configuration
 
@@ -24,11 +24,11 @@ The DICOM Broker supports encrypted transport for all network interfaces using T
 
 ### 8.4.1 Secure Use and User Identity Profiles
 
-User Identity Negotiation (PS3.7 Annex D.3.3.7) is supported on both inbound and outbound DIMSE associations when the optional `[auth]` configuration section is present. On inbound associations, the broker requires `IdentityType = 5 (JWT)` in the User Identity sub-item; associations presenting no User Identity item or an unsupported identity type are rejected with A-ASSOCIATE-RJ (Service User, No Reason Given). On outbound associations to a DIMSE backend, the broker forwards the validated JWT as a User Identity sub-item (type 5) in the A-ASSOCIATE-RQ. When `[auth]` is absent, inbound User Identity sub-items are silently ignored and outbound associations carry no User Identity sub-item.
+User Identity Negotiation (PS3.7 Annex D.3.3.7) is supported on both inbound and outbound DIMSE associations when the optional `[auth]` configuration section is present. On inbound associations, the gateway requires `IdentityType = 5 (JWT)` in the User Identity sub-item; associations presenting no User Identity item or an unsupported identity type are rejected with A-ASSOCIATE-RJ (Service User, No Reason Given). On outbound associations to a DIMSE backend, the gateway forwards the validated JWT as a User Identity sub-item (type 5) in the A-ASSOCIATE-RQ. When `[auth]` is absent, inbound User Identity sub-items are silently ignored and outbound associations carry no User Identity sub-item.
 
 ### 8.4.2 Secure Transport Connection Profiles
 
-The broker supports the following PS3.15 Annex B profiles:
+The gateway supports the following PS3.15 Annex B profiles:
 
 | Profile | Support |
 |---------|---------|
@@ -62,7 +62,7 @@ Not implemented.
 
 ### 8.4.4 Attribute Confidentiality Profiles
 
-Not implemented. The broker does not de-identify datasets.
+Not implemented. The gateway does not de-identify datasets.
 
 ### 8.4.5 Digital Signature Profiles
 
@@ -76,7 +76,7 @@ Not implemented.
 
 ### 8.5.1 Association Initiation
 
-When `[auth]` is configured and the backend is a DIMSE SCP, the broker includes a User Identity sub-item (`IdentityType = 5, JWT`) in the outbound A-ASSOCIATE-RQ. The JWT is the same token that was received on the inbound interface — either via `Authorization: Bearer` header (DICOMWeb frontend) or via an inbound DIMSE User Identity sub-item. When `[auth]` is absent, or the backend is not DIMSE, no User Identity sub-item is sent.
+When `[auth]` is configured and the backend is a DIMSE SCP, the gateway includes a User Identity sub-item (`IdentityType = 5, JWT`) in the outbound A-ASSOCIATE-RQ. The JWT is the same token that was received on the inbound interface — either via `Authorization: Bearer` header (DICOMWeb frontend) or via an inbound DIMSE User Identity sub-item. When `[auth]` is absent, or the backend is not DIMSE, no User Identity sub-item is sent.
 
 ### 8.5.2 Association Acceptance
 
@@ -98,32 +98,32 @@ Not applicable (media services not implemented).
 ### 8.7.2 Network Security
 
 - Optional AE title and source IP allowlisting is available in archive mode (`archive.accept_any_aet = false`, `archive.allowed_callers`). Associations from non-allowlisted callers are terminated with A-ABORT after the UL association is established. When JWT authentication is enabled via `[auth]`, a valid JWT is required regardless of source IP or AE title; the `allowed_callers` allowlist is no longer the primary access control gate.
-- No firewall rules are configured by the broker; port access control is the responsibility of the operating system and network infrastructure.
+- No firewall rules are configured by the gateway; port access control is the responsibility of the operating system and network infrastructure.
 
 ### 8.7.3 Other Security Features
 
-The broker logs all inbound associations, DIMSE commands, and HTTP requests with peer address and relevant UIDs at configurable log levels.
+The gateway logs all inbound associations, DIMSE commands, and HTTP requests with peer address and relevant UIDs at configurable log levels.
 
 ## 8.8 JWT Client Authentication
 
 When the optional `[auth]` configuration section is present, both the DIMSE SCP and DICOMWeb HTTP frontends enforce token-based authentication.
 
-**Token issuance:** Tokens are HMAC-SHA256 signed JWTs (RFC 7519) generated by the `dicom-broker-config` GUI. Claims: `sub` (registered AE title label), `iat` (issue timestamp). No expiry (`exp`) is set; tokens are valid indefinitely until manually revoked.
+**Token issuance:** Tokens are HMAC-SHA256 signed JWTs (RFC 7519) generated by the `dicom-gateway-config` GUI. Claims: `sub` (registered AE title label), `iat` (issue timestamp). No expiry (`exp`) is set; tokens are valid indefinitely until manually revoked.
 
 **Token storage:** Only `hex(SHA-256(token_string))` is persisted in the TOML config file. The plaintext token is displayed once at generation time and cannot be recovered. A lost token must be regenerated, which invalidates the previous one.
 
 **Validation:** The presented token string is hashed (SHA-256) and compared against stored hashes. JWT signature is not re-verified at validation time; the signing key is used only at issuance.
 
-**Inbound delivery paths (client → broker):**
+**Inbound delivery paths (client → gateway):**
 
 | Interface | Mechanism |
 |-----------|-----------|
 | DICOMWeb HTTP | `Authorization: Bearer <token>` request header |
 | DIMSE SCP | PS3.7 Annex D.3.3.7 User Identity Negotiation, `IdentityType = 5 (JWT)`, token UTF-8 encoded in the primary field |
 
-**Token forwarding (broker → backend):**
+**Token forwarding (gateway → backend):**
 
-After successful validation, the broker transparently forwards the token to the backend using the native protocol of that backend:
+After successful validation, the gateway transparently forwards the token to the backend using the native protocol of that backend:
 
 | Inbound | Backend | Forwarding mechanism |
 |---------|---------|----------------------|

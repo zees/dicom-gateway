@@ -57,8 +57,8 @@ jobs:
         if: github.event_name == 'release'
         uses: forgejo/upload-artifact@v4
         with:
-          name: dicom-broker-linux-amd64
-          path: target/release/dicom-broker
+          name: dicom-gateway-linux-amd64
+          path: target/release/dicom-gateway
 
       - name: Attach binary to release
         if: github.event_name == 'release'
@@ -66,5 +66,5 @@ jobs:
           curl -s -X POST \
             -H "Authorization: token ${{ secrets.GITHUB_TOKEN }}" \
             -H "Content-Type: application/octet-stream" \
-            --data-binary @target/release/dicom-broker \
-            "${{ github.api_url }}/repos/${{ github.repository }}/releases/${{ github.event.release.id }}/assets?name=dicom-broker-linux-amd64"
+            --data-binary @target/release/dicom-gateway \
+            "${{ github.api_url }}/repos/${{ github.repository }}/releases/${{ github.event.release.id }}/assets?name=dicom-gateway-linux-amd64"

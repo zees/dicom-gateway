@@ -2,7 +2,7 @@
 
 ## Purpose
 
-dicom-broker is a configurable protocol bridge between the classic DICOM wire protocol (DIMSE) and the modern DICOMWeb REST API. It allows legacy DICOM equipment (modalities, PACS workstations) to communicate with DICOMWeb servers, and vice versa, without modifying either side. A built-in local archive (SQLite + filesystem) can replace an external server entirely for testing or small deployments.
+dicom-gateway is a configurable protocol bridge between the classic DICOM wire protocol (DIMSE) and the modern DICOMWeb REST API. It allows legacy DICOM equipment (modalities, PACS workstations) to communicate with DICOMWeb servers, and vice versa, without modifying either side. A built-in local archive (SQLite + filesystem) can replace an external server entirely for testing or small deployments.
 
 ## Quality Goals
 

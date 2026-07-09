@@ -30,9 +30,9 @@
 | Term | Definition |
 |---|---|
 | **BackendTrait** | Rust trait defining the four operations all backends must implement: `echo`, `find`, `retrieve`, `store` |
-| **BrokerState** | Shared in-process state struct holding live associations, counters, log ring buffer, and transfer queues |
-| **Frontend** | The inbound side of the broker (DIMSE SCP or DICOMWeb HTTP) |
-| **Backend** | The outbound side of the broker (DICOMWeb, DIMSE SCU, or Local Archive) |
+| **GatewayState** | Shared in-process state struct holding live associations, counters, log ring buffer, and transfer queues |
+| **Frontend** | The inbound side of the gateway (DIMSE SCP or DICOMWeb HTTP) |
+| **Backend** | The outbound side of the gateway (DICOMWeb, DIMSE SCU, or Local Archive) |
 | **InstanceData** | Internal type carrying raw DICOM bytes plus SOP class/instance UID and transfer syntax |
 | **InstanceId** | Enum identifying a retrieve scope: Study, Series, or Instance |
 | **Local Archive** | Built-in backend storing DICOM files on disk indexed by SQLite |

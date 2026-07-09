@@ -1,5 +1,5 @@
 /*
- * DICOM Broker: A DICOM broker translating DIMSE <-> DICOMWeb
+ * DICOM Gateway: A DICOM gateway translating DIMSE <-> DICOMWeb
  * Copyright (C) 2026 IHE-RO Tooling Group
  *
  * This program is free software: you can redistribute it and/or modify
@@ -113,7 +113,7 @@ pub(super) fn create_self_signed_cert_and_key(details: &CertDetailsEdit) -> Resu
     dn.push(
         rcgen::DnType::CommonName,
         if common_name.is_empty() {
-            "dicom-broker-selfsigned"
+            "dicom-gateway-selfsigned"
         } else {
             common_name
         },

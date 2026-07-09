@@ -1,5 +1,5 @@
 /*
- * DICOM Broker: A DICOM broker translating DIMSE <-> DICOMWeb
+ * DICOM Gateway: A DICOM gateway translating DIMSE <-> DICOMWeb
  * Copyright (C) 2026 IHE-RO Tooling Group
  *
  * This program is free software: you can redistribute it and/or modify
@@ -484,7 +484,7 @@ impl eframe::App for ConfigApp {
                 ui.heading("Authentication");
                 ui.separator();
                 if let Some((idx, token)) = show_auth_panel(ui, &mut self.auth) {
-                    let hash = dicom_broker::auth::hash_token(&token);
+                    let hash = dicom_gateway::auth::hash_token(&token);
                     let ae = self.auth.clients[idx].ae_title.clone();
                     self.auth.clients[idx].token_hash = hash;
                     self.token_dialog = Some(TokenDialogState { ae_title: ae, token });

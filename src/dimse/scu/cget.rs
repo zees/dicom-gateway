@@ -1,5 +1,5 @@
 /*
- * DICOM Broker: A DICOM broker translating DIMSE <-> DICOMWeb
+ * DICOM Gateway: A DICOM gateway translating DIMSE <-> DICOMWeb
  * Copyright (C) 2026 IHE-RO Tooling Group
  *
  * This program is free software: you can redistribute it and/or modify
@@ -37,7 +37,7 @@ use super::{
         parse_command_response,
     },
 };
-use crate::error::{BrokerError, Result};
+use crate::error::{GatewayError, Result};
 
 // ─── Result type ─────────────────────────────────────────────────────────────
 
@@ -60,7 +60,7 @@ pub fn find_study_root_get_pc<S: Read + Write + CloseSocket>(assoc: &ClientAssoc
         .iter()
         .find(|pc| pc.abstract_syntax == STUDY_ROOT_GET)
         .map(|pc| pc.id)
-        .ok_or(BrokerError::NoPresentationContext(STUDY_ROOT_GET))
+        .ok_or(GatewayError::NoPresentationContext(STUDY_ROOT_GET))
 }
 
 // ─── PDU helpers ─────────────────────────────────────────────────────────────
@@ -98,7 +98,7 @@ fn collect_pdata<S: Read + Write + CloseSocket>(
     spillover.extend(leftover);
 
     loop {
-        match assoc.receive().map_err(|e| BrokerError::Dimse(e.to_string()))? {
+        match assoc.receive().map_err(|e| GatewayError::Dimse(e.to_string()))? {
             Pdu::PData { data } => {
                 let mut done = false;
                 for item in data {
@@ -119,14 +119,14 @@ fn collect_pdata<S: Read + Write + CloseSocket>(
             }
             other => {
                 warn!(pdu = ?other, "Unexpected PDU while collecting P-DATA");
-                return Err(BrokerError::UnexpectedPdu);
+                return Err(GatewayError::UnexpectedPdu);
             }
         }
     }
 }
 
 fn send<S: Read + Write + CloseSocket>(assoc: &mut ClientAssociation<S>, pdu: Pdu) -> Result<()> {
-    assoc.send(&pdu).map_err(|e| BrokerError::Dimse(e.to_string()))
+    assoc.send(&pdu).map_err(|e| GatewayError::Dimse(e.to_string()))
 }
 
 // ─── Public API ───────────────────────────────────────────────────────────────
@@ -169,7 +169,7 @@ pub fn execute_cget<S: Read + Write + CloseSocket>(
     loop {
         let (recv_pc_id, cmd_bytes) = collect_pdata(assoc, PDataValueType::Command, &mut spillover)?;
         let cmd_field = parse_command_field(&cmd_bytes)
-            .map_err(|e| BrokerError::DicomParse(e.to_string()))?;
+            .map_err(|e| GatewayError::DicomParse(e.to_string()))?;
         debug!(cmd_field = format!("0x{cmd_field:04X}"), recv_pc_id, "Received command in C-GET loop");
 
         match cmd_field {
@@ -177,7 +177,7 @@ pub fn execute_cget<S: Read + Write + CloseSocket>(
             0x0001 => {
                 let (sop_class, sop_instance, store_msg_id) =
                     parse_c_store_rq_command(&cmd_bytes)
-                        .map_err(|e| BrokerError::DicomParse(e.to_string()))?;
+                        .map_err(|e| GatewayError::DicomParse(e.to_string()))?;
                 debug!(sop_instance = %sop_instance, "Receiving C-STORE-RQ sub-operation");
 
                 let (data_pc_id, dataset_bytes) =
@@ -213,7 +213,7 @@ pub fn execute_cget<S: Read + Write + CloseSocket>(
             // C-GET-RSP
             0x8010 => {
                 let (status, _) = parse_command_response(&cmd_bytes)
-                    .map_err(|e| BrokerError::DicomParse(e.to_string()))?;
+                    .map_err(|e| GatewayError::DicomParse(e.to_string()))?;
                 debug!(status = format!("0x{status:04X}"), "C-GET-RSP");
                 match status {
                     0xFF00 | 0xFF01 => continue,
@@ -221,14 +221,14 @@ pub fn execute_cget<S: Read + Write + CloseSocket>(
                     0xB000 => { warn!("C-GET completed with warnings (0xB000)"); break; }
                     _ => {
                         warn!(status = format!("0x{status:04X}"), "C-GET non-success status");
-                        return Err(BrokerError::DimseStatus(status));
+                        return Err(GatewayError::DimseStatus(status));
                     }
                 }
             }
 
             other => {
                 warn!(cmd_field = format!("0x{other:04X}"), "Unexpected command field in C-GET loop");
-                return Err(BrokerError::UnexpectedPdu);
+                return Err(GatewayError::UnexpectedPdu);
             }
         }
     }
