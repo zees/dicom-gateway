@@ -444,8 +444,8 @@ fn build_gateway_config(config: &config::Config, config_path: &Path) -> GatewayC
         .unwrap_or_else(|| "config.toml".to_string());
     let dimse_scp = match config.frontend.mode {
         FrontendMode::Dimse | FrontendMode::Both => Some(format!(
-            "{}:{} ({})",
-            config.frontend.scp.host, config.frontend.scp.port, config.frontend.scp.ae_title,
+            "{}@localhost:{}",
+            config.frontend.scp.ae_title, config.frontend.scp.port,
         )),
         _ => None,
     };

@@ -110,7 +110,7 @@ pub struct FrontendTlsCertInfo {
 pub struct GatewayConfig {
     /// e.g. "config.toml"
     pub config_name: String,
-    /// e.g. "0.0.0.0:11112 (GATEWAY)"
+    /// e.g. "GATEWAY@localhost:11112"
     pub dimse_scp: Option<String>,
     /// e.g. "0.0.0.0:8080"
     pub dicomweb_frontend: Option<String>,
