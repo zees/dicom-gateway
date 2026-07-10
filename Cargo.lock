@@ -1115,6 +1115,7 @@ dependencies = [
  "dicom-encoding",
  "dicom-json",
  "dicom-object",
+ "dicom-parser",
  "dicom-transfer-syntax-registry",
  "dicom-ul",
  "eframe",

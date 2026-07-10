@@ -307,17 +307,19 @@ where
                     error!(error = %e, "Failed to send C-STORE-RSP");
                 }
                 // Fire-and-forget: record transfer after response is sent.
+                // UID extraction happens inside the task (it owns data_bytes)
+                // so the association loop can receive the next message at once.
                 if let Ok((study_uid, series_uid)) = store_result {
                     let bs = Arc::clone(guard.gateway_state());
                     let (peer_addr, peer_aet) = guard.peer_info();
                     let sop_instance_uid = cmd.affected_sop_instance.clone();
                     let sop_class_uid    = cmd.affected_sop_class.clone();
-                    let (final_study, final_series) = if study_uid.is_empty() {
-                        extract_transfer_uids(&data_bytes, &ts_uid)
-                    } else {
-                        (study_uid, series_uid)
-                    };
                     tokio::spawn(async move {
+                        let (final_study, final_series) = if study_uid.is_empty() {
+                            extract_transfer_uids(&data_bytes, &ts_uid)
+                        } else {
+                            (study_uid, series_uid)
+                        };
                         bs.emit_subscription_event(SubscriptionEvent {
                             study_uid:  final_study.clone(),
                             series_uid: final_series.clone(),

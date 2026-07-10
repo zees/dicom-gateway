@@ -346,19 +346,144 @@ fn uses_short_length_in_explicit_vr(vr: VR) -> bool {
 
 /// Extract Study and Series Instance UIDs from raw dataset bytes.
 /// Returns empty strings on failure — used for non-blocking transfer recording only.
+///
+/// Uses a token-level read that stops as soon as both UIDs are seen or the
+/// top-level tag order has passed (0020,000E) — datasets are tag-ordered, so
+/// this terminates long before PixelData instead of decoding the whole
+/// instance just to record two identifiers.
 pub(super) fn extract_transfer_uids(data: &[u8], ts: &str) -> (String, String) {
+    use dicom_parser::dataset::{read::DataSetReader, DataToken};
+
     const STUDY_UID:  Tag = Tag(0x0020, 0x000D);
     const SERIES_UID: Tag = Tag(0x0020, 0x000E);
-    match decode_dataset(data, ts) {
-        Ok(obj) => {
-            let st = obj.element_opt(STUDY_UID)
-                .ok().flatten().and_then(|e| e.to_str().ok().map(|s| s.trim().to_string()))
-                .unwrap_or_default();
-            let se = obj.element_opt(SERIES_UID)
-                .ok().flatten().and_then(|e| e.to_str().ok().map(|s| s.trim().to_string()))
-                .unwrap_or_default();
-            (st, se)
+
+    let ts = TransferSyntaxRegistry.get(ts)
+        .or_else(|| TransferSyntaxRegistry.get(EXPLICIT_VR_LE));
+    let Some(ts) = ts else { return (String::new(), String::new()) };
+    let Ok(reader) = DataSetReader::new_with_ts(std::io::Cursor::new(data), ts) else {
+        return (String::new(), String::new());
+    };
+
+    let mut study = String::new();
+    let mut series = String::new();
+    let mut depth = 0usize; // only top-level (depth 0) elements count
+    let mut pending: Option<Tag> = None; // wanted tag whose value token comes next
+
+    for token in reader {
+        let Ok(token) = token else { break };
+        match token {
+            DataToken::SequenceStart { tag, .. } => {
+                if depth == 0 && tag > SERIES_UID {
+                    break;
+                }
+                depth += 1;
+            }
+            DataToken::PixelSequenceStart => break, // encapsulated PixelData — past the UIDs
+            DataToken::SequenceEnd => depth = depth.saturating_sub(1),
+            DataToken::ElementHeader(header) => {
+                pending = None;
+                if depth == 0 {
+                    if header.tag > SERIES_UID {
+                        break;
+                    }
+                    if header.tag == STUDY_UID || header.tag == SERIES_UID {
+                        pending = Some(header.tag);
+                    }
+                }
+            }
+            DataToken::PrimitiveValue(value) => {
+                if let Some(tag) = pending.take() {
+                    let s = value.to_str().trim().trim_end_matches('\0').to_string();
+                    if tag == STUDY_UID { study = s } else { series = s }
+                    if !study.is_empty() && !series.is_empty() {
+                        break;
+                    }
+                }
+            }
+            _ => {}
         }
-        Err(_) => (String::new(), String::new()),
+    }
+    (study, series)
+}
+
+#[cfg(test)]
+mod tests {
+    use dicom_core::value::DataSetSequence;
+
+    use super::*;
+
+    const STUDY_UID:  Tag = Tag(0x0020, 0x000D);
+    const SERIES_UID: Tag = Tag(0x0020, 0x000E);
+
+    fn uid_elem(tag: Tag, uid: &str) -> DataElement<InMemDicomObject> {
+        DataElement::new(tag, VR::UI, PrimitiveValue::Str(uid.to_string()))
+    }
+
+    fn dataset_with_uids_and_pixel_data() -> Vec<u8> {
+        let mut obj = InMemDicomObject::new_empty();
+        obj.put(uid_elem(Tag(0x0008, 0x0018), "1.2.3.4.5"));
+        obj.put(uid_elem(STUDY_UID, "1.2.3"));
+        obj.put(uid_elem(SERIES_UID, "1.2.3.4"));
+        obj.put(DataElement::new(
+            Tag(0x7FE0, 0x0010),
+            VR::OB,
+            PrimitiveValue::from(vec![0u8; 1_000_000]),
+        ));
+        encode_dataset(&obj, EXPLICIT_VR_LE).expect("encode dataset")
+    }
+
+    #[test]
+    fn extract_transfer_uids_finds_both_uids() {
+        let bytes = dataset_with_uids_and_pixel_data();
+        let (study, series) = extract_transfer_uids(&bytes, EXPLICIT_VR_LE);
+        assert_eq!(study, "1.2.3");
+        assert_eq!(series, "1.2.3.4");
+    }
+
+    /// Pins the early termination: the read must stop once both UIDs are seen,
+    /// so a dataset truncated inside PixelData (which a full parse rejects)
+    /// still yields the UIDs.
+    #[test]
+    fn extract_transfer_uids_stops_before_truncated_pixel_data() {
+        let bytes = dataset_with_uids_and_pixel_data();
+        let truncated = &bytes[..bytes.len() - 500_000];
+        let (study, series) = extract_transfer_uids(truncated, EXPLICIT_VR_LE);
+        assert_eq!(study, "1.2.3");
+        assert_eq!(series, "1.2.3.4");
+    }
+
+    /// UIDs nested inside sequence items must not leak into the result
+    /// (parity with the previous top-level `element_opt` lookup).
+    #[test]
+    fn extract_transfer_uids_ignores_uids_nested_in_sequences() {
+        let mut item = InMemDicomObject::new_empty();
+        item.put(uid_elem(SERIES_UID, "9.9.9"));
+        let mut obj = InMemDicomObject::new_empty();
+        obj.put(DataElement::new(
+            Tag(0x0008, 0x1115), // ReferencedSeriesSequence — sorts before the UIDs
+            VR::SQ,
+            DataSetSequence::from(vec![item]),
+        ));
+        obj.put(uid_elem(STUDY_UID, "1.2.3"));
+        let bytes = encode_dataset(&obj, EXPLICIT_VR_LE).expect("encode dataset");
+
+        let (study, series) = extract_transfer_uids(&bytes, EXPLICIT_VR_LE);
+        assert_eq!(study, "1.2.3");
+        assert_eq!(series, "", "nested SeriesInstanceUID must not be reported");
+    }
+
+    #[test]
+    fn extract_transfer_uids_malformed_returns_empty() {
+        let (study, series) = extract_transfer_uids(b"garbage bytes here", EXPLICIT_VR_LE);
+        assert!(study.is_empty());
+        assert!(series.is_empty());
+    }
+
+    #[test]
+    fn extract_transfer_uids_unknown_ts_falls_back_to_explicit_vr_le() {
+        let bytes = dataset_with_uids_and_pixel_data();
+        let (study, series) = extract_transfer_uids(&bytes, "1.2.3.999.not.a.ts");
+        assert_eq!(study, "1.2.3");
+        assert_eq!(series, "1.2.3.4");
     }
 }

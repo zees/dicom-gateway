@@ -19,6 +19,8 @@ dicom-ul = { version = "0.10", features = ["sync-tls"] }
 dicom-object = "0.10"
 dicom-core = "0.10"
 dicom-encoding = "0.10"
+# Token-level dataset reader for early-terminating UID extraction
+dicom-parser = "0.10"
 dicom-transfer-syntax-registry = "0.10"
 dicom-dictionary-std = { version = "0.10", features = ["sop-class"] }
 
