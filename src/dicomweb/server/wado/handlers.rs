@@ -34,7 +34,7 @@ use crate::{
     backend::{BackendTrait, InstanceData, InstanceId},
     dicomweb::server::auth::AuthToken,
     error::GatewayError,
-    tui::state::TransferEntry,
+    tui::state::{TransferEntry, TransferProtocol},
     AppState,
 };
 
@@ -120,6 +120,7 @@ fn record_wado_outgoing(
             peer_aet: String::new(),
             peer_addr: peer_addr.to_string(),
             incoming: false,
+            protocol: TransferProtocol::DicomWeb,
             time: SystemTime::now(),
         });
     }

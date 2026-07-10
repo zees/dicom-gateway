@@ -26,7 +26,7 @@ use crate::dimse::{
     STATUS_WARNING_SUBOP_INCOMPLETE,
 };
 use crate::tui::GatewayState;
-use crate::tui::state::TransferEntry;
+use crate::tui::state::{TransferEntry, TransferProtocol};
 
 use super::mapping::{cget_uids, query_level};
 use super::pdu::{
@@ -114,6 +114,7 @@ where
                         peer_aet: dest_aet.to_string(),
                         peer_addr: dest_addr.to_string(),
                         incoming: false,
+                        protocol: TransferProtocol::Dimse,
                         time: std::time::SystemTime::now(),
                     });
                 }

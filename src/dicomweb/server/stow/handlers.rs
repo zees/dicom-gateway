@@ -33,7 +33,7 @@ use crate::{
     backend::{BackendTrait, InstanceData},
     dicomweb::server::auth::AuthToken,
     error::GatewayError,
-    tui::state::{SubscriptionEvent, TransferEntry},
+    tui::state::{SubscriptionEvent, TransferEntry, TransferProtocol},
     AppState,
 };
 
@@ -185,6 +185,7 @@ pub async fn store_instances(
                     peer_aet: String::new(),
                     peer_addr: peer_addr.clone(),
                     incoming: true,
+                    protocol: TransferProtocol::DicomWeb,
                     time: SystemTime::now(),
                 });
                 succeeded.push(instance.sop_instance_uid);

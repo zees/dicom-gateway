@@ -42,7 +42,7 @@ use crate::{
         },
         cstore::execute_cstore,
     },
-    tui::{state::TransferEntry, GatewayState},
+    tui::{state::{TransferEntry, TransferProtocol}, GatewayState},
 };
 
 const STUDY_UID_TAG:  Tag = Tag(0x0020, 0x000D);
@@ -365,6 +365,7 @@ fn push_dimse<S: Read + Write + CloseSocket>(
                     peer_aet: dest_aet.to_string(),
                     peer_addr: dest_addr.to_string(),
                     incoming: false,
+                    protocol: TransferProtocol::Dimse,
                     time: SystemTime::now(),
                 });
             }
