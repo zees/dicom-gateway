@@ -1122,6 +1122,7 @@ dependencies = [
  "futures-util",
  "hex",
  "jsonwebtoken",
+ "memchr",
  "multer",
  "rand 0.10.2",
  "ratatui",

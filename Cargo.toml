@@ -29,6 +29,8 @@ dicom-json = "0.10"
 # "query" was previously unified in transitively via dicom-web (now removed).
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream", "json", "query"] }
 futures-util = "0.3"
+# SIMD substring search for the WADO-RS multipart boundary scanner
+memchr = "2"
 
 # Async runtime
 tokio = { version = "1", features = ["full"] }

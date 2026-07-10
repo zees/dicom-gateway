@@ -24,6 +24,7 @@
 use anyhow::{anyhow, Result};
 use dicom_object::FileMetaTable;
 use futures_util::StreamExt;
+use memchr::memmem;
 use tokio::sync::mpsc;
 use tracing::info;
 
@@ -187,17 +188,27 @@ enum PartResult {
 struct IncrementalMultipartParser {
     /// `--<boundary>` as bytes.
     delim: Vec<u8>,
+    /// Precomputed searcher for `delim` (SIMD-accelerated substring search).
+    finder: memmem::Finder<'static>,
     buf: Vec<u8>,
     /// Whether the first boundary has been located in `buf`.
     past_first_boundary: bool,
+    /// Absolute offset into `buf` up to which the current part's body has
+    /// already been scanned for the next delimiter without a match. Lets the
+    /// scan resume where it left off instead of rescanning the whole body on
+    /// every fed chunk (which is quadratic for large parts).
+    body_scanned: usize,
 }
 
 impl IncrementalMultipartParser {
     fn new(boundary: &str) -> Self {
+        let delim = format!("--{}", boundary).into_bytes();
         Self {
-            delim: format!("--{}", boundary).into_bytes(),
+            finder: memmem::Finder::new(&delim).into_owned(),
+            delim,
             buf: Vec::new(),
             past_first_boundary: false,
+            body_scanned: 0,
         }
     }
 
@@ -208,7 +219,7 @@ impl IncrementalMultipartParser {
     fn try_extract(&mut self) -> PartResult {
         // ── Step 1: locate the first boundary (discard any preamble) ─────────
         if !self.past_first_boundary {
-            let Some(d_off) = find_bytes(&self.buf, &self.delim) else {
+            let Some(d_off) = self.finder.find(&self.buf) else {
                 // Boundary may be split across chunks; keep the last
                 // (delim.len()-1) bytes so we don't discard a partial match.
                 let keep = self.delim.len().saturating_sub(1);
@@ -245,21 +256,28 @@ impl IncrementalMultipartParser {
 
         // ── Step 4: find end of part headers ─────────────────────────────────
         let rest = &self.buf[header_start..];
-        let body_start = if let Some(off) = find_bytes(rest, b"\r\n\r\n") {
+        let body_start = if let Some(off) = memmem::find(rest, b"\r\n\r\n") {
             header_start + off + 4
-        } else if let Some(off) = find_bytes(rest, b"\n\n") {
+        } else if let Some(off) = memmem::find(rest, b"\n\n") {
             header_start + off + 2
         } else {
             return PartResult::Incomplete;
         };
 
         // ── Step 5: find next boundary (marks end of this part's body) ────────
-        let body_search = &self.buf[body_start..];
-        let Some(next_d) = find_bytes(body_search, &self.delim) else {
+        // Resume where the previous scan stopped, minus an overlap of
+        // (delim.len()-1) bytes in case the delimiter is split across chunks.
+        let resume = self
+            .body_scanned
+            .saturating_sub(self.delim.len() - 1)
+            .max(body_start);
+        let Some(next_d) = self.finder.find(&self.buf[resume..]) else {
+            self.body_scanned = self.buf.len();
             return PartResult::Incomplete;
         };
 
-        let raw_end = body_start + next_d;
+        let raw_end = resume + next_d;
+        self.body_scanned = 0;
 
         // Strip the trailing CRLF that precedes the boundary (per RFC 2046).
         let body_end = if raw_end >= 2 && &self.buf[raw_end - 2..raw_end] == b"\r\n" {
@@ -286,13 +304,6 @@ fn extract_boundary(content_type: &str) -> Option<&str> {
             .strip_prefix("boundary=")
             .map(|b| b.trim_matches('"'))
     })
-}
-
-fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() {
-        return Some(0);
-    }
-    haystack.windows(needle.len()).position(|w| w == needle)
 }
 
 // ── DICOM PS3.10 parsing ──────────────────────────────────────────────────────
@@ -487,6 +498,58 @@ mod tests {
             count += 1;
         }
         assert_eq!(count, 3);
+    }
+
+    // ── Incremental parser unit tests ─────────────────────────────────────────
+
+    /// Feed `body` into a fresh parser in `chunk_size` slices and collect the
+    /// extracted parts. Returns the parts and whether the closing delimiter
+    /// was reached.
+    fn collect_parts(body: &[u8], boundary: &str, chunk_size: usize) -> (Vec<Vec<u8>>, bool) {
+        let mut parser = IncrementalMultipartParser::new(boundary);
+        let mut parts = Vec::new();
+        for chunk in body.chunks(chunk_size) {
+            parser.feed(chunk);
+            loop {
+                match parser.try_extract() {
+                    PartResult::Part(p) => parts.push(p),
+                    PartResult::End => return (parts, true),
+                    PartResult::Incomplete => break,
+                }
+            }
+        }
+        (parts, false)
+    }
+
+    /// Byte-by-byte feeding exercises every possible split position, in
+    /// particular delimiters split across chunk boundaries during the body
+    /// scan (the resume-with-overlap path).
+    #[test]
+    fn parser_extracts_parts_at_every_chunk_split() {
+        let boundary = "split_bnd";
+        let payloads = [
+            b"first part payload".to_vec(),
+            b"second\r\npart--with tricky bytes".to_vec(),
+        ];
+        let body = make_multipart_body(boundary, &payloads);
+        let (parts, ended) = collect_parts(&body, boundary, 1);
+        assert!(ended, "closing delimiter must be recognised");
+        assert_eq!(parts, payloads);
+    }
+
+    /// Regression guard for the quadratic body rescan: a multi-MB part fed in
+    /// small chunks must come out byte-identical (and parse in linear time).
+    #[test]
+    fn parser_handles_large_part_in_small_chunks() {
+        let boundary = "large_bnd";
+        // Consecutive values mod 251 never contain "--" (two equal adjacent
+        // bytes), so the payload cannot collide with the delimiter.
+        let payload: Vec<u8> = (0..3usize * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+        let body = make_multipart_body(boundary, std::slice::from_ref(&payload));
+        let (parts, ended) = collect_parts(&body, boundary, 1024);
+        assert!(ended, "closing delimiter must be recognised");
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0], payload);
     }
 
     #[tokio::test]
