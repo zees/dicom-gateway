@@ -166,7 +166,7 @@ pub async fn store_instances(
             sop_class_uid: instance.sop_class_uid.clone(),
             sop_instance_uid: instance.sop_instance_uid.clone(),
             transfer_syntax: instance.transfer_syntax_uid,
-            bytes: instance.dataset_bytes,
+            bytes: instance.dataset_bytes.into(),
         };
         match state.backend.store(&data, token).await {
             Ok(()) => {

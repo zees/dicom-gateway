@@ -126,7 +126,7 @@ pub(super) async fn store(
     instance: &InstanceData,
     token: Option<&str>,
 ) -> Result<()> {
-    stow.store_instance(&instance.bytes, token).await?;
+    stow.store_instance(instance, token).await?;
     Ok(())
 }
 

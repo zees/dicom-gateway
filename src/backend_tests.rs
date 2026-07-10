@@ -3,7 +3,7 @@ use std::sync::Arc;
 use dicom_core::{DataElement, PrimitiveValue, Tag, VR};
 use dicom_object::InMemDicomObject;
 use dicom_transfer_syntax_registry::entries::IMPLICIT_VR_LITTLE_ENDIAN;
-use wiremock::matchers::{header, method, path};
+use wiremock::matchers::{header_regex, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use crate::archive::ArchiveStore;
@@ -59,7 +59,7 @@ fn minimal_instance() -> InstanceData {
         sop_class_uid: "1.2.840.10008.5.1.4.1.1.2".to_string(),
         sop_instance_uid: "1.2.3.4.5".to_string(),
         transfer_syntax: "1.2.840.10008.1.2".to_string(),
-        bytes,
+        bytes: bytes.into(),
     }
 }
 
@@ -193,9 +193,11 @@ async fn dicomweb_backend_retrieve_instance_calls_wado() {
 #[tokio::test]
 async fn dicomweb_backend_store_posts_to_stow() {
     let server = MockServer::start().await;
+    // Part framing and Part-10 wrapping are asserted in the stow.rs tests;
+    // here only the routing and content type family matter.
     Mock::given(method("POST"))
         .and(path("/studies"))
-        .and(header("content-type", "application/dicom"))
+        .and(header_regex("content-type", r#"^multipart/related; type="application/dicom""#))
         .respond_with(ResponseTemplate::new(200))
         .mount(&server)
         .await;

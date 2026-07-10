@@ -46,7 +46,7 @@ impl From<CGetResult> for InstanceData {
             sop_class_uid: r.sop_class_uid,
             sop_instance_uid: r.sop_instance_uid,
             transfer_syntax: r.transfer_syntax_uid,
-            bytes: r.dataset_bytes,
+            bytes: r.dataset_bytes.into(),
         }
     }
 }
@@ -207,7 +207,7 @@ fn do_cstore_single<S>(
     mut assoc: ClientAssociation<S>,
     sop_class: &str,
     sop_instance: &str,
-    bytes: Vec<u8>,
+    bytes: bytes::Bytes,
 ) -> Result<()>
 where S: Read + Write + CloseSocket, ClientAssociation<S>: SyncAssociation<S>
 {

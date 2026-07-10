@@ -48,12 +48,16 @@ pub enum InstanceId {
 }
 
 /// A single DICOM instance as raw bytes with its key identifiers.
+///
+/// `bytes` holds the bare dataset (no preamble / file meta group) encoded in
+/// `transfer_syntax`. It is a reference-counted [`bytes::Bytes`], so cloning
+/// an instance or handing its payload to another task never copies the data.
 #[derive(Clone)]
 pub struct InstanceData {
     pub sop_class_uid: String,
     pub sop_instance_uid: String,
     pub transfer_syntax: String,
-    pub bytes: Vec<u8>,
+    pub bytes: bytes::Bytes,
 }
 
 // ── SEND-RS types ──────────────────────────────────────────────────────────────

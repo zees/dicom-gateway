@@ -317,7 +317,7 @@ const PREAMBLE_LEN: usize = 128;
 /// syntax — lives in the meta group; the bytes after it are the dataset in
 /// exactly that transfer syntax and are passed through without decoding.
 /// The 128-byte preamble is optional (WADO-RS servers normally send it).
-fn parse_dicom_part(mut data: Vec<u8>) -> Result<InstanceData> {
+fn parse_dicom_part(data: Vec<u8>) -> Result<InstanceData> {
     let meta_start = if data.len() >= DICM_MAGIC.len() && data[..DICM_MAGIC.len()] == *DICM_MAGIC {
         0
     } else if data.len() >= PREAMBLE_LEN + DICM_MAGIC.len()
@@ -337,16 +337,13 @@ fn parse_dicom_part(mut data: Vec<u8>) -> Result<InstanceData> {
     // group length element), so the cursor now points at the dataset.
     let dataset_start = meta_start + cursor.position() as usize;
 
-    let instance = InstanceData {
+    Ok(InstanceData {
         sop_class_uid: meta.media_storage_sop_class_uid().to_string(),
         sop_instance_uid: meta.media_storage_sop_instance_uid().to_string(),
         transfer_syntax: meta.transfer_syntax().to_string(),
-        bytes: {
-            data.drain(..dataset_start);
-            data
-        },
-    };
-    Ok(instance)
+        // Zero-copy view past the preamble + meta group.
+        bytes: bytes::Bytes::from(data).slice(dataset_start..),
+    })
 }
 
 #[cfg(test)]

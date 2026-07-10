@@ -228,7 +228,7 @@ async fn push_stow(
             };
 
             let sop = data.sop_instance_uid.clone();
-            match client.store_instance(&data.bytes, token).await {
+            match client.store_instance(&data, token).await {
                 Ok(()) => {
                     info!(sop = %sop, "execute_push: delivered via STOW-RS");
                     result.completed += 1;
@@ -334,7 +334,7 @@ fn push_dimse<S: Read + Write + CloseSocket>(
             raw_bytes
         } else {
             match transcode_dataset(&raw_bytes, &data_ts, &negotiated_ts) {
-                Ok(b) => b,
+                Ok(b) => b.into(),
                 Err(e) => {
                     warn!(error = %e, sop = %sop_inst, "execute_push: transcode failed");
                     result.failed += 1;

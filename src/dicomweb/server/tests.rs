@@ -176,7 +176,7 @@ async fn wado_retrieve_instance_returns_multipart_response() {
         sop_class_uid: CT_STORAGE.to_string(),
         sop_instance_uid: "1.2.3.4.5".to_string(),
         transfer_syntax: IMPLICIT_VR_LE.to_string(),
-        bytes: empty_dataset_bytes(),
+        bytes: empty_dataset_bytes().into(),
     }];
     let (base, handle, _) = start_test_server(true, vec![], instances).await;
     let resp = client()

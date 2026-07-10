@@ -290,7 +290,10 @@ where
                 debug!(msg_id = cmd.message_id, sop_class = %cmd.affected_sop_class,
                        ctx_id, ts = %ts_uid, "C-STORE-RQ received");
                 guard.set_op(ScpOp::CStore);
-                let store_result = handle_cstore(&cmd, &data_bytes, &ts_uid, backend, token.as_deref()).await;
+                // Bytes: the clone below shares the buffer with the backend
+                // store — no copy of the instance payload.
+                let data_bytes = bytes::Bytes::from(data_bytes);
+                let store_result = handle_cstore(&cmd, data_bytes.clone(), &ts_uid, backend, token.as_deref()).await;
                 guard.set_op(ScpOp::Idle);
                 let status = match &store_result {
                     Ok(_) => STATUS_SUCCESS,
@@ -598,7 +601,7 @@ mod tests {
                 None,
             ).unwrap();
             let pc_id = find_pc_for_abstract_syntax(&assoc, &sop_class).unwrap();
-            execute_cstore(&mut assoc, pc_id, &sop_class, "1.2.3.4.5", vec![0u8; 4], 1, None)
+            execute_cstore(&mut assoc, pc_id, &sop_class, "1.2.3.4.5", vec![0u8; 4].into(), 1, None)
                 .unwrap();
             assoc.release().unwrap();
         });
@@ -795,8 +798,8 @@ mod tests {
 
         let stream = tokio::task::spawn_blocking(move || listener.accept().unwrap().0).await.unwrap();
         let instances = vec![
-            InstanceData { sop_class_uid: CT_STORAGE.to_string(), sop_instance_uid: "1.2.3.4.100".to_string(), transfer_syntax: IMPLICIT_VR_LE.to_string(), bytes: vec![] },
-            InstanceData { sop_class_uid: CT_STORAGE.to_string(), sop_instance_uid: "1.2.3.4.101".to_string(), transfer_syntax: IMPLICIT_VR_LE.to_string(), bytes: vec![] },
+            InstanceData { sop_class_uid: CT_STORAGE.to_string(), sop_instance_uid: "1.2.3.4.100".to_string(), transfer_syntax: IMPLICIT_VR_LE.to_string(), bytes: Default::default() },
+            InstanceData { sop_class_uid: CT_STORAGE.to_string(), sop_instance_uid: "1.2.3.4.101".to_string(), transfer_syntax: IMPLICIT_VR_LE.to_string(), bytes: Default::default() },
         ];
         let (backend, _) = test_backend(true, vec![], false, instances);
         let gateway = test_gateway();
@@ -824,7 +827,7 @@ mod tests {
 
         let stream = tokio::task::spawn_blocking(move || listener.accept().unwrap().0).await.unwrap();
         let instances = vec![
-            InstanceData { sop_class_uid: CT_STORAGE.to_string(), sop_instance_uid: "1.2.3.4.200".to_string(), transfer_syntax: IMPLICIT_VR_LE.to_string(), bytes: vec![] },
+            InstanceData { sop_class_uid: CT_STORAGE.to_string(), sop_instance_uid: "1.2.3.4.200".to_string(), transfer_syntax: IMPLICIT_VR_LE.to_string(), bytes: Default::default() },
         ];
         let (backend, _) = test_backend(true, vec![], false, instances);
         let gateway = test_gateway();
@@ -848,7 +851,7 @@ mod tests {
 
         let stream = tokio::task::spawn_blocking(move || listener.accept().unwrap().0).await.unwrap();
         let instances = vec![
-            InstanceData { sop_class_uid: CT_STORAGE.to_string(), sop_instance_uid: "1.2.3.4.300".to_string(), transfer_syntax: IMPLICIT_VR_LE.to_string(), bytes: vec![] },
+            InstanceData { sop_class_uid: CT_STORAGE.to_string(), sop_instance_uid: "1.2.3.4.300".to_string(), transfer_syntax: IMPLICIT_VR_LE.to_string(), bytes: Default::default() },
         ];
         let (backend, _) = test_backend(true, vec![], false, instances);
         let gateway = test_gateway();
@@ -895,13 +898,13 @@ mod tests {
                 sop_class_uid: CT_STORAGE.to_string(),
                 sop_instance_uid: "1.2.3.4.100".to_string(),
                 transfer_syntax: IMPLICIT_VR_LE.to_string(),
-                bytes: vec![], // empty dataset — handler passes raw bytes when TS matches
+                bytes: Default::default(), // empty dataset — handler passes raw bytes when TS matches
             },
             InstanceData {
                 sop_class_uid: CT_STORAGE.to_string(),
                 sop_instance_uid: "1.2.3.4.101".to_string(),
                 transfer_syntax: IMPLICIT_VR_LE.to_string(),
-                bytes: vec![],
+                bytes: Default::default(),
             },
         ];
         let (backend, _) = test_backend(true, vec![], false, instances);

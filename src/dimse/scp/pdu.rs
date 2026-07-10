@@ -217,7 +217,7 @@ where
 pub(super) fn send_data_chunked<S>(
     assoc: &mut ServerAssociation<S>,
     ctx_id: u8,
-    data: Vec<u8>,
+    data: bytes::Bytes,
     max_pdu_length: usize,
 ) -> Result<()>
 where

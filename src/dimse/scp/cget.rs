@@ -153,7 +153,7 @@ fn do_cstore_subop_raw<S>(
     assoc: &mut ServerAssociation<S>,
     sop_class_uid: &str,
     sop_instance_uid: &str,
-    raw: Vec<u8>,
+    raw: bytes::Bytes,
     stored_ts: &str,
     next_msg_id: &mut u16,
 ) -> Result<u16>
@@ -168,7 +168,7 @@ where
         raw
     } else {
         let object = decode_dataset(&raw, stored_ts)?;
-        encode_dataset(&object, &negotiated_ts)?
+        encode_dataset(&object, &negotiated_ts)?.into()
     };
 
     let msg_id = *next_msg_id;

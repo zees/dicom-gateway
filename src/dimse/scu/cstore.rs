@@ -56,7 +56,7 @@ pub fn execute_cstore<S: Read + Write + CloseSocket>(
     pc_id: u8,
     sop_class: &str,
     sop_instance: &str,
-    dataset_bytes: Vec<u8>,
+    dataset_bytes: bytes::Bytes,
     message_id: u16,
     move_originator: Option<(&str, u16)>,
 ) -> Result<()> {
@@ -85,7 +85,8 @@ pub fn execute_cstore<S: Read + Write + CloseSocket>(
                         presentation_context_id: pc_id,
                         value_type: PDataValueType::Data,
                         is_last: true,
-                        data: dataset_bytes,
+                        // dicom-ul wants Vec; bounded by max_pdu on this branch.
+                        data: dataset_bytes.to_vec(),
                     },
                 ],
             })
