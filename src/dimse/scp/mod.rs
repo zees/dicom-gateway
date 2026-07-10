@@ -15,7 +15,7 @@ pub mod mapping;
 mod run;
 pub use run::run;
 
-mod pdu;
+pub(crate) mod pdu;
 mod echo;
 mod cfind;
 mod cstore;

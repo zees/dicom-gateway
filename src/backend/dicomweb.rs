@@ -28,9 +28,61 @@ use crate::dimse::scp::mapping::{cfind_to_qido_params, qido_match_to_cfind_datas
 
 use super::{FindQuery, InstanceData, InstanceId};
 
+const STUDY_UID_TAG: Tag = Tag(0x0020, 0x000D);
+const SERIES_UID_TAG: Tag = Tag(0x0020, 0x000E);
+const SOP_INSTANCE_UID_TAG: Tag = Tag(0x0008, 0x0018);
+const SOP_CLASS_UID_TAG: Tag = Tag(0x0008, 0x0016);
+
 pub(super) async fn echo(config: &Arc<DicomWebConfig>) -> Result<()> {
     echo_dicomweb(config).await?;
     Ok(())
+}
+
+/// QIDO-RS instance-level query scoped to a retrieve target.
+///
+/// Shared by the parallel-retrieve pre-fetch and outbound association
+/// negotiation (`list_sop_classes`) so both use one query shape.
+async fn qido_instances_for(
+    qido: &Arc<QidoClient>,
+    id: &InstanceId,
+    token: Option<&str>,
+) -> Result<Vec<InMemDicomObject>> {
+    let filters = match id {
+        InstanceId::Study { study_uid } => vec![(STUDY_UID_TAG, study_uid.clone())],
+        InstanceId::Series { study_uid, series_uid } => vec![
+            (STUDY_UID_TAG, study_uid.clone()),
+            (SERIES_UID_TAG, series_uid.clone()),
+        ],
+        InstanceId::Instance { study_uid, series_uid, sop_uid } => vec![
+            (STUDY_UID_TAG, study_uid.clone()),
+            (SERIES_UID_TAG, series_uid.clone()),
+            (SOP_INSTANCE_UID_TAG, sop_uid.clone()),
+        ],
+    };
+    qido.query_instances(&filters, token).await
+}
+
+fn uid_values(instances: &[InMemDicomObject], tag: Tag) -> Vec<String> {
+    instances
+        .iter()
+        .filter_map(|obj| obj.element(tag).ok())
+        .filter_map(|e| e.value().to_str().ok().map(|s| s.trim().to_string()))
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// Distinct SOP Class UIDs within a retrieve scope, via one QIDO-RS metadata
+/// query (SOP Class UID is part of the mandatory instance-level result set).
+pub(super) async fn list_sop_classes(
+    qido: &Arc<QidoClient>,
+    id: &InstanceId,
+    token: Option<&str>,
+) -> Result<Vec<String>> {
+    let instances = qido_instances_for(qido, id, token).await?;
+    let mut classes = uid_values(&instances, SOP_CLASS_UID_TAG);
+    classes.sort();
+    classes.dedup();
+    Ok(classes)
 }
 
 pub(super) async fn find(
@@ -67,29 +119,18 @@ pub(super) async fn retrieve(
     id: &InstanceId,
     token: Option<&str>,
 ) -> Result<mpsc::Receiver<Result<InstanceData>>> {
-    const STUDY_UID_TAG: Tag = Tag(0x0020, 0x000D);
-    const SERIES_UID_TAG: Tag = Tag(0x0020, 0x000E);
-    const SOP_INSTANCE_UID_TAG: Tag = Tag(0x0008, 0x0018);
-
     // Parallel path: for large series, pre-fetch instance UIDs via QIDO
     // and issue concurrent instance-level WADO-RS GETs.
     if let InstanceId::Series { study_uid, series_uid } = id
         && let Some(threshold) = config.parallel_retrieve_threshold {
             let max_conn = config.max_parallel_connections;
-            match qido.query_instances(&[
-                (STUDY_UID_TAG, study_uid.clone()),
-                (SERIES_UID_TAG, series_uid.clone()),
-            ], token).await {
+            match qido_instances_for(qido, id, token).await {
                 Err(e) => warn!(
                     error = %e,
                     "QIDO-RS instance pre-fetch failed, falling back to serial WADO-RS"
                 ),
                 Ok(instances) if instances.len() >= threshold => {
-                    let sop_uids: Vec<String> = instances
-                        .iter()
-                        .filter_map(|obj| obj.element(SOP_INSTANCE_UID_TAG).ok())
-                        .filter_map(|e| e.value().to_str().ok().map(|s| s.to_string()))
-                        .collect();
+                    let sop_uids = uid_values(&instances, SOP_INSTANCE_UID_TAG);
                     return Ok(retrieve_series_parallel(
                         Arc::clone(wado),
                         study_uid.clone(),

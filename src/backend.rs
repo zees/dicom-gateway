@@ -108,6 +108,10 @@ pub enum Backend {
         find_fail:       bool,
         retrieve_result: Arc<std::sync::Mutex<Vec<InstanceData>>>,
         store_calls:     Arc<std::sync::Mutex<Vec<InstanceData>>>,
+        /// When set, the first `retrieve` call returns this receiver instead
+        /// of the pre-collected `retrieve_result` — lets tests drive a live,
+        /// gated instance stream.
+        retrieve_stream: Arc<std::sync::Mutex<Option<mpsc::Receiver<Result<InstanceData>>>>>,
     },
 }
 
@@ -118,6 +122,11 @@ pub trait BackendTrait: Send + Sync {
     async fn find(&self, query: &FindQuery, token: Option<&str>) -> Result<Vec<InMemDicomObject>>;
     async fn retrieve(&self, id: &InstanceId, token: Option<&str>) -> Result<mpsc::Receiver<Result<InstanceData>>>;
     async fn store(&self, instance: &InstanceData, token: Option<&str>) -> Result<()>;
+    /// Distinct SOP Class UIDs within a retrieve scope, answered from cheap
+    /// metadata (e.g. one QIDO-RS query) without fetching any instance.
+    /// `Ok(None)` means the backend has no cheap answer and the caller should
+    /// fall back to a generic SOP-class list for association negotiation.
+    async fn list_sop_classes(&self, id: &InstanceId, token: Option<&str>) -> Result<Option<Vec<String>>>;
 }
 
 // ── impl BackendTrait for Backend ──────────────────────────────────────────────
@@ -162,7 +171,10 @@ impl BackendTrait for Backend {
             Backend::Dimse { config, semaphore } => dimse::retrieve(config, semaphore, id, token).await,
             Backend::LocalArchive(store) => archive::retrieve(store, id).await,
             #[cfg(test)]
-            Backend::Test { retrieve_result, .. } => {
+            Backend::Test { retrieve_result, retrieve_stream, .. } => {
+                if let Some(rx) = retrieve_stream.lock().unwrap().take() {
+                    return Ok(rx);
+                }
                 Ok(vec_to_receiver(retrieve_result.lock().unwrap().clone()))
             }
         }
@@ -178,6 +190,18 @@ impl BackendTrait for Backend {
                 store_calls.lock().unwrap().push(instance.clone());
                 Ok(())
             }
+        }
+    }
+
+    async fn list_sop_classes(&self, id: &InstanceId, token: Option<&str>) -> Result<Option<Vec<String>>> {
+        match self {
+            Backend::DicomWeb { qido, .. } =>
+                dicomweb::list_sop_classes(qido, id, token).await.map(Some),
+            // No metadata-only listing for these backends; callers fall back
+            // to proposing the standard storage SOP classes.
+            Backend::Dimse { .. } | Backend::LocalArchive(_) => Ok(None),
+            #[cfg(test)]
+            Backend::Test { .. } => Ok(None),
         }
     }
 }

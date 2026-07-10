@@ -431,6 +431,7 @@ mod tests {
             find_fail,
             retrieve_result: Arc::new(Mutex::new(retrieve_result)),
             store_calls: Arc::clone(&store_calls),
+            retrieve_stream: Arc::new(Mutex::new(None)),
         };
         (backend, store_calls)
     }

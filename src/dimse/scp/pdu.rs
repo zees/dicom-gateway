@@ -246,7 +246,7 @@ where
 
 // ── Dataset codec ─────────────────────────────────────────────────────────────
 
-pub(super) fn decode_dataset(data: &[u8], ts_uid: &str) -> Result<InMemDicomObject> {
+pub(crate) fn decode_dataset(data: &[u8], ts_uid: &str) -> Result<InMemDicomObject> {
     let cursor = std::io::Cursor::new(data);
     match TransferSyntaxRegistry.get(ts_uid) {
         Some(ts) => InMemDicomObject::read_dataset_with_ts(cursor, ts)
@@ -261,7 +261,7 @@ pub(super) fn decode_dataset(data: &[u8], ts_uid: &str) -> Result<InMemDicomObje
     }
 }
 
-pub(super) fn encode_dataset(obj: &InMemDicomObject, ts_uid: &str) -> Result<Vec<u8>> {
+pub(crate) fn encode_dataset(obj: &InMemDicomObject, ts_uid: &str) -> Result<Vec<u8>> {
     // Implicit VR LE uses 4-byte length fields for all elements, so any value length is
     // representable. Explicit VR transfer syntaxes use a 2-byte length field for a subset
     // of VRs (max 65534 bytes). dicom-encoding silently truncates lengths that exceed u16,
@@ -351,7 +351,7 @@ fn uses_short_length_in_explicit_vr(vr: VR) -> bool {
 /// top-level tag order has passed (0020,000E) — datasets are tag-ordered, so
 /// this terminates long before PixelData instead of decoding the whole
 /// instance just to record two identifiers.
-pub(super) fn extract_transfer_uids(data: &[u8], ts: &str) -> (String, String) {
+pub(crate) fn extract_transfer_uids(data: &[u8], ts: &str) -> (String, String) {
     use dicom_parser::dataset::{read::DataSetReader, DataToken};
 
     const STUDY_UID:  Tag = Tag(0x0020, 0x000D);
