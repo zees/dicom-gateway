@@ -20,7 +20,7 @@ The gateway is configured via a TOML file (default: `config.toml`). Run with `--
 | SCP AE title | `frontend.scp.ae_title` | string | `"DICOM-GATEWAY"` | AE title of the DIMSE SCP |
 | SCP host | `frontend.scp.host` | string | `"0.0.0.0"` | Bind address |
 | SCP port | `frontend.scp.port` | integer | `11112` | TCP port |
-| Max PDU length | `frontend.scp.max_pdu_length` | integer | `65535` | Maximum PDU size in bytes |
+| Max PDU length | `frontend.scp.max_pdu_length` | integer | `262144` | Maximum PDU size in bytes |
 | Max associations | `frontend.scp.max_associations` | integer | `10` | Max concurrent inbound associations |
 
 ### 6.2.7 Query/Retrieve Service Configuration

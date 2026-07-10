@@ -6,7 +6,7 @@
 
 | Parameter | Value |
 |-----------|-------|
-| Maximum PDU size (receive) | 65535 bytes (configurable via `frontend.scp.max_pdu_length`) |
+| Maximum PDU size (receive) | 262144 bytes (configurable via `frontend.scp.max_pdu_length`) |
 | Maximum PDU size (send – SCU) | 65535 bytes |
 | Asynchronous operations | Not supported |
 | Extended Negotiation | Not supported; extended negotiation items from the SCU are silently ignored |

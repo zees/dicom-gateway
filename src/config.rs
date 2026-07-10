@@ -432,7 +432,7 @@ pub struct LogConfig {
 fn default_ae_title() -> String { "DICOM-GATEWAY".to_string() }
 fn default_host() -> String { "0.0.0.0".to_string() }
 fn default_port() -> u16 { 11112 }
-fn default_max_pdu() -> u32 { 65535 }
+fn default_max_pdu() -> u32 { 262_144 }
 fn default_max_associations() -> usize { 10 }
 fn default_log_level() -> String { "info".to_string() }
 fn default_true() -> bool { true }
@@ -549,7 +549,7 @@ mod tests {
         assert_eq!(cfg.backend.mode, BackendMode::Archive);
         assert_eq!(cfg.frontend.scp.ae_title, "DICOM-GATEWAY");
         assert_eq!(cfg.frontend.scp.port, 11112);
-        assert_eq!(cfg.frontend.scp.max_pdu_length, 65535);
+        assert_eq!(cfg.frontend.scp.max_pdu_length, 262_144);
         assert_eq!(cfg.frontend.scp.max_associations, 10);
         assert!(cfg.dicomweb.is_none());
         assert!(cfg.archive.is_none());
@@ -734,7 +734,7 @@ mode = "foobar""#).is_err());
         assert_eq!(scp.ae_title, "DICOM-GATEWAY");
         assert_eq!(scp.host, "0.0.0.0");
         assert_eq!(scp.port, 11112);
-        assert_eq!(scp.max_pdu_length, 65535);
+        assert_eq!(scp.max_pdu_length, 262_144);
         assert_eq!(scp.max_associations, 10);
     }
 }

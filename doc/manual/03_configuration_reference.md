@@ -30,7 +30,7 @@ Used when `frontend.mode = "dimse"` or `"both"`.
 | `ae_title` | string | `"DICOM-GATEWAY"` | AE title the gateway advertises |
 | `host` | string | `"0.0.0.0"` | Listener bind address |
 | `port` | integer | `11112` | Listener TCP port (2762 is the IANA well-known port for DICOM-TLS) |
-| `max_pdu_length` | integer | `65535` | Maximum PDU size in bytes |
+| `max_pdu_length` | integer | `262144` | Maximum PDU size in bytes |
 | `max_associations` | integer | `10` | Maximum concurrent associations |
 
 ## `[frontend.dicomweb]` — DICOMWeb HTTP frontend
