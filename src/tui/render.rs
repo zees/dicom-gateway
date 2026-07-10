@@ -140,18 +140,18 @@ fn render_config_strip(frame: &mut Frame, state: &GatewayState, area: Rect) {
     let [fe_label_a, sep_label_a, be_label_a] = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([
-            Constraint::Percentage(40),
+            Constraint::Percentage(50),
             Constraint::Length(1),
-            Constraint::Percentage(60),
+            Constraint::Percentage(50),
         ])
         .areas(label_row);
 
     let [fe_area, sep_area, be_area] = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([
-            Constraint::Percentage(40),
+            Constraint::Percentage(50),
             Constraint::Length(1),
-            Constraint::Percentage(60),
+            Constraint::Percentage(50),
         ])
         .areas(panes_area);
 
@@ -162,7 +162,7 @@ fn render_config_strip(frame: &mut Frame, state: &GatewayState, area: Rect) {
         fe_label_a,
     );
     frame.render_widget(
-        Paragraph::new(Line::from(Span::styled("│", Style::default().fg(Color::DarkGray)))),
+        Paragraph::new(Line::from(Span::styled("║", Style::default().fg(Color::DarkGray)))),
         sep_label_a,
     );
     frame.render_widget(
@@ -172,7 +172,7 @@ fn render_config_strip(frame: &mut Frame, state: &GatewayState, area: Rect) {
 
     // Vertical separator for the panes rows.
     let sep_lines: Vec<Line> = (0..sep_area.height as usize)
-        .map(|_| Line::from(Span::styled("│", Style::default().fg(Color::DarkGray))))
+        .map(|_| Line::from(Span::styled("| |", Style::default().fg(Color::DarkGray))))
         .collect();
     frame.render_widget(Paragraph::new(sep_lines), sep_area);
 
