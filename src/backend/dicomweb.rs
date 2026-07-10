@@ -17,15 +17,13 @@ use std::sync::Arc;
 use anyhow::{anyhow, Result};
 use dicom_core::Tag;
 use dicom_object::InMemDicomObject;
-use dicom_transfer_syntax_registry::{TransferSyntaxIndex, TransferSyntaxRegistry};
 use futures_util::future::join_all;
 use tokio::sync::{mpsc, Semaphore};
 use tracing::warn;
 
 use crate::config::DicomWebConfig;
 use crate::dicomweb::client::{
-    echo::echo_dicomweb, qido::QidoClient, stow::StowClient,
-    wado::{WadoClient, WadoInstance},
+    echo::echo_dicomweb, qido::QidoClient, stow::StowClient, wado::WadoClient,
 };
 use crate::dimse::scp::mapping::{cfind_to_qido_params, qido_match_to_cfind_dataset};
 
@@ -115,42 +113,19 @@ pub(super) async fn retrieve(
         InstanceId::Instance { study_uid, series_uid, sop_uid } =>
             wado.retrieve_instance(study_uid, series_uid, sop_uid, token).await?,
     };
+    // The WADO client already emits `InstanceData` with the dataset bytes in
+    // their original transfer syntax (no re-encoding — some objects, e.g. RT
+    // Dose with a DVH Data element > 64 KiB, are only representable in
+    // Implicit VR). Any transcoding to match a negotiated DIMSE context
+    // happens at the sub-op send site instead.
     let mut results = Vec::new();
     while let Some(item) = rx.recv().await {
         match item {
             Err(e) => warn!(error = %e, "WADO-RS instance error during retrieve"),
-            Ok(wi) => results.push(encode_instance(wi)?),
+            Ok(instance) => results.push(instance),
         }
     }
     Ok(vec_to_receiver(results))
-}
-
-/// Serialize a WADO-RS instance with its original transfer syntax.
-///
-/// The gateway stays stateless: no re-encoding happens here. Some objects
-/// (e.g. RT Dose with a DVH Data element > 64 KiB) are only representable in
-/// Implicit VR, so normalizing to Explicit VR LE would fail outright. Any
-/// transcoding to match a negotiated DIMSE context happens at the sub-op
-/// send site instead.
-fn encode_instance(wi: WadoInstance) -> Result<InstanceData> {
-    let ts = TransferSyntaxRegistry
-        .get(&wi.transfer_syntax_uid)
-        .ok_or_else(|| anyhow!(
-            "Unknown transfer syntax {} for instance {}",
-            wi.transfer_syntax_uid, wi.sop_instance_uid,
-        ))?;
-    let mut bytes = Vec::new();
-    wi.object
-        .write_dataset_with_ts(&mut bytes, ts)
-        .map_err(|e| anyhow!(
-            "Failed to encode WADO-RS instance {}: {e}", wi.sop_instance_uid,
-        ))?;
-    Ok(InstanceData {
-        sop_class_uid: wi.sop_class_uid,
-        sop_instance_uid: wi.sop_instance_uid,
-        transfer_syntax: wi.transfer_syntax_uid,
-        bytes,
-    })
 }
 
 pub(super) async fn store(
@@ -186,9 +161,8 @@ async fn retrieve_series_parallel(
             let _permit = sem.acquire_owned().await
                 .map_err(|e| anyhow!("Parallel retrieve semaphore closed: {e}"))?;
             let mut rx = wado.retrieve_instance(&study_uid, &series_uid, &sop_uid, tok.as_deref()).await?;
-            let wi = rx.recv().await
-                .ok_or_else(|| anyhow!("WADO-RS returned no data for instance {sop_uid}"))??;
-            encode_instance(wi)
+            rx.recv().await
+                .ok_or_else(|| anyhow!("WADO-RS returned no data for instance {sop_uid}"))?
         })
     }).collect();
 
@@ -201,44 +175,4 @@ async fn retrieve_series_parallel(
         }
     }
     Ok(results)
-}
-
-#[cfg(test)]
-mod tests {
-    use dicom_core::{DataElement, PrimitiveValue, VR};
-
-    use super::*;
-
-    /// RT Dose objects can carry a DVH Data element (3004,0058, VR DS) larger
-    /// than 64 KiB, which is only representable with Implicit VR's 4-byte
-    /// length fields. Encoding must keep the original transfer syntax instead
-    /// of normalizing to Explicit VR LE.
-    #[test]
-    fn encode_instance_keeps_implicit_vr_for_oversized_ds_element() {
-        const IMPLICIT_VR_LE: &str = "1.2.840.10008.1.2";
-        let dvh_data = "1.0\\".repeat(20_000); // 80_000 bytes > u16::MAX
-
-        let mut obj = InMemDicomObject::new_empty();
-        obj.put(DataElement::new(
-            Tag(0x0008, 0x0018),
-            VR::UI,
-            PrimitiveValue::Str("1.2.3.4.5".to_string()),
-        ));
-        obj.put(DataElement::new(
-            Tag(0x3004, 0x0058),
-            VR::DS,
-            PrimitiveValue::Str(dvh_data),
-        ));
-
-        let instance = encode_instance(WadoInstance {
-            sop_class_uid: "1.2.840.10008.5.1.4.1.1.481.2".to_string(),
-            sop_instance_uid: "1.2.3.4.5".to_string(),
-            transfer_syntax_uid: IMPLICIT_VR_LE.to_string(),
-            object: obj,
-        })
-        .expect("oversized DS element must encode in its original implicit VR");
-
-        assert_eq!(instance.transfer_syntax, IMPLICIT_VR_LE);
-        assert!(instance.bytes.len() > u16::MAX as usize);
-    }
 }

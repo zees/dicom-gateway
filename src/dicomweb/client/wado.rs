@@ -15,29 +15,21 @@
 //! Used by the C-GET handler to fetch instances from the DICOMWeb server and
 //! send them back to the SCU as C-STORE sub-operations.
 //!
-//! Instances are streamed over a channel: each one is parsed and sent as soon
-//! as its multipart boundary arrives, without waiting for the full response.
+//! Instances are streamed over a channel: each one is sent as soon as its
+//! multipart boundary arrives, without waiting for the full response. Only the
+//! File Meta group of each Part-10 part is parsed; the dataset bytes are
+//! forwarded verbatim in their original transfer syntax. Any transcoding to
+//! match a negotiated DIMSE context happens at the sub-op send site.
 
 use anyhow::{anyhow, Result};
-use dicom_object::{FileDicomObject, InMemDicomObject};
+use dicom_object::FileMetaTable;
 use futures_util::StreamExt;
 use tokio::sync::mpsc;
 use tracing::info;
 
 use crate::backend::tls::{self, OutboundTlsPaths};
+use crate::backend::InstanceData;
 use crate::config::DicomWebConfig;
-
-// ── Public types ──────────────────────────────────────────────────────────────
-
-/// A single DICOM instance retrieved from WADO-RS.
-pub struct WadoInstance {
-    pub sop_class_uid: String,
-    pub sop_instance_uid: String,
-    /// Transfer syntax from the WADO-RS file meta; instances are forwarded in
-    /// this syntax and only transcoded if a DIMSE peer negotiated a different one.
-    pub transfer_syntax_uid: String,
-    pub object: InMemDicomObject,
-}
 
 /// Async WADO-RS client.
 #[derive(Clone)]
@@ -65,7 +57,7 @@ impl WadoClient {
         &self,
         study_uid: &str,
         token: Option<&str>,
-    ) -> Result<mpsc::Receiver<Result<WadoInstance>>> {
+    ) -> Result<mpsc::Receiver<Result<InstanceData>>> {
         let url = format!("{}/studies/{}", self.base_url, study_uid);
         self.retrieve_stream(url, token).await
     }
@@ -76,7 +68,7 @@ impl WadoClient {
         study_uid: &str,
         series_uid: &str,
         token: Option<&str>,
-    ) -> Result<mpsc::Receiver<Result<WadoInstance>>> {
+    ) -> Result<mpsc::Receiver<Result<InstanceData>>> {
         let url = format!(
             "{}/studies/{}/series/{}",
             self.base_url, study_uid, series_uid
@@ -91,7 +83,7 @@ impl WadoClient {
         series_uid: &str,
         sop_uid: &str,
         token: Option<&str>,
-    ) -> Result<mpsc::Receiver<Result<WadoInstance>>> {
+    ) -> Result<mpsc::Receiver<Result<InstanceData>>> {
         let url = format!(
             "{}/studies/{}/series/{}/instances/{}",
             self.base_url, study_uid, series_uid, sop_uid
@@ -99,9 +91,9 @@ impl WadoClient {
         self.retrieve_stream(url, token).await
     }
 
-    /// Start a WADO-RS request and spawn a background task that feeds parsed
+    /// Start a WADO-RS request and spawn a background task that feeds
     /// instances into the returned channel as multipart boundaries arrive.
-    async fn retrieve_stream(&self, url: String, token: Option<&str>) -> Result<mpsc::Receiver<Result<WadoInstance>>> {
+    async fn retrieve_stream(&self, url: String, token: Option<&str>) -> Result<mpsc::Receiver<Result<InstanceData>>> {
         info!(method = "GET", url = %url, "WADO-RS request");
 
         let mut req = self
@@ -159,7 +151,7 @@ impl WadoClient {
                             match parser.try_extract() {
                                 PartResult::Part(data) => {
                                     count += 1;
-                                    if tx.send(parse_dicom_part(&data)).await.is_err() {
+                                    if tx.send(parse_dicom_part(data)).await.is_err() {
                                         return; // C-GET handler dropped the receiver
                                     }
                                 }
@@ -305,29 +297,45 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 
 // ── DICOM PS3.10 parsing ──────────────────────────────────────────────────────
 
-fn parse_dicom_part(data: &[u8]) -> Result<WadoInstance> {
-    let cursor = std::io::Cursor::new(data);
-    let file_obj: FileDicomObject<InMemDicomObject> = dicom_object::from_reader(cursor)
-        .map_err(|e| anyhow!("Failed to parse DICOM instance from WADO-RS part: {}", e))?;
+const DICM_MAGIC: &[u8] = b"DICM";
+const PREAMBLE_LEN: usize = 128;
 
-    let meta = file_obj.meta();
-    let sop_class_uid = meta
-        .media_storage_sop_class_uid
-        .trim_end_matches('\0')
-        .to_string();
-    let sop_instance_uid = meta
-        .media_storage_sop_instance_uid
-        .trim_end_matches('\0')
-        .to_string();
-    let transfer_syntax_uid = meta.transfer_syntax.trim_end_matches('\0').to_string();
-    let object = file_obj.into_inner();
+/// Extract an instance from a Part-10 part by parsing only its File Meta group.
+///
+/// Everything needed for forwarding — SOP Class/Instance UID and transfer
+/// syntax — lives in the meta group; the bytes after it are the dataset in
+/// exactly that transfer syntax and are passed through without decoding.
+/// The 128-byte preamble is optional (WADO-RS servers normally send it).
+fn parse_dicom_part(mut data: Vec<u8>) -> Result<InstanceData> {
+    let meta_start = if data.len() >= DICM_MAGIC.len() && data[..DICM_MAGIC.len()] == *DICM_MAGIC {
+        0
+    } else if data.len() >= PREAMBLE_LEN + DICM_MAGIC.len()
+        && data[PREAMBLE_LEN..PREAMBLE_LEN + DICM_MAGIC.len()] == *DICM_MAGIC
+    {
+        PREAMBLE_LEN
+    } else {
+        return Err(anyhow!(
+            "WADO-RS part is not a DICOM file: missing DICM magic code"
+        ));
+    };
 
-    Ok(WadoInstance {
-        sop_class_uid,
-        sop_instance_uid,
-        transfer_syntax_uid,
-        object,
-    })
+    let mut cursor = std::io::Cursor::new(&data[meta_start..]);
+    let meta = FileMetaTable::from_reader(&mut cursor)
+        .map_err(|e| anyhow!("Failed to parse file meta group from WADO-RS part: {}", e))?;
+    // from_reader consumes exactly the magic code + meta group (bounded by the
+    // group length element), so the cursor now points at the dataset.
+    let dataset_start = meta_start + cursor.position() as usize;
+
+    let instance = InstanceData {
+        sop_class_uid: meta.media_storage_sop_class_uid().to_string(),
+        sop_instance_uid: meta.media_storage_sop_instance_uid().to_string(),
+        transfer_syntax: meta.transfer_syntax().to_string(),
+        bytes: {
+            data.drain(..dataset_start);
+            data
+        },
+    };
+    Ok(instance)
 }
 
 #[cfg(test)]
@@ -399,7 +407,57 @@ mod tests {
         let instance = rx.recv().await.unwrap().unwrap();
         assert_eq!(instance.sop_class_uid, sop_class);
         assert_eq!(instance.sop_instance_uid, sop_uid);
-        assert_eq!(instance.transfer_syntax_uid, "1.2.840.10008.1.2.1");
+        assert_eq!(instance.transfer_syntax, "1.2.840.10008.1.2.1");
+    }
+
+    /// The dataset must be forwarded byte-identical: everything after the
+    /// preamble + File Meta group, without any decode/re-encode round trip.
+    #[test]
+    fn parse_dicom_part_passes_dataset_bytes_through_verbatim() {
+        use dicom_core::{DataElement, PrimitiveValue, Tag, VR};
+
+        let meta = FileMetaTableBuilder::new()
+            .media_storage_sop_class_uid("1.2.840.10008.5.1.4.1.1.2")
+            .media_storage_sop_instance_uid("1.2.3.4")
+            .transfer_syntax("1.2.840.10008.1.2.1")
+            .build()
+            .expect("build file meta");
+        let mut file_obj = FileDicomObject::new_empty_with_meta(meta);
+        file_obj.put(DataElement::new(
+            Tag(0x0008, 0x0018),
+            VR::UI,
+            PrimitiveValue::Str("1.2.3.4".to_string()),
+        ));
+        file_obj.put(DataElement::new(
+            Tag(0x0020, 0x4000),
+            VR::LT,
+            PrimitiveValue::Str("comment payload".to_string()),
+        ));
+
+        let mut expected = Vec::new();
+        file_obj.write_dataset(&mut expected).expect("write dataset");
+        let mut part = Vec::new();
+        file_obj.write_all(&mut part).expect("write part");
+
+        let instance = parse_dicom_part(part).unwrap();
+        assert_eq!(instance.sop_instance_uid, "1.2.3.4");
+        assert!(!expected.is_empty());
+        assert_eq!(instance.bytes, expected);
+    }
+
+    #[test]
+    fn parse_dicom_part_accepts_missing_preamble() {
+        let part = make_dicom_part("1.2.840.10008.5.1.4.1.1.2", "1.2.3.5");
+        let no_preamble = part[128..].to_vec(); // starts directly at "DICM"
+
+        let instance = parse_dicom_part(no_preamble).unwrap();
+        assert_eq!(instance.sop_instance_uid, "1.2.3.5");
+        assert_eq!(instance.transfer_syntax, "1.2.840.10008.1.2.1");
+    }
+
+    #[test]
+    fn parse_dicom_part_rejects_non_dicom_payload() {
+        assert!(parse_dicom_part(b"this is not dicom".to_vec()).is_err());
     }
 
     #[tokio::test]
