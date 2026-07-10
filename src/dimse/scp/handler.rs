@@ -36,7 +36,7 @@ use crate::{
     config::Config,
     dimse::auth::GatewayAccessControl,
     tui::{ScpAssocGuard, ScpOp},
-    tui::state::{SubscriptionEvent, TransferEntry},
+    tui::state::{SubscriptionEvent, TransferEntry, TransferProtocol},
 };
 use crate::dimse::{
     build_cfind_rsp_command, build_cget_rsp_command, build_cmove_rsp_command,
@@ -332,6 +332,7 @@ where
                             peer_aet,
                             peer_addr,
                             incoming: true,
+                            protocol: TransferProtocol::Dimse,
                             time: std::time::SystemTime::now(),
                         });
                     });

@@ -57,6 +57,22 @@ pub struct ScpAssocEntry {
 
 // ── Transfer history entries ──────────────────────────────────────────────────
 
+/// Protocol over which an instance entered or left the gateway.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransferProtocol {
+    Dimse,
+    DicomWeb,
+}
+
+impl TransferProtocol {
+    pub fn label(self) -> &'static str {
+        match self {
+            TransferProtocol::Dimse => "DIMSE",
+            TransferProtocol::DicomWeb => "DICOMweb",
+        }
+    }
+}
+
 /// A single DICOM instance that passed through the gateway.
 #[derive(Clone, Debug)]
 pub struct TransferEntry {
@@ -71,6 +87,8 @@ pub struct TransferEntry {
     pub peer_addr:           String,
     /// True for incoming, false for outgoing — controls dialog labels.
     pub incoming:            bool,
+    /// Frontend protocol the instance was received or sent over.
+    pub protocol:            TransferProtocol,
     pub time:                SystemTime,
 }
 

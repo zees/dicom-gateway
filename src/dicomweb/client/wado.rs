@@ -33,8 +33,8 @@ use crate::config::DicomWebConfig;
 pub struct WadoInstance {
     pub sop_class_uid: String,
     pub sop_instance_uid: String,
-    /// Transfer syntax from the WADO-RS file meta; available for future transcoding decisions.
-    #[allow(dead_code)]
+    /// Transfer syntax from the WADO-RS file meta; instances are forwarded in
+    /// this syntax and only transcoded if a DIMSE peer negotiated a different one.
     pub transfer_syntax_uid: String,
     pub object: InMemDicomObject,
 }
