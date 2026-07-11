@@ -152,7 +152,7 @@ impl WadoClient {
                             match parser.try_extract() {
                                 PartResult::Part(data) => {
                                     count += 1;
-                                    if tx.send(parse_part(data)).await.is_err() {
+                                    if tx.send(parse_part(data.into())).await.is_err() {
                                         return; // C-GET handler dropped the receiver
                                     }
                                 }

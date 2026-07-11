@@ -29,7 +29,7 @@ const PREAMBLE_LEN: usize = 128;
 /// syntax — lives in the meta group; the bytes after it are the dataset in
 /// exactly that transfer syntax and are passed through without decoding.
 /// The 128-byte preamble is optional (servers normally send it).
-pub(crate) fn parse_part(data: Vec<u8>) -> Result<InstanceData> {
+pub(crate) fn parse_part(data: bytes::Bytes) -> Result<InstanceData> {
     let meta_start = if data.len() >= DICM_MAGIC.len() && data[..DICM_MAGIC.len()] == *DICM_MAGIC {
         0
     } else if data.len() >= PREAMBLE_LEN + DICM_MAGIC.len()
@@ -54,7 +54,7 @@ pub(crate) fn parse_part(data: Vec<u8>) -> Result<InstanceData> {
         sop_instance_uid: meta.media_storage_sop_instance_uid().to_string(),
         transfer_syntax: meta.transfer_syntax().to_string(),
         // Zero-copy view past the preamble + meta group.
-        bytes: bytes::Bytes::from(data).slice(dataset_start..),
+        bytes: data.slice(dataset_start..),
     })
 }
 
@@ -115,7 +115,7 @@ mod tests {
         let mut part = Vec::new();
         file_obj.write_all(&mut part).expect("write part");
 
-        let instance = parse_part(part).unwrap();
+        let instance = parse_part(part.into()).unwrap();
         assert_eq!(instance.sop_instance_uid, "1.2.3.4");
         assert!(!expected.is_empty());
         assert_eq!(instance.bytes, expected);
@@ -126,14 +126,14 @@ mod tests {
         let part = make_dicom_part("1.2.840.10008.5.1.4.1.1.2", "1.2.3.5");
         let no_preamble = part[128..].to_vec(); // starts directly at "DICM"
 
-        let instance = parse_part(no_preamble).unwrap();
+        let instance = parse_part(no_preamble.into()).unwrap();
         assert_eq!(instance.sop_instance_uid, "1.2.3.5");
         assert_eq!(instance.transfer_syntax, "1.2.840.10008.1.2.1");
     }
 
     #[test]
     fn parse_part_rejects_non_dicom_payload() {
-        assert!(parse_part(b"this is not dicom".to_vec()).is_err());
+        assert!(parse_part(bytes::Bytes::from_static(b"this is not dicom")).is_err());
     }
 
     /// `part10_header` + dataset must round-trip through `parse_part`.
@@ -148,7 +148,7 @@ mod tests {
         let mut part = part10_header(&instance).unwrap();
         part.extend_from_slice(&instance.bytes);
 
-        let parsed = parse_part(part).unwrap();
+        let parsed = parse_part(part.into()).unwrap();
         assert_eq!(parsed.sop_class_uid, instance.sop_class_uid);
         assert_eq!(parsed.sop_instance_uid, instance.sop_instance_uid);
         assert_eq!(parsed.transfer_syntax, instance.transfer_syntax);

@@ -469,3 +469,65 @@ async fn stow_valid_dicom_instance_stored_successfully() {
     assert_eq!(calls[0].sop_instance_uid, "1.2.3.4.5");
     handle.abort();
 }
+
+/// Regression guard for the removed forced transcode: an Implicit-VR part
+/// must reach the backend with its **original** transfer syntax and
+/// byte-identical dataset (the old ingest re-encoded everything to
+/// Explicit VR LE).
+#[tokio::test]
+async fn stow_preserves_original_transfer_syntax_and_bytes() {
+    use dicom_core::{DataElement, PrimitiveValue, Tag, VR};
+    use dicom_object::meta::FileMetaTableBuilder;
+
+    let mut obj = InMemDicomObject::new_empty();
+    obj.put(DataElement::new(
+        Tag(0x0008, 0x0018),
+        VR::UI,
+        PrimitiveValue::Str("1.2.3.4.6".to_string()),
+    ));
+    obj.put(DataElement::new(
+        Tag(0x0020, 0x000D),
+        VR::UI,
+        PrimitiveValue::Str("1.2.3".to_string()),
+    ));
+    let file_obj = obj
+        .with_meta(
+            FileMetaTableBuilder::new()
+                .media_storage_sop_class_uid(CT_STORAGE)
+                .media_storage_sop_instance_uid("1.2.3.4.6")
+                .transfer_syntax(IMPLICIT_VR_LE),
+        )
+        .unwrap();
+    let mut expected_dataset = Vec::new();
+    file_obj.write_dataset(&mut expected_dataset).unwrap();
+    let mut dicom_bytes = Vec::new();
+    file_obj.write_all(&mut dicom_bytes).unwrap();
+
+    let boundary = "DICOMTestBoundary2";
+    let mut body = Vec::new();
+    body.extend_from_slice(
+        format!("--{boundary}\r\nContent-Type: application/dicom\r\n\r\n").as_bytes(),
+    );
+    body.extend_from_slice(&dicom_bytes);
+    body.extend_from_slice(b"\r\n");
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    let ct = format!(
+        "multipart/related; type=\"application/dicom\"; boundary=\"{boundary}\""
+    );
+
+    let (base, handle, store_calls) = start_test_server(true, vec![], vec![]).await;
+    let resp = client()
+        .post(format!("{base}/dicomweb/studies"))
+        .header("Content-Type", ct)
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+
+    let calls = store_calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].transfer_syntax, IMPLICIT_VR_LE, "original TS must be preserved");
+    assert_eq!(calls[0].bytes, expected_dataset, "dataset must pass through verbatim");
+    handle.abort();
+}
