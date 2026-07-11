@@ -123,6 +123,67 @@ pub(super) async fn list_sop_classes(
     tokio::task::spawn_blocking(move || store.list_sop_classes(column, &uid)).await?
 }
 
+/// Store a whole batch: per-instance metadata extraction and file writes,
+/// then **one** SQLite transaction for all index rows (a single WAL commit
+/// instead of one per instance). One bad instance fails only its own
+/// outcome; its row is simply not part of the transaction.
+pub(super) async fn store_batch(
+    store: &Arc<ArchiveStore>,
+    instances: &[InstanceData],
+) -> Vec<Result<()>> {
+    use crate::archive::{extract_instance_metadata, PendingRow, ARCHIVE_INDEXED_TAGS};
+    use crate::dimse::scp::mapping::TAG_TREATMENT_SITE;
+    use crate::dimse::scp::pdu::read_sparse_dataset;
+
+    if instances.is_empty() {
+        return Vec::new();
+    }
+    let store = Arc::clone(store);
+    let items: Vec<InstanceData> = instances.to_vec(); // Bytes clones — no payload copy
+    let n = items.len();
+
+    let joined = tokio::task::spawn_blocking(move || -> Vec<Result<()>> {
+        // Phase 1: metadata + file writes, one outcome per instance.
+        let prepared: Vec<Result<PendingRow>> = items
+            .iter()
+            .map(|instance| {
+                let obj = read_sparse_dataset(
+                    &instance.bytes,
+                    &instance.transfer_syntax,
+                    ARCHIVE_INDEXED_TAGS,
+                    TAG_TREATMENT_SITE,
+                )
+                .map_err(|e| anyhow!("Failed to decode dataset: {e}"))?;
+                let meta = extract_instance_metadata(&obj)?;
+                let file_path =
+                    store.write_instance_file(&instance.bytes, &instance.transfer_syntax, &meta)?;
+                Ok(PendingRow {
+                    file_path,
+                    transfer_syntax: instance.transfer_syntax.clone(),
+                    meta,
+                })
+            })
+            .collect();
+
+        // Phase 2: all successful rows in one transaction.
+        let rows = prepared.iter().filter_map(|r| r.as_ref().ok());
+        match store.insert_rows_batch(rows) {
+            Ok(()) => prepared.into_iter().map(|r| r.map(|_| ())).collect(),
+            Err(e) => prepared
+                .into_iter()
+                .map(|r| r.and_then(|_| Err(anyhow!("archive index insert failed: {e}"))))
+                .collect(),
+        }
+    })
+    .await;
+
+    joined.unwrap_or_else(|e| {
+        (0..n)
+            .map(|_| Err(anyhow!("archive batch task failed: {e}")))
+            .collect()
+    })
+}
+
 pub(super) async fn store(
     store: &Arc<ArchiveStore>,
     instance: &InstanceData,

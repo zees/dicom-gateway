@@ -219,6 +219,7 @@ impl BackendTrait for Backend {
         match self {
             Backend::Dimse { config, semaphore } =>
                 dimse::store_batch(config, semaphore, instances, token).await,
+            Backend::LocalArchive(store) => archive::store_batch(store, instances).await,
             // Sequential per-instance stores; the DICOMweb client reuses its
             // pooled HTTP connection between them.
             _ => {

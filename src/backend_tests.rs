@@ -422,3 +422,58 @@ async fn dimse_backend_store_batch_uses_one_association() {
     }
     assert_eq!(dest.join().unwrap(), 3, "one association must carry all three instances");
 }
+
+/// Archive `store_batch`: per-instance outcomes with one shared transaction —
+/// a bad instance (missing StudyInstanceUID) fails alone, the others are
+/// stored and indexed.
+#[tokio::test]
+async fn archive_store_batch_partial_failure_keeps_good_rows() {
+    use dicom_core::{DataElement, PrimitiveValue, Tag, VR};
+
+    fn instance_bytes(with_study_uid: bool, sop_uid: &str) -> InstanceData {
+        let mut obj = InMemDicomObject::new_empty();
+        obj.put(DataElement::new(Tag(0x0008, 0x0016), VR::UI,
+            PrimitiveValue::Str("1.2.840.10008.5.1.4.1.1.2".to_string())));
+        obj.put(DataElement::new(Tag(0x0008, 0x0018), VR::UI,
+            PrimitiveValue::Str(sop_uid.to_string())));
+        if with_study_uid {
+            obj.put(DataElement::new(Tag(0x0020, 0x000D), VR::UI,
+                PrimitiveValue::Str("1.2.3".to_string())));
+        }
+        obj.put(DataElement::new(Tag(0x0020, 0x000E), VR::UI,
+            PrimitiveValue::Str("1.2.3.4".to_string())));
+        let ts = IMPLICIT_VR_LITTLE_ENDIAN.erased();
+        let mut bytes = Vec::new();
+        obj.write_dataset_with_ts(&mut bytes, &ts).unwrap();
+        InstanceData {
+            sop_class_uid: "1.2.840.10008.5.1.4.1.1.2".to_string(),
+            sop_instance_uid: sop_uid.to_string(),
+            transfer_syntax: "1.2.840.10008.1.2".to_string(),
+            bytes: bytes.into(),
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let backend = archive_backend(dir.path()).await;
+
+    let batch = vec![
+        instance_bytes(true, "1.2.3.4.1"),
+        instance_bytes(false, "1.2.3.4.2"), // missing StudyInstanceUID → must fail
+        instance_bytes(true, "1.2.3.4.3"),
+    ];
+    let outcomes = backend.store_batch(&batch, None).await;
+    assert_eq!(outcomes.len(), 3);
+    assert!(outcomes[0].is_ok());
+    assert!(outcomes[1].is_err(), "instance without StudyInstanceUID must fail");
+    assert!(outcomes[2].is_ok());
+
+    // The two good instances are retrievable; the bad one is not indexed.
+    let id = InstanceId::Study { study_uid: "1.2.3".to_string() };
+    let mut rx = backend.retrieve(&id, None).await.unwrap();
+    let mut uids = Vec::new();
+    while let Some(item) = rx.recv().await {
+        uids.push(item.unwrap().sop_instance_uid);
+    }
+    uids.sort();
+    assert_eq!(uids, vec!["1.2.3.4.1".to_string(), "1.2.3.4.3".to_string()]);
+}

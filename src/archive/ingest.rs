@@ -22,6 +22,13 @@ use super::rows::InstanceMetadata;
 use crate::dicomweb::part10::part10_header;
 use super::ArchiveStore;
 
+/// A batch entry whose file is already on disk, awaiting its index row.
+pub struct PendingRow {
+    pub file_path: String,
+    pub transfer_syntax: String,
+    pub meta: InstanceMetadata,
+}
+
 impl ArchiveStore {
     pub fn store_instance(
         &self,
@@ -29,6 +36,23 @@ impl ArchiveStore {
         transfer_syntax: &str,
         meta: &InstanceMetadata,
     ) -> Result<()> {
+        let file_path_str = self.write_instance_file(raw_bytes, transfer_syntax, meta)?;
+        self.insert_row(&file_path_str, transfer_syntax, meta)?;
+
+        info!(sop_instance = %meta.sop_instance_uid, study = %meta.study_instance_uid,
+              "Instance stored in archive");
+        Ok(())
+    }
+
+    /// Write the instance file and return its path (no DB row yet) — the
+    /// filesystem half of [`store_instance`](Self::store_instance), used by
+    /// the batch path so all rows can share one transaction.
+    pub fn write_instance_file(
+        &self,
+        raw_bytes: &[u8],
+        transfer_syntax: &str,
+        meta: &InstanceMetadata,
+    ) -> Result<String> {
         let study_dir = sanitize_uid(&meta.study_instance_uid);
         let series_dir = sanitize_uid(&meta.series_instance_uid);
         let file_dir = self.dir.join(&study_dir).join(&series_dir);
@@ -51,12 +75,23 @@ impl ArchiveStore {
                 .with_context(|| format!("Cannot write DICOM file: {}", file_path.display()))?;
         }
         debug!(path = %file_path.display(), "DICOM file written");
+        Ok(file_path.to_string_lossy().to_string())
+    }
 
-        let file_path_str = file_path.to_string_lossy().to_string();
-        self.insert_row(&file_path_str, transfer_syntax, meta)?;
-
-        info!(sop_instance = %meta.sop_instance_uid, study = %meta.study_instance_uid,
-              "Instance stored in archive");
+    /// Insert every pending row inside **one** transaction — a batch pays a
+    /// single WAL commit instead of one per instance.
+    pub fn insert_rows_batch<'a>(
+        &self,
+        rows: impl IntoIterator<Item = &'a PendingRow>,
+    ) -> Result<()> {
+        let conn = self.db.get()?;
+        let tx = conn
+            .unchecked_transaction()
+            .context("Failed to open archive DB transaction")?;
+        for row in rows {
+            Self::insert_row_on(&tx, &row.file_path, &row.transfer_syntax, &row.meta)?;
+        }
+        tx.commit().context("Failed to commit archive DB transaction")?;
         Ok(())
     }
 
@@ -66,6 +101,17 @@ impl ArchiveStore {
     /// startup reconcile, which indexes files already on disk.
     pub(super) fn insert_row(&self, file_path: &str, transfer_syntax: &str, meta: &InstanceMetadata) -> Result<()> {
         let conn = self.db.get()?;
+        Self::insert_row_on(&conn, file_path, transfer_syntax, meta)
+    }
+
+    /// [`insert_row`](Self::insert_row) on a caller-provided connection (or
+    /// transaction), so batches can share one.
+    fn insert_row_on(
+        conn: &rusqlite::Connection,
+        file_path: &str,
+        transfer_syntax: &str,
+        meta: &InstanceMetadata,
+    ) -> Result<()> {
         conn.execute(
             "INSERT OR REPLACE INTO instances (
                 sop_instance_uid, sop_class_uid, transfer_syntax, file_path,
