@@ -96,7 +96,7 @@ pub(super) async fn retrieve(
                     sop_class_uid: si.sop_class_uid,
                     sop_instance_uid: si.sop_instance_uid,
                     transfer_syntax: si.transfer_syntax,
-                    bytes: bytes.into(),
+                    bytes,
                 });
             if tx.blocking_send(result).is_err() {
                 break; // receiver dropped; stop reading

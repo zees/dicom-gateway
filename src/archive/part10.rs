@@ -19,7 +19,7 @@
 //! written before the Part-10 switch.
 
 use anyhow::{anyhow, Context, Result};
-use dicom_object::meta::{FileMetaTable, FileMetaTableBuilder};
+use dicom_object::meta::FileMetaTable;
 use dicom_object::InMemDicomObject;
 use dicom_transfer_syntax_registry::entries::{EXPLICIT_VR_LITTLE_ENDIAN, IMPLICIT_VR_LITTLE_ENDIAN};
 use dicom_transfer_syntax_registry::{TransferSyntaxIndex, TransferSyntaxRegistry};
@@ -31,30 +31,6 @@ use super::metadata::extract_instance_metadata;
 /// Reduce a UID to a filesystem-safe directory/file name component.
 pub(super) fn sanitize_uid(uid: &str) -> String {
     uid.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '.').collect()
-}
-
-/// Wrap a bare dataset (already encoded in `transfer_syntax`) into a Part-10
-/// byte stream: 128-byte preamble + `DICM` + File Meta group + the dataset
-/// copied verbatim. No re-encoding of the dataset occurs, so the exact stored
-/// bytes (including any encapsulated pixel data) are preserved.
-pub(super) fn wrap_part10(
-    dataset: &[u8],
-    transfer_syntax: &str,
-    sop_class_uid: &str,
-    sop_instance_uid: &str,
-) -> Result<Vec<u8>> {
-    let meta = FileMetaTableBuilder::new()
-        .media_storage_sop_class_uid(sop_class_uid)
-        .media_storage_sop_instance_uid(sop_instance_uid)
-        .transfer_syntax(transfer_syntax)
-        .build()
-        .context("Failed to build DICOM File Meta")?;
-    let mut out = Vec::with_capacity(132 + dataset.len() + 64);
-    out.extend_from_slice(&[0u8; 128]); // preamble
-    out.extend_from_slice(b"DICM");
-    meta.write(&mut out).context("Failed to write DICOM File Meta")?;
-    out.extend_from_slice(dataset);
-    Ok(out)
 }
 
 /// If `bytes` is a Part-10 stream (128-byte preamble + `DICM` + File Meta
@@ -73,12 +49,14 @@ fn parse_part10_header(bytes: &[u8]) -> Option<(String, usize)> {
 
 /// Read a stored archive file and return just the bare dataset bytes (the
 /// in-message representation the retrieval paths expect). Part-10 files are
-/// unwrapped; legacy bare files are returned unchanged.
-pub fn read_instance_bytes(path: &Path) -> Result<Vec<u8>> {
-    let bytes = std::fs::read(path)
-        .with_context(|| format!("Cannot read archive file: {}", path.display()))?;
+/// unwrapped via a zero-copy slice; legacy bare files are returned unchanged.
+pub fn read_instance_bytes(path: &Path) -> Result<bytes::Bytes> {
+    let bytes = bytes::Bytes::from(
+        std::fs::read(path)
+            .with_context(|| format!("Cannot read archive file: {}", path.display()))?,
+    );
     Ok(match parse_part10_header(&bytes) {
-        Some((_, offset)) => bytes[offset..].to_vec(),
+        Some((_, offset)) => bytes.slice(offset..),
         None => bytes,
     })
 }

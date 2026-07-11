@@ -17,8 +17,9 @@
 use anyhow::{Context, Result};
 use tracing::{debug, info};
 
-use super::part10::{sanitize_uid, wrap_part10};
+use super::part10::sanitize_uid;
 use super::rows::InstanceMetadata;
+use crate::dicomweb::part10::part10_header;
 use super::ArchiveStore;
 
 impl ArchiveStore {
@@ -37,10 +38,18 @@ impl ArchiveStore {
         let file_path = file_dir.join(format!("{}.dcm", sanitize_uid(&meta.sop_instance_uid)));
         // Persist as a self-describing Part-10 file (preamble + File Meta +
         // dataset) so the transfer syntax lives on disk and the file is readable
-        // by any DICOM tool. The dataset bytes are copied verbatim — no re-encode.
-        let part10 = wrap_part10(raw_bytes, transfer_syntax, &meta.sop_class_uid, &meta.sop_instance_uid)?;
-        std::fs::write(&file_path, &part10)
-            .with_context(|| format!("Cannot write DICOM file: {}", file_path.display()))?;
+        // by any DICOM tool. Two writes — header, then the dataset bytes
+        // verbatim — so the instance is never concatenated in memory and
+        // never re-encoded.
+        let header = part10_header(&meta.sop_class_uid, &meta.sop_instance_uid, transfer_syntax)?;
+        {
+            use std::io::Write;
+            let mut file = std::fs::File::create(&file_path)
+                .with_context(|| format!("Cannot create DICOM file: {}", file_path.display()))?;
+            file.write_all(&header)
+                .and_then(|()| file.write_all(raw_bytes))
+                .with_context(|| format!("Cannot write DICOM file: {}", file_path.display()))?;
+        }
         debug!(path = %file_path.display(), "DICOM file written");
 
         let file_path_str = file_path.to_string_lossy().to_string();

@@ -25,7 +25,7 @@ use tracing::info;
 use crate::backend::tls::{self, OutboundTlsPaths};
 use crate::backend::InstanceData;
 use crate::config::DicomWebConfig;
-use crate::dicomweb::part10::part10_header;
+use crate::dicomweb::part10::instance_part10_header;
 
 /// Fixed multipart boundary. Long and specific enough that a collision with
 /// DICOM payload bytes is not a practical concern.
@@ -75,7 +75,7 @@ impl StowClient {
         // Prologue chunk: part headers + preamble + DICM magic + file meta.
         let mut prologue =
             format!("--{BOUNDARY}\r\nContent-Type: application/dicom\r\n\r\n").into_bytes();
-        prologue.extend_from_slice(&part10_header(instance)?);
+        prologue.extend_from_slice(&instance_part10_header(instance)?);
         let epilogue = format!("\r\n--{BOUNDARY}--\r\n").into_bytes();
 
         // Stream the three chunks; the dataset Bytes chunk shares its buffer

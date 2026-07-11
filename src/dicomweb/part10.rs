@@ -60,24 +60,35 @@ pub(crate) fn parse_part(data: bytes::Bytes) -> Result<InstanceData> {
 
 /// Build the Part-10 header (128-byte preamble, `DICM` magic, File Meta group)
 /// for an instance, synthesized from its SOP identifiers and transfer syntax.
-pub(crate) fn part10_header(instance: &InstanceData) -> Result<Vec<u8>> {
+pub(crate) fn part10_header(
+    sop_class_uid: &str,
+    sop_instance_uid: &str,
+    transfer_syntax: &str,
+) -> Result<Vec<u8>> {
     let meta = FileMetaTableBuilder::new()
-        .media_storage_sop_class_uid(&instance.sop_class_uid)
-        .media_storage_sop_instance_uid(&instance.sop_instance_uid)
-        .transfer_syntax(&instance.transfer_syntax)
+        .media_storage_sop_class_uid(sop_class_uid)
+        .media_storage_sop_instance_uid(sop_instance_uid)
+        .transfer_syntax(transfer_syntax)
         .build()
         .map_err(|e| anyhow!(
-            "Failed to build file meta group for instance {}: {e}",
-            instance.sop_instance_uid,
+            "Failed to build file meta group for instance {sop_instance_uid}: {e}",
         ))?;
     let mut head = Vec::with_capacity(128 + 4 + 256);
     head.extend_from_slice(&[0u8; 128]);
     head.extend_from_slice(DICM_MAGIC);
     meta.write(&mut head).map_err(|e| anyhow!(
-        "Failed to encode file meta group for instance {}: {e}",
-        instance.sop_instance_uid,
+        "Failed to encode file meta group for instance {sop_instance_uid}: {e}",
     ))?;
     Ok(head)
+}
+
+/// [`part10_header`] for an [`InstanceData`].
+pub(crate) fn instance_part10_header(instance: &InstanceData) -> Result<Vec<u8>> {
+    part10_header(
+        &instance.sop_class_uid,
+        &instance.sop_instance_uid,
+        &instance.transfer_syntax,
+    )
 }
 
 #[cfg(test)]
@@ -145,7 +156,7 @@ mod tests {
             transfer_syntax: "1.2.840.10008.1.2".to_string(),
             bytes: bytes::Bytes::from_static(b"raw_dataset_payload"),
         };
-        let mut part = part10_header(&instance).unwrap();
+        let mut part = instance_part10_header(&instance).unwrap();
         part.extend_from_slice(&instance.bytes);
 
         let parsed = parse_part(part.into()).unwrap();

@@ -803,13 +803,13 @@ fn reconcile_indexes_part10_file_with_truncated_pixel_data() {
     let mut dataset = Vec::new();
     obj.write_dataset_with_ts(&mut dataset, &ts).unwrap();
 
-    let part10 = super::part10::wrap_part10(
-        &dataset,
-        EXPLICIT_VR_LITTLE_ENDIAN.uid(),
+    let mut part10 = crate::dicomweb::part10::part10_header(
         "1.2.3",
         "sop.trunc",
+        EXPLICIT_VR_LITTLE_ENDIAN.uid(),
     )
     .unwrap();
+    part10.extend_from_slice(&dataset);
     let file_dir = dir.path().join("study.t").join("series.t");
     std::fs::create_dir_all(&file_dir).unwrap();
     std::fs::write(

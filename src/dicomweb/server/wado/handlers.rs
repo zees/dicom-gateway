@@ -28,7 +28,7 @@ use tracing::{error, info};
 
 use crate::{
     backend::{BackendTrait, InstanceData, InstanceId},
-    dicomweb::part10::part10_header,
+    dicomweb::part10::instance_part10_header,
     dicomweb::server::auth::AuthToken,
     error::GatewayError,
     tui::state::{TransferEntry, TransferProtocol},
@@ -42,7 +42,7 @@ const BOUNDARY: &str = "DICOMwebGatewayBoundary";
 /// The chunks for one multipart part: `[part+Part-10 header, dataset, CRLF]`.
 /// The dataset chunk shares its buffer with the backend (`Bytes` clone).
 fn instance_chunks(instance: &InstanceData) -> anyhow::Result<Vec<Bytes>> {
-    let p10_header = part10_header(instance)?;
+    let p10_header = instance_part10_header(instance)?;
     let mut head = format!(
         "--{BOUNDARY}\r\nContent-Type: application/dicom\r\nContent-Length: {}\r\n\r\n",
         p10_header.len() + instance.bytes.len()
