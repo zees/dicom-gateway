@@ -144,6 +144,99 @@ pub(super) async fn retrieve(
     Ok(rx)
 }
 
+/// Deliver a whole batch of instances over **one** C-STORE association.
+///
+/// The association proposes the deduplicated (SOP class, transfer syntax)
+/// pairs of the batch; each instance is sent with an incrementing message ID
+/// and gets its own outcome. A failed association fails every instance; a
+/// failed sub-operation fails only that instance.
+pub(super) async fn store_batch(
+    config: &Arc<DimseClientConfig>,
+    semaphore: &Arc<Semaphore>,
+    instances: &[InstanceData],
+    token: Option<&str>,
+) -> Vec<Result<()>> {
+    if instances.is_empty() {
+        return Vec::new();
+    }
+    let n = instances.len();
+    let all_err = |msg: String| -> Vec<Result<()>> {
+        (0..n).map(|_| Err(anyhow!("{msg}"))).collect()
+    };
+
+    let _permit = match semaphore.acquire().await {
+        Ok(p) => p,
+        Err(e) => return all_err(format!("connection semaphore closed: {e}")),
+    };
+    let cfg = Arc::clone(config);
+    let tok = token.map(String::from);
+
+    let mut sop_pairs: Vec<(String, String)> = instances
+        .iter()
+        .map(|i| (i.sop_class_uid.clone(), i.transfer_syntax.clone()))
+        .collect();
+    sop_pairs.sort();
+    sop_pairs.dedup();
+
+    let items: Vec<InstanceData> = instances.to_vec(); // Bytes clones — no payload copy
+
+    let joined = tokio::task::spawn_blocking(move || -> Vec<Result<()>> {
+        // TLS and plain associations carry different socket types, hence the
+        // two arms; both feed the same generic delivery loop.
+        if cfg.use_tls_enabled() {
+            match establish_association_cstore_tls(&cfg, &sop_pairs, tok.as_deref()) {
+                Ok(assoc) => deliver_batch(assoc, items),
+                Err(e) => (0..n).map(|_| Err(anyhow!("C-STORE TLS association failed: {e}"))).collect(),
+            }
+        } else {
+            match establish_association_cstore(&cfg, &sop_pairs, tok.as_deref()) {
+                Ok(assoc) => deliver_batch(assoc, items),
+                Err(e) => (0..n).map(|_| Err(anyhow!("C-STORE association failed: {e}"))).collect(),
+            }
+        }
+    })
+    .await;
+
+    joined.unwrap_or_else(|e| all_err(format!("C-STORE batch task failed: {e}")))
+}
+
+/// Send every instance of a batch over one established association.
+fn deliver_batch<S>(mut assoc: ClientAssociation<S>, items: Vec<InstanceData>) -> Vec<Result<()>>
+where S: Read + Write + CloseSocket, ClientAssociation<S>: SyncAssociation<S>
+{
+    let mut outcomes = Vec::with_capacity(items.len());
+    for (idx, instance) in items.into_iter().enumerate() {
+        // Prefer the presentation context negotiated for this instance's
+        // transfer syntax; distinct syntaxes of one SOP class propose
+        // distinct contexts.
+        let pc_id = assoc
+            .presentation_contexts()
+            .iter()
+            .find(|pc| {
+                pc.abstract_syntax == instance.sop_class_uid
+                    && pc.transfer_syntax == instance.transfer_syntax
+            })
+            .map(|pc| pc.id)
+            .or_else(|| find_pc_for_abstract_syntax(&assoc, &instance.sop_class_uid));
+        let outcome = match pc_id {
+            None => Err(anyhow!("No presentation context for {}", instance.sop_class_uid)),
+            Some(pc_id) => execute_cstore(
+                &mut assoc,
+                pc_id,
+                &instance.sop_class_uid,
+                &instance.sop_instance_uid,
+                instance.bytes,
+                (idx as u16).wrapping_add(1),
+                None,
+            )
+            .map_err(anyhow::Error::from),
+        };
+        outcomes.push(outcome);
+    }
+    let _ = assoc.release();
+    outcomes
+}
+
 pub(super) async fn store(
     config: &Arc<DimseClientConfig>,
     semaphore: &Arc<Semaphore>,

@@ -130,8 +130,20 @@ pub async fn store_instances(
     let mut succeeded: Vec<String> = Vec::new();
     let mut failed: Vec<String> = Vec::new();
 
+    // One logical batch: the DIMSE backend delivers all instances over a
+    // single association instead of one association per instance.
+    let mut datas = Vec::with_capacity(instances.len());
+    let mut uid_pairs = Vec::with_capacity(instances.len());
     for StowInstance { data, study_instance_uid, series_instance_uid } in instances {
-        match state.backend.store(&data, token).await {
+        datas.push(data);
+        uid_pairs.push((study_instance_uid, series_instance_uid));
+    }
+    let outcomes = state.backend.store_batch(&datas, token).await;
+
+    for ((data, (study_instance_uid, series_instance_uid)), outcome) in
+        datas.into_iter().zip(uid_pairs).zip(outcomes)
+    {
+        match outcome {
             Ok(()) => {
                 info!(sop_instance = %data.sop_instance_uid, "STOW-RS: stored instance");
                 state.gateway.emit_subscription_event(SubscriptionEvent {

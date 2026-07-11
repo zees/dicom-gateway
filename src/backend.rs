@@ -130,6 +130,11 @@ pub trait BackendTrait: Send + Sync {
     /// `Ok(None)` means the backend has no cheap answer and the caller should
     /// fall back to a generic SOP-class list for association negotiation.
     async fn list_sop_classes(&self, id: &InstanceId, token: Option<&str>) -> Result<Option<Vec<String>>>;
+    /// Store several instances as one logical operation, returning one
+    /// outcome per instance, in order. The DIMSE backend delivers the whole
+    /// batch over a **single** association (instead of one per instance);
+    /// the other backends store sequentially.
+    async fn store_batch(&self, instances: &[InstanceData], token: Option<&str>) -> Vec<Result<()>>;
 }
 
 // ── impl BackendTrait for Backend ──────────────────────────────────────────────
@@ -205,6 +210,22 @@ impl BackendTrait for Backend {
             Backend::Dimse { .. } | Backend::LocalArchive(_) => Ok(None),
             #[cfg(test)]
             Backend::Test { .. } => Ok(None),
+        }
+    }
+
+    async fn store_batch(&self, instances: &[InstanceData], token: Option<&str>) -> Vec<Result<()>> {
+        match self {
+            Backend::Dimse { config, semaphore } =>
+                dimse::store_batch(config, semaphore, instances, token).await,
+            // Sequential per-instance stores; the DICOMweb client reuses its
+            // pooled HTTP connection between them.
+            _ => {
+                let mut outcomes = Vec::with_capacity(instances.len());
+                for instance in instances {
+                    outcomes.push(self.store(instance, token).await);
+                }
+                outcomes
+            }
         }
     }
 }

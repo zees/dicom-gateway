@@ -319,3 +319,106 @@ async fn dimse_backend_retrieve_streams_during_cget() {
     assert!(rx.recv().await.is_none(), "channel must close after the final C-GET-RSP");
     pacs.join().unwrap();
 }
+
+/// `store_batch` must deliver all instances over **one** association: the
+/// destination SCP accepts exactly one connection and counts the C-STOREs.
+/// A per-instance-association implementation would fail instances 2 and 3
+/// (nothing listens after the first accept).
+#[tokio::test(flavor = "multi_thread")]
+async fn dimse_backend_store_batch_uses_one_association() {
+    use std::net::TcpListener;
+
+    use dicom_ul::association::server::ServerAssociationOptions;
+    use dicom_ul::pdu::{PDataValue, PDataValueType, Pdu};
+    use tokio::sync::Semaphore;
+
+    use crate::config::{DimseClientConfig, RetrieveMethod};
+    use crate::dimse::scu::encode::{build_c_store_rsp, parse_c_store_rq_command};
+
+    const CT_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.2";
+    const IMPLICIT_VR_LE: &str = "1.2.840.10008.1.2";
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let dest = std::thread::spawn(move || -> usize {
+        // Accept exactly one association; count received C-STORE-RQs.
+        let (stream, _) = listener.accept().unwrap();
+        drop(listener);
+        let mut assoc = ServerAssociationOptions::new()
+            .ae_title("DEST-SCP")
+            .accept_any()
+            .promiscuous(true)
+            .with_abstract_syntax(CT_STORAGE)
+            .establish(stream)
+            .unwrap();
+        let mut count = 0usize;
+        let mut pending_cmd: Vec<u8> = Vec::new();
+        loop {
+            match assoc.receive() {
+                Ok(Pdu::PData { data }) => {
+                    for pdv in &data {
+                        if pdv.value_type == PDataValueType::Command {
+                            pending_cmd.extend_from_slice(&pdv.data);
+                            if pdv.is_last {
+                                if let Ok((sop_class, sop_instance, msg_id)) =
+                                    parse_c_store_rq_command(&pending_cmd)
+                                {
+                                    count += 1;
+                                    let rsp = build_c_store_rsp(&sop_class, &sop_instance, msg_id, 0x0000);
+                                    let _ = assoc.send(&Pdu::PData {
+                                        data: vec![PDataValue {
+                                            presentation_context_id: pdv.presentation_context_id,
+                                            value_type: PDataValueType::Command,
+                                            is_last: true,
+                                            data: rsp,
+                                        }],
+                                    });
+                                }
+                                pending_cmd.clear();
+                            }
+                        }
+                    }
+                }
+                Ok(Pdu::ReleaseRQ) => { let _ = assoc.send(&Pdu::ReleaseRP); break; }
+                _ => break,
+            }
+        }
+        count
+    });
+
+    let backend = Backend::Dimse {
+        config: Arc::new(DimseClientConfig {
+            host: "127.0.0.1".to_string(),
+            port,
+            calling_ae_title: "GATEWAY".to_string(),
+            called_ae_title: "DEST-SCP".to_string(),
+            max_connections: 1,
+            use_tls: Some(false),
+            tls_server_name: None,
+            tls_ca_cert: None,
+            tls_client_cert: None,
+            tls_client_key: None,
+            retrieve_method: RetrieveMethod::CGet,
+            move_aet: None,
+            move_port: None,
+        }),
+        semaphore: Arc::new(Semaphore::new(1)),
+    };
+
+    let instances: Vec<InstanceData> = (0..3)
+        .map(|i| InstanceData {
+            sop_class_uid: CT_STORAGE.to_string(),
+            sop_instance_uid: format!("1.2.3.4.{i}"),
+            transfer_syntax: IMPLICIT_VR_LE.to_string(),
+            bytes: Default::default(),
+        })
+        .collect();
+
+    let outcomes = backend.store_batch(&instances, None).await;
+    assert_eq!(outcomes.len(), 3);
+    for (i, o) in outcomes.iter().enumerate() {
+        assert!(o.is_ok(), "instance {i} failed: {:?}", o.as_ref().err());
+    }
+    assert_eq!(dest.join().unwrap(), 3, "one association must carry all three instances");
+}
