@@ -83,18 +83,41 @@ pub fn read_instance_bytes(path: &Path) -> Result<Vec<u8>> {
     })
 }
 
+/// Sparse read of the indexed attributes only (stops before PixelData,
+/// skips sequence payloads) — the reconcile indexer never needs more.
+fn sparse_indexed_dataset(dataset: &[u8], ts_uid: &str) -> Result<InMemDicomObject> {
+    use super::metadata::ARCHIVE_INDEXED_TAGS;
+    use crate::dimse::scp::mapping::TAG_TREATMENT_SITE;
+    crate::dimse::scp::pdu::read_sparse_dataset(
+        dataset,
+        ts_uid,
+        ARCHIVE_INDEXED_TAGS,
+        TAG_TREATMENT_SITE,
+    )
+}
+
 /// Decode a stored archive file into an object plus its transfer syntax UID,
 /// used by the reconcile indexer. For Part-10 files the transfer syntax is read
 /// authoritatively from the File Meta group; for legacy bare files it is
-/// inferred via [`decode_bare_dataset`].
+/// inferred via [`decode_bare_dataset`]. Only the indexed attributes are
+/// materialized, so a rebuild costs the per-file header region, not the
+/// archive size; if the sparse read fails, the full decode is retried as a
+/// safety net.
 pub(super) fn decode_stored_dataset(bytes: &[u8]) -> Result<(InMemDicomObject, String)> {
     match parse_part10_header(bytes) {
         Some((ts_uid, offset)) => {
-            let fallback = IMPLICIT_VR_LITTLE_ENDIAN.erased();
-            let ts_obj = TransferSyntaxRegistry.get(&ts_uid).unwrap_or(&fallback);
-            let obj = InMemDicomObject::read_dataset_with_ts(Cursor::new(&bytes[offset..]), ts_obj)
-                .map_err(|e| anyhow!("Failed to decode Part-10 dataset ({ts_uid}): {e}"))?;
-            Ok((obj, ts_uid))
+            let dataset = &bytes[offset..];
+            match sparse_indexed_dataset(dataset, &ts_uid) {
+                Ok(obj) => Ok((obj, ts_uid)),
+                Err(sparse_err) => {
+                    tracing::warn!(error = %sparse_err, "Sparse read failed; retrying with a full decode");
+                    let fallback = IMPLICIT_VR_LITTLE_ENDIAN.erased();
+                    let ts_obj = TransferSyntaxRegistry.get(&ts_uid).unwrap_or(&fallback);
+                    let obj = InMemDicomObject::read_dataset_with_ts(Cursor::new(dataset), ts_obj)
+                        .map_err(|e| anyhow!("Failed to decode Part-10 dataset ({ts_uid}): {e}"))?;
+                    Ok((obj, ts_uid))
+                }
+            }
         }
         None => {
             let (obj, ts) = decode_bare_dataset(bytes)?;
@@ -111,17 +134,16 @@ pub(super) fn decode_stored_dataset(bytes: &[u8]) -> Result<(InMemDicomObject, S
 /// The gateway only stored uncompressed datasets (DIMSE negotiates Explicit /
 /// Implicit VR LE; DICOMWeb STOW datasets whose non-pixel elements are always
 /// Explicit VR LE), so we try Explicit VR LE first, then Implicit VR LE, and
-/// accept the first that both decodes and carries the four required UIDs.
-/// Explicit-first plus that validation makes a wrong guess very unlikely.
+/// accept the first that both reads and carries the four required UIDs — a
+/// mis-decode under the wrong syntax yields garbage tags/lengths and fails
+/// either the read or that validation. Reads are sparse (indexed attributes
+/// only), same as the Part-10 path.
 /// Returns the parsed object and the inferred transfer-syntax UID.
 fn decode_bare_dataset(bytes: &[u8]) -> Result<(InMemDicomObject, &'static str)> {
-    let candidates = [
-        (EXPLICIT_VR_LITTLE_ENDIAN.erased(), EXPLICIT_VR_LITTLE_ENDIAN.uid()),
-        (IMPLICIT_VR_LITTLE_ENDIAN.erased(), IMPLICIT_VR_LITTLE_ENDIAN.uid()),
-    ];
+    let candidates = [EXPLICIT_VR_LITTLE_ENDIAN.uid(), IMPLICIT_VR_LITTLE_ENDIAN.uid()];
     let mut last_err: Option<anyhow::Error> = None;
-    for (ts_obj, ts_uid) in &candidates {
-        match InMemDicomObject::read_dataset_with_ts(std::io::Cursor::new(bytes), ts_obj) {
+    for ts_uid in candidates {
+        match sparse_indexed_dataset(bytes, ts_uid) {
             // Require the mandatory UIDs to be present so a mis-decode under the
             // wrong syntax (which yields garbage) is rejected in favour of the next.
             Ok(obj) if extract_instance_metadata(&obj).is_ok() => return Ok((obj, ts_uid)),

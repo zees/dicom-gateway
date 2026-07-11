@@ -784,6 +784,48 @@ fn reconcile_is_noop_when_index_matches_disk() {
     assert_eq!(store.find_studies(&no_filters()).unwrap().len(), 1);
 }
 
+/// Pins the sparse reconcile read: a Part-10 file truncated inside its
+/// PixelData (which a full parse rejects) must still be indexed — the
+/// indexer only reads the header region.
+#[test]
+fn reconcile_indexes_part10_file_with_truncated_pixel_data() {
+    use dicom_transfer_syntax_registry::entries::EXPLICIT_VR_LITTLE_ENDIAN;
+
+    let (store, dir) = open_temp();
+
+    let mut obj = minimal_dataset("sop.trunc", "1.2.3", "study.t", "series.t");
+    obj.put(dicom_core::DataElement::new(
+        dicom_core::Tag(0x7FE0, 0x0010),
+        VR::OB,
+        dicom_core::PrimitiveValue::from(vec![0u8; 1_000_000]),
+    ));
+    let ts = EXPLICIT_VR_LITTLE_ENDIAN.erased();
+    let mut dataset = Vec::new();
+    obj.write_dataset_with_ts(&mut dataset, &ts).unwrap();
+
+    let part10 = super::part10::wrap_part10(
+        &dataset,
+        EXPLICIT_VR_LITTLE_ENDIAN.uid(),
+        "1.2.3",
+        "sop.trunc",
+    )
+    .unwrap();
+    let file_dir = dir.path().join("study.t").join("series.t");
+    std::fs::create_dir_all(&file_dir).unwrap();
+    std::fs::write(
+        file_dir.join("sop.trunc.dcm"),
+        &part10[..part10.len() - 500_000], // cut inside PixelData
+    )
+    .unwrap();
+
+    let stats = store.reconcile_with_filesystem().unwrap();
+    assert_eq!(stats.added, 1, "truncated PixelData must not block indexing");
+    assert_eq!(stats.errors, 0);
+    let rows = store.get_instance("sop.trunc").unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].transfer_syntax, EXPLICIT_VR_LITTLE_ENDIAN.uid());
+}
+
 #[test]
 fn reconcile_counts_undecodable_file_as_error() {
     let (store, dir) = open_temp();
