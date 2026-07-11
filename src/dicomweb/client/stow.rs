@@ -19,13 +19,13 @@
 
 use anyhow::{anyhow, Result};
 use bytes::Bytes;
-use dicom_object::FileMetaTableBuilder;
 use reqwest::Client;
 use tracing::info;
 
 use crate::backend::tls::{self, OutboundTlsPaths};
 use crate::backend::InstanceData;
 use crate::config::DicomWebConfig;
+use crate::dicomweb::part10::part10_header;
 
 /// Fixed multipart boundary. Long and specific enough that a collision with
 /// DICOM payload bytes is not a practical concern.
@@ -107,28 +107,6 @@ impl StowClient {
         }
         Ok(())
     }
-}
-
-/// Build the Part-10 header (128-byte preamble, `DICM` magic, File Meta group)
-/// for an instance, synthesized from its SOP identifiers and transfer syntax.
-fn part10_header(instance: &InstanceData) -> Result<Vec<u8>> {
-    let meta = FileMetaTableBuilder::new()
-        .media_storage_sop_class_uid(&instance.sop_class_uid)
-        .media_storage_sop_instance_uid(&instance.sop_instance_uid)
-        .transfer_syntax(&instance.transfer_syntax)
-        .build()
-        .map_err(|e| anyhow!(
-            "Failed to build file meta group for instance {}: {e}",
-            instance.sop_instance_uid,
-        ))?;
-    let mut head = Vec::with_capacity(128 + 4 + 256);
-    head.extend_from_slice(&[0u8; 128]);
-    head.extend_from_slice(b"DICM");
-    meta.write(&mut head).map_err(|e| anyhow!(
-        "Failed to encode file meta group for instance {}: {e}",
-        instance.sop_instance_uid,
-    ))?;
-    Ok(head)
 }
 
 #[cfg(test)]
