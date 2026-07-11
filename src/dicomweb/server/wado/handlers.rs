@@ -12,7 +12,6 @@
  */
 //! Axum route handlers for WADO-RS retrieve (PS3.18 §6.5).
 
-use std::io::Cursor;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -22,16 +21,13 @@ use axum::{
     http::{header, StatusCode},
     response::{IntoResponse, Response},
 };
-use dicom_object::{meta::FileMetaTableBuilder, InMemDicomObject};
-use dicom_transfer_syntax_registry::{
-    entries::IMPLICIT_VR_LITTLE_ENDIAN, TransferSyntaxIndex, TransferSyntaxRegistry,
-};
 use tracing::{error, info};
 
 use tokio::sync::mpsc;
 
 use crate::{
     backend::{BackendTrait, InstanceData, InstanceId},
+    dicomweb::part10::part10_header,
     dicomweb::server::auth::AuthToken,
     error::GatewayError,
     tui::state::{TransferEntry, TransferProtocol},
@@ -57,34 +53,19 @@ fn build_multipart_response(results: Vec<InstanceData>) -> Result<Response, Gate
     let mut body: Vec<u8> = Vec::new();
 
     for result in results {
-        let fallback = IMPLICIT_VR_LITTLE_ENDIAN.erased();
-        let ts = TransferSyntaxRegistry
-            .get(&result.transfer_syntax)
-            .unwrap_or(&fallback);
-
-        let obj = InMemDicomObject::read_dataset_with_ts(Cursor::new(&result.bytes), ts)
-            .map_err(|e| GatewayError::DicomParse(e.to_string()))?;
-
-        let file_obj = obj
-            .with_meta(
-                FileMetaTableBuilder::new()
-                    .media_storage_sop_class_uid(&result.sop_class_uid)
-                    .media_storage_sop_instance_uid(&result.sop_instance_uid)
-                    .transfer_syntax(&result.transfer_syntax),
-            )
-            .map_err(|e| GatewayError::DicomParse(e.to_string()))?;
-
-        let mut part_bytes: Vec<u8> = Vec::new();
-        file_obj
-            .write_all(&mut part_bytes)
+        // Part-10 header synthesized from the instance identifiers; the
+        // dataset bytes are appended verbatim in their stored transfer
+        // syntax — no decode/re-encode round trip.
+        let p10_header = part10_header(&result)
             .map_err(|e| GatewayError::DicomParse(e.to_string()))?;
 
         let part_header = format!(
             "--{BOUNDARY}\r\nContent-Type: application/dicom\r\nContent-Length: {}\r\n\r\n",
-            part_bytes.len()
+            p10_header.len() + result.bytes.len()
         );
         body.extend_from_slice(part_header.as_bytes());
-        body.extend_from_slice(&part_bytes);
+        body.extend_from_slice(&p10_header);
+        body.extend_from_slice(&result.bytes);
         body.extend_from_slice(b"\r\n");
     }
 

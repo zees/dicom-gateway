@@ -2,7 +2,6 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
 use dicom_object::InMemDicomObject;
-use dicom_transfer_syntax_registry::entries::IMPLICIT_VR_LITTLE_ENDIAN;
 
 use crate::app_state::AppState;
 use crate::backend::{Backend, InstanceData};
@@ -63,15 +62,6 @@ async fn start_test_server(
 
 fn client() -> reqwest::Client {
     reqwest::Client::new()
-}
-
-fn empty_dataset_bytes() -> Vec<u8> {
-    let ts = IMPLICIT_VR_LITTLE_ENDIAN.erased();
-    let mut bytes = Vec::new();
-    InMemDicomObject::new_empty()
-        .write_dataset_with_ts(&mut bytes, &ts)
-        .unwrap();
-    bytes
 }
 
 // ── Health ───────────────────────────────────────────────────────────────────
@@ -173,11 +163,12 @@ async fn wado_retrieve_study_empty_returns_no_content() {
 
 #[tokio::test]
 async fn wado_retrieve_instance_returns_multipart_response() {
+    let dataset: &[u8] = b"raw_dataset_bytes_marker";
     let instances = vec![InstanceData {
         sop_class_uid: CT_STORAGE.to_string(),
         sop_instance_uid: "1.2.3.4.5".to_string(),
         transfer_syntax: IMPLICIT_VR_LE.to_string(),
-        bytes: empty_dataset_bytes().into(),
+        bytes: dataset.to_vec().into(),
     }];
     let (base, handle, _) = start_test_server(true, vec![], instances).await;
     let resp = client()
@@ -195,6 +186,22 @@ async fn wado_retrieve_instance_returns_multipart_response() {
         .to_str()
         .unwrap();
     assert!(ct.contains("multipart/related"), "expected multipart/related, got: {ct}");
+
+    // The part is a Part-10 file: the meta group reports the stored transfer
+    // syntax and the dataset bytes are forwarded verbatim (no re-encode).
+    let body = resp.bytes().await.unwrap();
+    let header_end = body
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("part headers")
+        + 4;
+    let part_end = body.len() - "\r\n--DICOMwebGatewayBoundary--\r\n".len();
+    let part = &body[header_end..part_end];
+    assert_eq!(&part[128..132], b"DICM");
+    let mut cursor = std::io::Cursor::new(&part[128..]);
+    let meta = dicom_object::FileMetaTable::from_reader(&mut cursor).unwrap();
+    assert_eq!(meta.transfer_syntax(), IMPLICIT_VR_LE);
+    assert_eq!(&part[128 + cursor.position() as usize..], dataset);
     handle.abort();
 }
 
