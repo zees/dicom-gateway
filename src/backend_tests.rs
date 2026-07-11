@@ -209,3 +209,113 @@ async fn dicomweb_backend_store_posts_to_stow() {
         .await
         .unwrap();
 }
+
+// ── DIMSE backend: streaming retrieve ─────────────────────────────────────
+
+/// Pins the streaming behaviour of the DIMSE SCU retrieve: the consumer must
+/// receive the first instance while the C-GET is still in progress. The fake
+/// PACS releases the second sub-operation only after the test has read the
+/// first from the channel — the old collect-then-return implementation
+/// deadlocks here and trips the timeout.
+#[tokio::test(flavor = "multi_thread")]
+async fn dimse_backend_retrieve_streams_during_cget() {
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    use dicom_ul::association::server::ServerAssociationOptions;
+    use dicom_ul::pdu::{PDataValue, PDataValueType, Pdu};
+    use tokio::sync::Semaphore;
+
+    use crate::config::{DimseClientConfig, RetrieveMethod};
+    use crate::dimse::{
+        build_cget_rsp_command, build_cstore_rq_command, STATUS_SUCCESS, STUDY_ROOT_GET,
+    };
+
+    const CT_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.2";
+
+    fn pdu(pc_id: u8, value_type: PDataValueType, data: Vec<u8>) -> Pdu {
+        Pdu::PData {
+            data: vec![PDataValue { presentation_context_id: pc_id, value_type, is_last: true, data }],
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+
+    let pacs = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut assoc = ServerAssociationOptions::new()
+            .accept_called_ae_title()
+            .ae_title("TEST-SCP")
+            .with_abstract_syntax(STUDY_ROOT_GET)
+            .with_abstract_syntax(CT_STORAGE)
+            .establish(stream)
+            .expect("SCP establish");
+
+        let ctxs = assoc.presentation_contexts().to_vec();
+        let get_pc = ctxs.iter().find(|pc| pc.abstract_syntax == STUDY_ROOT_GET).unwrap().id;
+        let ct_pc = ctxs.iter().find(|pc| pc.abstract_syntax == CT_STORAGE).unwrap().id;
+
+        // C-GET-RQ command + identifier
+        let _ = assoc.receive().expect("C-GET-RQ cmd");
+        let _ = assoc.receive().expect("C-GET-RQ identifier");
+
+        // Sub-op 1
+        let cmd = build_cstore_rq_command(CT_STORAGE, 10, "1.2.3.0");
+        assoc.send(&pdu(ct_pc, PDataValueType::Command, cmd)).unwrap();
+        assoc.send(&pdu(ct_pc, PDataValueType::Data, vec![0u8; 4])).unwrap();
+        let _ = assoc.receive().expect("C-STORE-RSP 1");
+
+        // Gate: released only after the consumer has read instance 1.
+        gate_rx.recv().expect("gate");
+
+        // Sub-op 2 + final success
+        let cmd = build_cstore_rq_command(CT_STORAGE, 11, "1.2.3.1");
+        assoc.send(&pdu(ct_pc, PDataValueType::Command, cmd)).unwrap();
+        assoc.send(&pdu(ct_pc, PDataValueType::Data, vec![0u8; 4])).unwrap();
+        let _ = assoc.receive().expect("C-STORE-RSP 2");
+        let rsp = build_cget_rsp_command(STUDY_ROOT_GET, 1, STATUS_SUCCESS, 0, 2, 0, 0);
+        assoc.send(&pdu(get_pc, PDataValueType::Command, rsp)).unwrap();
+        let _ = assoc.receive(); // ReleaseRQ
+        let _ = assoc.send(&Pdu::ReleaseRP);
+    });
+
+    let backend = Backend::Dimse {
+        config: Arc::new(DimseClientConfig {
+            host: "127.0.0.1".to_string(),
+            port,
+            calling_ae_title: "TEST-SCU".to_string(),
+            called_ae_title: "TEST-SCP".to_string(),
+            max_connections: 1,
+            use_tls: Some(false),
+            tls_server_name: None,
+            tls_ca_cert: None,
+            tls_client_cert: None,
+            tls_client_key: None,
+            retrieve_method: RetrieveMethod::CGet,
+            move_aet: None,
+            move_port: None,
+        }),
+        semaphore: Arc::new(Semaphore::new(1)),
+    };
+    let id = InstanceId::Study { study_uid: "1.2.3".to_string() };
+
+    // Timeout covers retrieve() too: the old code drained the whole C-GET
+    // inside retrieve, before handing out the receiver.
+    let (mut rx, first) = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut rx = backend.retrieve(&id, None).await.unwrap();
+        let first = rx.recv().await;
+        (rx, first)
+    })
+    .await
+    .expect("first instance must arrive while the C-GET is still in progress");
+    let first = first.expect("stream ended early").unwrap();
+    assert_eq!(first.sop_instance_uid, "1.2.3.0");
+
+    gate_tx.send(()).unwrap();
+    let second = rx.recv().await.expect("second instance").unwrap();
+    assert_eq!(second.sop_instance_uid, "1.2.3.1");
+    assert!(rx.recv().await.is_none(), "channel must close after the final C-GET-RSP");
+    pacs.join().unwrap();
+}

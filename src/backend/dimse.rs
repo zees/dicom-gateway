@@ -25,20 +25,20 @@ use tokio::sync::{mpsc, Semaphore};
 use crate::config::{aet_implied_port, DimseClientConfig, RetrieveMethod};
 use crate::dimse::scu::{
     cfind::{execute_cfind, find_study_root_pc},
-    cget::{execute_cget, find_study_root_get_pc, CGetResult},
+    cget::{execute_cget_with, find_study_root_get_pc, CGetResult},
     client::{
         establish_association, establish_association_cget, establish_association_cget_tls,
         establish_association_cmove, establish_association_cmove_tls,
         establish_association_cstore, establish_association_cstore_tls,
         establish_association_echo, establish_association_echo_tls, establish_association_tls,
     },
-    cmove::{execute_cmove, find_study_root_move_pc},
+    cmove::{execute_cmove_with, find_study_root_move_pc},
     cstore::{execute_cstore, find_pc_for_abstract_syntax},
     echo::execute_cecho,
     encode::{encode_identifier_dataset, encode_str, encode_uid},
 };
 
-use super::{vec_to_receiver, FindQuery, InstanceData, InstanceId};
+use super::{FindQuery, InstanceData, InstanceId};
 
 impl From<CGetResult> for InstanceData {
     fn from(r: CGetResult) -> Self {
@@ -103,35 +103,45 @@ pub(super) async fn retrieve(
     let cfg = Arc::clone(config);
     let tok = token.map(String::from);
     let id_bytes = instance_id_to_bytes(id);
+    // Bounded channel: each instance is forwarded as its C-STORE sub-operation
+    // arrives, and its acknowledgement waits for the send — a slow consumer
+    // throttles the PACS via DIMSE flow control. Errors (association setup,
+    // mid-transfer failures) are delivered as channel items.
+    let (tx, rx) = mpsc::channel(4);
     tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        let results: Vec<CGetResult> = match &cfg.retrieve_method {
-            RetrieveMethod::CGet => {
-                if cfg.use_tls_enabled() {
-                    do_cget(establish_association_cget_tls(&cfg, tok.as_deref())?, id_bytes)
-                } else {
-                    do_cget(establish_association_cget(&cfg, tok.as_deref())?, id_bytes)
-                }?
+        let _permit = permit; // connection cap held for the whole transfer
+        let mut forward = |r: CGetResult| tx.blocking_send(Ok(r.into())).is_ok();
+        let outcome: Result<()> = (|| {
+            match &cfg.retrieve_method {
+                RetrieveMethod::CGet => {
+                    if cfg.use_tls_enabled() {
+                        do_cget_streaming(establish_association_cget_tls(&cfg, tok.as_deref())?, id_bytes, &mut forward)
+                    } else {
+                        do_cget_streaming(establish_association_cget(&cfg, tok.as_deref())?, id_bytes, &mut forward)
+                    }
+                }
+                RetrieveMethod::CMove => {
+                    let move_aet = cfg.move_aet.clone().ok_or_else(|| {
+                        anyhow!("retrieve_method = \"c_move\" requires move_aet")
+                    })?;
+                    let move_port = cfg.move_port
+                        .or_else(|| aet_implied_port(&move_aet))
+                        .ok_or_else(|| anyhow!(
+                            "C-MOVE: move_port not set and move_aet does not encode a port"
+                        ))?;
+                    if cfg.use_tls_enabled() {
+                        do_cmove_streaming(establish_association_cmove_tls(&cfg, tok.as_deref())?, id_bytes, &move_aet, move_port, forward)
+                    } else {
+                        do_cmove_streaming(establish_association_cmove(&cfg, tok.as_deref())?, id_bytes, &move_aet, move_port, forward)
+                    }
+                }
             }
-            RetrieveMethod::CMove => {
-                let move_aet = cfg.move_aet.clone().ok_or_else(|| {
-                    anyhow!("retrieve_method = \"c_move\" requires move_aet")
-                })?;
-                let move_port = cfg.move_port
-                    .or_else(|| aet_implied_port(&move_aet))
-                    .ok_or_else(|| anyhow!(
-                        "C-MOVE: move_port not set and move_aet does not encode a port"
-                    ))?;
-                if cfg.use_tls_enabled() {
-                    do_cmove(establish_association_cmove_tls(&cfg, tok.as_deref())?, id_bytes, &move_aet, move_port)
-                } else {
-                    do_cmove(establish_association_cmove(&cfg, tok.as_deref())?, id_bytes, &move_aet, move_port)
-                }?
-            }
-        };
-        Ok(vec_to_receiver(results.into_iter().map(InstanceData::from).collect()))
-    })
-    .await?
+        })();
+        if let Err(e) = outcome {
+            let _ = tx.blocking_send(Err(e));
+        }
+    });
+    Ok(rx)
 }
 
 pub(super) async fn store(
@@ -180,27 +190,35 @@ where S: Read + Write + CloseSocket, ClientAssociation<S>: SyncAssociation<S>
     Ok(results)
 }
 
-fn do_cget<S>(mut assoc: ClientAssociation<S>, id_bytes: Vec<u8>) -> Result<Vec<CGetResult>>
+fn do_cget_streaming<S>(
+    mut assoc: ClientAssociation<S>,
+    id_bytes: Vec<u8>,
+    on_instance: &mut dyn FnMut(CGetResult) -> bool,
+) -> Result<()>
 where S: Read + Write + CloseSocket, ClientAssociation<S>: SyncAssociation<S>
 {
     let pc_id = find_study_root_get_pc(&assoc)?;
-    let results = execute_cget(&mut assoc, pc_id, 1, id_bytes)?;
+    execute_cget_with(&mut assoc, pc_id, 1, id_bytes, on_instance)?;
     let _ = assoc.release();
-    Ok(results)
+    Ok(())
 }
 
-fn do_cmove<S>(
+fn do_cmove_streaming<S, F>(
     mut assoc: ClientAssociation<S>,
     id_bytes: Vec<u8>,
     move_aet: &str,
     move_port: u16,
-) -> Result<Vec<CGetResult>>
-where S: Read + Write + CloseSocket, ClientAssociation<S>: SyncAssociation<S>
+    on_instance: F,
+) -> Result<()>
+where
+    S: Read + Write + CloseSocket,
+    ClientAssociation<S>: SyncAssociation<S>,
+    F: FnMut(CGetResult) -> bool + Send,
 {
     let pc_id = find_study_root_move_pc(&assoc)?;
-    let results = execute_cmove(&mut assoc, pc_id, 1, id_bytes, move_aet, move_port)?;
+    execute_cmove_with(&mut assoc, pc_id, 1, id_bytes, move_aet, move_port, on_instance)?;
     let _ = assoc.release();
-    Ok(results)
+    Ok(())
 }
 
 fn do_cstore_single<S>(

@@ -211,8 +211,9 @@ impl BackendTrait for Backend {
 
 // ── Shared helpers ───────────────────────────────────────────────────────────────
 
-/// Wrap a pre-collected `Vec<InstanceData>` in an already-filled channel so that
-/// backends which cannot stream (DicomWeb, Dimse) satisfy the `Receiver` return type.
+/// Wrap a pre-collected `Vec<InstanceData>` in an already-filled channel —
+/// used by the `Test` backend stub (all production backends stream).
+#[cfg(test)]
 fn vec_to_receiver(items: Vec<InstanceData>) -> mpsc::Receiver<Result<InstanceData>> {
     let (tx, rx) = mpsc::channel(items.len().max(1));
     for item in items {
