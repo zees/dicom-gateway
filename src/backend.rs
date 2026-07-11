@@ -205,9 +205,11 @@ impl BackendTrait for Backend {
         match self {
             Backend::DicomWeb { qido, .. } =>
                 dicomweb::list_sop_classes(qido, id, token).await.map(Some),
-            // No metadata-only listing for these backends; callers fall back
-            // to proposing the standard storage SOP classes.
-            Backend::Dimse { .. } | Backend::LocalArchive(_) => Ok(None),
+            Backend::LocalArchive(store) =>
+                archive::list_sop_classes(store, id).await.map(Some),
+            // No metadata-only listing for the DIMSE backend; callers fall
+            // back to proposing the standard storage SOP classes.
+            Backend::Dimse { .. } => Ok(None),
             #[cfg(test)]
             Backend::Test { .. } => Ok(None),
         }

@@ -106,6 +106,23 @@ pub(super) async fn retrieve(
     Ok(rx)
 }
 
+/// Distinct SOP Class UIDs within a retrieve scope, answered from the
+/// SQLite index — the archive is the one backend that knows the stored
+/// classes exactly.
+pub(super) async fn list_sop_classes(
+    store: &Arc<ArchiveStore>,
+    id: &InstanceId,
+) -> Result<Vec<String>> {
+    use crate::archive::ScopeColumn;
+    let store = Arc::clone(store);
+    let (column, uid) = match id {
+        InstanceId::Study { study_uid } => (ScopeColumn::Study, study_uid.clone()),
+        InstanceId::Series { series_uid, .. } => (ScopeColumn::Series, series_uid.clone()),
+        InstanceId::Instance { sop_uid, .. } => (ScopeColumn::Instance, sop_uid.clone()),
+    };
+    tokio::task::spawn_blocking(move || store.list_sop_classes(column, &uid)).await?
+}
+
 pub(super) async fn store(
     store: &Arc<ArchiveStore>,
     instance: &InstanceData,
