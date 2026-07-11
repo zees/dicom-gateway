@@ -16,8 +16,6 @@ use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
 use dicom_object::InMemDicomObject;
-use dicom_transfer_syntax_registry::entries::IMPLICIT_VR_LITTLE_ENDIAN;
-use dicom_transfer_syntax_registry::TransferSyntaxIndex;
 use tokio::sync::mpsc;
 
 use crate::archive::ArchiveStore;
@@ -112,22 +110,19 @@ pub(super) async fn store(
     store: &Arc<ArchiveStore>,
     instance: &InstanceData,
 ) -> Result<()> {
-    use crate::archive::extract_instance_metadata;
+    use crate::archive::{extract_instance_metadata, ARCHIVE_INDEXED_TAGS};
+    use crate::dimse::scp::mapping::TAG_TREATMENT_SITE;
+    use crate::dimse::scp::pdu::read_sparse_dataset;
+
     let store = Arc::clone(store);
     let bytes = instance.bytes.clone();
     let ts = instance.transfer_syntax.clone();
     tokio::task::spawn_blocking(move || -> Result<()> {
-        let obj = {
-            let ts_entry = IMPLICIT_VR_LITTLE_ENDIAN.erased();
-            let ts_obj = dicom_transfer_syntax_registry::TransferSyntaxRegistry
-                .get(&ts)
-                .unwrap_or(&ts_entry);
-            InMemDicomObject::read_dataset_with_ts(
-                std::io::Cursor::new(&bytes),
-                ts_obj,
-            )
-            .map_err(|e| anyhow!("Failed to decode dataset: {e}"))?
-        };
+        // Sparse read: only the indexed attributes are materialized; the
+        // scan stops before PixelData, so indexing costs the header region
+        // of the dataset, not the instance size.
+        let obj = read_sparse_dataset(&bytes, &ts, ARCHIVE_INDEXED_TAGS, TAG_TREATMENT_SITE)
+            .map_err(|e| anyhow!("Failed to decode dataset: {e}"))?;
         let meta = extract_instance_metadata(&obj)?;
         store.store_instance(&bytes, &ts, &meta)?;
         Ok(())

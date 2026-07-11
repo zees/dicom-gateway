@@ -406,6 +406,80 @@ pub(crate) fn extract_transfer_uids(data: &[u8], ts: &str) -> (String, String) {
     (study, series)
 }
 
+/// Read only `wanted` top-level elements from a dataset.
+///
+/// Built on the lazy token reader: every other value — including sequence
+/// contents such as RT Structure Set contour data — is skipped without being
+/// materialized, and the read stops once the top-level tag order passes
+/// `stop_after` or encapsulated PixelData begins. The returned object carries
+/// just the wanted elements: enough for metadata extraction at a cost
+/// proportional to the header region, not the instance size.
+pub(crate) fn read_sparse_dataset(
+    data: &[u8],
+    ts_uid: &str,
+    wanted: &[Tag],
+    stop_after: Tag,
+) -> Result<InMemDicomObject> {
+    use dicom_parser::dataset::{lazy_read::LazyDataSetReader, DataToken, LazyDataToken};
+
+    let ts = TransferSyntaxRegistry.get(ts_uid)
+        .or_else(|| TransferSyntaxRegistry.get(EXPLICIT_VR_LE))
+        .ok_or_else(|| anyhow!("No transfer syntax available for sparse read"))?;
+    let mut reader = LazyDataSetReader::new_with_ts(std::io::Cursor::new(data), ts)
+        .map_err(|e| anyhow!("Failed to open dataset reader: {e}"))?;
+
+    let mut obj = InMemDicomObject::new_empty();
+    let mut depth = 0usize; // only top-level (depth 0) elements are collected
+    let mut want_value = false; // the last top-level header was a wanted tag
+
+    while let Some(token) = reader.advance() {
+        let token = token.map_err(|e| anyhow!("Dataset read error: {e}"))?;
+        match token {
+            LazyDataToken::SequenceStart { tag, .. } => {
+                if depth == 0 && tag > stop_after {
+                    break;
+                }
+                depth += 1;
+                want_value = false;
+            }
+            LazyDataToken::PixelSequenceStart => break, // encapsulated PixelData
+            LazyDataToken::SequenceEnd => depth = depth.saturating_sub(1),
+            LazyDataToken::ElementHeader(header) => {
+                if depth == 0 && header.tag > stop_after {
+                    break;
+                }
+                // SpecificCharacterSet must always be *read*, never skipped:
+                // decoding its CS value is what switches the stateful
+                // decoder's text codec for all subsequent string values.
+                const SPECIFIC_CHARACTER_SET: Tag = Tag(0x0008, 0x0005);
+                want_value = depth == 0
+                    && (header.tag == SPECIFIC_CHARACTER_SET || wanted.contains(&header.tag));
+            }
+            token @ LazyDataToken::LazyValue { .. } => {
+                if want_value {
+                    want_value = false;
+                    let LazyDataToken::LazyValue { header, .. } = &token else { unreachable!() };
+                    let (tag, vr) = (header.tag, header.vr);
+                    if let DataToken::PrimitiveValue(value) = token
+                        .into_owned()
+                        .map_err(|e| anyhow!("Failed to read element value: {e}"))?
+                    {
+                        obj.put(DataElement::new(tag, vr, value));
+                    }
+                } else {
+                    // Consume without materializing (a seek in the source).
+                    token.skip().map_err(|e| anyhow!("Failed to skip element value: {e}"))?;
+                }
+            }
+            token @ LazyDataToken::LazyItemValue { .. } => {
+                token.skip().map_err(|e| anyhow!("Failed to skip item value: {e}"))?;
+            }
+            _ => want_value = false, // ItemStart / ItemEnd
+        }
+    }
+    Ok(obj)
+}
+
 #[cfg(test)]
 mod tests {
     use dicom_core::value::DataSetSequence;
@@ -485,5 +559,89 @@ mod tests {
         let (study, series) = extract_transfer_uids(&bytes, "1.2.3.999.not.a.ts");
         assert_eq!(study, "1.2.3");
         assert_eq!(series, "1.2.3.4");
+    }
+
+    // ── read_sparse_dataset ───────────────────────────────────────────────────
+
+    /// Wanted top-level elements survive; the read stops before PixelData —
+    /// pinned by truncating the encoding inside the pixel payload, which a
+    /// full parse rejects.
+    #[test]
+    fn read_sparse_dataset_extracts_wanted_and_stops_before_pixel_data() {
+        const TREATMENT_SITE: Tag = Tag(0x3010, 0x0077);
+        let mut obj = InMemDicomObject::new_empty();
+        obj.put(uid_elem(Tag(0x0008, 0x0016), "1.2.840.10008.5.1.4.1.1.481.3"));
+        obj.put(uid_elem(Tag(0x0008, 0x0018), "1.2.3.4.5"));
+        obj.put(uid_elem(STUDY_UID, "1.2.3"));
+        obj.put(uid_elem(SERIES_UID, "1.2.3.4"));
+        obj.put(DataElement::new(
+            TREATMENT_SITE,
+            VR::LO,
+            PrimitiveValue::Str("PELVIS".to_string()),
+        ));
+        obj.put(DataElement::new(
+            Tag(0x7FE0, 0x0010),
+            VR::OB,
+            PrimitiveValue::from(vec![0u8; 1_000_000]),
+        ));
+        let bytes = encode_dataset(&obj, EXPLICIT_VR_LE).expect("encode");
+        let truncated = &bytes[..bytes.len() - 500_000];
+
+        let wanted = [
+            Tag(0x0008, 0x0016),
+            Tag(0x0008, 0x0018),
+            STUDY_UID,
+            SERIES_UID,
+            TREATMENT_SITE,
+        ];
+        let sparse =
+            read_sparse_dataset(truncated, EXPLICIT_VR_LE, &wanted, TREATMENT_SITE).unwrap();
+        for tag in wanted {
+            assert_eq!(
+                sparse.element(tag).unwrap().to_str().unwrap(),
+                obj.element(tag).unwrap().to_str().unwrap(),
+                "mismatch at {tag}",
+            );
+        }
+        assert!(sparse.element(Tag(0x7FE0, 0x0010)).is_err(), "PixelData must not be read");
+    }
+
+    /// Sequence payloads (contour-data shaped) are skipped without being
+    /// materialized, and wanted tags *after* the sequence are still found;
+    /// a wanted tag nested inside the sequence must not leak to top level.
+    #[test]
+    fn read_sparse_dataset_skips_sequence_payloads() {
+        const CONTOUR_DATA: Tag = Tag(0x3006, 0x0050);
+        const TREATMENT_SITE: Tag = Tag(0x3010, 0x0077);
+
+        let mut item = InMemDicomObject::new_empty();
+        item.put(DataElement::new(
+            CONTOUR_DATA,
+            VR::DS,
+            PrimitiveValue::Str("1.0\\".repeat(10_000)), // ~40 KB payload
+        ));
+        let mut obj = InMemDicomObject::new_empty();
+        obj.put(uid_elem(STUDY_UID, "1.2.3"));
+        obj.put(DataElement::new(
+            Tag(0x3006, 0x0039), // ROIContourSequence
+            VR::SQ,
+            DataSetSequence::from(vec![item]),
+        ));
+        obj.put(DataElement::new(
+            TREATMENT_SITE,
+            VR::LO,
+            PrimitiveValue::Str("PELVIS".to_string()),
+        ));
+        let bytes = encode_dataset(&obj, EXPLICIT_VR_LE).expect("encode");
+
+        let wanted = [STUDY_UID, CONTOUR_DATA, TREATMENT_SITE];
+        let sparse =
+            read_sparse_dataset(&bytes, EXPLICIT_VR_LE, &wanted, TREATMENT_SITE).unwrap();
+        assert_eq!(sparse.element(STUDY_UID).unwrap().to_str().unwrap().trim(), "1.2.3");
+        assert_eq!(sparse.element(TREATMENT_SITE).unwrap().to_str().unwrap(), "PELVIS");
+        assert!(
+            sparse.element(CONTOUR_DATA).is_err(),
+            "nested sequence value must not be collected at top level"
+        );
     }
 }

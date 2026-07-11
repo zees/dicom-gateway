@@ -79,6 +79,7 @@ pub struct StoredInstance {
     pub transfer_syntax: String,
 }
 
+#[cfg_attr(test, derive(Debug, PartialEq))]
 pub struct InstanceMetadata {
     pub sop_class_uid: String,
     pub sop_instance_uid: String,
