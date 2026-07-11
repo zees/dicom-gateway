@@ -538,3 +538,99 @@ async fn stow_preserves_original_transfer_syntax_and_bytes() {
     assert_eq!(calls[0].bytes, expected_dataset, "dataset must pass through verbatim");
     handle.abort();
 }
+
+/// Pins the streamed response body: the first multipart part must be
+/// readable from the HTTP response while the backend stream is still open.
+/// The feeder releases the second instance only after the client has read
+/// the first part — the old collect-then-respond implementation deadlocks
+/// here and trips the timeout.
+#[tokio::test]
+async fn wado_streams_first_part_before_backend_completes() {
+    use std::time::Duration;
+
+    let (tx, rx) = tokio::sync::mpsc::channel::<anyhow::Result<InstanceData>>(1);
+    let (gate_tx, gate_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let instance = |uid: &str, payload: &'static [u8]| InstanceData {
+        sop_class_uid: CT_STORAGE.to_string(),
+        sop_instance_uid: uid.to_string(),
+        transfer_syntax: IMPLICIT_VR_LE.to_string(),
+        bytes: bytes::Bytes::from_static(payload),
+    };
+
+    tokio::spawn(async move {
+        tx.send(Ok(instance("1.2.3.1", b"FIRST_INSTANCE_PAYLOAD"))).await.unwrap();
+        let _ = gate_rx.await; // released after the client has read part 1
+        tx.send(Ok(instance("1.2.3.2", b"SECOND_INSTANCE_PAYLOAD"))).await.unwrap();
+        // tx drops → backend stream ends → body closes with the delimiter
+    });
+
+    // Hand-built server: the backend needs the gated retrieve stream armed.
+    let store_calls: Arc<Mutex<Vec<InstanceData>>> = Arc::new(Mutex::new(Vec::new()));
+    let backend = Backend::Test {
+        echo_ok: true,
+        find_result: Arc::new(Mutex::new(vec![])),
+        find_fail: false,
+        retrieve_result: Arc::new(Mutex::new(vec![])),
+        store_calls,
+        retrieve_stream: Arc::new(Mutex::new(Some(rx))),
+    };
+    let gateway = GatewayState::new(GatewayConfig {
+        config_name: "test".to_string(),
+        dimse_scp: None,
+        dicomweb_frontend: None,
+        dicomweb_frontend_path: None,
+        dimse_tls: false,
+        dicomweb_tls: false,
+        frontend_tls_cert: None,
+        dimse_scu: None,
+        dicomweb_backend: None,
+        archive: None,
+        auth_enabled: false,
+        fhir_frontend_path: None,
+        fhir_remote_endpoint: None,
+    });
+    let state = Arc::new(AppState::new(backend, gateway, None, 3600));
+    let router = build_router(state, "/dicomweb", None);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let handle = tokio::spawn(async move {
+        axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>())
+            .await
+            .unwrap();
+    });
+
+    // Read chunks until the first part's payload is visible — must happen
+    // while the gate is still closed (backend stream open).
+    let mut resp = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut resp = client()
+            .get(format!("{base}/dicomweb/studies/1.2.3"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let mut seen = Vec::new();
+        while !seen.windows(22).any(|w| w == b"FIRST_INSTANCE_PAYLOAD") {
+            let chunk = resp.chunk().await.unwrap().expect("body ended early");
+            seen.extend_from_slice(&chunk);
+        }
+        resp
+    })
+    .await
+    .expect("first part must be readable while the backend stream is still open");
+
+    gate_tx.send(()).unwrap();
+    let mut rest = Vec::new();
+    while let Some(chunk) = resp.chunk().await.unwrap() {
+        rest.extend_from_slice(&chunk);
+    }
+    assert!(
+        rest.windows(23).any(|w| w == b"SECOND_INSTANCE_PAYLOAD"),
+        "second part missing"
+    );
+    assert!(
+        rest.ends_with(b"--DICOMwebGatewayBoundary--\r\n"),
+        "closing delimiter missing"
+    );
+    handle.abort();
+}

@@ -17,13 +17,14 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use axum::{
+    body::Body,
     extract::{ConnectInfo, Extension, Path, State},
     http::{header, StatusCode},
     response::{IntoResponse, Response},
 };
+use bytes::Bytes;
+use futures_util::StreamExt;
 use tracing::{error, info};
-
-use tokio::sync::mpsc;
 
 use crate::{
     backend::{BackendTrait, InstanceData, InstanceId},
@@ -36,75 +37,138 @@ use crate::{
 
 const BOUNDARY: &str = "DICOMwebGatewayBoundary";
 
-async fn collect_retrieve(
-    retrieve: anyhow::Result<mpsc::Receiver<anyhow::Result<InstanceData>>>,
-) -> Result<Vec<InstanceData>, GatewayError> {
-    let mut rx = retrieve.map_err(|e| GatewayError::Config(e.to_string()))?;
-    let mut results = Vec::new();
-    while let Some(item) = rx.recv().await {
-        results.push(item.map_err(|e| GatewayError::Config(e.to_string()))?);
-    }
-    Ok(results)
+// ─── Streaming multipart response ────────────────────────────────────────────
+
+/// The chunks for one multipart part: `[part+Part-10 header, dataset, CRLF]`.
+/// The dataset chunk shares its buffer with the backend (`Bytes` clone).
+fn instance_chunks(instance: &InstanceData) -> anyhow::Result<Vec<Bytes>> {
+    let p10_header = part10_header(instance)?;
+    let mut head = format!(
+        "--{BOUNDARY}\r\nContent-Type: application/dicom\r\nContent-Length: {}\r\n\r\n",
+        p10_header.len() + instance.bytes.len()
+    )
+    .into_bytes();
+    head.extend_from_slice(&p10_header);
+    Ok(vec![head.into(), instance.bytes.clone(), Bytes::from_static(b"\r\n")])
 }
 
-// ─── Multipart response builder ───────────────────────────────────────────────
+/// Drive a retrieve to a WADO-RS response.
+///
+/// The first instance is awaited before a status code is committed (`None`
+/// → 204, first error → error response); every further instance is streamed
+/// into the body as it arrives from the backend, so time-to-first-byte is
+/// one instance, not the whole transfer. A mid-stream error can no longer
+/// change the status code — it is logged and the body is truncated *without*
+/// the closing delimiter, which multipart consumers detect as an incomplete
+/// response.
+async fn retrieve_response(
+    state: Arc<AppState>,
+    peer_addr: String,
+    token: Option<&str>,
+    id: InstanceId,
+    study_uid: String,
+    series_uid: String,
+) -> Response {
+    let mut rx = match state.backend.retrieve(&id, token).await {
+        Ok(rx) => rx,
+        Err(e) => {
+            error!(error = %e, "WADO-RS retrieve failed");
+            return GatewayError::Config(e.to_string()).into_response();
+        }
+    };
 
-fn build_multipart_response(results: Vec<InstanceData>) -> Result<Response, GatewayError> {
-    let mut body: Vec<u8> = Vec::new();
+    // Peek the first instance before committing the status code.
+    let first = match rx.recv().await {
+        None => return StatusCode::NO_CONTENT.into_response(),
+        Some(Err(e)) => {
+            error!(error = %e, "WADO-RS retrieve failed");
+            return GatewayError::Config(e.to_string()).into_response();
+        }
+        Some(Ok(instance)) => instance,
+    };
 
-    for result in results {
-        // Part-10 header synthesized from the instance identifiers; the
-        // dataset bytes are appended verbatim in their stored transfer
-        // syntax — no decode/re-encode round trip.
-        let p10_header = part10_header(&result)
-            .map_err(|e| GatewayError::DicomParse(e.to_string()))?;
-
-        let part_header = format!(
-            "--{BOUNDARY}\r\nContent-Type: application/dicom\r\nContent-Length: {}\r\n\r\n",
-            p10_header.len() + result.bytes.len()
-        );
-        body.extend_from_slice(part_header.as_bytes());
-        body.extend_from_slice(&p10_header);
-        body.extend_from_slice(&result.bytes);
-        body.extend_from_slice(b"\r\n");
+    enum BodyState {
+        Next(Option<InstanceData>),
+        Done,
     }
 
-    body.extend_from_slice(format!("--{BOUNDARY}--\r\n").as_bytes());
-
-    let content_type = format!(
-        "multipart/related; type=\"application/dicom\"; boundary=\"{BOUNDARY}\""
-    );
-    Ok((
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, content_type)],
-        body,
+    let ctx = (state, study_uid, series_uid, peer_addr);
+    let body_stream = futures_util::stream::unfold(
+        (BodyState::Next(Some(first)), rx, ctx),
+        |(body_state, mut rx, ctx)| async move {
+            let chunks: Vec<Bytes>;
+            let next_state = match body_state {
+                BodyState::Done => return None,
+                BodyState::Next(pending) => {
+                    let instance = match pending {
+                        Some(i) => Some(i),
+                        None => match rx.recv().await {
+                            Some(Ok(i)) => Some(i),
+                            Some(Err(e)) => {
+                                // Headers already sent: log and truncate the
+                                // body (no closing delimiter).
+                                error!(error = %e, "WADO-RS retrieve stream error; truncating response");
+                                return None;
+                            }
+                            None => None,
+                        },
+                    };
+                    match instance {
+                        None => {
+                            chunks = vec![Bytes::from(format!("--{BOUNDARY}--\r\n"))];
+                            BodyState::Done
+                        }
+                        Some(instance) => match instance_chunks(&instance) {
+                            Ok(c) => {
+                                record_wado_outgoing(&ctx.0, &instance, &ctx.1, &ctx.2, &ctx.3);
+                                chunks = c;
+                                BodyState::Next(None)
+                            }
+                            Err(e) => {
+                                error!(error = %e, "WADO-RS part synthesis failed; truncating response");
+                                return None;
+                            }
+                        },
+                    }
+                }
+            };
+            let items: Vec<Result<Bytes, std::convert::Infallible>> =
+                chunks.into_iter().map(Ok).collect();
+            Some((futures_util::stream::iter(items), (next_state, rx, ctx)))
+        },
     )
-        .into_response())
+    .flatten();
+
+    let content_type =
+        format!("multipart/related; type=\"application/dicom\"; boundary=\"{BOUNDARY}\"");
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, content_type)
+        .body(Body::from_stream(body_stream))
+        .expect("static response parts are valid")
 }
 
 // ─── Outgoing transfer recording ─────────────────────────────────────────────
 
 fn record_wado_outgoing(
     state: &AppState,
-    results: &[InstanceData],
+    result: &InstanceData,
     study_uid: &str,
     series_uid: &str,
     peer_addr: &str,
 ) {
-    for result in results {
-        state.gateway.push_outgoing(TransferEntry {
-            seq: state.gateway.next_seq(),
-            sop_instance_uid: result.sop_instance_uid.clone(),
-            sop_class_uid: result.sop_class_uid.clone(),
-            study_instance_uid: study_uid.to_string(),
-            series_instance_uid: series_uid.to_string(),
-            peer_aet: String::new(),
-            peer_addr: peer_addr.to_string(),
-            incoming: false,
-            protocol: TransferProtocol::DicomWeb,
-            time: SystemTime::now(),
-        });
-    }
+    state.gateway.push_outgoing(TransferEntry {
+        seq: state.gateway.next_seq(),
+        sop_instance_uid: result.sop_instance_uid.clone(),
+        sop_class_uid: result.sop_class_uid.clone(),
+        study_instance_uid: study_uid.to_string(),
+        series_instance_uid: series_uid.to_string(),
+        peer_aet: String::new(),
+        peer_addr: peer_addr.to_string(),
+        incoming: false,
+        protocol: TransferProtocol::DicomWeb,
+        time: SystemTime::now(),
+    });
 }
 
 // ─── Route handlers ───────────────────────────────────────────────────────────
@@ -116,20 +180,9 @@ pub async fn retrieve_study(
     Path(study_uid): Path<String>,
 ) -> Response {
     info!(study_uid = %study_uid, "WADO-RS: retrieve study");
-    let peer_addr = addr.to_string();
     let token = auth.as_ref().map(|t| t.0.as_str());
     let id = InstanceId::Study { study_uid: study_uid.clone() };
-    let results = match collect_retrieve(state.backend.retrieve(&id, token).await).await {
-        Err(e) => { error!(error = %e, "WADO-RS study retrieve failed"); return e.into_response(); }
-        Ok(r) => r,
-    };
-    if results.is_empty() { return StatusCode::NO_CONTENT.into_response(); }
-    info!(count = results.len(), "WADO-RS study retrieve: {} instances", results.len());
-    record_wado_outgoing(&state, &results, &study_uid, "", &peer_addr);
-    match build_multipart_response(results) {
-        Ok(r) => r,
-        Err(e) => { error!(error = %e, "Failed to build WADO-RS response"); e.into_response() }
-    }
+    retrieve_response(state, addr.to_string(), token, id, study_uid, String::new()).await
 }
 
 pub async fn retrieve_series(
@@ -139,20 +192,9 @@ pub async fn retrieve_series(
     Path((study_uid, series_uid)): Path<(String, String)>,
 ) -> Response {
     info!(study_uid = %study_uid, series_uid = %series_uid, "WADO-RS: retrieve series");
-    let peer_addr = addr.to_string();
     let token = auth.as_ref().map(|t| t.0.as_str());
     let id = InstanceId::Series { study_uid: study_uid.clone(), series_uid: series_uid.clone() };
-    let results = match collect_retrieve(state.backend.retrieve(&id, token).await).await {
-        Err(e) => { error!(error = %e, "WADO-RS series retrieve failed"); return e.into_response(); }
-        Ok(r) => r,
-    };
-    if results.is_empty() { return StatusCode::NO_CONTENT.into_response(); }
-    info!(count = results.len(), "WADO-RS series retrieve: {} instances", results.len());
-    record_wado_outgoing(&state, &results, &study_uid, &series_uid, &peer_addr);
-    match build_multipart_response(results) {
-        Ok(r) => r,
-        Err(e) => { error!(error = %e, "Failed to build WADO-RS response"); e.into_response() }
-    }
+    retrieve_response(state, addr.to_string(), token, id, study_uid, series_uid).await
 }
 
 pub async fn retrieve_instance(
@@ -162,18 +204,11 @@ pub async fn retrieve_instance(
     Path((study_uid, series_uid, sop_uid)): Path<(String, String, String)>,
 ) -> Response {
     info!(study_uid = %study_uid, series_uid = %series_uid, sop_uid = %sop_uid, "WADO-RS: retrieve instance");
-    let peer_addr = addr.to_string();
     let token = auth.as_ref().map(|t| t.0.as_str());
-    let id = InstanceId::Instance { study_uid: study_uid.clone(), series_uid: series_uid.clone(), sop_uid };
-    let results = match collect_retrieve(state.backend.retrieve(&id, token).await).await {
-        Err(e) => { error!(error = %e, "WADO-RS instance retrieve failed"); return e.into_response(); }
-        Ok(r) => r,
+    let id = InstanceId::Instance {
+        study_uid: study_uid.clone(),
+        series_uid: series_uid.clone(),
+        sop_uid,
     };
-    if results.is_empty() { return StatusCode::NO_CONTENT.into_response(); }
-    info!(count = results.len(), "WADO-RS instance retrieve: {} instances", results.len());
-    record_wado_outgoing(&state, &results, &study_uid, &series_uid, &peer_addr);
-    match build_multipart_response(results) {
-        Ok(r) => r,
-        Err(e) => { error!(error = %e, "Failed to build WADO-RS response"); e.into_response() }
-    }
+    retrieve_response(state, addr.to_string(), token, id, study_uid, series_uid).await
 }
