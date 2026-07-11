@@ -405,11 +405,17 @@ fn build_scp_backend(config: &config::Config, gateway: &Arc<GatewayState>) -> Re
             let dw = config.dicomweb.as_ref()
                 .ok_or_else(|| anyhow!("[dicomweb] section missing"))?;
             info!("Backend: DICOMWeb — {}", dw.base_url);
+            // One HTTP client shared across QIDO / WADO / STOW / echo: one
+            // connection pool, so TCP+TLS connections are reused between the
+            // request kinds and HTTP/2 can multiplex parallel GETs.
+            let http = crate::dicomweb::client::build_http_client(dw)
+                .map_err(|e| anyhow!("Failed to build DICOMWeb HTTP client: {e}"))?;
             Ok(Backend::DicomWeb {
                 config: Arc::new(dw.clone()),
-                qido: Arc::new(QidoClient::new(dw)),
-                wado: Arc::new(WadoClient::new(dw)),
-                stow: Arc::new(StowClient::new(dw)),
+                qido: Arc::new(QidoClient::with_client(dw, http.clone())),
+                wado: Arc::new(WadoClient::with_client(dw, http.clone())),
+                stow: Arc::new(StowClient::with_client(dw, http.clone())),
+                http,
             })
         }
         BackendMode::Dimse => {

@@ -28,11 +28,13 @@ fn dw_cfg(base_url: String) -> DicomWebConfig {
 }
 
 fn dicomweb_backend(cfg: &DicomWebConfig) -> Backend {
+    let http = crate::dicomweb::client::build_http_client(cfg).unwrap();
     Backend::DicomWeb {
         config: Arc::new(cfg.clone()),
-        qido: Arc::new(QidoClient::new(cfg)),
-        wado: Arc::new(WadoClient::new(cfg)),
-        stow: Arc::new(StowClient::new(cfg)),
+        qido: Arc::new(QidoClient::with_client(cfg, http.clone())),
+        wado: Arc::new(WadoClient::with_client(cfg, http.clone())),
+        stow: Arc::new(StowClient::with_client(cfg, http.clone())),
+        http,
     }
 }
 

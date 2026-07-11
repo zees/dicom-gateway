@@ -38,13 +38,14 @@ pub struct StowClient {
 }
 
 impl StowClient {
+    /// Convenience constructor building a dedicated HTTP client.
+    /// Prefer [`StowClient::with_client`] with a shared client in production.
     pub fn new(cfg: &DicomWebConfig) -> Self {
-        let client = tls::build_reqwest_client(OutboundTlsPaths {
-            ca_cert: cfg.tls_ca_cert.as_deref(),
-            client_cert: cfg.tls_client_cert.as_deref(),
-            client_key: cfg.tls_client_key.as_deref(),
-        })
-        .expect("Failed to build STOW-RS HTTP client");
+        let client = super::build_http_client(cfg).expect("Failed to build STOW-RS HTTP client");
+        Self::with_client(cfg, client)
+    }
+
+    pub fn with_client(cfg: &DicomWebConfig, client: reqwest::Client) -> Self {
         Self {
             base_url: cfg.base_url.trim_end_matches('/').to_string(),
             client,

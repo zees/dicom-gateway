@@ -92,6 +92,9 @@ pub enum Backend {
         qido: Arc<QidoClient>,
         wado: Arc<WadoClient>,
         stow: Arc<StowClient>,
+        /// Shared HTTP client (same pool as the QIDO/WADO/STOW clients);
+        /// used directly for the echo health check.
+        http: reqwest::Client,
     },
     /// Reach a PACS via DIMSE SCU (used by DICOMWeb HTTP frontend or DIMSE SCP proxy).
     Dimse {
@@ -138,7 +141,7 @@ pub trait BackendTrait: Send + Sync {
 impl BackendTrait for Backend {
     async fn echo(&self) -> Result<()> {
         match self {
-            Backend::DicomWeb { config, .. } => dicomweb::echo(config).await,
+            Backend::DicomWeb { config, http, .. } => dicomweb::echo(config, http).await,
             Backend::Dimse { config, semaphore } => dimse::echo(config, semaphore).await,
             Backend::LocalArchive(store) => archive::echo(store).await,
             #[cfg(test)]

@@ -13,7 +13,7 @@
 //! Maps C-FIND identifier attributes ↔ QIDO-RS query parameters.
 
 use anyhow::Result;
-use dicom_core::{DataElement, PrimitiveValue, Tag, VR};
+use dicom_core::{header::Header, DataElement, PrimitiveValue, Tag, VR};
 use dicom_object::InMemDicomObject;
 
 // ── DICOM tag constants ───────────────────────────────────────────────────────
@@ -123,6 +123,33 @@ pub fn cfind_to_qido_params(identifier: &InMemDicomObject) -> Vec<(Tag, String)>
                 None
             }
         })
+        .collect()
+}
+
+/// Tags the C-FIND identifier requests without filtering on them (empty or
+/// bare-wildcard value), mapped to QIDO-RS `includefield` parameters so the
+/// response carries the attributes the SCU asked for — not just the server's
+/// default attribute set. Unlike [`cfind_to_qido_params`], this walks every
+/// identifier element, so attributes outside the known filter list (e.g.
+/// NumberOfSeriesRelatedInstances) are requested too.
+///
+/// QueryRetrieveLevel and SpecificCharacterSet are query mechanics, not
+/// return keys; sequence elements are skipped (no string value to inspect).
+pub fn cfind_to_qido_include_fields(identifier: &InMemDicomObject) -> Vec<Tag> {
+    identifier
+        .iter()
+        .filter(|e| {
+            e.tag() != TAG_QUERY_RETRIEVE_LEVEL
+                && e.tag() != TAG_SPECIFIC_CHAR_SET
+                && e.vr() != VR::SQ
+        })
+        .filter(|e| {
+            e.value()
+                .to_str()
+                .map(|v| !is_filter_value(&v))
+                .unwrap_or(false)
+        })
+        .map(|e| e.tag())
         .collect()
 }
 
@@ -240,6 +267,30 @@ mod tests {
     fn cfind_to_qido_params_absent_tag_not_in_output() {
         let obj = InMemDicomObject::new_empty();
         assert!(cfind_to_qido_params(&obj).is_empty());
+    }
+
+    // ── cfind_to_qido_include_fields ──────────────────────────────────────────
+
+    #[test]
+    fn include_fields_covers_requested_but_empty_attributes() {
+        let obj = obj_with(&[
+            (TAG_QUERY_RETRIEVE_LEVEL, VR::CS, "STUDY"),  // mechanics → excluded
+            (TAG_PATIENT_NAME, VR::PN, "Doe^John"),       // filter → excluded
+            (TAG_STUDY_DESCRIPTION, VR::LO, ""),          // requested → included
+            (TAG_MODALITIES_IN_STUDY, VR::CS, "*"),       // bare wildcard → included
+            (TAG_NUM_SERIES_INSTANCES, VR::IS, ""),       // outside filter list → included
+        ]);
+        let includes = cfind_to_qido_include_fields(&obj);
+        assert!(!includes.contains(&TAG_QUERY_RETRIEVE_LEVEL));
+        assert!(!includes.contains(&TAG_PATIENT_NAME));
+        assert!(includes.contains(&TAG_STUDY_DESCRIPTION));
+        assert!(includes.contains(&TAG_MODALITIES_IN_STUDY));
+        assert!(includes.contains(&TAG_NUM_SERIES_INSTANCES));
+    }
+
+    #[test]
+    fn include_fields_empty_identifier_yields_none() {
+        assert!(cfind_to_qido_include_fields(&InMemDicomObject::new_empty()).is_empty());
     }
 
     // ── qido_match_to_cfind_dataset ───────────────────────────────────────────

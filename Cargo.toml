@@ -29,7 +29,7 @@ dicom-json = "0.10"
 
 # HTTP client for WADO-RS / QIDO-RS / STOW-RS (own clients in src/dicomweb/client/*)
 # "query" was previously unified in transitively via dicom-web (now removed).
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream", "json", "query"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream", "json", "query", "gzip"] }
 futures-util = "0.3"
 # SIMD substring search for the WADO-RS multipart boundary scanner
 memchr = "2"

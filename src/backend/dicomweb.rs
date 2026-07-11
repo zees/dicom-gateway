@@ -24,7 +24,9 @@ use crate::config::DicomWebConfig;
 use crate::dicomweb::client::{
     echo::echo_dicomweb, qido::QidoClient, stow::StowClient, wado::WadoClient,
 };
-use crate::dimse::scp::mapping::{cfind_to_qido_params, qido_match_to_cfind_dataset};
+use crate::dimse::scp::mapping::{
+    cfind_to_qido_include_fields, cfind_to_qido_params, qido_match_to_cfind_dataset,
+};
 
 use super::{FindQuery, InstanceData, InstanceId};
 
@@ -33,8 +35,8 @@ const SERIES_UID_TAG: Tag = Tag(0x0020, 0x000E);
 const SOP_INSTANCE_UID_TAG: Tag = Tag(0x0008, 0x0018);
 const SOP_CLASS_UID_TAG: Tag = Tag(0x0008, 0x0016);
 
-pub(super) async fn echo(config: &Arc<DicomWebConfig>) -> Result<()> {
-    echo_dicomweb(config).await?;
+pub(super) async fn echo(config: &Arc<DicomWebConfig>, http: &reqwest::Client) -> Result<()> {
+    echo_dicomweb(config, http).await?;
     Ok(())
 }
 
@@ -59,7 +61,7 @@ async fn qido_instances_for(
             (SOP_INSTANCE_UID_TAG, sop_uid.clone()),
         ],
     };
-    qido.query_instances(&filters, token).await
+    qido.query_instances(&filters, &[], token).await
 }
 
 fn uid_values(instances: &[InMemDicomObject], tag: Tag) -> Vec<String> {
@@ -91,6 +93,9 @@ pub(super) async fn find(
     token: Option<&str>,
 ) -> Result<Vec<InMemDicomObject>> {
     let filters = cfind_to_qido_params(&query.identifier);
+    // Requested-but-empty attributes become includefield params so the SCU
+    // gets the return keys it asked for in one round trip.
+    let includes = cfind_to_qido_include_fields(&query.identifier);
     let level = query.level.as_str();
     let resp_level = match level {
         "PATIENT" => "STUDY",
@@ -98,12 +103,12 @@ pub(super) async fn find(
         other     => other,
     };
     let matches = match level {
-        "STUDY" | "PATIENT" => qido.query_studies(&filters, token).await?,
-        "SERIES"            => qido.query_series(&filters, token).await?,
-        "IMAGE"             => qido.query_instances(&filters, token).await?,
+        "STUDY" | "PATIENT" => qido.query_studies(&filters, &includes, token).await?,
+        "SERIES"            => qido.query_series(&filters, &includes, token).await?,
+        "IMAGE"             => qido.query_instances(&filters, &includes, token).await?,
         other => {
             warn!(level = other, "Unknown QR level; defaulting to STUDY");
-            qido.query_studies(&filters, token).await?
+            qido.query_studies(&filters, &includes, token).await?
         }
     };
     matches
