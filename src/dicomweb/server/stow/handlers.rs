@@ -17,13 +17,12 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use axum::{
-    body::Bytes,
+    body::Body,
     extract::{ConnectInfo, Extension, State},
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
-use futures_util::stream::once;
 use tracing::{error, info, warn};
 
 use crate::{
@@ -44,14 +43,15 @@ struct StowInstance {
 
 /// Parse the multipart body into instances.
 ///
-/// Only the File Meta group of each part is decoded; the dataset bytes are
-/// forwarded verbatim in their **original** transfer syntax (the backends
-/// store/propose that syntax faithfully). Study/Series UIDs for the
-/// subscription event and transfer log come from an early-terminating token
-/// read that stops long before PixelData.
+/// The request body is parsed **as it arrives** (no full-body buffering);
+/// only the File Meta group of each part is decoded and the dataset bytes
+/// are forwarded verbatim in their **original** transfer syntax (the
+/// backends store/propose that syntax faithfully). Study/Series UIDs for
+/// the subscription event and transfer log come from an early-terminating
+/// token read that stops long before PixelData.
 async fn parse_instances(
     content_type: &str,
-    body: Bytes,
+    body: Body,
 ) -> Result<Vec<StowInstance>, GatewayError> {
     // multer::parse_boundary only accepts multipart/form-data; DICOM STOW-RS uses
     // multipart/related, so extract the boundary parameter directly.
@@ -64,8 +64,7 @@ async fn parse_instances(
         })
         .ok_or_else(|| GatewayError::Config("Missing boundary in Content-Type".to_string()))?;
 
-    let stream = once(async move { Ok::<Bytes, std::io::Error>(body) });
-    let mut mp = multer::Multipart::new(stream, boundary);
+    let mut mp = multer::Multipart::new(body.into_data_stream(), boundary);
 
     let mut instances = Vec::new();
 
@@ -98,7 +97,7 @@ pub async fn store_instances(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Extension(auth): Extension<Option<AuthToken>>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Response {
     info!("STOW-RS: store instances");
 
