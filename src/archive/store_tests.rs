@@ -870,3 +870,35 @@ fn reconcile_counts_undecodable_file_as_error() {
     assert_eq!(stats.errors, 1);
     assert!(store.get_instance("sop.ok").unwrap().len() == 1);
 }
+
+/// Ignored micro-benchmark for plan-10's verification: rebuild the index over
+/// 200 x 1 MiB Part-10 files and print the wall clock (run with
+/// `cargo test --release bench_reconcile_200_files -- --ignored --nocapture`).
+/// Measured ~99 ms (~0.5 ms/file) after the sparse-read switch — parallel
+/// reconcile indexing (plan-10 change 6) stays deferred.
+#[test]
+#[ignore]
+fn bench_reconcile_200_files() {
+    use dicom_transfer_syntax_registry::entries::EXPLICIT_VR_LITTLE_ENDIAN;
+    let (store, dir) = open_temp();
+    let ts = EXPLICIT_VR_LITTLE_ENDIAN.erased();
+    for i in 0..200 {
+        let mut obj = minimal_dataset(&format!("sop.{i}"), "1.2.3", "study.b", "series.b");
+        obj.put(dicom_core::DataElement::new(
+            dicom_core::Tag(0x7FE0, 0x0010), VR::OB,
+            dicom_core::PrimitiveValue::from(vec![0u8; 1_048_576])));
+        let mut dataset = Vec::new();
+        obj.write_dataset_with_ts(&mut dataset, &ts).unwrap();
+        let meta = minimal_meta(&format!("sop.{i}"), "1.2.3", "study.b", "series.b");
+        store.store_instance(&dataset, EXPLICIT_VR_LITTLE_ENDIAN.uid(), &meta).unwrap();
+    }
+    // wipe the index, keep the files
+    {
+        let (store2, _) = (ArchiveStore::open(dir.path().to_path_buf()).unwrap(), ());
+        for i in 0..200 { store2.delete_instance(&format!("sop.{i}")).unwrap(); }
+        let start = std::time::Instant::now();
+        let stats = store2.reconcile_with_filesystem().unwrap();
+        eprintln!("BENCH reconcile: added={} in {:?}", stats.added, start.elapsed());
+        assert_eq!(stats.added, 200);
+    }
+}
