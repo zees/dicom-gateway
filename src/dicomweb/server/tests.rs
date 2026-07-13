@@ -867,3 +867,33 @@ async fn fhir_subscription_search_filters_by_params() {
     assert_eq!(bad.status().as_u16(), 400);
     handle.abort();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fhir_subscription_list_supports_count_and_fullurl() {
+    let (base, handle, _dir) = start_fhir_test_server("/fhir").await;
+    let sub_url = format!("{base}/fhir/Subscription");
+    for _ in 0..3 {
+        let resp = client().post(&sub_url).json(&subscription_json(true)).send().await.unwrap();
+        assert_eq!(resp.status().as_u16(), 201);
+    }
+
+    // _count truncates the page but total stays the full match count
+    let page: serde_json::Value = client()
+        .get(format!("{sub_url}?_count=2"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(page["total"], 3);
+    assert_eq!(page["entry"].as_array().unwrap().len(), 2);
+
+    // every entry carries an absolute, fetchable fullUrl
+    let full_url = page["entry"][0]["fullUrl"].as_str().expect("fullUrl present");
+    let id = page["entry"][0]["resource"]["id"].as_str().unwrap();
+    assert_eq!(full_url, &format!("{base}/fhir/Subscription/{id}"));
+    let read = client().get(full_url).send().await.unwrap();
+    assert_eq!(read.status().as_u16(), 200);
+    handle.abort();
+}

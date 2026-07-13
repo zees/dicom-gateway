@@ -87,6 +87,27 @@ fn parse_subscription_criteria(criteria: &str) -> Result<&str, String> {
             SUPPORTED_RESOURCE_TYPES.join(", ")
         ));
     }
+
+    // Reject criteria params the event matcher cannot evaluate. Accepting
+    // them would store a subscription that never fires — fail at create
+    // instead so the client learns immediately.
+    let supported_params: &[&str] = match resource {
+        "ImagingStudy" => &["patient", "subject", "_id", "identifier"],
+        _ => &["_id", "identifier"],
+    };
+    for pair in criteria[idx + 1..].split('&') {
+        if pair.is_empty() { continue; }
+        let Some((key, _)) = pair.split_once('=') else {
+            return Err(format!("Subscription.criteria has a malformed parameter \"{pair}\""));
+        };
+        let key = key.trim();
+        if !supported_params.contains(&key) {
+            return Err(format!(
+                "Subscription.criteria parameter \"{key}\" is not supported for {resource} — supported: {}",
+                supported_params.join(", ")
+            ));
+        }
+    }
     Ok(resource)
 }
 
@@ -110,7 +131,11 @@ fn subscription_to_row(sub: &Subscription, id: &str) -> SubscriptionRow {
         .unwrap_or(0);
     SubscriptionRow {
         id: id.to_string(),
-        status: "requested".to_string(),
+        // The delivery task runs whenever the FHIR frontend is mounted, so a
+        // validated subscription is live immediately: activate at create
+        // rather than leaving clients polling a "requested" that only flips
+        // on the next ingest event.
+        status: "active".to_string(),
         criteria: sub.criteria.clone(),
         reason: sub.reason.clone(),
         endpoint: sub.channel.endpoint.clone(),
@@ -142,8 +167,24 @@ fn row_to_subscription(row: &SubscriptionRow) -> Subscription {
 
 // ── Criteria matching ─────────────────────────────────────────────────────────
 
+/// Extract the value from a FHIR token (`system|value` or bare `value`),
+/// additionally stripping a `urn:oid:` prefix (used in study identifiers).
+fn token_value(token: &str) -> &str {
+    let after_pipe = token.rfind('|').map_or(token, |p| &token[p + 1..]);
+    after_pipe.strip_prefix("urn:oid:").unwrap_or(after_pipe).trim()
+}
+
 /// Returns true when `criteria` matches the given study/patient.
-pub fn matches_criteria(criteria: &str, study_uid: &str, patient_id: &str) -> bool {
+///
+/// `patient_id` is the sanitized FHIR Patient id (used for `_id` and
+/// reference params); `raw_patient_id` is the unmodified DICOM PatientID
+/// (used for `identifier` tokens, which carry the raw value).
+pub fn matches_criteria(
+    criteria: &str,
+    study_uid: &str,
+    patient_id: &str,
+    raw_patient_id: &str,
+) -> bool {
     let (resource_type, query) = match criteria.split_once('?') {
         Some((rt, q)) => (rt, Some(q)),
         None => (criteria, None),
@@ -167,6 +208,12 @@ pub fn matches_criteria(criteria: &str, study_uid: &str, patient_id: &str) -> bo
                             return false;
                         }
                     }
+                    // e.g. identifier=urn:dicom:uid|1.2.3 or identifier=urn:oid:1.2.3
+                    "identifier" => {
+                        if study_uid != token_value(val) {
+                            return false;
+                        }
+                    }
                     _ => return false,
                 }
             }
@@ -183,6 +230,13 @@ pub fn matches_criteria(criteria: &str, study_uid: &str, patient_id: &str) -> bo
                             return false;
                         }
                     }
+                    // e.g. identifier=P001 or identifier=urn:dicom:patient-id|P001,
+                    // matched against the raw DICOM PatientID.
+                    "identifier" => {
+                        if raw_patient_id != token_value(val) {
+                            return false;
+                        }
+                    }
                     _ => return false,
                 }
             }
@@ -195,7 +249,10 @@ pub fn matches_criteria(criteria: &str, study_uid: &str, patient_id: &str) -> bo
 // ── Subscription search ───────────────────────────────────────────────────────
 
 /// Search parameters accepted for Subscription (search and `If-None-Exist`).
-const SUPPORTED_SEARCH_PARAMS: &[&str] = &["_id", "criteria", "status", "url", "type", "payload"];
+/// `_count` is a result modifier, not a match constraint — accepted so that
+/// standard clients (`GET /Subscription?_count=200`) are not rejected.
+const SUPPORTED_SEARCH_PARAMS: &[&str] =
+    &["_id", "criteria", "status", "url", "type", "payload", "_count"];
 
 /// Parse a form-urlencoded query/`If-None-Exist` value into decoded pairs,
 /// rejecting parameter names we cannot match on. Ignoring an unsupported
@@ -227,8 +284,18 @@ fn subscription_matches_search(row: &SubscriptionRow, pairs: &[(String, String)]
         "url" => row.endpoint == *value,
         "type" => value == "rest-hook",
         "payload" => row.payload_type == *value,
+        "_count" => true,
         _ => false,
     })
+}
+
+/// Result limit from a parsed search (`_count`); last occurrence wins.
+fn search_count_limit(pairs: &[(String, String)]) -> Option<usize> {
+    pairs
+        .iter()
+        .rev()
+        .find(|(name, _)| name == "_count")
+        .and_then(|(_, v)| v.parse().ok())
 }
 
 // ── HTTP handlers ─────────────────────────────────────────────────────────────
@@ -350,6 +417,8 @@ pub async fn read_subscription(
 
 pub async fn list_subscriptions(
     State(state): State<Arc<AppState>>,
+    OriginalUri(original_uri): OriginalUri,
+    headers: HeaderMap,
     RawQuery(query): RawQuery,
 ) -> Response {
     let store = match require_archive(&state) {
@@ -372,21 +441,30 @@ pub async fn list_subscriptions(
         Err(e) => return fhir_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
 
-    let entries: Vec<serde_json::Value> = rows
+    let scheme = if state.gateway.cfg.dicomweb_tls { "https" } else { "http" };
+    let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
+    let matches: Vec<&SubscriptionRow> = rows
         .iter()
         .filter(|row| subscription_matches_search(row, &pairs))
-        .filter_map(|row| serde_json::to_value(row_to_subscription(row)).ok())
         .collect();
-    let total = entries.len() as u32;
+    // Per FHIR, Bundle.total is the full match count even when `_count`
+    // truncates the returned page.
+    let total = matches.len() as u32;
+    let limit = search_count_limit(&pairs).unwrap_or(usize::MAX);
     let bundle = Bundle {
         resource_type: "Bundle".into(),
         bundle_type: "searchset".into(),
         total,
-        entry: entries
+        entry: matches
             .into_iter()
-            .map(|r| BundleEntry {
-                resource: r,
-                search: Some(BundleEntrySearch { mode: "match".into() }),
+            .take(limit)
+            .filter_map(|row| {
+                let resource = serde_json::to_value(row_to_subscription(row)).ok()?;
+                Some(BundleEntry {
+                    full_url: Some(created_location(scheme, host, original_uri.path(), &row.id)),
+                    resource,
+                    search: Some(BundleEntrySearch { mode: "match".into() }),
+                })
             })
             .collect(),
     };
@@ -483,6 +561,7 @@ fn process_event(
         None => return Ok(vec![]),
     };
     let patient_id_str = patient_fhir_id(study_row.patient_id.as_deref());
+    let raw_patient_id = study_row.patient_id.clone().unwrap_or_default();
 
     let subs = store.list_subscriptions()?;
     debug!(
@@ -504,7 +583,7 @@ fn process_event(
             let _ = store.update_subscription_status(&sub.id, "active", None);
         }
 
-        if !matches_criteria(&sub.criteria, &event.study_uid, &patient_id_str) {
+        if !matches_criteria(&sub.criteria, &event.study_uid, &patient_id_str, &raw_patient_id) {
             debug!(
                 sub_id = %sub.id,
                 criteria = %sub.criteria,
@@ -610,31 +689,31 @@ mod tests {
         // constraints. Regression for the validator-tightening interaction:
         // create_subscription now requires "?", so this is the form clients
         // send when they want "all ImagingStudy changes".
-        assert!(matches_criteria("ImagingStudy?", "1.2.3", "P001"));
+        assert!(matches_criteria("ImagingStudy?", "1.2.3", "P001", "P001"));
     }
 
     #[test]
     fn matches_criteria_empty_query_matches_patient_when_patient_id_present() {
-        assert!(matches_criteria("Patient?", "1.2.3", "P001"));
+        assert!(matches_criteria("Patient?", "1.2.3", "P001", "P001"));
     }
 
     #[test]
     fn matches_criteria_empty_query_patient_rejects_empty_id() {
         // Patient criteria implicitly requires patient_id to be non-empty.
-        assert!(!matches_criteria("Patient?", "1.2.3", ""));
+        assert!(!matches_criteria("Patient?", "1.2.3", "", ""));
     }
 
     #[test]
     fn matches_criteria_imaging_study_id_filter() {
-        assert!(matches_criteria("ImagingStudy?_id=1.2.3", "1.2.3", "P001"));
-        assert!(!matches_criteria("ImagingStudy?_id=9.9.9", "1.2.3", "P001"));
+        assert!(matches_criteria("ImagingStudy?_id=1.2.3", "1.2.3", "P001", "P001"));
+        assert!(!matches_criteria("ImagingStudy?_id=9.9.9", "1.2.3", "P001", "P001"));
     }
 
     #[test]
     fn matches_criteria_trailing_ampersand_tolerated() {
         // A stray trailing `&` produces an empty pair after split. It must not
         // poison the match.
-        assert!(matches_criteria("ImagingStudy?_id=1.2.3&", "1.2.3", "P001"));
+        assert!(matches_criteria("ImagingStudy?_id=1.2.3&", "1.2.3", "P001", "P001"));
     }
 
     // ── subscription search (If-None-Exist / GET query) ─────────────────────
@@ -686,6 +765,55 @@ mod tests {
     fn search_rejects_empty_query() {
         // An empty If-None-Exist would match every subscription — refuse it.
         assert!(parse_subscription_search("").is_err());
+    }
+
+    #[test]
+    fn matches_criteria_imaging_study_identifier_token_forms() {
+        // The client subscribes per-study with identifier=urn:dicom:uid|<uid>;
+        // urn:oid:<uid> and the bare uid must work too.
+        for form in [
+            "ImagingStudy?identifier=urn:dicom:uid|1.2.3",
+            "ImagingStudy?identifier=urn:oid:1.2.3",
+            "ImagingStudy?identifier=urn:dicom:uid|urn:oid:1.2.3",
+            "ImagingStudy?identifier=1.2.3",
+        ] {
+            assert!(matches_criteria(form, "1.2.3", "P001", "P001"), "should match: {form}");
+            assert!(!matches_criteria(form, "9.9.9", "P001", "P001"), "should not match: {form}");
+        }
+    }
+
+    #[test]
+    fn matches_criteria_patient_identifier_uses_raw_dicom_id() {
+        // PatientID "P 001" sanitizes to FHIR id "P-001". identifier tokens
+        // carry the RAW value, so they must match against it.
+        let crit = "Patient?identifier=P 001";
+        assert!(matches_criteria(crit, "1.2.3", "P-001", "P 001"));
+        assert!(!matches_criteria(crit, "1.2.3", "P-001", "P-001"));
+        // system|value form
+        assert!(matches_criteria(
+            "Patient?identifier=urn:dicom:patient-id|P 001",
+            "1.2.3",
+            "P-001",
+            "P 001"
+        ));
+    }
+
+    #[test]
+    fn criteria_validator_rejects_unsupported_query_param() {
+        // A criteria the matcher can't evaluate must fail at create, not be
+        // stored and silently never fire.
+        let err = parse_subscription_criteria("ImagingStudy?modality=CT").unwrap_err();
+        assert!(err.contains("modality"), "diagnostic should name the param, got: {err}");
+        let err = parse_subscription_criteria("Patient?name=X").unwrap_err();
+        assert!(err.contains("name"));
+    }
+
+    #[test]
+    fn criteria_validator_accepts_identifier_param() {
+        assert!(parse_subscription_criteria("Patient?identifier=P001").is_ok());
+        assert!(
+            parse_subscription_criteria("ImagingStudy?identifier=urn:dicom:uid|1.2.3").is_ok()
+        );
     }
 
     #[test]
@@ -832,6 +960,17 @@ mod tests {
         let (state, _dir) = test_state();
         let resp = post_subscription(state, sub_with_criteria("Patient?")).await;
         assert_eq!(resp.status(), StatusCode::CREATED);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn create_activates_subscription_immediately() {
+        // Clients poll for status "active" before trusting the subscription;
+        // it must not sit at "requested" until the next ingest event.
+        let (state, _dir) = test_state();
+        let resp = post_subscription(state, sub_with_criteria("Patient?")).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let body = response_body_json(resp).await;
+        assert_eq!(body["status"], "active");
     }
 
     #[tokio::test(flavor = "multi_thread")]

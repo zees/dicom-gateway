@@ -260,6 +260,8 @@ pub struct BundleEntrySearch {
 
 #[derive(Serialize)]
 pub struct BundleEntry {
+    #[serde(rename = "fullUrl", skip_serializing_if = "Option::is_none")]
+    pub full_url: Option<String>,
     pub resource: serde_json::Value,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub search: Option<BundleEntrySearch>,
@@ -287,6 +289,7 @@ impl Bundle {
             entry: entries
                 .into_iter()
                 .map(|r| BundleEntry {
+                    full_url: None,
                     resource: r,
                     search: Some(BundleEntrySearch { mode: "match".into() }),
                 })
@@ -304,10 +307,12 @@ impl Bundle {
         let entry = matches
             .into_iter()
             .map(|r| BundleEntry {
+                full_url: None,
                 resource: r,
                 search: Some(BundleEntrySearch { mode: "match".into() }),
             })
             .chain(includes.into_iter().map(|r| BundleEntry {
+                full_url: None,
                 resource: r,
                 search: Some(BundleEntrySearch { mode: "include".into() }),
             }))
