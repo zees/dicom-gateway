@@ -1,0 +1,57 @@
+# Test environment for the gateway's remote FHIR integration
+# ([fhir] mode = "remote"): a HAPI FHIR R4 server backed by Postgres.
+#
+# NOT production ready: plaintext credentials, no TLS, open CORS, anonymous
+# access. See hap/README.md for usage.
+#
+#   docker compose up -d          # from this directory
+#   curl http://localhost:8080/fhir/metadata
+
+name: dicom-gateway-hapi
+
+services:
+  hapi:
+    image: hapiproject/hapi:latest
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      SPRING_DATASOURCE_URL: "jdbc:postgresql://db:5432/hapi"
+      SPRING_DATASOURCE_USERNAME: hapi
+      SPRING_DATASOURCE_PASSWORD: hapi
+      SPRING_DATASOURCE_DRIVERCLASSNAME: org.postgresql.Driver
+      spring.jpa.properties.hibernate.dialect: ca.uhn.fhir.jpa.model.dialect.HapiFhirPostgresDialect
+      HAPI_FHIR_FHIR_VERSION: R4
+      # Let the downstream client register rest-hook subscriptions on HAPI
+      # (equivalent of the gateway's local-mode subscription delivery).
+      HAPI_FHIR_SUBSCRIPTION_RESTHOOK_ENABLED: "true"
+      # Convenience for browser-based poking around.
+      HAPI_FHIR_CORS_ALLOWED_ORIGIN: "*"
+    # Lets HAPI reach webhook endpoints on this host as
+    # http://host.docker.internal:<port>/ (needed on Linux).
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      db:
+        condition: service_healthy
+
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    # Not published on the host; uncomment to inspect with psql from outside.
+    # ports:
+    #   - "5432:5432"
+    environment:
+      POSTGRES_USER: hapi
+      POSTGRES_PASSWORD: hapi
+      POSTGRES_DB: hapi
+    volumes:
+      - hapi-db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U hapi -d hapi"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  hapi-db-data:
