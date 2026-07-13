@@ -634,3 +634,236 @@ async fn wado_streams_first_part_before_backend_completes() {
     );
     handle.abort();
 }
+
+// ── FHIR frontend (mounted sub-router) ───────────────────────────────────────
+
+/// Start the full router with an archive backend and the FHIR frontend
+/// mounted at `fhir_mount`, so requests exercise nesting, OriginalUri and
+/// Host-header handling exactly as in production.
+async fn start_fhir_test_server(
+    fhir_mount: &str,
+) -> (String, tokio::task::JoinHandle<()>, tempfile::TempDir) {
+    let dir = tempfile::TempDir::new().unwrap();
+    let store = crate::archive::ArchiveStore::open(dir.path().to_path_buf()).unwrap();
+    let backend = Backend::LocalArchive(Arc::new(store));
+    let gateway = GatewayState::new(GatewayConfig {
+        config_name: "test".to_string(),
+        dimse_scp: None,
+        dicomweb_frontend: None,
+        dicomweb_frontend_path: None,
+        dimse_tls: false,
+        dicomweb_tls: false,
+        frontend_tls_cert: None,
+        dimse_scu: None,
+        dicomweb_backend: None,
+        archive: None,
+        auth_enabled: false,
+        fhir_frontend_path: Some(fhir_mount.to_string()),
+        fhir_remote_endpoint: None,
+    });
+    let state = Arc::new(AppState::new(backend, gateway, None, 3600));
+    let router = build_router(state, "/dicomweb", Some(fhir_mount));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://127.0.0.1:{}", addr.port());
+
+    let handle = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+
+    (base_url, handle, dir)
+}
+
+fn subscription_json(payload: bool) -> serde_json::Value {
+    let mut channel = serde_json::json!({
+        "type": "rest-hook",
+        "endpoint": "http://127.0.0.1:9/hook",
+    });
+    if payload {
+        channel["payload"] = "application/fhir+json".into();
+    }
+    serde_json::json!({
+        "resourceType": "Subscription",
+        "status": "requested",
+        "reason": "test",
+        "criteria": "ImagingStudy?",
+        "channel": channel,
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fhir_create_returns_absolute_location_with_mount_path() {
+    // Regression: Location used to be hardcoded to "/fhir/Subscription/{id}".
+    // Clients that concatenate base + Location ended up at /fhir/fhir/… (404).
+    // It must now be an absolute URL built from Host and the real mount path.
+    let (base, handle, _dir) = start_fhir_test_server("/custom-fhir").await;
+    let resp = client()
+        .post(format!("{base}/custom-fhir/Subscription"))
+        .header("Content-Type", "application/fhir+json")
+        .json(&subscription_json(true))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 201);
+    let location = resp
+        .headers()
+        .get("Location")
+        .expect("Location header must be present")
+        .to_str()
+        .unwrap()
+        .to_string();
+    let body: serde_json::Value = resp.json().await.unwrap();
+    let id = body["id"].as_str().expect("created id");
+    assert_eq!(location, format!("{base}/custom-fhir/Subscription/{id}"));
+
+    // The Location must be directly fetchable.
+    let read = client().get(&location).send().await.unwrap();
+    assert_eq!(read.status().as_u16(), 200);
+    handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fhir_create_without_payload_is_accepted() {
+    // channel.payload is 0..1 in FHIR R4; omitting it must not be a 422.
+    let (base, handle, _dir) = start_fhir_test_server("/fhir").await;
+    let resp = client()
+        .post(format!("{base}/fhir/Subscription"))
+        .header("Content-Type", "application/fhir+json")
+        .json(&subscription_json(false))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 201);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert!(
+        body["channel"].get("payload").is_none(),
+        "absent payload must round-trip as absent, got: {body}"
+    );
+    handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fhir_create_malformed_body_returns_operation_outcome() {
+    // Body-deserialization failures must yield a FHIR OperationOutcome,
+    // not axum's plain-text rejection.
+    let (base, handle, _dir) = start_fhir_test_server("/fhir").await;
+    let resp = client()
+        .post(format!("{base}/fhir/Subscription"))
+        .header("Content-Type", "application/fhir+json")
+        .body("{\"resourceType\":\"Subscription\",\"status\":\"requested\"}")
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_client_error(), "got {}", resp.status());
+    assert_eq!(
+        resp.headers().get("Content-Type").unwrap(),
+        "application/fhir+json"
+    );
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["resourceType"], "OperationOutcome");
+    assert!(!body["issue"][0]["diagnostics"].as_str().unwrap_or("").is_empty());
+    handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fhir_conditional_create_dedupes_and_412s_on_multiple() {
+    let (base, handle, _dir) = start_fhir_test_server("/fhir").await;
+    let sub_url = format!("{base}/fhir/Subscription");
+    // criteria contains ?=/ and must be percent-encoded in If-None-Exist
+    let inx = "criteria=ImagingStudy%3F&url=http%3A%2F%2F127.0.0.1%3A9%2Fhook";
+
+    // 1) no match yet → creates (201)
+    let first = client()
+        .post(&sub_url)
+        .header("If-None-Exist", inx)
+        .json(&subscription_json(true))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first.status().as_u16(), 201);
+    let first_id = first.json::<serde_json::Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 2) retry with the same If-None-Exist → 200 with the EXISTING resource
+    let retry = client()
+        .post(&sub_url)
+        .header("If-None-Exist", inx)
+        .json(&subscription_json(true))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(retry.status().as_u16(), 200);
+    let location = retry.headers().get("Location").unwrap().to_str().unwrap().to_string();
+    let body: serde_json::Value = retry.json().await.unwrap();
+    assert_eq!(body["id"].as_str().unwrap(), first_id, "must return the existing subscription");
+    assert!(location.ends_with(&format!("/fhir/Subscription/{first_id}")));
+
+    // still exactly one subscription
+    let list: serde_json::Value = client().get(&sub_url).send().await.unwrap().json().await.unwrap();
+    assert_eq!(list["total"], 1);
+
+    // 3) create an unconditional duplicate, then the same conditional → 412
+    let dup = client().post(&sub_url).json(&subscription_json(true)).send().await.unwrap();
+    assert_eq!(dup.status().as_u16(), 201);
+    let multi = client()
+        .post(&sub_url)
+        .header("If-None-Exist", inx)
+        .json(&subscription_json(true))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(multi.status().as_u16(), 412);
+    let body: serde_json::Value = multi.json().await.unwrap();
+    assert_eq!(body["resourceType"], "OperationOutcome");
+
+    // 4) unsupported search param → 400 OperationOutcome
+    let bad = client()
+        .post(&sub_url)
+        .header("If-None-Exist", "owner=me")
+        .json(&subscription_json(true))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status().as_u16(), 400);
+    handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fhir_subscription_search_filters_by_params() {
+    let (base, handle, _dir) = start_fhir_test_server("/fhir").await;
+    let sub_url = format!("{base}/fhir/Subscription");
+    let mut patient_sub = subscription_json(true);
+    patient_sub["criteria"] = "Patient?".into();
+    client().post(&sub_url).json(&patient_sub).send().await.unwrap();
+    client().post(&sub_url).json(&subscription_json(true)).send().await.unwrap();
+
+    // filter on criteria — only the Patient? subscription matches
+    let filtered: serde_json::Value = client()
+        .get(format!("{sub_url}?criteria=Patient%3F"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(filtered["total"], 1);
+    assert_eq!(filtered["entry"][0]["resource"]["criteria"], "Patient?");
+
+    // no query → unfiltered list, as before
+    let all: serde_json::Value =
+        client().get(&sub_url).send().await.unwrap().json().await.unwrap();
+    assert_eq!(all["total"], 2);
+
+    // unsupported param → 400 OperationOutcome
+    let bad = client().get(format!("{sub_url}?owner=me")).send().await.unwrap();
+    assert_eq!(bad.status().as_u16(), 400);
+    handle.abort();
+}

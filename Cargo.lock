@@ -1150,6 +1150,7 @@ dependencies = [
  "dicom-ul",
  "eframe",
  "egui",
+ "form_urlencoded",
  "futures-util",
  "hex",
  "jsonwebtoken",
