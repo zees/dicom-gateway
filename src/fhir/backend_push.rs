@@ -13,7 +13,8 @@
 //! Push newly-stored DICOM instances to an external FHIR R4 server.
 //!
 //! Triggered by the same `SubscriptionEvent` broadcast used for FHIR frontend
-//! subscriptions. Mutually exclusive with `[frontend.fhir]` at config level.
+//! subscriptions. Selected with `[fhir] mode = "remote"` — mutually exclusive
+//! with the local FHIR frontend (`mode = "local"`).
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};

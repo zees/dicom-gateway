@@ -17,23 +17,74 @@ use std::sync::Arc;
 use anyhow::{anyhow, Result};
 use dicom_core::Tag;
 use dicom_object::InMemDicomObject;
-use dicom_transfer_syntax_registry::{TransferSyntaxIndex, TransferSyntaxRegistry};
-use futures_util::future::join_all;
 use tokio::sync::{mpsc, Semaphore};
 use tracing::warn;
 
 use crate::config::DicomWebConfig;
 use crate::dicomweb::client::{
-    echo::echo_dicomweb, qido::QidoClient, stow::StowClient,
-    wado::{WadoClient, WadoInstance},
+    echo::echo_dicomweb, qido::QidoClient, stow::StowClient, wado::WadoClient,
 };
-use crate::dimse::scp::mapping::{cfind_to_qido_params, qido_match_to_cfind_dataset};
+use crate::dimse::scp::mapping::{
+    cfind_to_qido_include_fields, cfind_to_qido_params, qido_match_to_cfind_dataset,
+};
 
-use super::{vec_to_receiver, FindQuery, InstanceData, InstanceId};
+use super::{FindQuery, InstanceData, InstanceId};
 
-pub(super) async fn echo(config: &Arc<DicomWebConfig>) -> Result<()> {
-    echo_dicomweb(config).await?;
+const STUDY_UID_TAG: Tag = Tag(0x0020, 0x000D);
+const SERIES_UID_TAG: Tag = Tag(0x0020, 0x000E);
+const SOP_INSTANCE_UID_TAG: Tag = Tag(0x0008, 0x0018);
+const SOP_CLASS_UID_TAG: Tag = Tag(0x0008, 0x0016);
+
+pub(super) async fn echo(config: &Arc<DicomWebConfig>, http: &reqwest::Client) -> Result<()> {
+    echo_dicomweb(config, http).await?;
     Ok(())
+}
+
+/// QIDO-RS instance-level query scoped to a retrieve target.
+///
+/// Shared by the parallel-retrieve pre-fetch and outbound association
+/// negotiation (`list_sop_classes`) so both use one query shape.
+async fn qido_instances_for(
+    qido: &Arc<QidoClient>,
+    id: &InstanceId,
+    token: Option<&str>,
+) -> Result<Vec<InMemDicomObject>> {
+    let filters = match id {
+        InstanceId::Study { study_uid } => vec![(STUDY_UID_TAG, study_uid.clone())],
+        InstanceId::Series { study_uid, series_uid } => vec![
+            (STUDY_UID_TAG, study_uid.clone()),
+            (SERIES_UID_TAG, series_uid.clone()),
+        ],
+        InstanceId::Instance { study_uid, series_uid, sop_uid } => vec![
+            (STUDY_UID_TAG, study_uid.clone()),
+            (SERIES_UID_TAG, series_uid.clone()),
+            (SOP_INSTANCE_UID_TAG, sop_uid.clone()),
+        ],
+    };
+    qido.query_instances(&filters, &[], token).await
+}
+
+fn uid_values(instances: &[InMemDicomObject], tag: Tag) -> Vec<String> {
+    instances
+        .iter()
+        .filter_map(|obj| obj.element(tag).ok())
+        .filter_map(|e| e.value().to_str().ok().map(|s| s.trim().to_string()))
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// Distinct SOP Class UIDs within a retrieve scope, via one QIDO-RS metadata
+/// query (SOP Class UID is part of the mandatory instance-level result set).
+pub(super) async fn list_sop_classes(
+    qido: &Arc<QidoClient>,
+    id: &InstanceId,
+    token: Option<&str>,
+) -> Result<Vec<String>> {
+    let instances = qido_instances_for(qido, id, token).await?;
+    let mut classes = uid_values(&instances, SOP_CLASS_UID_TAG);
+    classes.sort();
+    classes.dedup();
+    Ok(classes)
 }
 
 pub(super) async fn find(
@@ -42,6 +93,9 @@ pub(super) async fn find(
     token: Option<&str>,
 ) -> Result<Vec<InMemDicomObject>> {
     let filters = cfind_to_qido_params(&query.identifier);
+    // Requested-but-empty attributes become includefield params so the SCU
+    // gets the return keys it asked for in one round trip.
+    let includes = cfind_to_qido_include_fields(&query.identifier);
     let level = query.level.as_str();
     let resp_level = match level {
         "PATIENT" => "STUDY",
@@ -49,12 +103,12 @@ pub(super) async fn find(
         other     => other,
     };
     let matches = match level {
-        "STUDY" | "PATIENT" => qido.query_studies(&filters, token).await?,
-        "SERIES"            => qido.query_series(&filters, token).await?,
-        "IMAGE"             => qido.query_instances(&filters, token).await?,
+        "STUDY" | "PATIENT" => qido.query_studies(&filters, &includes, token).await?,
+        "SERIES"            => qido.query_series(&filters, &includes, token).await?,
+        "IMAGE"             => qido.query_instances(&filters, &includes, token).await?,
         other => {
             warn!(level = other, "Unknown QR level; defaulting to STUDY");
-            qido.query_studies(&filters, token).await?
+            qido.query_studies(&filters, &includes, token).await?
         }
     };
     matches
@@ -70,87 +124,47 @@ pub(super) async fn retrieve(
     id: &InstanceId,
     token: Option<&str>,
 ) -> Result<mpsc::Receiver<Result<InstanceData>>> {
-    const STUDY_UID_TAG: Tag = Tag(0x0020, 0x000D);
-    const SERIES_UID_TAG: Tag = Tag(0x0020, 0x000E);
-    const SOP_INSTANCE_UID_TAG: Tag = Tag(0x0008, 0x0018);
-
     // Parallel path: for large series, pre-fetch instance UIDs via QIDO
     // and issue concurrent instance-level WADO-RS GETs.
     if let InstanceId::Series { study_uid, series_uid } = id
         && let Some(threshold) = config.parallel_retrieve_threshold {
             let max_conn = config.max_parallel_connections;
-            match qido.query_instances(&[
-                (STUDY_UID_TAG, study_uid.clone()),
-                (SERIES_UID_TAG, series_uid.clone()),
-            ], token).await {
+            match qido_instances_for(qido, id, token).await {
                 Err(e) => warn!(
                     error = %e,
                     "QIDO-RS instance pre-fetch failed, falling back to serial WADO-RS"
                 ),
                 Ok(instances) if instances.len() >= threshold => {
-                    let sop_uids: Vec<String> = instances
-                        .iter()
-                        .filter_map(|obj| obj.element(SOP_INSTANCE_UID_TAG).ok())
-                        .filter_map(|e| e.value().to_str().ok().map(|s| s.to_string()))
-                        .collect();
-                    return retrieve_series_parallel(
+                    let sop_uids = uid_values(&instances, SOP_INSTANCE_UID_TAG);
+                    return Ok(retrieve_series_parallel(
                         Arc::clone(wado),
                         study_uid.clone(),
                         series_uid.clone(),
                         sop_uids,
                         max_conn,
                         token.map(String::from),
-                    ).await.map(vec_to_receiver);
+                    ));
                 }
                 Ok(_) => {} // below threshold — fall through to serial path
             }
         }
 
-    // Serial path: single WADO-RS request returning a multipart stream.
-    let mut rx = match id {
+    // Serial path: single WADO-RS request returning a multipart stream. The
+    // WADO client emits `InstanceData` as each multipart boundary arrives, with
+    // the dataset bytes in their original transfer syntax (no re-encoding —
+    // some objects, e.g. RT Dose with a DVH Data element > 64 KiB, are only
+    // representable in Implicit VR; transcoding to a negotiated DIMSE context
+    // happens at the sub-op send site). Returning its receiver directly lets
+    // the consumer start sending after the first instance instead of after the
+    // full download.
+    match id {
         InstanceId::Study { study_uid } =>
-            wado.retrieve_study(study_uid, token).await?,
+            wado.retrieve_study(study_uid, token).await,
         InstanceId::Series { study_uid, series_uid } =>
-            wado.retrieve_series(study_uid, series_uid, token).await?,
+            wado.retrieve_series(study_uid, series_uid, token).await,
         InstanceId::Instance { study_uid, series_uid, sop_uid } =>
-            wado.retrieve_instance(study_uid, series_uid, sop_uid, token).await?,
-    };
-    let mut results = Vec::new();
-    while let Some(item) = rx.recv().await {
-        match item {
-            Err(e) => warn!(error = %e, "WADO-RS instance error during retrieve"),
-            Ok(wi) => results.push(encode_instance(wi)?),
-        }
+            wado.retrieve_instance(study_uid, series_uid, sop_uid, token).await,
     }
-    Ok(vec_to_receiver(results))
-}
-
-/// Serialize a WADO-RS instance with its original transfer syntax.
-///
-/// The gateway stays stateless: no re-encoding happens here. Some objects
-/// (e.g. RT Dose with a DVH Data element > 64 KiB) are only representable in
-/// Implicit VR, so normalizing to Explicit VR LE would fail outright. Any
-/// transcoding to match a negotiated DIMSE context happens at the sub-op
-/// send site instead.
-fn encode_instance(wi: WadoInstance) -> Result<InstanceData> {
-    let ts = TransferSyntaxRegistry
-        .get(&wi.transfer_syntax_uid)
-        .ok_or_else(|| anyhow!(
-            "Unknown transfer syntax {} for instance {}",
-            wi.transfer_syntax_uid, wi.sop_instance_uid,
-        ))?;
-    let mut bytes = Vec::new();
-    wi.object
-        .write_dataset_with_ts(&mut bytes, ts)
-        .map_err(|e| anyhow!(
-            "Failed to encode WADO-RS instance {}: {e}", wi.sop_instance_uid,
-        ))?;
-    Ok(InstanceData {
-        sop_class_uid: wi.sop_class_uid,
-        sop_instance_uid: wi.sop_instance_uid,
-        transfer_syntax: wi.transfer_syntax_uid,
-        bytes,
-    })
 }
 
 pub(super) async fn store(
@@ -158,87 +172,217 @@ pub(super) async fn store(
     instance: &InstanceData,
     token: Option<&str>,
 ) -> Result<()> {
-    stow.store_instance(&instance.bytes, token).await?;
+    stow.store_instance(instance, token).await?;
     Ok(())
 }
 
 /// Retrieve a set of instances in parallel, each via a dedicated WADO-RS instance-level GET.
 ///
-/// Concurrency is bounded by `max_connections` via a semaphore. Individual instance errors
-/// are logged as warnings and skipped, consistent with the serial path.
-async fn retrieve_series_parallel(
+/// Concurrency is bounded by `max_connections` via a semaphore. Each instance
+/// is sent into the returned channel as soon as its download completes, so the
+/// consumer overlaps DIMSE sub-ops with the remaining downloads; completion
+/// order is not preserved. Instance errors are delivered as channel items,
+/// consistent with the serial path. The channel closes once every download
+/// task has finished (all senders dropped).
+fn retrieve_series_parallel(
     wado: Arc<WadoClient>,
     study_uid: String,
     series_uid: String,
     sop_uids: Vec<String>,
     max_connections: usize,
     token: Option<String>,
-) -> Result<Vec<InstanceData>> {
+) -> mpsc::Receiver<Result<InstanceData>> {
+    let max_connections = max_connections.max(1);
     let sem = Arc::new(Semaphore::new(max_connections));
+    let (tx, rx) = mpsc::channel(max_connections);
 
-    let tasks: Vec<_> = sop_uids.into_iter().map(|sop_uid| {
+    for sop_uid in sop_uids {
         let wado = Arc::clone(&wado);
         let sem = Arc::clone(&sem);
         let study_uid = study_uid.clone();
         let series_uid = series_uid.clone();
         let tok = token.clone();
+        let tx = tx.clone();
         tokio::spawn(async move {
-            let _permit = sem.acquire_owned().await
-                .map_err(|e| anyhow!("Parallel retrieve semaphore closed: {e}"))?;
-            let mut rx = wado.retrieve_instance(&study_uid, &series_uid, &sop_uid, tok.as_deref()).await?;
-            let wi = rx.recv().await
-                .ok_or_else(|| anyhow!("WADO-RS returned no data for instance {sop_uid}"))??;
-            encode_instance(wi)
-        })
-    }).collect();
-
-    let mut results = Vec::with_capacity(tasks.len());
-    for outcome in join_all(tasks).await {
-        match outcome {
-            Err(e) => warn!(error = %e, "WADO-RS parallel retrieve task panicked"),
-            Ok(Err(e)) => warn!(error = %e, "WADO-RS parallel instance error"),
-            Ok(Ok(instance)) => results.push(instance),
-        }
+            // Hold the permit across the send: this bounds instances held in
+            // memory (in-flight downloads + channel buffer) to ~2×max_connections
+            // when the consumer is slower than the downloads.
+            let Ok(_permit) = sem.acquire_owned().await else {
+                return; // semaphore closed — receiver is gone too
+            };
+            let result = async {
+                let mut rx = wado.retrieve_instance(&study_uid, &series_uid, &sop_uid, tok.as_deref()).await?;
+                rx.recv().await
+                    .ok_or_else(|| anyhow!("WADO-RS returned no data for instance {sop_uid}"))?
+            }.await;
+            let _ = tx.send(result).await; // consumer dropped the receiver — stop quietly
+        });
     }
-    Ok(results)
+
+    rx
 }
 
 #[cfg(test)]
 mod tests {
-    use dicom_core::{DataElement, PrimitiveValue, VR};
+    use std::time::Duration;
+
+    use dicom_object::{FileDicomObject, FileMetaTableBuilder};
+    use serde_json::json;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
 
-    /// RT Dose objects can carry a DVH Data element (3004,0058, VR DS) larger
-    /// than 64 KiB, which is only representable with Implicit VR's 4-byte
-    /// length fields. Encoding must keep the original transfer syntax instead
-    /// of normalizing to Explicit VR LE.
-    #[test]
-    fn encode_instance_keeps_implicit_vr_for_oversized_ds_element() {
-        const IMPLICIT_VR_LE: &str = "1.2.840.10008.1.2";
-        let dvh_data = "1.0\\".repeat(20_000); // 80_000 bytes > u16::MAX
+    fn test_cfg(base_url: String, threshold: Option<usize>) -> DicomWebConfig {
+        DicomWebConfig {
+            base_url,
+            use_tls: Some(false),
+            tls_server_name: None,
+            tls_ca_cert: None,
+            tls_client_cert: None,
+            tls_client_key: None,
+            parallel_retrieve_threshold: threshold,
+            max_parallel_connections: 4,
+        }
+    }
 
-        let mut obj = InMemDicomObject::new_empty();
-        obj.put(DataElement::new(
-            Tag(0x0008, 0x0018),
-            VR::UI,
-            PrimitiveValue::Str("1.2.3.4.5".to_string()),
-        ));
-        obj.put(DataElement::new(
-            Tag(0x3004, 0x0058),
-            VR::DS,
-            PrimitiveValue::Str(dvh_data),
-        ));
+    fn make_dicom_part(sop_uid: &str) -> Vec<u8> {
+        let meta = FileMetaTableBuilder::new()
+            .media_storage_sop_class_uid("1.2.840.10008.5.1.4.1.1.2")
+            .media_storage_sop_instance_uid(sop_uid)
+            .transfer_syntax("1.2.840.10008.1.2.1")
+            .build()
+            .expect("build file meta");
+        let file_obj = FileDicomObject::new_empty_with_meta(meta);
+        let mut bytes = Vec::new();
+        file_obj.write_all(&mut bytes).expect("write DICOM");
+        bytes
+    }
 
-        let instance = encode_instance(WadoInstance {
-            sop_class_uid: "1.2.840.10008.5.1.4.1.1.481.2".to_string(),
-            sop_instance_uid: "1.2.3.4.5".to_string(),
-            transfer_syntax_uid: IMPLICIT_VR_LE.to_string(),
-            object: obj,
+    fn http_chunk(data: &[u8]) -> Vec<u8> {
+        let mut out = format!("{:x}\r\n", data.len()).into_bytes();
+        out.extend_from_slice(data);
+        out.extend_from_slice(b"\r\n");
+        out
+    }
+
+    /// Serial path: the receiver must yield the first instance while the HTTP
+    /// response body is still incomplete. Regression guard: `retrieve` used to
+    /// drain the whole WADO stream into a `Vec` before returning, so this test
+    /// would time out.
+    #[tokio::test]
+    async fn retrieve_yields_first_instance_before_response_completes() {
+        const BOUNDARY: &str = "stream_gate";
+
+        let part1 = make_dicom_part("1.2.3.1");
+        let part2 = make_dicom_part("1.2.3.2");
+        // The first flush carries part 1 plus the opening of part 2's boundary
+        // line, so the incremental parser can complete part 1 immediately.
+        let mut before_gate =
+            format!("--{BOUNDARY}\r\nContent-Type: application/dicom\r\n\r\n").into_bytes();
+        before_gate.extend_from_slice(&part1);
+        before_gate.extend_from_slice(format!("\r\n--{BOUNDARY}\r\n").as_bytes());
+        let mut after_gate = b"Content-Type: application/dicom\r\n\r\n".to_vec();
+        after_gate.extend_from_slice(&part2);
+        after_gate.extend_from_slice(format!("\r\n--{BOUNDARY}--\r\n").as_bytes());
+
+        // Hand-rolled HTTP server: wiremock cannot flush a partial body, which
+        // is exactly what this test needs.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (gate_tx, gate_rx) = tokio::sync::oneshot::channel::<()>();
+
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut head = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = sock.read(&mut buf).await.unwrap();
+                head.extend_from_slice(&buf[..n]);
+            }
+            let rsp_head = format!(
+                "HTTP/1.1 200 OK\r\n\
+                 Content-Type: multipart/related; type=\"application/dicom\"; boundary={BOUNDARY}\r\n\
+                 Transfer-Encoding: chunked\r\n\r\n"
+            );
+            sock.write_all(rsp_head.as_bytes()).await.unwrap();
+            sock.write_all(&http_chunk(&before_gate)).await.unwrap();
+            sock.flush().await.unwrap();
+            let _ = gate_rx.await;
+            sock.write_all(&http_chunk(&after_gate)).await.unwrap();
+            sock.write_all(b"0\r\n\r\n").await.unwrap();
+        });
+
+        let config = Arc::new(test_cfg(format!("http://{addr}"), None));
+        let qido = Arc::new(QidoClient::new(&config));
+        let wado = Arc::new(WadoClient::new(&config));
+        let id = InstanceId::Series {
+            study_uid: "S1".to_string(),
+            series_uid: "SE1".to_string(),
+        };
+        // The timeout covers `retrieve` as well: the pre-streaming code drained
+        // the full response inside `retrieve`, before handing out the receiver.
+        let (mut rx, first) = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut rx = retrieve(&config, &qido, &wado, &id, None).await.unwrap();
+            let first = rx.recv().await;
+            (rx, first)
         })
-        .expect("oversized DS element must encode in its original implicit VR");
+        .await
+        .expect("first instance must arrive while the response is still open");
+        let first = first.expect("stream ended before the first instance").unwrap();
+        assert_eq!(first.sop_instance_uid, "1.2.3.1");
 
-        assert_eq!(instance.transfer_syntax, IMPLICIT_VR_LE);
-        assert!(instance.bytes.len() > u16::MAX as usize);
+        gate_tx.send(()).unwrap();
+        let second = rx.recv().await.unwrap().unwrap();
+        assert_eq!(second.sop_instance_uid, "1.2.3.2");
+        assert!(rx.recv().await.is_none());
+    }
+
+    /// Parallel path: all instances arrive through the channel and the channel
+    /// closes once every download task has finished.
+    #[tokio::test]
+    async fn retrieve_parallel_streams_all_instances_and_closes() {
+        let server = MockServer::start().await;
+        let boundary = "par_boundary";
+        let ct = format!("multipart/related; type=\"application/dicom\"; boundary={boundary}");
+
+        Mock::given(method("GET"))
+            .and(path("/studies/S1/series/SE1/instances"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"00080018": {"vr": "UI", "Value": ["1.2.3.1"]}},
+                {"00080018": {"vr": "UI", "Value": ["1.2.3.2"]}},
+            ])))
+            .mount(&server)
+            .await;
+
+        for uid in ["1.2.3.1", "1.2.3.2"] {
+            let mut body =
+                format!("--{boundary}\r\nContent-Type: application/dicom\r\n\r\n").into_bytes();
+            body.extend_from_slice(&make_dicom_part(uid));
+            body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+            Mock::given(method("GET"))
+                .and(path(format!("/studies/S1/series/SE1/instances/{uid}")))
+                .respond_with(ResponseTemplate::new(200).set_body_raw(body, &ct))
+                .mount(&server)
+                .await;
+        }
+
+        let config = Arc::new(test_cfg(server.uri(), Some(2))); // threshold met by 2 instances
+        let qido = Arc::new(QidoClient::new(&config));
+        let wado = Arc::new(WadoClient::new(&config));
+        let id = InstanceId::Series {
+            study_uid: "S1".to_string(),
+            series_uid: "SE1".to_string(),
+        };
+        let mut rx = retrieve(&config, &qido, &wado, &id, None).await.unwrap();
+
+        let mut uids = Vec::new();
+        while let Some(item) = rx.recv().await {
+            uids.push(item.unwrap().sop_instance_uid);
+        }
+        uids.sort();
+        assert_eq!(uids, vec!["1.2.3.1".to_string(), "1.2.3.2".to_string()]);
     }
 }

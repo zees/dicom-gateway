@@ -366,7 +366,7 @@ fn cstore_succeeds() {
     let mut assoc = establish_association_cstore(&mock_cfg(addr.port()), &sop_classes, None)
         .expect("SCU cstore assoc");
     let pc_id = find_pc_for_abstract_syntax(&assoc, &sop_class).expect("CT storage PC");
-    execute_cstore(&mut assoc, pc_id, &sop_class, "1.2.3.4.5", vec![0u8; 4], 1, None)
+    execute_cstore(&mut assoc, pc_id, &sop_class, "1.2.3.4.5", vec![0u8; 4].into(), 1, None)
         .expect("C-STORE");
     assoc.release().expect("release");
     scp.join().expect("SCP panic");

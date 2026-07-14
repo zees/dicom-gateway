@@ -15,29 +15,21 @@
 //! Used by the C-GET handler to fetch instances from the DICOMWeb server and
 //! send them back to the SCU as C-STORE sub-operations.
 //!
-//! Instances are streamed over a channel: each one is parsed and sent as soon
-//! as its multipart boundary arrives, without waiting for the full response.
+//! Instances are streamed over a channel: each one is sent as soon as its
+//! multipart boundary arrives, without waiting for the full response. Only the
+//! File Meta group of each Part-10 part is parsed; the dataset bytes are
+//! forwarded verbatim in their original transfer syntax. Any transcoding to
+//! match a negotiated DIMSE context happens at the sub-op send site.
 
 use anyhow::{anyhow, Result};
-use dicom_object::{FileDicomObject, InMemDicomObject};
 use futures_util::StreamExt;
+use memchr::memmem;
 use tokio::sync::mpsc;
 use tracing::info;
 
-use crate::backend::tls::{self, OutboundTlsPaths};
+use crate::backend::InstanceData;
 use crate::config::DicomWebConfig;
-
-// ── Public types ──────────────────────────────────────────────────────────────
-
-/// A single DICOM instance retrieved from WADO-RS.
-pub struct WadoInstance {
-    pub sop_class_uid: String,
-    pub sop_instance_uid: String,
-    /// Transfer syntax from the WADO-RS file meta; instances are forwarded in
-    /// this syntax and only transcoded if a DIMSE peer negotiated a different one.
-    pub transfer_syntax_uid: String,
-    pub object: InMemDicomObject,
-}
+use crate::dicomweb::part10::parse_part;
 
 /// Async WADO-RS client.
 #[derive(Clone)]
@@ -47,13 +39,14 @@ pub struct WadoClient {
 }
 
 impl WadoClient {
+    /// Convenience constructor building a dedicated HTTP client.
+    /// Prefer [`WadoClient::with_client`] with a shared client in production.
     pub fn new(cfg: &DicomWebConfig) -> Self {
-        let client = tls::build_reqwest_client(OutboundTlsPaths {
-            ca_cert: cfg.tls_ca_cert.as_deref(),
-            client_cert: cfg.tls_client_cert.as_deref(),
-            client_key: cfg.tls_client_key.as_deref(),
-        })
-        .expect("Failed to build WADO-RS HTTP client");
+        let client = super::build_http_client(cfg).expect("Failed to build WADO-RS HTTP client");
+        Self::with_client(cfg, client)
+    }
+
+    pub fn with_client(cfg: &DicomWebConfig, client: reqwest::Client) -> Self {
         Self {
             base_url: cfg.base_url.trim_end_matches('/').to_string(),
             client,
@@ -65,7 +58,7 @@ impl WadoClient {
         &self,
         study_uid: &str,
         token: Option<&str>,
-    ) -> Result<mpsc::Receiver<Result<WadoInstance>>> {
+    ) -> Result<mpsc::Receiver<Result<InstanceData>>> {
         let url = format!("{}/studies/{}", self.base_url, study_uid);
         self.retrieve_stream(url, token).await
     }
@@ -76,7 +69,7 @@ impl WadoClient {
         study_uid: &str,
         series_uid: &str,
         token: Option<&str>,
-    ) -> Result<mpsc::Receiver<Result<WadoInstance>>> {
+    ) -> Result<mpsc::Receiver<Result<InstanceData>>> {
         let url = format!(
             "{}/studies/{}/series/{}",
             self.base_url, study_uid, series_uid
@@ -91,7 +84,7 @@ impl WadoClient {
         series_uid: &str,
         sop_uid: &str,
         token: Option<&str>,
-    ) -> Result<mpsc::Receiver<Result<WadoInstance>>> {
+    ) -> Result<mpsc::Receiver<Result<InstanceData>>> {
         let url = format!(
             "{}/studies/{}/series/{}/instances/{}",
             self.base_url, study_uid, series_uid, sop_uid
@@ -99,9 +92,9 @@ impl WadoClient {
         self.retrieve_stream(url, token).await
     }
 
-    /// Start a WADO-RS request and spawn a background task that feeds parsed
+    /// Start a WADO-RS request and spawn a background task that feeds
     /// instances into the returned channel as multipart boundaries arrive.
-    async fn retrieve_stream(&self, url: String, token: Option<&str>) -> Result<mpsc::Receiver<Result<WadoInstance>>> {
+    async fn retrieve_stream(&self, url: String, token: Option<&str>) -> Result<mpsc::Receiver<Result<InstanceData>>> {
         info!(method = "GET", url = %url, "WADO-RS request");
 
         let mut req = self
@@ -159,7 +152,7 @@ impl WadoClient {
                             match parser.try_extract() {
                                 PartResult::Part(data) => {
                                     count += 1;
-                                    if tx.send(parse_dicom_part(&data)).await.is_err() {
+                                    if tx.send(parse_part(data.into())).await.is_err() {
                                         return; // C-GET handler dropped the receiver
                                     }
                                 }
@@ -195,17 +188,27 @@ enum PartResult {
 struct IncrementalMultipartParser {
     /// `--<boundary>` as bytes.
     delim: Vec<u8>,
+    /// Precomputed searcher for `delim` (SIMD-accelerated substring search).
+    finder: memmem::Finder<'static>,
     buf: Vec<u8>,
     /// Whether the first boundary has been located in `buf`.
     past_first_boundary: bool,
+    /// Absolute offset into `buf` up to which the current part's body has
+    /// already been scanned for the next delimiter without a match. Lets the
+    /// scan resume where it left off instead of rescanning the whole body on
+    /// every fed chunk (which is quadratic for large parts).
+    body_scanned: usize,
 }
 
 impl IncrementalMultipartParser {
     fn new(boundary: &str) -> Self {
+        let delim = format!("--{}", boundary).into_bytes();
         Self {
-            delim: format!("--{}", boundary).into_bytes(),
+            finder: memmem::Finder::new(&delim).into_owned(),
+            delim,
             buf: Vec::new(),
             past_first_boundary: false,
+            body_scanned: 0,
         }
     }
 
@@ -216,7 +219,7 @@ impl IncrementalMultipartParser {
     fn try_extract(&mut self) -> PartResult {
         // ── Step 1: locate the first boundary (discard any preamble) ─────────
         if !self.past_first_boundary {
-            let Some(d_off) = find_bytes(&self.buf, &self.delim) else {
+            let Some(d_off) = self.finder.find(&self.buf) else {
                 // Boundary may be split across chunks; keep the last
                 // (delim.len()-1) bytes so we don't discard a partial match.
                 let keep = self.delim.len().saturating_sub(1);
@@ -253,21 +256,28 @@ impl IncrementalMultipartParser {
 
         // ── Step 4: find end of part headers ─────────────────────────────────
         let rest = &self.buf[header_start..];
-        let body_start = if let Some(off) = find_bytes(rest, b"\r\n\r\n") {
+        let body_start = if let Some(off) = memmem::find(rest, b"\r\n\r\n") {
             header_start + off + 4
-        } else if let Some(off) = find_bytes(rest, b"\n\n") {
+        } else if let Some(off) = memmem::find(rest, b"\n\n") {
             header_start + off + 2
         } else {
             return PartResult::Incomplete;
         };
 
         // ── Step 5: find next boundary (marks end of this part's body) ────────
-        let body_search = &self.buf[body_start..];
-        let Some(next_d) = find_bytes(body_search, &self.delim) else {
+        // Resume where the previous scan stopped, minus an overlap of
+        // (delim.len()-1) bytes in case the delimiter is split across chunks.
+        let resume = self
+            .body_scanned
+            .saturating_sub(self.delim.len() - 1)
+            .max(body_start);
+        let Some(next_d) = self.finder.find(&self.buf[resume..]) else {
+            self.body_scanned = self.buf.len();
             return PartResult::Incomplete;
         };
 
-        let raw_end = body_start + next_d;
+        let raw_end = resume + next_d;
+        self.body_scanned = 0;
 
         // Strip the trailing CRLF that precedes the boundary (per RFC 2046).
         let body_end = if raw_end >= 2 && &self.buf[raw_end - 2..raw_end] == b"\r\n" {
@@ -293,40 +303,6 @@ fn extract_boundary(content_type: &str) -> Option<&str> {
         part.trim()
             .strip_prefix("boundary=")
             .map(|b| b.trim_matches('"'))
-    })
-}
-
-fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() {
-        return Some(0);
-    }
-    haystack.windows(needle.len()).position(|w| w == needle)
-}
-
-// ── DICOM PS3.10 parsing ──────────────────────────────────────────────────────
-
-fn parse_dicom_part(data: &[u8]) -> Result<WadoInstance> {
-    let cursor = std::io::Cursor::new(data);
-    let file_obj: FileDicomObject<InMemDicomObject> = dicom_object::from_reader(cursor)
-        .map_err(|e| anyhow!("Failed to parse DICOM instance from WADO-RS part: {}", e))?;
-
-    let meta = file_obj.meta();
-    let sop_class_uid = meta
-        .media_storage_sop_class_uid
-        .trim_end_matches('\0')
-        .to_string();
-    let sop_instance_uid = meta
-        .media_storage_sop_instance_uid
-        .trim_end_matches('\0')
-        .to_string();
-    let transfer_syntax_uid = meta.transfer_syntax.trim_end_matches('\0').to_string();
-    let object = file_obj.into_inner();
-
-    Ok(WadoInstance {
-        sop_class_uid,
-        sop_instance_uid,
-        transfer_syntax_uid,
-        object,
     })
 }
 
@@ -399,7 +375,7 @@ mod tests {
         let instance = rx.recv().await.unwrap().unwrap();
         assert_eq!(instance.sop_class_uid, sop_class);
         assert_eq!(instance.sop_instance_uid, sop_uid);
-        assert_eq!(instance.transfer_syntax_uid, "1.2.840.10008.1.2.1");
+        assert_eq!(instance.transfer_syntax, "1.2.840.10008.1.2.1");
     }
 
     #[tokio::test]
@@ -429,6 +405,58 @@ mod tests {
             count += 1;
         }
         assert_eq!(count, 3);
+    }
+
+    // ── Incremental parser unit tests ─────────────────────────────────────────
+
+    /// Feed `body` into a fresh parser in `chunk_size` slices and collect the
+    /// extracted parts. Returns the parts and whether the closing delimiter
+    /// was reached.
+    fn collect_parts(body: &[u8], boundary: &str, chunk_size: usize) -> (Vec<Vec<u8>>, bool) {
+        let mut parser = IncrementalMultipartParser::new(boundary);
+        let mut parts = Vec::new();
+        for chunk in body.chunks(chunk_size) {
+            parser.feed(chunk);
+            loop {
+                match parser.try_extract() {
+                    PartResult::Part(p) => parts.push(p),
+                    PartResult::End => return (parts, true),
+                    PartResult::Incomplete => break,
+                }
+            }
+        }
+        (parts, false)
+    }
+
+    /// Byte-by-byte feeding exercises every possible split position, in
+    /// particular delimiters split across chunk boundaries during the body
+    /// scan (the resume-with-overlap path).
+    #[test]
+    fn parser_extracts_parts_at_every_chunk_split() {
+        let boundary = "split_bnd";
+        let payloads = [
+            b"first part payload".to_vec(),
+            b"second\r\npart--with tricky bytes".to_vec(),
+        ];
+        let body = make_multipart_body(boundary, &payloads);
+        let (parts, ended) = collect_parts(&body, boundary, 1);
+        assert!(ended, "closing delimiter must be recognised");
+        assert_eq!(parts, payloads);
+    }
+
+    /// Regression guard for the quadratic body rescan: a multi-MB part fed in
+    /// small chunks must come out byte-identical (and parse in linear time).
+    #[test]
+    fn parser_handles_large_part_in_small_chunks() {
+        let boundary = "large_bnd";
+        // Consecutive values mod 251 never contain "--" (two equal adjacent
+        // bytes), so the payload cannot collide with the delimiter.
+        let payload: Vec<u8> = (0..3usize * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+        let body = make_multipart_body(boundary, std::slice::from_ref(&payload));
+        let (parts, ended) = collect_parts(&body, boundary, 1024);
+        assert!(ended, "closing delimiter must be recognised");
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0], payload);
     }
 
     #[tokio::test]

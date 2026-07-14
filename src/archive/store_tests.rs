@@ -674,6 +674,35 @@ fn sanitize_uid_removes_special_chars() {
     assert_eq!(sanitize_uid("1.2/3\\4 5"), "1.2345");
 }
 
+// ── list_sop_classes ──────────────────────────────────────────────────────
+
+#[test]
+fn list_sop_classes_distinct_per_scope() {
+    let (store, _dir) = open_temp();
+    // Two SOP classes in study.1: CT in series.A, RTDOSE in series.B.
+    store.store_instance(b"x", "1.2.840.10008.1.2.1",
+        &minimal_meta("sop.ct.1", "1.2.840.10008.5.1.4.1.1.2", "study.1", "series.A")).unwrap();
+    store.store_instance(b"x", "1.2.840.10008.1.2.1",
+        &minimal_meta("sop.ct.2", "1.2.840.10008.5.1.4.1.1.2", "study.1", "series.A")).unwrap();
+    store.store_instance(b"x", "1.2.840.10008.1.2.1",
+        &minimal_meta("sop.dose", "1.2.840.10008.5.1.4.1.1.481.2", "study.1", "series.B")).unwrap();
+
+    let mut study_classes = store.list_sop_classes(ScopeColumn::Study, "study.1").unwrap();
+    study_classes.sort();
+    assert_eq!(study_classes, vec![
+        "1.2.840.10008.5.1.4.1.1.2".to_string(),
+        "1.2.840.10008.5.1.4.1.1.481.2".to_string(),
+    ]);
+
+    let series_classes = store.list_sop_classes(ScopeColumn::Series, "series.A").unwrap();
+    assert_eq!(series_classes, vec!["1.2.840.10008.5.1.4.1.1.2".to_string()]);
+
+    let instance_classes = store.list_sop_classes(ScopeColumn::Instance, "sop.dose").unwrap();
+    assert_eq!(instance_classes, vec!["1.2.840.10008.5.1.4.1.1.481.2".to_string()]);
+
+    assert!(store.list_sop_classes(ScopeColumn::Study, "no.such.study").unwrap().is_empty());
+}
+
 // ── reconcile_with_filesystem ─────────────────────────────────────────────
 
 #[test]
@@ -784,6 +813,48 @@ fn reconcile_is_noop_when_index_matches_disk() {
     assert_eq!(store.find_studies(&no_filters()).unwrap().len(), 1);
 }
 
+/// Pins the sparse reconcile read: a Part-10 file truncated inside its
+/// PixelData (which a full parse rejects) must still be indexed — the
+/// indexer only reads the header region.
+#[test]
+fn reconcile_indexes_part10_file_with_truncated_pixel_data() {
+    use dicom_transfer_syntax_registry::entries::EXPLICIT_VR_LITTLE_ENDIAN;
+
+    let (store, dir) = open_temp();
+
+    let mut obj = minimal_dataset("sop.trunc", "1.2.3", "study.t", "series.t");
+    obj.put(dicom_core::DataElement::new(
+        dicom_core::Tag(0x7FE0, 0x0010),
+        VR::OB,
+        dicom_core::PrimitiveValue::from(vec![0u8; 1_000_000]),
+    ));
+    let ts = EXPLICIT_VR_LITTLE_ENDIAN.erased();
+    let mut dataset = Vec::new();
+    obj.write_dataset_with_ts(&mut dataset, &ts).unwrap();
+
+    let mut part10 = crate::dicomweb::part10::part10_header(
+        "1.2.3",
+        "sop.trunc",
+        EXPLICIT_VR_LITTLE_ENDIAN.uid(),
+    )
+    .unwrap();
+    part10.extend_from_slice(&dataset);
+    let file_dir = dir.path().join("study.t").join("series.t");
+    std::fs::create_dir_all(&file_dir).unwrap();
+    std::fs::write(
+        file_dir.join("sop.trunc.dcm"),
+        &part10[..part10.len() - 500_000], // cut inside PixelData
+    )
+    .unwrap();
+
+    let stats = store.reconcile_with_filesystem().unwrap();
+    assert_eq!(stats.added, 1, "truncated PixelData must not block indexing");
+    assert_eq!(stats.errors, 0);
+    let rows = store.get_instance("sop.trunc").unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].transfer_syntax, EXPLICIT_VR_LITTLE_ENDIAN.uid());
+}
+
 #[test]
 fn reconcile_counts_undecodable_file_as_error() {
     let (store, dir) = open_temp();
@@ -798,4 +869,36 @@ fn reconcile_counts_undecodable_file_as_error() {
     assert_eq!(stats.added, 1);
     assert_eq!(stats.errors, 1);
     assert!(store.get_instance("sop.ok").unwrap().len() == 1);
+}
+
+/// Ignored micro-benchmark for plan-10's verification: rebuild the index over
+/// 200 x 1 MiB Part-10 files and print the wall clock (run with
+/// `cargo test --release bench_reconcile_200_files -- --ignored --nocapture`).
+/// Measured ~99 ms (~0.5 ms/file) after the sparse-read switch — parallel
+/// reconcile indexing (plan-10 change 6) stays deferred.
+#[test]
+#[ignore]
+fn bench_reconcile_200_files() {
+    use dicom_transfer_syntax_registry::entries::EXPLICIT_VR_LITTLE_ENDIAN;
+    let (store, dir) = open_temp();
+    let ts = EXPLICIT_VR_LITTLE_ENDIAN.erased();
+    for i in 0..200 {
+        let mut obj = minimal_dataset(&format!("sop.{i}"), "1.2.3", "study.b", "series.b");
+        obj.put(dicom_core::DataElement::new(
+            dicom_core::Tag(0x7FE0, 0x0010), VR::OB,
+            dicom_core::PrimitiveValue::from(vec![0u8; 1_048_576])));
+        let mut dataset = Vec::new();
+        obj.write_dataset_with_ts(&mut dataset, &ts).unwrap();
+        let meta = minimal_meta(&format!("sop.{i}"), "1.2.3", "study.b", "series.b");
+        store.store_instance(&dataset, EXPLICIT_VR_LITTLE_ENDIAN.uid(), &meta).unwrap();
+    }
+    // wipe the index, keep the files
+    {
+        let (store2, _) = (ArchiveStore::open(dir.path().to_path_buf()).unwrap(), ());
+        for i in 0..200 { store2.delete_instance(&format!("sop.{i}")).unwrap(); }
+        let start = std::time::Instant::now();
+        let stats = store2.reconcile_with_filesystem().unwrap();
+        eprintln!("BENCH reconcile: added={} in {:?}", stats.added, start.elapsed());
+        assert_eq!(stats.added, 200);
+    }
 }

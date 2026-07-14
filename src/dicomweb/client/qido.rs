@@ -21,7 +21,6 @@ use dicom_json::from_value;
 use dicom_object::InMemDicomObject;
 use tracing::{debug, info};
 
-use crate::backend::tls::{self, OutboundTlsPaths};
 use crate::config::DicomWebConfig;
 
 /// Async QIDO-RS client wrapping [`DicomWebClient`].
@@ -32,17 +31,17 @@ pub struct QidoClient {
 }
 
 impl QidoClient {
+    /// Convenience constructor building a dedicated HTTP client.
+    /// Prefer [`QidoClient::with_client`] with a shared client in production.
     pub fn new(cfg: &DicomWebConfig) -> Self {
-        let base_url = cfg.base_url.trim_end_matches('/').to_string();
-        let client = tls::build_reqwest_client(OutboundTlsPaths {
-            ca_cert: cfg.tls_ca_cert.as_deref(),
-            client_cert: cfg.tls_client_cert.as_deref(),
-            client_key: cfg.tls_client_key.as_deref(),
-        })
-        .expect("Failed to build QIDO-RS HTTP client");
+        let client = super::build_http_client(cfg).expect("Failed to build QIDO-RS HTTP client");
+        Self::with_client(cfg, client)
+    }
+
+    pub fn with_client(cfg: &DicomWebConfig, client: reqwest::Client) -> Self {
         Self {
             client,
-            base_url,
+            base_url: cfg.base_url.trim_end_matches('/').to_string(),
         }
     }
 
@@ -51,12 +50,13 @@ impl QidoClient {
     pub async fn query_studies(
         &self,
         filters: &[(Tag, String)],
+        include_fields: &[Tag],
         token: Option<&str>,
     ) -> Result<Vec<InMemDicomObject>> {
         let url = format!("{}/studies", self.base_url);
         self.log_request(&url, filters);
         let matches = self
-            .get_qido_results(&url, qido_filters(filters), token)
+            .get_qido_results(&url, qido_filters(filters), include_fields, token)
             .await
             .map_err(|e| anyhow!("QIDO-RS studies query failed: {}", e))?;
         self.log_response(&url, matches.len());
@@ -68,6 +68,7 @@ impl QidoClient {
     pub async fn query_series(
         &self,
         filters: &[(Tag, String)],
+        include_fields: &[Tag],
         token: Option<&str>,
     ) -> Result<Vec<InMemDicomObject>> {
         // DICOM C-FIND at SERIES level always carries StudyInstanceUID (0020,000D).
@@ -100,7 +101,7 @@ impl QidoClient {
 
         self.log_request(&url, filters);
         let matches = self
-            .get_qido_results(&url, request_filters, token)
+            .get_qido_results(&url, request_filters, include_fields, token)
             .await
             .map_err(|e| anyhow!("QIDO-RS series query failed: {}", e))?;
         self.log_response(&url, matches.len());
@@ -112,6 +113,7 @@ impl QidoClient {
     pub async fn query_instances(
         &self,
         filters: &[(Tag, String)],
+        include_fields: &[Tag],
         token: Option<&str>,
     ) -> Result<Vec<InMemDicomObject>> {
         const STUDY_INSTANCE_UID: Tag = Tag(0x0020, 0x000D);
@@ -145,7 +147,7 @@ impl QidoClient {
 
         self.log_request(&url, filters);
         let matches = self
-            .get_qido_results(&url, request_filters, token)
+            .get_qido_results(&url, request_filters, include_fields, token)
             .await
             .map_err(|e| anyhow!("QIDO-RS instances query failed: {}", e))?;
         self.log_response(&url, matches.len());
@@ -155,9 +157,13 @@ impl QidoClient {
     async fn get_qido_results(
         &self,
         url: &str,
-        filters: Vec<(String, String)>,
+        mut filters: Vec<(String, String)>,
+        include_fields: &[Tag],
         token: Option<&str>,
     ) -> Result<Vec<InMemDicomObject>> {
+        filters.extend(include_fields.iter().map(|t| {
+            ("includefield".to_string(), format!("{:04X}{:04X}", t.group(), t.element()))
+        }));
         let mut req = self
             .client
             .get(url)
@@ -261,7 +267,7 @@ mod tests {
             .await;
 
         let client = QidoClient::new(&test_cfg(server.uri()));
-        let results = client.query_studies(&[], None).await.unwrap();
+        let results = client.query_studies(&[], &[], None).await.unwrap();
         assert_eq!(results.len(), 1);
     }
 
@@ -278,7 +284,7 @@ mod tests {
 
         let client = QidoClient::new(&test_cfg(server.uri()));
         let filters = [(Tag(0x0010, 0x0020), "P001".to_string())];
-        client.query_studies(&filters, None).await.unwrap();
+        client.query_studies(&filters, &[], None).await.unwrap();
     }
 
     #[tokio::test]
@@ -293,7 +299,7 @@ mod tests {
         let client = QidoClient::new(&test_cfg(server.uri()));
         // StudyInstanceUID = Tag(0x0020, 0x000D)
         let filters = [(Tag(0x0020, 0x000D), "1.2.3".to_string())];
-        client.query_series(&filters, None).await.unwrap();
+        client.query_series(&filters, &[], None).await.unwrap();
     }
 
     #[tokio::test]
@@ -310,7 +316,7 @@ mod tests {
             (Tag(0x0020, 0x000D), "1.2.3".to_string()),
             (Tag(0x0020, 0x000E), "4.5.6".to_string()),
         ];
-        client.query_instances(&filters, None).await.unwrap();
+        client.query_instances(&filters, &[], None).await.unwrap();
     }
 
     #[tokio::test]
@@ -323,7 +329,25 @@ mod tests {
             .await;
 
         let client = QidoClient::new(&test_cfg(server.uri()));
-        assert!(client.query_studies(&[], None).await.is_err());
+        assert!(client.query_studies(&[], &[], None).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn query_studies_passes_include_fields_as_includefield_params() {
+        let server = MockServer::start().await;
+        // StudyDescription = (0008,1030) requested as a return key
+        Mock::given(method("GET"))
+            .and(path("/studies"))
+            .and(query_param("includefield", "00081030"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .mount(&server)
+            .await;
+
+        let client = QidoClient::new(&test_cfg(server.uri()));
+        client
+            .query_studies(&[], &[Tag(0x0008, 0x1030)], None)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -336,7 +360,7 @@ mod tests {
             .await;
 
         let client = QidoClient::new(&test_cfg(server.uri()));
-        let results = client.query_studies(&[], None).await.unwrap();
+        let results = client.query_studies(&[], &[], None).await.unwrap();
         // PatientName tag (0010,0010) must be present in the parsed result.
         assert!(results[0].element(Tag(0x0010, 0x0010)).is_ok());
     }

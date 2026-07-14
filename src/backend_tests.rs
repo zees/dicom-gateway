@@ -3,7 +3,7 @@ use std::sync::Arc;
 use dicom_core::{DataElement, PrimitiveValue, Tag, VR};
 use dicom_object::InMemDicomObject;
 use dicom_transfer_syntax_registry::entries::IMPLICIT_VR_LITTLE_ENDIAN;
-use wiremock::matchers::{header, method, path};
+use wiremock::matchers::{header_regex, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use crate::archive::ArchiveStore;
@@ -28,11 +28,13 @@ fn dw_cfg(base_url: String) -> DicomWebConfig {
 }
 
 fn dicomweb_backend(cfg: &DicomWebConfig) -> Backend {
+    let http = crate::dicomweb::client::build_http_client(cfg).unwrap();
     Backend::DicomWeb {
         config: Arc::new(cfg.clone()),
-        qido: Arc::new(QidoClient::new(cfg)),
-        wado: Arc::new(WadoClient::new(cfg)),
-        stow: Arc::new(StowClient::new(cfg)),
+        qido: Arc::new(QidoClient::with_client(cfg, http.clone())),
+        wado: Arc::new(WadoClient::with_client(cfg, http.clone())),
+        stow: Arc::new(StowClient::with_client(cfg, http.clone())),
+        http,
     }
 }
 
@@ -59,7 +61,7 @@ fn minimal_instance() -> InstanceData {
         sop_class_uid: "1.2.840.10008.5.1.4.1.1.2".to_string(),
         sop_instance_uid: "1.2.3.4.5".to_string(),
         transfer_syntax: "1.2.840.10008.1.2".to_string(),
-        bytes,
+        bytes: bytes.into(),
     }
 }
 
@@ -193,9 +195,11 @@ async fn dicomweb_backend_retrieve_instance_calls_wado() {
 #[tokio::test]
 async fn dicomweb_backend_store_posts_to_stow() {
     let server = MockServer::start().await;
+    // Part framing and Part-10 wrapping are asserted in the stow.rs tests;
+    // here only the routing and content type family matter.
     Mock::given(method("POST"))
         .and(path("/studies"))
-        .and(header("content-type", "application/dicom"))
+        .and(header_regex("content-type", r#"^multipart/related; type="application/dicom""#))
         .respond_with(ResponseTemplate::new(200))
         .mount(&server)
         .await;
@@ -204,4 +208,272 @@ async fn dicomweb_backend_store_posts_to_stow() {
         .store(&minimal_instance(), None)
         .await
         .unwrap();
+}
+
+// ── DIMSE backend: streaming retrieve ─────────────────────────────────────
+
+/// Pins the streaming behaviour of the DIMSE SCU retrieve: the consumer must
+/// receive the first instance while the C-GET is still in progress. The fake
+/// PACS releases the second sub-operation only after the test has read the
+/// first from the channel — the old collect-then-return implementation
+/// deadlocks here and trips the timeout.
+#[tokio::test(flavor = "multi_thread")]
+async fn dimse_backend_retrieve_streams_during_cget() {
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    use dicom_ul::association::server::ServerAssociationOptions;
+    use dicom_ul::pdu::{PDataValue, PDataValueType, Pdu};
+    use tokio::sync::Semaphore;
+
+    use crate::config::{DimseClientConfig, RetrieveMethod};
+    use crate::dimse::{
+        build_cget_rsp_command, build_cstore_rq_command, STATUS_SUCCESS, STUDY_ROOT_GET,
+    };
+
+    const CT_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.2";
+
+    fn pdu(pc_id: u8, value_type: PDataValueType, data: Vec<u8>) -> Pdu {
+        Pdu::PData {
+            data: vec![PDataValue { presentation_context_id: pc_id, value_type, is_last: true, data }],
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+
+    let pacs = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut assoc = ServerAssociationOptions::new()
+            .accept_called_ae_title()
+            .ae_title("TEST-SCP")
+            .with_abstract_syntax(STUDY_ROOT_GET)
+            .with_abstract_syntax(CT_STORAGE)
+            .establish(stream)
+            .expect("SCP establish");
+
+        let ctxs = assoc.presentation_contexts().to_vec();
+        let get_pc = ctxs.iter().find(|pc| pc.abstract_syntax == STUDY_ROOT_GET).unwrap().id;
+        let ct_pc = ctxs.iter().find(|pc| pc.abstract_syntax == CT_STORAGE).unwrap().id;
+
+        // C-GET-RQ command + identifier
+        let _ = assoc.receive().expect("C-GET-RQ cmd");
+        let _ = assoc.receive().expect("C-GET-RQ identifier");
+
+        // Sub-op 1
+        let cmd = build_cstore_rq_command(CT_STORAGE, 10, "1.2.3.0");
+        assoc.send(&pdu(ct_pc, PDataValueType::Command, cmd)).unwrap();
+        assoc.send(&pdu(ct_pc, PDataValueType::Data, vec![0u8; 4])).unwrap();
+        let _ = assoc.receive().expect("C-STORE-RSP 1");
+
+        // Gate: released only after the consumer has read instance 1.
+        gate_rx.recv().expect("gate");
+
+        // Sub-op 2 + final success
+        let cmd = build_cstore_rq_command(CT_STORAGE, 11, "1.2.3.1");
+        assoc.send(&pdu(ct_pc, PDataValueType::Command, cmd)).unwrap();
+        assoc.send(&pdu(ct_pc, PDataValueType::Data, vec![0u8; 4])).unwrap();
+        let _ = assoc.receive().expect("C-STORE-RSP 2");
+        let rsp = build_cget_rsp_command(STUDY_ROOT_GET, 1, STATUS_SUCCESS, 0, 2, 0, 0);
+        assoc.send(&pdu(get_pc, PDataValueType::Command, rsp)).unwrap();
+        let _ = assoc.receive(); // ReleaseRQ
+        let _ = assoc.send(&Pdu::ReleaseRP);
+    });
+
+    let backend = Backend::Dimse {
+        config: Arc::new(DimseClientConfig {
+            host: "127.0.0.1".to_string(),
+            port,
+            calling_ae_title: "TEST-SCU".to_string(),
+            called_ae_title: "TEST-SCP".to_string(),
+            max_connections: 1,
+            use_tls: Some(false),
+            tls_server_name: None,
+            tls_ca_cert: None,
+            tls_client_cert: None,
+            tls_client_key: None,
+            retrieve_method: RetrieveMethod::CGet,
+            move_aet: None,
+            move_port: None,
+        }),
+        semaphore: Arc::new(Semaphore::new(1)),
+    };
+    let id = InstanceId::Study { study_uid: "1.2.3".to_string() };
+
+    // Timeout covers retrieve() too: the old code drained the whole C-GET
+    // inside retrieve, before handing out the receiver.
+    let (mut rx, first) = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut rx = backend.retrieve(&id, None).await.unwrap();
+        let first = rx.recv().await;
+        (rx, first)
+    })
+    .await
+    .expect("first instance must arrive while the C-GET is still in progress");
+    let first = first.expect("stream ended early").unwrap();
+    assert_eq!(first.sop_instance_uid, "1.2.3.0");
+
+    gate_tx.send(()).unwrap();
+    let second = rx.recv().await.expect("second instance").unwrap();
+    assert_eq!(second.sop_instance_uid, "1.2.3.1");
+    assert!(rx.recv().await.is_none(), "channel must close after the final C-GET-RSP");
+    pacs.join().unwrap();
+}
+
+/// `store_batch` must deliver all instances over **one** association: the
+/// destination SCP accepts exactly one connection and counts the C-STOREs.
+/// A per-instance-association implementation would fail instances 2 and 3
+/// (nothing listens after the first accept).
+#[tokio::test(flavor = "multi_thread")]
+async fn dimse_backend_store_batch_uses_one_association() {
+    use std::net::TcpListener;
+
+    use dicom_ul::association::server::ServerAssociationOptions;
+    use dicom_ul::pdu::{PDataValue, PDataValueType, Pdu};
+    use tokio::sync::Semaphore;
+
+    use crate::config::{DimseClientConfig, RetrieveMethod};
+    use crate::dimse::scu::encode::{build_c_store_rsp, parse_c_store_rq_command};
+
+    const CT_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.2";
+    const IMPLICIT_VR_LE: &str = "1.2.840.10008.1.2";
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let dest = std::thread::spawn(move || -> usize {
+        // Accept exactly one association; count received C-STORE-RQs.
+        let (stream, _) = listener.accept().unwrap();
+        drop(listener);
+        let mut assoc = ServerAssociationOptions::new()
+            .ae_title("DEST-SCP")
+            .accept_any()
+            .promiscuous(true)
+            .with_abstract_syntax(CT_STORAGE)
+            .establish(stream)
+            .unwrap();
+        let mut count = 0usize;
+        let mut pending_cmd: Vec<u8> = Vec::new();
+        loop {
+            match assoc.receive() {
+                Ok(Pdu::PData { data }) => {
+                    for pdv in &data {
+                        if pdv.value_type == PDataValueType::Command {
+                            pending_cmd.extend_from_slice(&pdv.data);
+                            if pdv.is_last {
+                                if let Ok((sop_class, sop_instance, msg_id)) =
+                                    parse_c_store_rq_command(&pending_cmd)
+                                {
+                                    count += 1;
+                                    let rsp = build_c_store_rsp(&sop_class, &sop_instance, msg_id, 0x0000);
+                                    let _ = assoc.send(&Pdu::PData {
+                                        data: vec![PDataValue {
+                                            presentation_context_id: pdv.presentation_context_id,
+                                            value_type: PDataValueType::Command,
+                                            is_last: true,
+                                            data: rsp,
+                                        }],
+                                    });
+                                }
+                                pending_cmd.clear();
+                            }
+                        }
+                    }
+                }
+                Ok(Pdu::ReleaseRQ) => { let _ = assoc.send(&Pdu::ReleaseRP); break; }
+                _ => break,
+            }
+        }
+        count
+    });
+
+    let backend = Backend::Dimse {
+        config: Arc::new(DimseClientConfig {
+            host: "127.0.0.1".to_string(),
+            port,
+            calling_ae_title: "GATEWAY".to_string(),
+            called_ae_title: "DEST-SCP".to_string(),
+            max_connections: 1,
+            use_tls: Some(false),
+            tls_server_name: None,
+            tls_ca_cert: None,
+            tls_client_cert: None,
+            tls_client_key: None,
+            retrieve_method: RetrieveMethod::CGet,
+            move_aet: None,
+            move_port: None,
+        }),
+        semaphore: Arc::new(Semaphore::new(1)),
+    };
+
+    let instances: Vec<InstanceData> = (0..3)
+        .map(|i| InstanceData {
+            sop_class_uid: CT_STORAGE.to_string(),
+            sop_instance_uid: format!("1.2.3.4.{i}"),
+            transfer_syntax: IMPLICIT_VR_LE.to_string(),
+            bytes: Default::default(),
+        })
+        .collect();
+
+    let outcomes = backend.store_batch(&instances, None).await;
+    assert_eq!(outcomes.len(), 3);
+    for (i, o) in outcomes.iter().enumerate() {
+        assert!(o.is_ok(), "instance {i} failed: {:?}", o.as_ref().err());
+    }
+    assert_eq!(dest.join().unwrap(), 3, "one association must carry all three instances");
+}
+
+/// Archive `store_batch`: per-instance outcomes with one shared transaction —
+/// a bad instance (missing StudyInstanceUID) fails alone, the others are
+/// stored and indexed.
+#[tokio::test]
+async fn archive_store_batch_partial_failure_keeps_good_rows() {
+    use dicom_core::{DataElement, PrimitiveValue, Tag, VR};
+
+    fn instance_bytes(with_study_uid: bool, sop_uid: &str) -> InstanceData {
+        let mut obj = InMemDicomObject::new_empty();
+        obj.put(DataElement::new(Tag(0x0008, 0x0016), VR::UI,
+            PrimitiveValue::Str("1.2.840.10008.5.1.4.1.1.2".to_string())));
+        obj.put(DataElement::new(Tag(0x0008, 0x0018), VR::UI,
+            PrimitiveValue::Str(sop_uid.to_string())));
+        if with_study_uid {
+            obj.put(DataElement::new(Tag(0x0020, 0x000D), VR::UI,
+                PrimitiveValue::Str("1.2.3".to_string())));
+        }
+        obj.put(DataElement::new(Tag(0x0020, 0x000E), VR::UI,
+            PrimitiveValue::Str("1.2.3.4".to_string())));
+        let ts = IMPLICIT_VR_LITTLE_ENDIAN.erased();
+        let mut bytes = Vec::new();
+        obj.write_dataset_with_ts(&mut bytes, &ts).unwrap();
+        InstanceData {
+            sop_class_uid: "1.2.840.10008.5.1.4.1.1.2".to_string(),
+            sop_instance_uid: sop_uid.to_string(),
+            transfer_syntax: "1.2.840.10008.1.2".to_string(),
+            bytes: bytes.into(),
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let backend = archive_backend(dir.path()).await;
+
+    let batch = vec![
+        instance_bytes(true, "1.2.3.4.1"),
+        instance_bytes(false, "1.2.3.4.2"), // missing StudyInstanceUID → must fail
+        instance_bytes(true, "1.2.3.4.3"),
+    ];
+    let outcomes = backend.store_batch(&batch, None).await;
+    assert_eq!(outcomes.len(), 3);
+    assert!(outcomes[0].is_ok());
+    assert!(outcomes[1].is_err(), "instance without StudyInstanceUID must fail");
+    assert!(outcomes[2].is_ok());
+
+    // The two good instances are retrievable; the bad one is not indexed.
+    let id = InstanceId::Study { study_uid: "1.2.3".to_string() };
+    let mut rx = backend.retrieve(&id, None).await.unwrap();
+    let mut uids = Vec::new();
+    while let Some(item) = rx.recv().await {
+        uids.push(item.unwrap().sop_instance_uid);
+    }
+    uids.sort();
+    assert_eq!(uids, vec!["1.2.3.4.1".to_string(), "1.2.3.4.3".to_string()]);
 }

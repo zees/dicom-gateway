@@ -20,6 +20,14 @@ use std::path::PathBuf;
 use super::rows::StoredInstance;
 use super::ArchiveStore;
 
+/// Which UID column a retrieve scope filters on.
+#[derive(Clone, Copy)]
+pub enum ScopeColumn {
+    Study,
+    Series,
+    Instance,
+}
+
 impl ArchiveStore {
     pub fn get_instances_for_study(&self, study_uid: &str) -> Result<Vec<StoredInstance>> {
         self.query_stored(
@@ -43,6 +51,24 @@ impl ArchiveStore {
              FROM instances WHERE sop_instance_uid = ?",
             rusqlite::params![sop_uid],
         )
+    }
+
+    /// Distinct SOP Class UIDs within a retrieve scope — one indexed query,
+    /// used for outbound association negotiation (exact presentation
+    /// contexts instead of the generic storage-class fallback).
+    pub fn list_sop_classes(&self, scope_column: ScopeColumn, uid: &str) -> Result<Vec<String>> {
+        let sql = match scope_column {
+            ScopeColumn::Study =>
+                "SELECT DISTINCT sop_class_uid FROM instances WHERE study_instance_uid = ?",
+            ScopeColumn::Series =>
+                "SELECT DISTINCT sop_class_uid FROM instances WHERE series_instance_uid = ?",
+            ScopeColumn::Instance =>
+                "SELECT DISTINCT sop_class_uid FROM instances WHERE sop_instance_uid = ?",
+        };
+        let conn = self.db.get()?;
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt.query_map(rusqlite::params![uid], |row| row.get::<_, String>(0))?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
     fn query_stored(&self, sql: &str, params: impl rusqlite::Params) -> Result<Vec<StoredInstance>> {

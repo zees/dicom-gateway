@@ -12,48 +12,47 @@
  */
 //! Axum route handler for STOW-RS (PS3.18 §6.6).
 
-use std::io::Cursor;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::SystemTime;
 
 use axum::{
-    body::Bytes,
+    body::Body,
     extract::{ConnectInfo, Extension, State},
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
-use dicom_object::from_reader;
-use dicom_transfer_syntax_registry::entries::EXPLICIT_VR_LITTLE_ENDIAN;
-use futures_util::stream::once;
 use tracing::{error, info, warn};
 
 use crate::{
     backend::{BackendTrait, InstanceData},
+    dicomweb::part10::parse_part,
     dicomweb::server::auth::AuthToken,
+    dimse::scp::pdu::extract_transfer_uids,
     error::GatewayError,
     tui::state::{SubscriptionEvent, TransferEntry, TransferProtocol},
     AppState,
 };
 
 struct StowInstance {
-    sop_class_uid: String,
-    sop_instance_uid: String,
+    data: InstanceData,
     study_instance_uid: String,
     series_instance_uid: String,
-    transfer_syntax_uid: String,
-    dataset_bytes: Vec<u8>,
 }
 
+/// Parse the multipart body into instances.
+///
+/// The request body is parsed **as it arrives** (no full-body buffering);
+/// only the File Meta group of each part is decoded and the dataset bytes
+/// are forwarded verbatim in their **original** transfer syntax (the
+/// backends store/propose that syntax faithfully). Study/Series UIDs for
+/// the subscription event and transfer log come from an early-terminating
+/// token read that stops long before PixelData.
 async fn parse_instances(
     content_type: &str,
-    body: Bytes,
+    body: Body,
 ) -> Result<Vec<StowInstance>, GatewayError> {
-    use dicom_core::Tag;
-    const STUDY_UID:  Tag = Tag(0x0020, 0x000D);
-    const SERIES_UID: Tag = Tag(0x0020, 0x000E);
-
     // multer::parse_boundary only accepts multipart/form-data; DICOM STOW-RS uses
     // multipart/related, so extract the boundary parameter directly.
     let boundary = content_type
@@ -65,8 +64,7 @@ async fn parse_instances(
         })
         .ok_or_else(|| GatewayError::Config("Missing boundary in Content-Type".to_string()))?;
 
-    let stream = once(async move { Ok::<Bytes, std::io::Error>(body) });
-    let mut mp = multer::Multipart::new(stream, boundary);
+    let mut mp = multer::Multipart::new(body.into_data_stream(), boundary);
 
     let mut instances = Vec::new();
 
@@ -80,42 +78,12 @@ async fn parse_instances(
             .await
             .map_err(|e| GatewayError::Config(format!("Failed to read part: {e}")))?;
 
-        let dicom_obj = from_reader(Cursor::new(&part))
+        let data = parse_part(part)
             .map_err(|e| GatewayError::DicomParse(format!("Not a valid DICOM file: {e}")))?;
+        let (study_instance_uid, series_instance_uid) =
+            extract_transfer_uids(&data.bytes, &data.transfer_syntax);
 
-        let sop_class = dicom_obj
-            .meta()
-            .media_storage_sop_class_uid()
-            .trim_end_matches('\0')
-            .to_string();
-        let sop_instance = dicom_obj
-            .meta()
-            .media_storage_sop_instance_uid()
-            .trim_end_matches('\0')
-            .to_string();
-
-        let inner = dicom_obj.into_inner();
-        let study = inner.element_opt(STUDY_UID)
-            .ok().flatten().and_then(|e| e.to_str().ok().map(|s| s.trim().to_string()))
-            .unwrap_or_default();
-        let series = inner.element_opt(SERIES_UID)
-            .ok().flatten().and_then(|e| e.to_str().ok().map(|s| s.trim().to_string()))
-            .unwrap_or_default();
-
-        let ts = EXPLICIT_VR_LITTLE_ENDIAN.erased();
-        let mut dataset_bytes = Vec::new();
-        inner
-            .write_dataset_with_ts(&mut dataset_bytes, &ts)
-            .map_err(|e| GatewayError::DicomParse(format!("Failed to encode dataset: {e}")))?;
-
-        instances.push(StowInstance {
-            sop_class_uid: sop_class,
-            sop_instance_uid: sop_instance,
-            study_instance_uid: study,
-            series_instance_uid: series,
-            transfer_syntax_uid: EXPLICIT_VR_LITTLE_ENDIAN.uid().to_string(),
-            dataset_bytes,
-        });
+        instances.push(StowInstance { data, study_instance_uid, series_instance_uid });
     }
 
     Ok(instances)
@@ -129,7 +97,7 @@ pub async fn store_instances(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Extension(auth): Extension<Option<AuthToken>>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Response {
     info!("STOW-RS: store instances");
 
@@ -161,38 +129,44 @@ pub async fn store_instances(
     let mut succeeded: Vec<String> = Vec::new();
     let mut failed: Vec<String> = Vec::new();
 
-    for instance in instances {
-        let data = InstanceData {
-            sop_class_uid: instance.sop_class_uid.clone(),
-            sop_instance_uid: instance.sop_instance_uid.clone(),
-            transfer_syntax: instance.transfer_syntax_uid,
-            bytes: instance.dataset_bytes,
-        };
-        match state.backend.store(&data, token).await {
+    // One logical batch: the DIMSE backend delivers all instances over a
+    // single association instead of one association per instance.
+    let mut datas = Vec::with_capacity(instances.len());
+    let mut uid_pairs = Vec::with_capacity(instances.len());
+    for StowInstance { data, study_instance_uid, series_instance_uid } in instances {
+        datas.push(data);
+        uid_pairs.push((study_instance_uid, series_instance_uid));
+    }
+    let outcomes = state.backend.store_batch(&datas, token).await;
+
+    for ((data, (study_instance_uid, series_instance_uid)), outcome) in
+        datas.into_iter().zip(uid_pairs).zip(outcomes)
+    {
+        match outcome {
             Ok(()) => {
-                info!(sop_instance = %instance.sop_instance_uid, "STOW-RS: stored instance");
+                info!(sop_instance = %data.sop_instance_uid, "STOW-RS: stored instance");
                 state.gateway.emit_subscription_event(SubscriptionEvent {
-                    study_uid:  instance.study_instance_uid.clone(),
-                    series_uid: instance.series_instance_uid.clone(),
-                    sop_uid:    instance.sop_instance_uid.clone(),
+                    study_uid:  study_instance_uid.clone(),
+                    series_uid: series_instance_uid.clone(),
+                    sop_uid:    data.sop_instance_uid.clone(),
                 });
                 state.gateway.push_incoming(TransferEntry {
                     seq: state.gateway.next_seq(),
-                    sop_instance_uid: instance.sop_instance_uid.clone(),
-                    sop_class_uid: instance.sop_class_uid,
-                    study_instance_uid: instance.study_instance_uid,
-                    series_instance_uid: instance.series_instance_uid,
+                    sop_instance_uid: data.sop_instance_uid.clone(),
+                    sop_class_uid: data.sop_class_uid,
+                    study_instance_uid,
+                    series_instance_uid,
                     peer_aet: String::new(),
                     peer_addr: peer_addr.clone(),
                     incoming: true,
                     protocol: TransferProtocol::DicomWeb,
                     time: SystemTime::now(),
                 });
-                succeeded.push(instance.sop_instance_uid);
+                succeeded.push(data.sop_instance_uid);
             }
             Err(e) => {
-                warn!(sop_instance = %instance.sop_instance_uid, error = %e, "STOW-RS: failed to store instance");
-                failed.push(instance.sop_instance_uid);
+                warn!(sop_instance = %data.sop_instance_uid, error = %e, "STOW-RS: failed to store instance");
+                failed.push(data.sop_instance_uid);
             }
         }
     }

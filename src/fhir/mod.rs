@@ -12,20 +12,26 @@
  */
 //! FHIR R4 frontend — Patient and ImagingStudy resources over the local archive.
 //!
-//! Only available when `backend.mode = "archive"`.  Configure with:
+//! Only available when `backend.mode = "archive"`.  Configure with a
+//! **top-level** `[fhir]` section (not under `[frontend]`):
 //!
 //! ```toml
-//! [frontend.fhir]
+//! [fhir]
+//! mode = "local"                                    # default
 //! path = "/fhir"                                    # default
 //! dicomweb_endpoint_url = "http://host:8080/dicomweb"
 //! ```
 //!
 //! Supported endpoints:
-//! - `GET /fhir/metadata`           → CapabilityStatement
-//! - `GET /fhir/Patient`            → Bundle (search)
-//! - `GET /fhir/Patient/:id`        → Patient (read)
-//! - `GET /fhir/ImagingStudy`       → Bundle (search)
-//! - `GET /fhir/ImagingStudy/:id`   → ImagingStudy (read)
+//! - `GET    /fhir/metadata`           → CapabilityStatement
+//! - `GET    /fhir/Patient`            → Bundle (search)
+//! - `GET    /fhir/Patient/:id`        → Patient (read)
+//! - `GET    /fhir/ImagingStudy`       → Bundle (search)
+//! - `GET    /fhir/ImagingStudy/:id`   → ImagingStudy (read)
+//! - `GET    /fhir/Subscription`       → Bundle (search)
+//! - `POST   /fhir/Subscription`       → Subscription (create, rest-hook only)
+//! - `GET    /fhir/Subscription/:id`   → Subscription (read)
+//! - `DELETE /fhir/Subscription/:id`   → delete
 
 pub mod backend_push;
 pub mod handlers;

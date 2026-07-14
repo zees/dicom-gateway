@@ -16,8 +16,6 @@ use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
 use dicom_object::InMemDicomObject;
-use dicom_transfer_syntax_registry::entries::IMPLICIT_VR_LITTLE_ENDIAN;
-use dicom_transfer_syntax_registry::TransferSyntaxIndex;
 use tokio::sync::mpsc;
 
 use crate::archive::ArchiveStore;
@@ -108,26 +106,101 @@ pub(super) async fn retrieve(
     Ok(rx)
 }
 
+/// Distinct SOP Class UIDs within a retrieve scope, answered from the
+/// SQLite index — the archive is the one backend that knows the stored
+/// classes exactly.
+pub(super) async fn list_sop_classes(
+    store: &Arc<ArchiveStore>,
+    id: &InstanceId,
+) -> Result<Vec<String>> {
+    use crate::archive::ScopeColumn;
+    let store = Arc::clone(store);
+    let (column, uid) = match id {
+        InstanceId::Study { study_uid } => (ScopeColumn::Study, study_uid.clone()),
+        InstanceId::Series { series_uid, .. } => (ScopeColumn::Series, series_uid.clone()),
+        InstanceId::Instance { sop_uid, .. } => (ScopeColumn::Instance, sop_uid.clone()),
+    };
+    tokio::task::spawn_blocking(move || store.list_sop_classes(column, &uid)).await?
+}
+
+/// Store a whole batch: per-instance metadata extraction and file writes,
+/// then **one** SQLite transaction for all index rows (a single WAL commit
+/// instead of one per instance). One bad instance fails only its own
+/// outcome; its row is simply not part of the transaction.
+pub(super) async fn store_batch(
+    store: &Arc<ArchiveStore>,
+    instances: &[InstanceData],
+) -> Vec<Result<()>> {
+    use crate::archive::{extract_instance_metadata, PendingRow, ARCHIVE_INDEXED_TAGS};
+    use crate::dimse::scp::mapping::TAG_TREATMENT_SITE;
+    use crate::dimse::scp::pdu::read_sparse_dataset;
+
+    if instances.is_empty() {
+        return Vec::new();
+    }
+    let store = Arc::clone(store);
+    let items: Vec<InstanceData> = instances.to_vec(); // Bytes clones — no payload copy
+    let n = items.len();
+
+    let joined = tokio::task::spawn_blocking(move || -> Vec<Result<()>> {
+        // Phase 1: metadata + file writes, one outcome per instance.
+        let prepared: Vec<Result<PendingRow>> = items
+            .iter()
+            .map(|instance| {
+                let obj = read_sparse_dataset(
+                    &instance.bytes,
+                    &instance.transfer_syntax,
+                    ARCHIVE_INDEXED_TAGS,
+                    TAG_TREATMENT_SITE,
+                )
+                .map_err(|e| anyhow!("Failed to decode dataset: {e}"))?;
+                let meta = extract_instance_metadata(&obj)?;
+                let file_path =
+                    store.write_instance_file(&instance.bytes, &instance.transfer_syntax, &meta)?;
+                Ok(PendingRow {
+                    file_path,
+                    transfer_syntax: instance.transfer_syntax.clone(),
+                    meta,
+                })
+            })
+            .collect();
+
+        // Phase 2: all successful rows in one transaction.
+        let rows = prepared.iter().filter_map(|r| r.as_ref().ok());
+        match store.insert_rows_batch(rows) {
+            Ok(()) => prepared.into_iter().map(|r| r.map(|_| ())).collect(),
+            Err(e) => prepared
+                .into_iter()
+                .map(|r| r.and_then(|_| Err(anyhow!("archive index insert failed: {e}"))))
+                .collect(),
+        }
+    })
+    .await;
+
+    joined.unwrap_or_else(|e| {
+        (0..n)
+            .map(|_| Err(anyhow!("archive batch task failed: {e}")))
+            .collect()
+    })
+}
+
 pub(super) async fn store(
     store: &Arc<ArchiveStore>,
     instance: &InstanceData,
 ) -> Result<()> {
-    use crate::archive::extract_instance_metadata;
+    use crate::archive::{extract_instance_metadata, ARCHIVE_INDEXED_TAGS};
+    use crate::dimse::scp::mapping::TAG_TREATMENT_SITE;
+    use crate::dimse::scp::pdu::read_sparse_dataset;
+
     let store = Arc::clone(store);
     let bytes = instance.bytes.clone();
     let ts = instance.transfer_syntax.clone();
     tokio::task::spawn_blocking(move || -> Result<()> {
-        let obj = {
-            let ts_entry = IMPLICIT_VR_LITTLE_ENDIAN.erased();
-            let ts_obj = dicom_transfer_syntax_registry::TransferSyntaxRegistry
-                .get(&ts)
-                .unwrap_or(&ts_entry);
-            InMemDicomObject::read_dataset_with_ts(
-                std::io::Cursor::new(&bytes),
-                ts_obj,
-            )
-            .map_err(|e| anyhow!("Failed to decode dataset: {e}"))?
-        };
+        // Sparse read: only the indexed attributes are materialized; the
+        // scan stops before PixelData, so indexing costs the header region
+        // of the dataset, not the instance size.
+        let obj = read_sparse_dataset(&bytes, &ts, ARCHIVE_INDEXED_TAGS, TAG_TREATMENT_SITE)
+            .map_err(|e| anyhow!("Failed to decode dataset: {e}"))?;
         let meta = extract_instance_metadata(&obj)?;
         store.store_instance(&bytes, &ts, &meta)?;
         Ok(())

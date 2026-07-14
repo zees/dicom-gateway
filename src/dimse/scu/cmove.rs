@@ -47,7 +47,11 @@ use crate::error::{GatewayError, Result};
 
 // ─── Public API ───────────────────────────────────────────────────────────────
 
-/// Execute a Study Root C-MOVE and return all received DICOM instances.
+/// Execute a Study Root C-MOVE, invoking `on_instance` for each instance as
+/// it arrives at the ephemeral C-STORE SCP — before that sub-operation is
+/// acknowledged, so a slow consumer throttles the PACS via DIMSE flow
+/// control. Return `false` from the callback to stop accepting instances
+/// (the consumer is gone). The callback runs on the SCP listener thread.
 ///
 /// `assoc` must already be established with Study Root C-MOVE negotiated.
 /// `identifier_bytes` must be a pre-encoded Implicit VR LE dataset containing
@@ -56,14 +60,19 @@ use crate::error::{GatewayError, Result};
 /// sent as the MoveDestination in the C-MOVE-RQ so the PACS knows where to push
 /// the instances.
 /// `move_port` is the TCP port the local SCP listener binds to.
-pub fn execute_cmove<S: Read + Write + CloseSocket>(
+pub fn execute_cmove_with<S, F>(
     assoc: &mut ClientAssociation<S>,
     pc_id: u8,
     message_id: u16,
     identifier_bytes: Vec<u8>,
     move_aet: &str,
     move_port: u16,
-) -> Result<Vec<CGetResult>> {
+    mut on_instance: F,
+) -> Result<()>
+where
+    S: Read + Write + CloseSocket,
+    F: FnMut(CGetResult) -> bool + Send,
+{
     // ── 1. Bind listener BEFORE sending C-MOVE-RQ ─────────────────────────────
     let listener = std::net::TcpListener::bind(format!("0.0.0.0:{move_port}"))
         .map_err(|e| GatewayError::Dimse(format!("C-MOVE: bind port {move_port}: {e}")))?;
@@ -73,16 +82,38 @@ pub fn execute_cmove<S: Read + Write + CloseSocket>(
 
     debug!(port = move_port, aet = move_aet, "C-MOVE SCP listener bound");
 
-    // ── 2. Spawn SCP thread ────────────────────────────────────────────────────
-    let (result_tx, result_rx) = std::sync::mpsc::channel::<std::result::Result<CGetResult, String>>();
+    // ── 2. Spawn SCP thread (scoped: the visitor may borrow caller state) ─────
     let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
     let aet = move_aet.to_owned();
 
-    let scp_handle = std::thread::spawn(move || {
-        run_cmove_scp(listener, aet, result_tx, done_rx);
+    let mut loop_result: Result<()> = Ok(());
+    std::thread::scope(|scope| {
+        let scp_handle = scope.spawn(move || {
+            run_cmove_scp(listener, aet, &mut on_instance, done_rx);
+        });
+
+        // Must not early-return inside the scope: always signal the SCP
+        // thread and join it, whatever the RSP loop's outcome.
+        loop_result = drive_cmove_rsp_loop(assoc, pc_id, message_id, identifier_bytes, move_aet);
+
+        // yield once so the SCP thread can finish handling the last connection
+        std::thread::yield_now();
+        drop(done_tx);
+        let _ = scp_handle.join();
     });
 
-    // ── 3. Send C-MOVE-RQ ─────────────────────────────────────────────────────
+    debug!("C-MOVE complete");
+    loop_result
+}
+
+/// Send the C-MOVE-RQ and drain C-MOVE-RSP messages until a terminal status.
+fn drive_cmove_rsp_loop<S: Read + Write + CloseSocket>(
+    assoc: &mut ClientAssociation<S>,
+    pc_id: u8,
+    message_id: u16,
+    identifier_bytes: Vec<u8>,
+    move_aet: &str,
+) -> Result<()> {
     let cmd = build_c_move_rq(STUDY_ROOT_MOVE, move_aet, message_id);
     debug!(pc_id, message_id, move_aet, len = cmd.len(), "Sending C-MOVE-RQ command");
 
@@ -105,7 +136,6 @@ pub fn execute_cmove<S: Read + Write + CloseSocket>(
         })
         .map_err(|e| GatewayError::Dimse(format!("C-MOVE: send RQ: {e}")))?;
 
-    // ── 4. Process C-MOVE-RSP messages ────────────────────────────────────────
     'recv: loop {
         match assoc.receive().map_err(|e| GatewayError::Dimse(e.to_string()))? {
             Pdu::PData { data } => {
@@ -151,23 +181,7 @@ pub fn execute_cmove<S: Read + Write + CloseSocket>(
             _ => {}
         }
     }
-
-    // ── 5. Signal SCP thread and collect results ───────────────────────────────
-    // yield once so the SCP thread can finish handling the last connection
-    std::thread::yield_now();
-    drop(done_tx);
-
-    let mut results: Vec<CGetResult> = Vec::new();
-    for received in result_rx {
-        match received {
-            Ok(r) => results.push(r),
-            Err(e) => warn!("C-MOVE SCP: instance error: {e}"),
-        }
-    }
-    scp_handle.join().ok();
-
-    debug!(count = results.len(), "C-MOVE complete");
-    Ok(results)
+    Ok(())
 }
 
 /// Find the presentation context ID for Study Root C-MOVE on an already-established
@@ -186,12 +200,12 @@ pub fn find_study_root_move_pc<S: Read + Write + CloseSocket>(
 // ─── Ephemeral C-STORE SCP ────────────────────────────────────────────────────
 
 /// Accept incoming C-STORE sub-operations from the PACS and forward each
-/// received instance (as raw bytes) through `result_tx`.
-/// Exits when `done_rx` is disconnected.
+/// received instance (as raw bytes) to `on_instance`.
+/// Exits when `done_rx` is disconnected or `on_instance` returns `false`.
 fn run_cmove_scp(
     listener: std::net::TcpListener,
     move_aet: String,
-    result_tx: std::sync::mpsc::Sender<std::result::Result<CGetResult, String>>,
+    on_instance: &mut (dyn FnMut(CGetResult) -> bool + Send),
     done_rx: std::sync::mpsc::Receiver<()>,
 ) {
     loop {
@@ -220,7 +234,9 @@ fn run_cmove_scp(
                     }
                 };
 
-                handle_store_association(&mut scp_assoc, &result_tx);
+                if !handle_store_association(&mut scp_assoc, on_instance) {
+                    return; // consumer gone — stop accepting sub-operations
+                }
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 match done_rx.try_recv() {
@@ -243,11 +259,12 @@ fn run_cmove_scp(
 }
 
 /// Handle one accepted server association: receive all C-STORE-RQ sub-ops,
-/// acknowledge each, and forward raw datasets through `result_tx`.
+/// forward each raw dataset to `on_instance`, then acknowledge it.
+/// Returns `false` when `on_instance` asked to stop.
 fn handle_store_association(
     assoc: &mut ServerAssociation<TcpStream>,
-    result_tx: &std::sync::mpsc::Sender<std::result::Result<CGetResult, String>>,
-) {
+    on_instance: &mut (dyn FnMut(CGetResult) -> bool + Send),
+) -> bool {
     loop {
         match assoc.receive() {
             Ok(Pdu::PData { data }) => {
@@ -306,12 +323,14 @@ fn handle_store_association(
                     .unwrap_or_else(|| crate::dimse::IMPLICIT_VR_LE.to_owned());
 
                 debug!(sop_instance = %sop_instance, ts = %ts_uid, "C-MOVE SCP: received instance");
-                let _ = result_tx.send(Ok(CGetResult {
+                if !on_instance(CGetResult {
                     sop_class_uid: sop_class.clone(),
                     sop_instance_uid: sop_instance.clone(),
                     transfer_syntax_uid: ts_uid,
                     dataset_bytes,
-                }));
+                }) {
+                    return false; // consumer gone; drop the association
+                }
 
                 // Send C-STORE-RSP success.
                 let rsp = build_c_store_rsp(&sop_class, &sop_instance, store_msg_id, 0x0000);
@@ -332,6 +351,7 @@ fn handle_store_association(
             Ok(_) => {}
         }
     }
+    true
 }
 
 /// Collect remaining Data PDVs from a `ServerAssociation` until `is_last = true`.

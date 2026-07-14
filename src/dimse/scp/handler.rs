@@ -290,7 +290,10 @@ where
                 debug!(msg_id = cmd.message_id, sop_class = %cmd.affected_sop_class,
                        ctx_id, ts = %ts_uid, "C-STORE-RQ received");
                 guard.set_op(ScpOp::CStore);
-                let store_result = handle_cstore(&cmd, &data_bytes, &ts_uid, backend, token.as_deref()).await;
+                // Bytes: the clone below shares the buffer with the backend
+                // store — no copy of the instance payload.
+                let data_bytes = bytes::Bytes::from(data_bytes);
+                let store_result = handle_cstore(&cmd, data_bytes.clone(), &ts_uid, backend, token.as_deref()).await;
                 guard.set_op(ScpOp::Idle);
                 let status = match &store_result {
                     Ok(_) => STATUS_SUCCESS,
@@ -307,17 +310,19 @@ where
                     error!(error = %e, "Failed to send C-STORE-RSP");
                 }
                 // Fire-and-forget: record transfer after response is sent.
+                // UID extraction happens inside the task (it owns data_bytes)
+                // so the association loop can receive the next message at once.
                 if let Ok((study_uid, series_uid)) = store_result {
                     let bs = Arc::clone(guard.gateway_state());
                     let (peer_addr, peer_aet) = guard.peer_info();
                     let sop_instance_uid = cmd.affected_sop_instance.clone();
                     let sop_class_uid    = cmd.affected_sop_class.clone();
-                    let (final_study, final_series) = if study_uid.is_empty() {
-                        extract_transfer_uids(&data_bytes, &ts_uid)
-                    } else {
-                        (study_uid, series_uid)
-                    };
                     tokio::spawn(async move {
+                        let (final_study, final_series) = if study_uid.is_empty() {
+                            extract_transfer_uids(&data_bytes, &ts_uid)
+                        } else {
+                            (study_uid, series_uid)
+                        };
                         bs.emit_subscription_event(SubscriptionEvent {
                             study_uid:  final_study.clone(),
                             series_uid: final_series.clone(),
@@ -426,6 +431,7 @@ mod tests {
             find_fail,
             retrieve_result: Arc::new(Mutex::new(retrieve_result)),
             store_calls: Arc::clone(&store_calls),
+            retrieve_stream: Arc::new(Mutex::new(None)),
         };
         (backend, store_calls)
     }
@@ -596,7 +602,7 @@ mod tests {
                 None,
             ).unwrap();
             let pc_id = find_pc_for_abstract_syntax(&assoc, &sop_class).unwrap();
-            execute_cstore(&mut assoc, pc_id, &sop_class, "1.2.3.4.5", vec![0u8; 4], 1, None)
+            execute_cstore(&mut assoc, pc_id, &sop_class, "1.2.3.4.5", vec![0u8; 4].into(), 1, None)
                 .unwrap();
             assoc.release().unwrap();
         });
@@ -793,8 +799,8 @@ mod tests {
 
         let stream = tokio::task::spawn_blocking(move || listener.accept().unwrap().0).await.unwrap();
         let instances = vec![
-            InstanceData { sop_class_uid: CT_STORAGE.to_string(), sop_instance_uid: "1.2.3.4.100".to_string(), transfer_syntax: IMPLICIT_VR_LE.to_string(), bytes: vec![] },
-            InstanceData { sop_class_uid: CT_STORAGE.to_string(), sop_instance_uid: "1.2.3.4.101".to_string(), transfer_syntax: IMPLICIT_VR_LE.to_string(), bytes: vec![] },
+            InstanceData { sop_class_uid: CT_STORAGE.to_string(), sop_instance_uid: "1.2.3.4.100".to_string(), transfer_syntax: IMPLICIT_VR_LE.to_string(), bytes: Default::default() },
+            InstanceData { sop_class_uid: CT_STORAGE.to_string(), sop_instance_uid: "1.2.3.4.101".to_string(), transfer_syntax: IMPLICIT_VR_LE.to_string(), bytes: Default::default() },
         ];
         let (backend, _) = test_backend(true, vec![], false, instances);
         let gateway = test_gateway();
@@ -822,7 +828,7 @@ mod tests {
 
         let stream = tokio::task::spawn_blocking(move || listener.accept().unwrap().0).await.unwrap();
         let instances = vec![
-            InstanceData { sop_class_uid: CT_STORAGE.to_string(), sop_instance_uid: "1.2.3.4.200".to_string(), transfer_syntax: IMPLICIT_VR_LE.to_string(), bytes: vec![] },
+            InstanceData { sop_class_uid: CT_STORAGE.to_string(), sop_instance_uid: "1.2.3.4.200".to_string(), transfer_syntax: IMPLICIT_VR_LE.to_string(), bytes: Default::default() },
         ];
         let (backend, _) = test_backend(true, vec![], false, instances);
         let gateway = test_gateway();
@@ -846,7 +852,7 @@ mod tests {
 
         let stream = tokio::task::spawn_blocking(move || listener.accept().unwrap().0).await.unwrap();
         let instances = vec![
-            InstanceData { sop_class_uid: CT_STORAGE.to_string(), sop_instance_uid: "1.2.3.4.300".to_string(), transfer_syntax: IMPLICIT_VR_LE.to_string(), bytes: vec![] },
+            InstanceData { sop_class_uid: CT_STORAGE.to_string(), sop_instance_uid: "1.2.3.4.300".to_string(), transfer_syntax: IMPLICIT_VR_LE.to_string(), bytes: Default::default() },
         ];
         let (backend, _) = test_backend(true, vec![], false, instances);
         let gateway = test_gateway();
@@ -893,13 +899,13 @@ mod tests {
                 sop_class_uid: CT_STORAGE.to_string(),
                 sop_instance_uid: "1.2.3.4.100".to_string(),
                 transfer_syntax: IMPLICIT_VR_LE.to_string(),
-                bytes: vec![], // empty dataset — handler passes raw bytes when TS matches
+                bytes: Default::default(), // empty dataset — handler passes raw bytes when TS matches
             },
             InstanceData {
                 sop_class_uid: CT_STORAGE.to_string(),
                 sop_instance_uid: "1.2.3.4.101".to_string(),
                 transfer_syntax: IMPLICIT_VR_LE.to_string(),
-                bytes: vec![],
+                bytes: Default::default(),
             },
         ];
         let (backend, _) = test_backend(true, vec![], false, instances);

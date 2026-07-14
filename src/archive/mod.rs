@@ -52,7 +52,10 @@ use schema::{CREATE_SCHEMA_SQL, CREATE_SUBSCRIPTIONS_SQL, MIGRATE_ADD_COLUMNS};
 // Public API surface, re-exported so callers use `crate::archive::*`.
 pub use cfind::{cfind_to_archive_filters, requested_tags};
 pub use metadata::extract_instance_metadata;
+pub(crate) use metadata::ARCHIVE_INDEXED_TAGS;
 pub use part10::read_instance_bytes;
+pub use retrieve::ScopeColumn;
+pub use ingest::PendingRow;
 pub use response::{
     instance_row_to_cfind_dataset, series_row_to_cfind_dataset, study_row_to_cfind_dataset,
 };

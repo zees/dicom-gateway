@@ -48,12 +48,16 @@ pub enum InstanceId {
 }
 
 /// A single DICOM instance as raw bytes with its key identifiers.
+///
+/// `bytes` holds the bare dataset (no preamble / file meta group) encoded in
+/// `transfer_syntax`. It is a reference-counted [`bytes::Bytes`], so cloning
+/// an instance or handing its payload to another task never copies the data.
 #[derive(Clone)]
 pub struct InstanceData {
     pub sop_class_uid: String,
     pub sop_instance_uid: String,
     pub transfer_syntax: String,
-    pub bytes: Vec<u8>,
+    pub bytes: bytes::Bytes,
 }
 
 // ── SEND-RS types ──────────────────────────────────────────────────────────────
@@ -88,6 +92,9 @@ pub enum Backend {
         qido: Arc<QidoClient>,
         wado: Arc<WadoClient>,
         stow: Arc<StowClient>,
+        /// Shared HTTP client (same pool as the QIDO/WADO/STOW clients);
+        /// used directly for the echo health check.
+        http: reqwest::Client,
     },
     /// Reach a PACS via DIMSE SCU (used by DICOMWeb HTTP frontend or DIMSE SCP proxy).
     Dimse {
@@ -104,6 +111,10 @@ pub enum Backend {
         find_fail:       bool,
         retrieve_result: Arc<std::sync::Mutex<Vec<InstanceData>>>,
         store_calls:     Arc<std::sync::Mutex<Vec<InstanceData>>>,
+        /// When set, the first `retrieve` call returns this receiver instead
+        /// of the pre-collected `retrieve_result` — lets tests drive a live,
+        /// gated instance stream.
+        retrieve_stream: Arc<std::sync::Mutex<Option<mpsc::Receiver<Result<InstanceData>>>>>,
     },
 }
 
@@ -114,6 +125,16 @@ pub trait BackendTrait: Send + Sync {
     async fn find(&self, query: &FindQuery, token: Option<&str>) -> Result<Vec<InMemDicomObject>>;
     async fn retrieve(&self, id: &InstanceId, token: Option<&str>) -> Result<mpsc::Receiver<Result<InstanceData>>>;
     async fn store(&self, instance: &InstanceData, token: Option<&str>) -> Result<()>;
+    /// Distinct SOP Class UIDs within a retrieve scope, answered from cheap
+    /// metadata (e.g. one QIDO-RS query) without fetching any instance.
+    /// `Ok(None)` means the backend has no cheap answer and the caller should
+    /// fall back to a generic SOP-class list for association negotiation.
+    async fn list_sop_classes(&self, id: &InstanceId, token: Option<&str>) -> Result<Option<Vec<String>>>;
+    /// Store several instances as one logical operation, returning one
+    /// outcome per instance, in order. The DIMSE backend delivers the whole
+    /// batch over a **single** association (instead of one per instance);
+    /// the other backends store sequentially.
+    async fn store_batch(&self, instances: &[InstanceData], token: Option<&str>) -> Vec<Result<()>>;
 }
 
 // ── impl BackendTrait for Backend ──────────────────────────────────────────────
@@ -125,7 +146,7 @@ pub trait BackendTrait: Send + Sync {
 impl BackendTrait for Backend {
     async fn echo(&self) -> Result<()> {
         match self {
-            Backend::DicomWeb { config, .. } => dicomweb::echo(config).await,
+            Backend::DicomWeb { config, http, .. } => dicomweb::echo(config, http).await,
             Backend::Dimse { config, semaphore } => dimse::echo(config, semaphore).await,
             Backend::LocalArchive(store) => archive::echo(store).await,
             #[cfg(test)]
@@ -158,7 +179,10 @@ impl BackendTrait for Backend {
             Backend::Dimse { config, semaphore } => dimse::retrieve(config, semaphore, id, token).await,
             Backend::LocalArchive(store) => archive::retrieve(store, id).await,
             #[cfg(test)]
-            Backend::Test { retrieve_result, .. } => {
+            Backend::Test { retrieve_result, retrieve_stream, .. } => {
+                if let Some(rx) = retrieve_stream.lock().unwrap().take() {
+                    return Ok(rx);
+                }
                 Ok(vec_to_receiver(retrieve_result.lock().unwrap().clone()))
             }
         }
@@ -176,12 +200,44 @@ impl BackendTrait for Backend {
             }
         }
     }
+
+    async fn list_sop_classes(&self, id: &InstanceId, token: Option<&str>) -> Result<Option<Vec<String>>> {
+        match self {
+            Backend::DicomWeb { qido, .. } =>
+                dicomweb::list_sop_classes(qido, id, token).await.map(Some),
+            Backend::LocalArchive(store) =>
+                archive::list_sop_classes(store, id).await.map(Some),
+            // No metadata-only listing for the DIMSE backend; callers fall
+            // back to proposing the standard storage SOP classes.
+            Backend::Dimse { .. } => Ok(None),
+            #[cfg(test)]
+            Backend::Test { .. } => Ok(None),
+        }
+    }
+
+    async fn store_batch(&self, instances: &[InstanceData], token: Option<&str>) -> Vec<Result<()>> {
+        match self {
+            Backend::Dimse { config, semaphore } =>
+                dimse::store_batch(config, semaphore, instances, token).await,
+            Backend::LocalArchive(store) => archive::store_batch(store, instances).await,
+            // Sequential per-instance stores; the DICOMweb client reuses its
+            // pooled HTTP connection between them.
+            _ => {
+                let mut outcomes = Vec::with_capacity(instances.len());
+                for instance in instances {
+                    outcomes.push(self.store(instance, token).await);
+                }
+                outcomes
+            }
+        }
+    }
 }
 
 // ── Shared helpers ───────────────────────────────────────────────────────────────
 
-/// Wrap a pre-collected `Vec<InstanceData>` in an already-filled channel so that
-/// backends which cannot stream (DicomWeb, Dimse) satisfy the `Receiver` return type.
+/// Wrap a pre-collected `Vec<InstanceData>` in an already-filled channel —
+/// used by the `Test` backend stub (all production backends stream).
+#[cfg(test)]
 fn vec_to_receiver(items: Vec<InstanceData>) -> mpsc::Receiver<Result<InstanceData>> {
     let (tx, rx) = mpsc::channel(items.len().max(1));
     for item in items {

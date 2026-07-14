@@ -133,14 +133,39 @@ fn send<S: Read + Write + CloseSocket>(assoc: &mut ClientAssociation<S>, pdu: Pd
 
 /// Execute a Study Root C-GET and return all received DICOM instances.
 ///
-/// `identifier_bytes` must be a pre-encoded Implicit VR LE dataset containing
-/// QueryRetrieveLevel and the relevant UID(s).
+/// Convenience wrapper over [`execute_cget_with`] that collects into a `Vec`.
+/// Production code streams via the visitor variant; tests use this.
+#[cfg(test)]
 pub fn execute_cget<S: Read + Write + CloseSocket>(
     assoc: &mut ClientAssociation<S>,
     pc_id: u8,
     message_id: u16,
     identifier_bytes: Vec<u8>,
 ) -> Result<Vec<CGetResult>> {
+    let mut results = Vec::new();
+    execute_cget_with(assoc, pc_id, message_id, identifier_bytes, &mut |r| {
+        results.push(r);
+        true
+    })?;
+    Ok(results)
+}
+
+/// Execute a Study Root C-GET, invoking `on_instance` for each instance as
+/// its C-STORE sub-operation completes — before the sub-operation is
+/// acknowledged, so a slow consumer throttles the PACS via DIMSE flow
+/// control. Return `false` from the callback to abandon the transfer (the
+/// consumer is gone); the function then errors out and the caller drops the
+/// association.
+///
+/// `identifier_bytes` must be a pre-encoded Implicit VR LE dataset containing
+/// QueryRetrieveLevel and the relevant UID(s).
+pub fn execute_cget_with<S: Read + Write + CloseSocket>(
+    assoc: &mut ClientAssociation<S>,
+    pc_id: u8,
+    message_id: u16,
+    identifier_bytes: Vec<u8>,
+    on_instance: &mut dyn FnMut(CGetResult) -> bool,
+) -> Result<()> {
     let cmd = build_c_get_rq(STUDY_ROOT_GET, message_id);
     debug!(pc_id, message_id, len = cmd.len(), "Sending C-GET-RQ command");
 
@@ -163,7 +188,7 @@ pub fn execute_cget<S: Read + Write + CloseSocket>(
         }],
     })?;
 
-    let mut results: Vec<CGetResult> = Vec::new();
+    let mut count = 0usize;
     let mut spillover: Vec<PDataValue> = Vec::new();
 
     loop {
@@ -191,12 +216,17 @@ pub fn execute_cget<S: Read + Write + CloseSocket>(
                     .unwrap_or_else(|| "1.2.840.10008.1.2".to_string());
                 debug!(ts_uid, sop_instance = %sop_instance, "Received dataset");
 
-                results.push(CGetResult {
+                count += 1;
+                if !on_instance(CGetResult {
                     sop_class_uid: sop_class.clone(),
                     sop_instance_uid: sop_instance.clone(),
                     transfer_syntax_uid: ts_uid,
                     dataset_bytes,
-                });
+                }) {
+                    return Err(GatewayError::Dimse(
+                        "C-GET consumer dropped; abandoning transfer".to_string(),
+                    ));
+                }
 
                 let rsp = build_c_store_rsp(&sop_class, &sop_instance, store_msg_id, 0x0000);
                 send(assoc, Pdu::PData {
@@ -233,6 +263,6 @@ pub fn execute_cget<S: Read + Write + CloseSocket>(
         }
     }
 
-    debug!(count = results.len(), "C-GET complete");
-    Ok(results)
+    debug!(count, "C-GET complete");
+    Ok(())
 }

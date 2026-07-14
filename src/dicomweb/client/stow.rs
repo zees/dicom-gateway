@@ -11,13 +11,25 @@
  * for more details (https://www.gnu.org/licenses/).
  */
 //! STOW-RS async client for storing DICOM instances via DICOMweb.
+//!
+//! Instances are posted as `multipart/related` with one `application/dicom`
+//! part per request (PS3.18 §10.5). The part is a complete Part-10 file: the
+//! File Meta group is synthesized from the instance identifiers, and the
+//! dataset bytes are streamed into the request body without copying.
 
 use anyhow::{anyhow, Result};
+use bytes::Bytes;
 use reqwest::Client;
 use tracing::info;
 
 use crate::backend::tls::{self, OutboundTlsPaths};
+use crate::backend::InstanceData;
 use crate::config::DicomWebConfig;
+use crate::dicomweb::part10::instance_part10_header;
+
+/// Fixed multipart boundary. Long and specific enough that a collision with
+/// DICOM payload bytes is not a practical concern.
+const BOUNDARY: &str = "dicom-gateway-stow-boundary-7f3a9c52e81b4d6a";
 
 #[derive(Clone)]
 pub struct StowClient {
@@ -26,13 +38,14 @@ pub struct StowClient {
 }
 
 impl StowClient {
+    /// Convenience constructor building a dedicated HTTP client.
+    /// Prefer [`StowClient::with_client`] with a shared client in production.
     pub fn new(cfg: &DicomWebConfig) -> Self {
-        let client = tls::build_reqwest_client(OutboundTlsPaths {
-            ca_cert: cfg.tls_ca_cert.as_deref(),
-            client_cert: cfg.tls_client_cert.as_deref(),
-            client_key: cfg.tls_client_key.as_deref(),
-        })
-        .expect("Failed to build STOW-RS HTTP client");
+        let client = super::build_http_client(cfg).expect("Failed to build STOW-RS HTTP client");
+        Self::with_client(cfg, client)
+    }
+
+    pub fn with_client(cfg: &DicomWebConfig, client: reqwest::Client) -> Self {
         Self {
             base_url: cfg.base_url.trim_end_matches('/').to_string(),
             client,
@@ -55,14 +68,33 @@ impl StowClient {
     }
 
     /// Store a DICOM instance via STOW-RS.
-    pub async fn store_instance(&self, dicom_bytes: &[u8], token: Option<&str>) -> Result<()> {
+    pub async fn store_instance(&self, instance: &InstanceData, token: Option<&str>) -> Result<()> {
         let url = format!("{}/studies", self.base_url);
-        info!(method = "POST", url = %url, bytes = dicom_bytes.len(), "STOW-RS request");
+        info!(method = "POST", url = %url, bytes = instance.bytes.len(), "STOW-RS request");
+
+        // Prologue chunk: part headers + preamble + DICM magic + file meta.
+        let mut prologue =
+            format!("--{BOUNDARY}\r\nContent-Type: application/dicom\r\n\r\n").into_bytes();
+        prologue.extend_from_slice(&instance_part10_header(instance)?);
+        let epilogue = format!("\r\n--{BOUNDARY}--\r\n").into_bytes();
+
+        // Stream the three chunks; the dataset Bytes chunk shares its buffer
+        // with the caller (no copy of the instance payload).
+        let chunks: Vec<Result<Bytes, std::convert::Infallible>> = vec![
+            Ok(prologue.into()),
+            Ok(instance.bytes.clone()),
+            Ok(epilogue.into()),
+        ];
+        let body = reqwest::Body::wrap_stream(futures_util::stream::iter(chunks));
+
         let mut req = self
             .client
             .post(&url)
-            .header("Content-Type", "application/dicom")
-            .body(dicom_bytes.to_vec());
+            .header(
+                "Content-Type",
+                format!("multipart/related; type=\"application/dicom\"; boundary={BOUNDARY}"),
+            )
+            .body(body);
         if let Some(tok) = token {
             req = req.header(reqwest::header::AUTHORIZATION, format!("Bearer {tok}"));
         }
@@ -96,18 +128,54 @@ mod tests {
         }
     }
 
+    fn test_instance() -> InstanceData {
+        InstanceData {
+            sop_class_uid: "1.2.840.10008.5.1.4.1.1.2".to_string(),
+            sop_instance_uid: "1.2.3.4.5".to_string(),
+            transfer_syntax: "1.2.840.10008.1.2.1".to_string(),
+            bytes: Bytes::from_static(b"fake_dataset_bytes"),
+        }
+    }
+
     #[tokio::test]
-    async fn store_instance_posts_to_studies_with_dicom_content_type() {
+    async fn store_instance_posts_multipart_part10_to_studies() {
         let server = MockServer::start().await;
+        let expected_ct =
+            format!("multipart/related; type=\"application/dicom\"; boundary={BOUNDARY}");
         Mock::given(method("POST"))
             .and(path("/studies"))
-            .and(header("content-type", "application/dicom"))
+            .and(header("content-type", expected_ct.as_str()))
             .respond_with(ResponseTemplate::new(200))
             .mount(&server)
             .await;
 
+        let instance = test_instance();
         let client = StowClient::new(&test_cfg(server.uri()));
-        client.store_instance(b"fake_dicom_bytes", None).await.unwrap();
+        client.store_instance(&instance, None).await.unwrap();
+
+        // Inspect the raw body: one multipart part holding a Part-10 file
+        // whose meta group matches the instance and whose dataset bytes are
+        // forwarded verbatim.
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let body = &requests[0].body;
+
+        let prefix = format!("--{BOUNDARY}\r\nContent-Type: application/dicom\r\n\r\n");
+        assert!(body.starts_with(prefix.as_bytes()), "part framing missing");
+        let suffix = format!("\r\n--{BOUNDARY}--\r\n");
+        assert!(body.ends_with(suffix.as_bytes()), "closing delimiter missing");
+
+        let part = &body[prefix.len()..body.len() - suffix.len()];
+        assert_eq!(&part[128..132], b"DICM", "DICM magic must follow the 128-byte preamble");
+
+        let mut cursor = std::io::Cursor::new(&part[128..]);
+        let meta = dicom_object::FileMetaTable::from_reader(&mut cursor).unwrap();
+        assert_eq!(meta.media_storage_sop_class_uid(), instance.sop_class_uid);
+        assert_eq!(meta.media_storage_sop_instance_uid(), instance.sop_instance_uid);
+        assert_eq!(meta.transfer_syntax(), instance.transfer_syntax);
+
+        let dataset = &part[128 + cursor.position() as usize..];
+        assert_eq!(dataset, b"fake_dataset_bytes", "dataset must pass through verbatim");
     }
 
     #[tokio::test]
@@ -120,6 +188,6 @@ mod tests {
             .await;
 
         let client = StowClient::new(&test_cfg(server.uri()));
-        assert!(client.store_instance(b"fake_dicom_bytes", None).await.is_err());
+        assert!(client.store_instance(&test_instance(), None).await.is_err());
     }
 }

@@ -14,3 +14,21 @@ pub mod echo;
 pub mod qido;
 pub mod stow;
 pub mod wado;
+
+use crate::backend::tls::{self, OutboundTlsPaths};
+use crate::config::DicomWebConfig;
+
+/// Build the HTTP client for a DICOMweb backend.
+///
+/// Construct this **once** per backend and share it (via `Client::clone`,
+/// which shares the inner connection pool) between the QIDO / WADO / STOW
+/// clients and the echo check: TCP+TLS connections are then reused across
+/// e.g. a QIDO pre-fetch and the WADO GETs that follow it, and HTTP/2 can
+/// multiplex parallel instance GETs over one connection.
+pub fn build_http_client(cfg: &DicomWebConfig) -> anyhow::Result<reqwest::Client> {
+    tls::build_reqwest_client(OutboundTlsPaths {
+        ca_cert: cfg.tls_ca_cert.as_deref(),
+        client_cert: cfg.tls_client_cert.as_deref(),
+        client_key: cfg.tls_client_key.as_deref(),
+    })
+}

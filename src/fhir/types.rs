@@ -187,7 +187,10 @@ pub struct SubscriptionChannel {
     #[serde(rename = "type")]
     pub channel_type: String,
     pub endpoint: String,
-    pub payload: String,
+    /// MIME type of the notification body. Optional per FHIR R4 (0..1) —
+    /// absent means the rest-hook POST carries no body.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub payload: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub header: Vec<String>,
 }
@@ -257,6 +260,8 @@ pub struct BundleEntrySearch {
 
 #[derive(Serialize)]
 pub struct BundleEntry {
+    #[serde(rename = "fullUrl", skip_serializing_if = "Option::is_none")]
+    pub full_url: Option<String>,
     pub resource: serde_json::Value,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub search: Option<BundleEntrySearch>,
@@ -284,6 +289,7 @@ impl Bundle {
             entry: entries
                 .into_iter()
                 .map(|r| BundleEntry {
+                    full_url: None,
                     resource: r,
                     search: Some(BundleEntrySearch { mode: "match".into() }),
                 })
@@ -301,10 +307,12 @@ impl Bundle {
         let entry = matches
             .into_iter()
             .map(|r| BundleEntry {
+                full_url: None,
                 resource: r,
                 search: Some(BundleEntrySearch { mode: "match".into() }),
             })
             .chain(includes.into_iter().map(|r| BundleEntry {
+                full_url: None,
                 resource: r,
                 search: Some(BundleEntrySearch { mode: "include".into() }),
             }))
@@ -355,6 +363,8 @@ pub struct CapabilityStatementResource {
     #[serde(rename = "type")]
     pub resource_type: String,
     pub interaction: Vec<CapabilityStatementInteraction>,
+    #[serde(rename = "conditionalCreate", skip_serializing_if = "Option::is_none")]
+    pub conditional_create: Option<bool>,
     #[serde(rename = "searchInclude", skip_serializing_if = "Vec::is_empty", default)]
     pub search_include: Vec<String>,
     #[serde(rename = "searchParam", skip_serializing_if = "Vec::is_empty", default)]
@@ -416,6 +426,7 @@ impl Default for CapabilityStatement {
                     CapabilityStatementResource {
                         resource_type: "Patient".into(),
                         interaction: interaction(&["read", "search-type"]),
+                        conditional_create: None,
                         search_include: vec![],
                         search_param: vec![
                             CapabilityStatementSearchParam::new("_id",        "token",  "Logical id of the resource"),
@@ -427,6 +438,7 @@ impl Default for CapabilityStatement {
                     CapabilityStatementResource {
                         resource_type: "ImagingStudy".into(),
                         interaction: interaction(&["read", "search-type"]),
+                        conditional_create: None,
                         search_include: vec![
                             "ImagingStudy:patient".into(),
                             "ImagingStudy:subject".into(),
@@ -442,10 +454,15 @@ impl Default for CapabilityStatement {
                     CapabilityStatementResource {
                         resource_type: "Subscription".into(),
                         interaction: interaction(&["read", "create", "delete", "search-type"]),
+                        conditional_create: Some(true),
                         search_include: vec![],
                         search_param: vec![
+                            CapabilityStatementSearchParam::new("_id",      "token",  "Logical id of the subscription"),
                             CapabilityStatementSearchParam::new("criteria", "string", "FHIR search criteria string, e.g. ImagingStudy?patient=P001"),
                             CapabilityStatementSearchParam::new("status",   "token",  "active | error | off | requested"),
+                            CapabilityStatementSearchParam::new("url",      "uri",    "The rest-hook channel endpoint (channel.endpoint)"),
+                            CapabilityStatementSearchParam::new("payload",  "token",  "The channel payload MIME type (channel.payload)"),
+                            CapabilityStatementSearchParam::new("type",     "token",  "The channel type — always rest-hook"),
                         ],
                     },
                 ],

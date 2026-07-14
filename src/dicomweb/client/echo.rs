@@ -12,16 +12,9 @@
  */
 use anyhow::{anyhow, Result};
 
-use crate::backend::tls::{self, OutboundTlsPaths};
 use crate::config::DicomWebConfig;
 
-pub async fn echo_dicomweb(cfg: &DicomWebConfig) -> Result<()> {
-    let client = tls::build_reqwest_client(OutboundTlsPaths {
-        ca_cert: cfg.tls_ca_cert.as_deref(),
-        client_cert: cfg.tls_client_cert.as_deref(),
-        client_key: cfg.tls_client_key.as_deref(),
-    })?;
-
+pub async fn echo_dicomweb(cfg: &DicomWebConfig, client: &reqwest::Client) -> Result<()> {
     let base = cfg.base_url.trim_end_matches('/');
     let health_url = format!("{}/health", base);
 
@@ -81,7 +74,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        echo_dicomweb(&test_cfg(server.uri())).await.unwrap();
+        echo_dicomweb(&test_cfg(server.uri()), &reqwest::Client::new()).await.unwrap();
     }
 
     #[tokio::test]
@@ -98,7 +91,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        echo_dicomweb(&test_cfg(server.uri())).await.unwrap();
+        echo_dicomweb(&test_cfg(server.uri()), &reqwest::Client::new()).await.unwrap();
     }
 
     #[tokio::test]
@@ -115,6 +108,6 @@ mod tests {
             .mount(&server)
             .await;
 
-        assert!(echo_dicomweb(&test_cfg(server.uri())).await.is_err());
+        assert!(echo_dicomweb(&test_cfg(server.uri()), &reqwest::Client::new()).await.is_err());
     }
 }
