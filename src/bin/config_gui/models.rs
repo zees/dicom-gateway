@@ -78,6 +78,7 @@ pub struct ArchiveEdit {
     pub dir: String,
     pub accept_any_aet: bool,
     pub allowed_callers: Vec<AllowedCallerEdit>,
+    pub allow_delete: bool,
 }
 
 #[derive(Default, Clone)]

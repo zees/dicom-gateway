@@ -33,7 +33,7 @@ impl ConfigApp {
             fhir: FhirEdit { path: "/fhir".into(), dicomweb_host: "localhost".into(), ..Default::default() },
             backend: BackendEdit::default(),
             dw_backend: DicomWebBackendEdit::default(),
-            archive: ArchiveEdit { accept_any_aet: true, ..Default::default() },
+            archive: ArchiveEdit { accept_any_aet: true, allow_delete: true, ..Default::default() },
             dimse_client: DimseClientEdit { max_connections: "10".into(), ..Default::default() },
             move_destinations: vec![],
             log: LogEdit { level: 2, ..Default::default() },
@@ -63,7 +63,7 @@ impl ConfigApp {
             fhir: FhirEdit { path: "/fhir".into(), dicomweb_host: "localhost".into(), ..Default::default() },
             backend: BackendEdit::default(),
             dw_backend: DicomWebBackendEdit::default(),
-            archive: ArchiveEdit { accept_any_aet: true, ..Default::default() },
+            archive: ArchiveEdit { accept_any_aet: true, allow_delete: true, ..Default::default() },
             dimse_client: DimseClientEdit { max_connections: "10".into(), ..Default::default() },
             move_destinations: vec![],
             log: LogEdit { level: 2, ..Default::default() },
@@ -212,6 +212,7 @@ impl ConfigApp {
                 if let Some(arc) = &cfg.archive {
                     self.archive.dir = arc.dir.display().to_string();
                     self.archive.accept_any_aet = arc.accept_any_aet;
+                    self.archive.allow_delete = arc.allow_delete;
                     self.archive.allowed_callers = arc.allowed_callers.iter().map(|c| AllowedCallerEdit {
                         ip: c.ip.clone().unwrap_or_default(),
                         aet: c.aet.clone().unwrap_or_default(),
@@ -400,6 +401,7 @@ impl ConfigApp {
                 let t = arc.as_table_mut().unwrap();
                 t["dir"] = value(self.archive.dir.trim());
                 t["accept_any_aet"] = value(self.archive.accept_any_aet);
+                t["allow_delete"] = value(self.archive.allow_delete);
                 // allowed_callers
                 if self.archive.allowed_callers.is_empty() {
                     t.remove("allowed_callers");

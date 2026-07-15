@@ -249,9 +249,12 @@ pub async fn run_frontend(
                 .map(|f| f.path.clone());
             let (sub_tx, sub_rx) = tokio::sync::broadcast::channel::<tui::state::SubscriptionEvent>(256);
             gateway.subscription_tx.set(sub_tx).ok();
+            let allow_delete = config.backend.mode == BackendMode::Archive
+                && config.archive.as_ref().is_some_and(|a| a.allow_delete);
             let state = Arc::new(
                 AppState::new(backend, Arc::clone(&gateway), config.auth.clone(), ttl)
-                    .with_fhir_endpoint(fhir_dicomweb_endpoint),
+                    .with_fhir_endpoint(fhir_dicomweb_endpoint)
+                    .with_allow_delete(allow_delete),
             );
             if let Some(fhir_cfg) = &config.fhir {
                 match fhir_cfg.mode {
@@ -293,7 +296,8 @@ pub async fn run_frontend(
                     config.auth.clone(),
                     fe_cfg.send_request_ttl_secs,
                 )
-                .with_fhir_endpoint(fhir_dicomweb_endpoint),
+                .with_fhir_endpoint(fhir_dicomweb_endpoint)
+                .with_allow_delete(arc_cfg.allow_delete),
             );
             if let Some(fhir_cfg) = &config.fhir {
                 match fhir_cfg.mode {

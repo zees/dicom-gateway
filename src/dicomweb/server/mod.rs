@@ -13,6 +13,7 @@
 //! DICOMWeb server (HTTP frontend): axum router and run loop.
 
 pub mod auth;
+pub mod delete;
 pub mod http;
 pub mod qido;
 pub mod send;
@@ -104,15 +105,18 @@ pub fn build_router(
         .route("/studies/{study_uid}/series/{series_uid}/instances",
             get(qido::handlers::search_instances)
             .options(http::handlers::options_instances))
-        // ── WADO-RS (PS3.18 §6.5) ────────────────────────────────────────────
+        // ── WADO-RS (PS3.18 §6.5) + non-standard DELETE (archive only) ──────
         .route("/studies/{study_uid}",
             get(wado::handlers::retrieve_study)
+            .delete(delete::handlers::delete_study)
             .options(http::handlers::options_study))
         .route("/studies/{study_uid}/series/{series_uid}",
             get(wado::handlers::retrieve_series)
+            .delete(delete::handlers::delete_series)
             .options(http::handlers::options_series_uid))
         .route("/studies/{study_uid}/series/{series_uid}/instances/{sop_uid}",
             get(wado::handlers::retrieve_instance)
+            .delete(delete::handlers::delete_instance)
             .options(http::handlers::options_instance_uid))
         // ── SEND-RS (Supplement 248) ──────────────────────────────────────────
         .route("/studies/send-requests/{tx_uid}",

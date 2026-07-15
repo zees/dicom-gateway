@@ -29,6 +29,11 @@ tags:
     description: Store Over the Web (PS3.18 §6.6)
   - name: SEND-RS
     description: Send Transaction — server-side push to a STOW-RS destination (Supplement 248)
+  - name: Delete
+    description: >
+      Non-standard extension (not part of DICOM PS3.18): delete studies,
+      series, or instances. Local archive backend only, gated by
+      `[archive] allow_delete`.
   - name: Health
 
 security:
@@ -234,6 +239,29 @@ paths:
           $ref: "#/components/responses/InternalServerError"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
+    delete:
+      summary: Delete all instances in a study (non-standard extension)
+      description: >
+        Not part of DICOM PS3.18. Available only with the local archive
+        backend when `[archive] allow_delete` is enabled.
+      tags: [Delete]
+      parameters:
+        - $ref: "#/components/parameters/StudyInstanceUIDPath"
+      responses:
+        "200":
+          description: Instances deleted
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeleteResult"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: No matching instances
+        "405":
+          description: Deletion disabled or unsupported by the backend
+        "500":
+          $ref: "#/components/responses/InternalServerError"
 
   /studies/{studyInstanceUID}/series/{seriesInstanceUID}:
     options:
@@ -274,6 +302,31 @@ paths:
           $ref: "#/components/responses/InternalServerError"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
+    delete:
+      summary: Delete all instances in a series (non-standard extension)
+      description: >
+        Not part of DICOM PS3.18. Available only with the local archive
+        backend when `[archive] allow_delete` is enabled. Both path UIDs
+        must match; a wrong study UID deletes nothing.
+      tags: [Delete]
+      parameters:
+        - $ref: "#/components/parameters/StudyInstanceUIDPath"
+        - $ref: "#/components/parameters/SeriesInstanceUIDPath"
+      responses:
+        "200":
+          description: Instances deleted
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeleteResult"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: No matching instances
+        "405":
+          description: Deletion disabled or unsupported by the backend
+        "500":
+          $ref: "#/components/responses/InternalServerError"
 
   /studies/{studyInstanceUID}/series/{seriesInstanceUID}/instances:
     options:
@@ -357,6 +410,32 @@ paths:
           $ref: "#/components/responses/InternalServerError"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
+    delete:
+      summary: Delete a single instance (non-standard extension)
+      description: >
+        Not part of DICOM PS3.18. Available only with the local archive
+        backend when `[archive] allow_delete` is enabled. All three path
+        UIDs must match; a wrong study or series UID deletes nothing.
+      tags: [Delete]
+      parameters:
+        - $ref: "#/components/parameters/StudyInstanceUIDPath"
+        - $ref: "#/components/parameters/SeriesInstanceUIDPath"
+        - $ref: "#/components/parameters/SOPInstanceUIDPath"
+      responses:
+        "200":
+          description: Instance deleted
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeleteResult"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: No matching instances
+        "405":
+          description: Deletion disabled or unsupported by the backend
+        "500":
+          $ref: "#/components/responses/InternalServerError"
 
   /studies/send-requests/{transactionUID}:
     post:
@@ -793,6 +872,15 @@ components:
               type: array
             BulkDataURI:
               type: string
+
+    DeleteResult:
+      type: object
+      description: Outcome of a delete request (non-standard extension).
+      properties:
+        deleted:
+          type: integer
+          description: Number of instances removed
+          example: 1
 
     MultipartDicom:
       type: string

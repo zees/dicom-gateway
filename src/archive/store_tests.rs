@@ -412,6 +412,101 @@ fn get_instance_unknown_uid_returns_empty() {
     assert!(store.get_instance("no-such-uid").unwrap().is_empty());
 }
 
+// ── delete_scope ──────────────────────────────────────────────────────────
+
+#[test]
+fn delete_instance_scope_removes_file_row_and_empty_dirs() {
+    let (store, dir) = open_temp();
+    store.store_instance(b"d", "1.2.3", &minimal_meta("sop.1", "1.2.3", "study.1", "series.1")).unwrap();
+    let path = store.get_instance("sop.1").unwrap()[0].file_path.clone();
+
+    let scope = DeleteScope::Instance { study_uid: "study.1", series_uid: "series.1", sop_uid: "sop.1" };
+    assert_eq!(store.delete_scope(&scope).unwrap(), 1);
+
+    assert!(!path.exists());
+    assert!(store.get_instance("sop.1").unwrap().is_empty());
+    // Series and study directories are pruned, the archive root survives.
+    assert!(!path.parent().unwrap().exists());
+    assert!(!path.parent().unwrap().parent().unwrap().exists());
+    assert!(dir.path().exists());
+}
+
+#[test]
+fn delete_series_scope_removes_only_that_series() {
+    let (store, _dir) = open_temp();
+    store.store_instance(b"a", "1.2.3", &minimal_meta("sop.1", "1.2.3", "study.1", "series.A")).unwrap();
+    store.store_instance(b"b", "1.2.3", &minimal_meta("sop.2", "1.2.3", "study.1", "series.B")).unwrap();
+
+    let scope = DeleteScope::Series { study_uid: "study.1", series_uid: "series.A" };
+    assert_eq!(store.delete_scope(&scope).unwrap(), 1);
+
+    assert!(store.get_instances_for_series("series.A").unwrap().is_empty());
+    let survivor = store.get_instances_for_series("series.B").unwrap();
+    assert_eq!(survivor.len(), 1);
+    assert!(survivor[0].file_path.exists());
+    // The study directory still holds series.B.
+    assert!(survivor[0].file_path.parent().unwrap().parent().unwrap().exists());
+}
+
+#[test]
+fn delete_study_scope_removes_all_instances() {
+    let (store, _dir) = open_temp();
+    store.store_instance(b"a", "1.2.3", &minimal_meta("sop.1", "1.2.3", "study.1", "series.A")).unwrap();
+    store.store_instance(b"b", "1.2.3", &minimal_meta("sop.2", "1.2.3", "study.1", "series.A")).unwrap();
+    store.store_instance(b"c", "1.2.3", &minimal_meta("sop.3", "1.2.3", "study.1", "series.B")).unwrap();
+
+    assert_eq!(store.delete_scope(&DeleteScope::Study { study_uid: "study.1" }).unwrap(), 3);
+    assert!(store.find_studies(&no_filters()).unwrap().is_empty());
+}
+
+#[test]
+fn delete_unknown_uid_returns_zero() {
+    let (store, _dir) = open_temp();
+    store.store_instance(b"a", "1.2.3", &minimal_meta("sop.1", "1.2.3", "study.1", "series.1")).unwrap();
+    assert_eq!(store.delete_scope(&DeleteScope::Study { study_uid: "no.such" }).unwrap(), 0);
+    assert_eq!(store.get_instance("sop.1").unwrap().len(), 1);
+}
+
+#[test]
+fn delete_wrong_parent_uid_matches_nothing() {
+    // Every UID from the request path must match — a wrong study UID must not
+    // delete an existing series/instance (unlike retrieve's leaf-UID match).
+    let (store, _dir) = open_temp();
+    store.store_instance(b"a", "1.2.3", &minimal_meta("sop.1", "1.2.3", "study.1", "series.1")).unwrap();
+
+    let series = DeleteScope::Series { study_uid: "study.WRONG", series_uid: "series.1" };
+    assert_eq!(store.delete_scope(&series).unwrap(), 0);
+    let instance = DeleteScope::Instance {
+        study_uid: "study.1", series_uid: "series.WRONG", sop_uid: "sop.1",
+    };
+    assert_eq!(store.delete_scope(&instance).unwrap(), 0);
+    assert_eq!(store.get_instance("sop.1").unwrap().len(), 1);
+}
+
+#[test]
+fn delete_with_missing_file_still_prunes_row() {
+    let (store, _dir) = open_temp();
+    store.store_instance(b"a", "1.2.3", &minimal_meta("sop.1", "1.2.3", "study.1", "series.1")).unwrap();
+    let path = store.get_instance("sop.1").unwrap()[0].file_path.clone();
+    std::fs::remove_file(&path).unwrap();
+
+    assert_eq!(store.delete_scope(&DeleteScope::Study { study_uid: "study.1" }).unwrap(), 1);
+    assert!(store.get_instance("sop.1").unwrap().is_empty());
+}
+
+#[test]
+fn reconcile_after_delete_finds_nothing() {
+    // Files and rows go together, so the startup reconcile must neither
+    // resurrect a deleted instance (orphan file) nor prune anything (stale row).
+    let (store, _dir) = open_temp();
+    store.store_instance(b"a", "1.2.3", &minimal_meta("sop.1", "1.2.3", "study.1", "series.1")).unwrap();
+    assert_eq!(store.delete_scope(&DeleteScope::Study { study_uid: "study.1" }).unwrap(), 1);
+
+    let stats = store.reconcile_with_filesystem().unwrap();
+    assert_eq!((stats.added, stats.pruned, stats.errors), (0, 0, 0));
+    assert!(store.find_studies(&no_filters()).unwrap().is_empty());
+}
+
 // ── cfind_to_archive_filters ──────────────────────────────────────────────
 
 #[test]

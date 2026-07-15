@@ -57,6 +57,7 @@ For the "Local Archive" backend, the DIMSE SCP and DICOMWeb/FHIR (http) frontend
 | WADO-RS | C-GET or C-MOVE / Local Archive read |
 | STOW-RS | C-STORE / Local Archive write |
 | SEND-RS | C-MOVE |
+| DELETE (non-standard) | Local Archive delete (archive backend only, `[archive] allow_delete`) |
 
 ---
 

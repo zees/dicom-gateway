@@ -41,6 +41,7 @@ pub struct FindQuery {
 }
 
 /// Hierarchical scope for a retrieve operation.
+#[derive(Clone)]
 pub enum InstanceId {
     Study   { study_uid: String },
     Series  { study_uid: String, series_uid: String },
@@ -135,6 +136,10 @@ pub trait BackendTrait: Send + Sync {
     /// batch over a **single** association (instead of one per instance);
     /// the other backends store sequentially.
     async fn store_batch(&self, instances: &[InstanceData], token: Option<&str>) -> Vec<Result<()>>;
+    /// Delete every instance in scope (non-standard DICOMWeb extension).
+    /// `Ok(Some(n))` means `n` instances were removed (0 = nothing matched);
+    /// `Ok(None)` means the backend does not support deletion.
+    async fn delete(&self, id: &InstanceId, token: Option<&str>) -> Result<Option<usize>>;
 }
 
 // ── impl BackendTrait for Backend ──────────────────────────────────────────────
@@ -229,6 +234,17 @@ impl BackendTrait for Backend {
                 }
                 outcomes
             }
+        }
+    }
+
+    async fn delete(&self, id: &InstanceId, _token: Option<&str>) -> Result<Option<usize>> {
+        match self {
+            Backend::LocalArchive(store) => archive::delete(store, id).await.map(Some),
+            // Deletion is a local-archive-only extension; the proxy backends
+            // (and the test stub) report it as unsupported.
+            Backend::DicomWeb { .. } | Backend::Dimse { .. } => Ok(None),
+            #[cfg(test)]
+            Backend::Test { .. } => Ok(None),
         }
     }
 }
