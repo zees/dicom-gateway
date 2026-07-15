@@ -625,13 +625,10 @@ impl ConfigApp {
     pub(super) fn run_dicomweb_echo(&mut self) {
         self.backend_cert_prompt = None;
         match dicomweb_echo_from_edit(&self.dw_backend) {
-            Ok((endpoint, status, used_fallback)) => {
+            Ok((endpoint, status, probe)) => {
                 self.dicomweb_echo_status = "DICOMWeb echo succeeded".to_string();
-                self.dicomweb_echo_details = if used_fallback {
-                    format!("Fallback HEAD succeeded: endpoint={endpoint}, status={status}")
-                } else {
-                    format!("/health succeeded: endpoint={endpoint}, status={status}")
-                };
+                self.dicomweb_echo_details =
+                    format!("{probe} succeeded: endpoint={endpoint}, status={status}");
                 self.status = self.dicomweb_echo_status.clone();
                 self.status_error = false;
             }
