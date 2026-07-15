@@ -209,7 +209,7 @@ fn build_gui_dimse_tls(dc: &DimseClientEdit) -> std::result::Result<Arc<rustls::
 
 pub(super) fn dicomweb_echo_from_edit(
     dw: &DicomWebBackendEdit,
-) -> std::result::Result<(String, String, bool), String> {
+) -> std::result::Result<(String, String, &'static str), String> {
     let endpoint = normalize_dicomweb_endpoint(dw)?;
     if endpoint.is_empty() {
         return Err("DICOMWeb endpoint is required".to_string());
@@ -223,6 +223,21 @@ pub(super) fn dicomweb_echo_from_edit(
         .map_err(|e| format!("Cannot create async runtime: {e}"))?;
 
     rt.block_on(async {
+        // OPTIONS on the base URL: the DICOMweb capabilities probe (PS3.18 §8.9).
+        // Some archives implement this but expose neither /health nor HEAD.
+        let options_status = match client
+            .request(reqwest::Method::OPTIONS, &base)
+            .header("Accept", "application/dicom+json")
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => {
+                return Ok((base.clone(), resp.status().to_string(), "OPTIONS"));
+            }
+            Ok(resp) => resp.status().to_string(),
+            Err(e) => format!("request failed ({e})"),
+        };
+
         let health_url = format!("{}/health", endpoint);
         let health_resp = client
             .get(&health_url)
@@ -231,7 +246,7 @@ pub(super) fn dicomweb_echo_from_edit(
             .map_err(|e| format!("DICOMWeb /health request failed: {e}"))?;
 
         if health_resp.status().is_success() {
-            return Ok((health_url, health_resp.status().to_string(), false));
+            return Ok((health_url, health_resp.status().to_string(), "GET /health"));
         }
 
         let head_resp = client
@@ -242,13 +257,14 @@ pub(super) fn dicomweb_echo_from_edit(
 
         if !head_resp.status().is_success() {
             return Err(format!(
-                "DICOMWeb echo failed: /health status={}, HEAD status={}",
+                "DICOMWeb echo failed: OPTIONS status={}, /health status={}, HEAD status={}",
+                options_status,
                 health_resp.status(),
                 head_resp.status()
             ));
         }
 
-        Ok((base.to_string(), head_resp.status().to_string(), true))
+        Ok((base.to_string(), head_resp.status().to_string(), "HEAD"))
     })
 }
 

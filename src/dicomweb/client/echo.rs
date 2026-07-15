@@ -16,8 +16,21 @@ use crate::config::DicomWebConfig;
 
 pub async fn echo_dicomweb(cfg: &DicomWebConfig, client: &reqwest::Client) -> Result<()> {
     let base = cfg.base_url.trim_end_matches('/');
-    let health_url = format!("{}/health", base);
 
+    // OPTIONS on the base URL: the DICOMweb capabilities probe (PS3.18 §8.9).
+    // Some archives implement this but expose neither /health nor HEAD.
+    let options_status = match client
+        .request(reqwest::Method::OPTIONS, base)
+        .header("Accept", "application/dicom+json")
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => return Ok(()),
+        Ok(resp) => resp.status().to_string(),
+        Err(e) => format!("request failed ({e})"),
+    };
+
+    let health_url = format!("{}/health", base);
     let health_resp = client
         .get(&health_url)
         .send()
@@ -37,7 +50,8 @@ pub async fn echo_dicomweb(cfg: &DicomWebConfig, client: &reqwest::Client) -> Re
 
     if !head_resp.status().is_success() {
         return Err(anyhow!(
-            "DICOMWeb echo failed: /health returned {}, HEAD returned {}",
+            "DICOMWeb echo failed: OPTIONS returned {}, /health returned {}, HEAD returned {}",
+            options_status,
             health_resp.status(),
             head_resp.status()
         ));
@@ -63,6 +77,18 @@ mod tests {
             parallel_retrieve_threshold: None,
             max_parallel_connections: 20,
         }
+    }
+
+    #[tokio::test]
+    async fn options_success_returns_ok() {
+        let server = MockServer::start().await;
+        Mock::given(method("OPTIONS"))
+            .and(path("/"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+
+        echo_dicomweb(&test_cfg(server.uri()), &reqwest::Client::new()).await.unwrap();
     }
 
     #[tokio::test]
@@ -95,8 +121,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn both_health_and_head_fail_returns_err() {
+    async fn all_probes_fail_returns_err() {
         let server = MockServer::start().await;
+        Mock::given(method("OPTIONS"))
+            .and(path("/"))
+            .respond_with(ResponseTemplate::new(405))
+            .mount(&server)
+            .await;
         Mock::given(method("GET"))
             .and(path("/health"))
             .respond_with(ResponseTemplate::new(503))
