@@ -24,6 +24,9 @@ pub(super) fn show_archive(ui: &mut egui::Ui, arc: &mut ArchiveEdit) {
                 }
         });
         ui.end_row();
+        ui.label("Allow delete (DICOMWeb)");
+        ui.checkbox(&mut arc.allow_delete, "");
+        ui.end_row();
     });
 }
 

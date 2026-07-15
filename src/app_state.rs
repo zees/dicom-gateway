@@ -42,6 +42,9 @@ pub struct AppState {
     /// Full URL of the DICOMweb endpoint to embed in FHIR ImagingStudy.endpoint.
     /// Set when `[fhir]` mode = "local" is configured.
     pub fhir_dicomweb_endpoint: Option<String>,
+    /// Whether the non-standard DICOMWeb DELETE extension is enabled. Only set
+    /// for the archive backend (`[archive] allow_delete`); `false` → 405.
+    pub allow_delete: bool,
 }
 
 impl AppState {
@@ -58,11 +61,17 @@ impl AppState {
             send_requests: Arc::new(RwLock::new(HashMap::new())),
             send_request_ttl_secs,
             fhir_dicomweb_endpoint: None,
+            allow_delete: false,
         }
     }
 
     pub fn with_fhir_endpoint(mut self, url: Option<String>) -> Self {
         self.fhir_dicomweb_endpoint = url;
+        self
+    }
+
+    pub fn with_allow_delete(mut self, allow: bool) -> Self {
+        self.allow_delete = allow;
         self
     }
 

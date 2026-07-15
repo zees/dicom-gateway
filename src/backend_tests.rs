@@ -115,6 +115,20 @@ async fn local_archive_store_then_retrieve_by_study_uid() {
     assert!(rx.recv().await.is_none());
 }
 
+#[tokio::test]
+async fn local_archive_delete_removes_stored_study() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = archive_backend(dir.path()).await;
+    backend.store(&minimal_instance(), None).await.unwrap();
+
+    let id = InstanceId::Study { study_uid: "1.2.3".to_string() };
+    assert_eq!(backend.delete(&id, None).await.unwrap(), Some(1));
+    // Second delete finds nothing, and the study is gone from find.
+    assert_eq!(backend.delete(&id, None).await.unwrap(), Some(0));
+    let query = FindQuery { level: "STUDY".to_string(), identifier: minimal_obj() };
+    assert!(backend.find(&query, None).await.unwrap().is_empty());
+}
+
 // ── DicomWeb backend ──────────────────────────────────────────────────────
 
 #[tokio::test]

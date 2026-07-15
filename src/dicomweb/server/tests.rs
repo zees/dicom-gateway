@@ -635,6 +635,169 @@ async fn wado_streams_first_part_before_backend_completes() {
     handle.abort();
 }
 
+// ── DELETE (non-standard extension) ──────────────────────────────────────────
+
+/// Start the full router with a real temp-dir archive backend, so DELETE
+/// exercises the whole stack down to files and index rows.
+async fn start_archive_test_server(
+    allow_delete: bool,
+) -> (String, tokio::task::JoinHandle<()>, tempfile::TempDir) {
+    let dir = tempfile::TempDir::new().unwrap();
+    let store = crate::archive::ArchiveStore::open(dir.path().to_path_buf()).unwrap();
+    let backend = Backend::LocalArchive(Arc::new(store));
+    let gateway = GatewayState::new(GatewayConfig {
+        config_name: "test".to_string(),
+        dimse_scp: None,
+        dicomweb_frontend: None,
+        dicomweb_frontend_path: None,
+        dimse_tls: false,
+        dicomweb_tls: false,
+        frontend_tls_cert: None,
+        dimse_scu: None,
+        dicomweb_backend: None,
+        archive: None,
+        auth_enabled: false,
+        fhir_frontend_path: None,
+        fhir_remote_endpoint: None,
+    });
+    let state = Arc::new(AppState::new(backend, gateway, None, 3600).with_allow_delete(allow_delete));
+    let router = build_router(state, "/dicomweb", None);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://127.0.0.1:{}", addr.port());
+
+    let handle = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+
+    (base_url, handle, dir)
+}
+
+/// STOW one CT instance (study 1.2.3 / series 1.2.3.4 / sop 1.2.3.4.5) and
+/// assert it was accepted.
+async fn stow_test_instance(base: &str) {
+    use dicom_core::{DataElement, PrimitiveValue, Tag, VR};
+    use dicom_object::meta::FileMetaTableBuilder;
+
+    let mut obj = InMemDicomObject::new_empty();
+    for (tag, val) in [
+        (Tag(0x0008, 0x0016), CT_STORAGE),
+        (Tag(0x0008, 0x0018), "1.2.3.4.5"),
+        (Tag(0x0020, 0x000D), "1.2.3"),
+        (Tag(0x0020, 0x000E), "1.2.3.4"),
+    ] {
+        obj.put(DataElement::new(tag, VR::UI, PrimitiveValue::Str(val.to_string())));
+    }
+    let file_obj = obj
+        .with_meta(
+            FileMetaTableBuilder::new()
+                .media_storage_sop_class_uid(CT_STORAGE)
+                .media_storage_sop_instance_uid("1.2.3.4.5")
+                .transfer_syntax(IMPLICIT_VR_LE),
+        )
+        .unwrap();
+    let mut dicom_bytes = Vec::new();
+    file_obj.write_all(&mut dicom_bytes).unwrap();
+
+    let boundary = "DICOMTestBoundary";
+    let mut body = Vec::new();
+    body.extend_from_slice(
+        format!("--{boundary}\r\nContent-Type: application/dicom\r\n\r\n").as_bytes(),
+    );
+    body.extend_from_slice(&dicom_bytes);
+    body.extend_from_slice(b"\r\n");
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    let ct = format!("multipart/related; type=\"application/dicom\"; boundary=\"{boundary}\"");
+
+    let resp = client()
+        .post(format!("{base}/dicomweb/studies"))
+        .header("Content-Type", ct)
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200, "STOW failed");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn delete_study_returns_200_with_deleted_count() {
+    let (base, handle, _dir) = start_archive_test_server(true).await;
+    stow_test_instance(&base).await;
+
+    let resp = client().delete(format!("{base}/dicomweb/studies/1.2.3")).send().await.unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body, serde_json::json!({ "deleted": 1 }));
+
+    // The study is gone: WADO now answers 204 No Content.
+    let resp = client().get(format!("{base}/dicomweb/studies/1.2.3")).send().await.unwrap();
+    assert_eq!(resp.status().as_u16(), 204);
+    handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn delete_unknown_study_returns_404() {
+    let (base, handle, _dir) = start_archive_test_server(true).await;
+    let resp = client().delete(format!("{base}/dicomweb/studies/9.9.9")).send().await.unwrap();
+    assert_eq!(resp.status().as_u16(), 404);
+    handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn delete_instance_and_series_levels_work() {
+    let (base, handle, _dir) = start_archive_test_server(true).await;
+
+    stow_test_instance(&base).await;
+    let resp = client()
+        .delete(format!("{base}/dicomweb/studies/1.2.3/series/1.2.3.4/instances/1.2.3.4.5"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["deleted"], 1);
+
+    stow_test_instance(&base).await;
+    let resp = client()
+        .delete(format!("{base}/dicomweb/studies/1.2.3/series/1.2.3.4"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["deleted"], 1);
+    handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn delete_with_allow_delete_disabled_returns_405() {
+    let (base, handle, _dir) = start_archive_test_server(false).await;
+    stow_test_instance(&base).await;
+
+    let resp = client().delete(format!("{base}/dicomweb/studies/1.2.3")).send().await.unwrap();
+    assert_eq!(resp.status().as_u16(), 405);
+    assert!(resp.headers().contains_key("allow"), "405 must carry an Allow header");
+    // Nothing was deleted.
+    let resp = client().get(format!("{base}/dicomweb/studies/1.2.3")).send().await.unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    handle.abort();
+}
+
+#[tokio::test]
+async fn delete_on_non_archive_backend_returns_405() {
+    let (base, handle, _) = start_test_server(true, vec![], vec![]).await;
+    let resp = client().delete(format!("{base}/dicomweb/studies/1.2.3")).send().await.unwrap();
+    assert_eq!(resp.status().as_u16(), 405);
+    assert!(resp.headers().contains_key("allow"), "405 must carry an Allow header");
+    handle.abort();
+}
+
 // ── FHIR frontend (mounted sub-router) ───────────────────────────────────────
 
 /// Start the full router with an archive backend and the FHIR frontend

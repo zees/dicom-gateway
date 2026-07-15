@@ -22,6 +22,7 @@
 //! * [`schema`] — table DDL and additive migrations;
 //! * [`rows`] — the plain data types crossing the public API;
 //! * [`ingest`] — the write path (store instance, index a row);
+//! * [`delete`] — the non-standard DICOMWeb delete (files + rows);
 //! * [`reconcile`] — startup DB ↔ filesystem sync;
 //! * [`cfind`] — C-FIND querying and filter translation;
 //! * [`response`] — building C-FIND response datasets;
@@ -35,6 +36,7 @@ use std::path::PathBuf;
 use tracing::{debug, info, warn};
 
 mod cfind;
+mod delete;
 mod ingest;
 mod metadata;
 mod part10;
@@ -54,6 +56,7 @@ pub use cfind::{cfind_to_archive_filters, requested_tags};
 pub use metadata::extract_instance_metadata;
 pub(crate) use metadata::ARCHIVE_INDEXED_TAGS;
 pub use part10::read_instance_bytes;
+pub use delete::DeleteScope;
 pub use retrieve::ScopeColumn;
 pub use ingest::PendingRow;
 pub use response::{

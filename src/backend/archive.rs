@@ -123,6 +123,26 @@ pub(super) async fn list_sop_classes(
     tokio::task::spawn_blocking(move || store.list_sop_classes(column, &uid)).await?
 }
 
+/// Delete every instance in scope (non-standard DICOMWeb extension); returns
+/// the number of instances removed. All UIDs from the request path must
+/// match, so a wrong parent UID deletes nothing.
+pub(super) async fn delete(store: &Arc<ArchiveStore>, id: &InstanceId) -> Result<usize> {
+    use crate::archive::DeleteScope;
+    let store = Arc::clone(store);
+    let id = id.clone();
+    tokio::task::spawn_blocking(move || {
+        let scope = match &id {
+            InstanceId::Study { study_uid } => DeleteScope::Study { study_uid },
+            InstanceId::Series { study_uid, series_uid } =>
+                DeleteScope::Series { study_uid, series_uid },
+            InstanceId::Instance { study_uid, series_uid, sop_uid } =>
+                DeleteScope::Instance { study_uid, series_uid, sop_uid },
+        };
+        store.delete_scope(&scope)
+    })
+    .await?
+}
+
 /// Store a whole batch: per-instance metadata extraction and file writes,
 /// then **one** SQLite transaction for all index rows (a single WAL commit
 /// instead of one per instance). One bad instance fails only its own

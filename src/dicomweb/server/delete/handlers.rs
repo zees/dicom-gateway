@@ -1,0 +1,105 @@
+/*
+ * DICOM Gateway: A DICOM gateway translating DIMSE <-> DICOMWeb
+ * Copyright (C) 2026 IHE-RO Tooling Group
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published by
+ * the Free Software Foundation, version 3.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY. See the GNU Affero General Public License
+ * for more details (https://www.gnu.org/licenses/).
+ */
+//! Axum route handlers for the **non-standard** DELETE extension (not part of
+//! PS3.18): removing a study, series, or instance from the local archive.
+//! Gated by `[archive] allow_delete`; other backends do not support it.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use axum::{
+    extract::{ConnectInfo, Extension, Path, State},
+    http::{header, StatusCode},
+    response::{IntoResponse, Json, Response},
+};
+use tracing::{error, info};
+
+use crate::{
+    backend::{BackendTrait, InstanceId},
+    dicomweb::server::auth::AuthToken,
+    error::GatewayError,
+    AppState,
+};
+
+/// Drive a delete to its response: 200 + `{"deleted": n}`, 404 when nothing
+/// matched, 405 when deletion is disabled or unsupported by the backend.
+async fn delete_response(
+    state: Arc<AppState>,
+    peer_addr: String,
+    token: Option<&str>,
+    id: InstanceId,
+) -> Response {
+    if !state.allow_delete {
+        return method_not_allowed();
+    }
+    match state.backend.delete(&id, token).await {
+        Ok(Some(0)) => (StatusCode::NOT_FOUND, "No matching instances").into_response(),
+        Ok(Some(deleted)) => {
+            info!(peer = %peer_addr, deleted, "DELETE: instances removed from archive");
+            Json(serde_json::json!({ "deleted": deleted })).into_response()
+        }
+        Ok(None) => method_not_allowed(),
+        Err(e) => {
+            error!(peer = %peer_addr, error = %e, "DELETE failed");
+            GatewayError::Config(e.to_string()).into_response()
+        }
+    }
+}
+
+fn method_not_allowed() -> Response {
+    (
+        StatusCode::METHOD_NOT_ALLOWED,
+        [(header::ALLOW, "GET, OPTIONS")],
+        "DELETE is not enabled (local archive backend with allow_delete only)",
+    )
+        .into_response()
+}
+
+// ─── Route handlers ───────────────────────────────────────────────────────────
+
+pub async fn delete_study(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Extension(auth): Extension<Option<AuthToken>>,
+    Path(study_uid): Path<String>,
+) -> Response {
+    info!(study_uid = %study_uid, "DELETE (non-standard): delete study");
+    let token = auth.as_ref().map(|t| t.0.as_str());
+    let id = InstanceId::Study { study_uid };
+    delete_response(state, addr.to_string(), token, id).await
+}
+
+pub async fn delete_series(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Extension(auth): Extension<Option<AuthToken>>,
+    Path((study_uid, series_uid)): Path<(String, String)>,
+) -> Response {
+    info!(study_uid = %study_uid, series_uid = %series_uid, "DELETE (non-standard): delete series");
+    let token = auth.as_ref().map(|t| t.0.as_str());
+    let id = InstanceId::Series { study_uid, series_uid };
+    delete_response(state, addr.to_string(), token, id).await
+}
+
+pub async fn delete_instance(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Extension(auth): Extension<Option<AuthToken>>,
+    Path((study_uid, series_uid, sop_uid)): Path<(String, String, String)>,
+) -> Response {
+    info!(study_uid = %study_uid, series_uid = %series_uid, sop_uid = %sop_uid,
+          "DELETE (non-standard): delete instance");
+    let token = auth.as_ref().map(|t| t.0.as_str());
+    let id = InstanceId::Instance { study_uid, series_uid, sop_uid };
+    delete_response(state, addr.to_string(), token, id).await
+}

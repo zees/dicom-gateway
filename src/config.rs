@@ -298,6 +298,10 @@ pub struct ArchiveConfig {
     pub accept_any_aet: bool,
     #[serde(default)]
     pub allowed_callers: Vec<AllowedCaller>,
+    /// Enable the non-standard DICOMWeb DELETE extension (study / series /
+    /// instance removal). Only honoured by the local archive backend.
+    #[serde(default = "default_true")]
+    pub allow_delete: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -573,6 +577,26 @@ mod tests {
             "#,
         );
         assert!(validate(&cfg).is_ok());
+    }
+
+    #[test]
+    fn archive_allow_delete_defaults_to_true() {
+        let cfg = parse(
+            r#"
+            [archive]
+            dir = "/tmp/dicom"
+            "#,
+        );
+        assert!(cfg.archive.as_ref().unwrap().allow_delete);
+
+        let cfg = parse(
+            r#"
+            [archive]
+            dir = "/tmp/dicom"
+            allow_delete = false
+            "#,
+        );
+        assert!(!cfg.archive.as_ref().unwrap().allow_delete);
     }
 
     // ── backend.mode = "dicom_web" ─────────────────────────────────────────────

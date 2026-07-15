@@ -93,6 +93,7 @@ Required when `backend.mode = "archive"`.
 | `dir` | path | — | Directory for the DICOM file store |
 | `accept_any_aet` | bool | `true` | Accept requests from any calling AE title |
 | `allowed_callers` | array | `[]` | Allowlist of allowed callers (see `[[archive.allowed_callers]]`) |
+| `allow_delete` | bool | `true` | Enable the non-standard DICOMWeb `DELETE` extension (delete studies/series/instances over HTTP) |
 
 ### `[[archive.allowed_callers]]`
 
