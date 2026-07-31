@@ -8,103 +8,202 @@ Prerequisites: Rust toolchain (stable) — see <https://rustup.rs>.
 cargo build --release
 ```
 
-The resulting binary is at `target/release/dicom-gateway` (Linux) or
-`target\release\dicom-gateway.exe` (Windows).
+Three binaries are produced in `target/release`:
+
+| Binary | Purpose |
+| --- | --- |
+| `dicom-gateway` | the gateway itself, plus service management and the `attach` observer |
+| `dicom-gateway-config` | GUI configuration editor for a single `.toml` |
+| `dicom-gateway-tray` | tray application managing every instance in a folder |
+
+On Windows the same names carry a `.exe` suffix.
+
+---
+
+## Deployment layout
+
+A deployment folder holds the binaries and one `.toml` per instance. Everything
+an instance owns lives beside its config:
+
+```
+DICOMGateway/
+├── dicom-gateway
+├── dicom-gateway-config
+├── dicom-gateway-tray
+├── gateway.toml                 ← instance "gateway"
+├── archive.toml                 ← instance "archive"
+├── logs/
+│   ├── 20260731_144504_gateway.log
+│   └── 20260731_144501_archive.log
+└── dicom-archive/
+```
+
+Relative paths in a config — `[log] dir`, `[archive] dir` — resolve against the
+**directory holding the config file**, never the process working directory. That
+is what lets a service run in place: systemd starts it with a working directory
+of `/`, and the Windows SCM with `C:\Windows\System32`, and neither has any
+relation to the folder you installed from.
+
+The config file's stem is the **instance name**. It appears in the log file
+name, the service name and the observe socket, which is what lets several
+instances share one folder.
 
 ---
 
 ## Running interactively
 
-On both platforms the gateway can be run in the foreground without installing a service:
-
 ```bash
-dicom-gateway --config config.toml run
+dicom-gateway --config gateway.toml run
 ```
 
-Press `Ctrl-C` to stop.
+A terminal UI appears when stdout is a TTY; `--no-tui` suppresses it. `Ctrl-C`
+stops the gateway.
 
 ---
 
-## Installation
+## Installing as a service
 
-### Linux (systemd)
-
-**1. Install the binary and config**
+All service management goes through one subcommand group, on every platform:
 
 ```bash
-sudo cp target/release/dicom-gateway /usr/local/bin/
-sudo mkdir -p /etc/dicom-gateway
-sudo cp config.toml /etc/dicom-gateway/config.toml
+dicom-gateway --config <file> service install   [--scope user|system] [--user NAME] [--manual]
+dicom-gateway --config <file> service uninstall [--scope user|system]
+dicom-gateway --config <file> service start     [--scope user|system]
+dicom-gateway --config <file> service stop      [--scope user|system]
+dicom-gateway --config <file> service restart   [--scope user|system]
+dicom-gateway --config <file> service status    [--scope user|system] [--json]
 ```
 
-**2. Create a dedicated service user**
+`install` also enables autostart and starts the service; `--manual` installs
+without autostart. `status` never needs elevation, so it is safe to poll.
+
+### Scope
+
+| | user scope | system scope |
+| --- | --- | --- |
+| Linux | `~/.config/systemd/user/dicom-gateway-<stem>.service`; no root, no prompts | `/etc/systemd/system/…`; needs root |
+| Windows | not available — Windows has no user services | SCM service `DicomGateway$<stem>`; needs Administrator |
+
+**User scope is the default and the recommended one on Linux.** It needs no
+elevation at all, and the gateway's default ports (11112, 5136) are above 1024
+so no privileged bind is involved. One caveat:
 
 ```bash
-sudo useradd --system --no-create-home --shell /usr/sbin/nologin dicom-gateway
+sudo loginctl enable-linger $USER    # keep user services running after logout
 ```
 
-**3. Create the systemd unit file**
+Without lingering a user service stops when the session ends. `service install`
+warns when lingering is off.
 
-`/etc/systemd/system/dicom-gateway.service`:
+System-scope services on Linux run as the **invoking user** by default, not a
+dedicated `dicom-gateway` account — running in place means the service must be
+able to write `logs/` and the archive inside your deployment folder. Pass
+`--user NAME` to override.
 
-```ini
-[Unit]
-Description=DICOM Gateway service
-After=network.target
-
-[Service]
-Type=simple
-ExecStart=/usr/local/bin/dicom-gateway --config /etc/dicom-gateway/config.toml run
-Restart=on-failure
-RestartSec=5
-User=dicom-gateway
-Group=dicom-gateway
-KillSignal=SIGINT
-
-[Install]
-WantedBy=multi-user.target
-```
-
-**4. Enable and start**
+### Linux
 
 ```bash
-sudo systemctl daemon-reload
-sudo systemctl enable --now dicom-gateway
-sudo systemctl status dicom-gateway
+# user scope — no root
+dicom-gateway --config gateway.toml service install
+dicom-gateway --config archive.toml service install
+
+systemctl --user status dicom-gateway-gateway
+journalctl --user -u dicom-gateway-gateway -f
+
+# system scope — starts at boot without login
+sudo dicom-gateway --config gateway.toml service install --scope system
 ```
 
-**View logs:**
+`install-service.sh` wraps the above and verifies the service came up.
 
-```bash
-journalctl -u dicom-gateway -f
+### Windows
+
+From an elevated prompt:
+
+```cmd
+dicom-gateway.exe --config C:\DicomGateway\gateway.toml service install --scope system
+dicom-gateway.exe --config C:\DicomGateway\gateway.toml service status  --scope system
+dicom-gateway.exe --config C:\DicomGateway\gateway.toml service uninstall --scope system
 ```
+
+`install-service.ps1` wraps the above. Services also appear in `services.msc`
+as `DICOM Gateway (<stem>)`.
+
+The bare `install` / `uninstall` / `start` / `stop` subcommands still work as
+deprecated aliases for the system-scope verbs.
+
+### macOS
+
+Not implemented. The platform seam is in place (`src/service_ctl/`) for a
+launchd backend using user-scope LaunchAgents.
 
 ---
 
-### Windows (Service Control Manager)
+## Logs
 
-All service management subcommands require an **elevated (Administrator) command prompt**.
+With `[log] file = true` the gateway opens a **new** file on every start:
 
-**1. Install the service**
-
-```cmd
-dicom-gateway.exe --config C:\ProgramData\DicomGateway\config.toml install
+```
+<config dir>/logs/<YYYYMMDD>_<HHMMSS>_<stem>.log
 ```
 
-**2. Start / stop the service**
+Nothing prunes that directory automatically; the tray application offers a
+"prune >30d" action per instance.
 
-```cmd
-dicom-gateway.exe start
-dicom-gateway.exe stop
+Services log to their own file exactly as an interactive run does — including
+Windows services, which previously produced no log file at all.
+
+---
+
+## Observing a running instance
+
+Every instance exposes a local, read-only endpoint carrying its live state:
+active associations, per-frontend concurrency counters, recent transfers and
+the in-memory log ring.
+
+```bash
+dicom-gateway --config gateway.toml attach          # the full TUI, over IPC
+dicom-gateway --config gateway.toml attach --json   # one snapshot, for scripting
 ```
 
-Alternatively use `services.msc`, `sc.exe`, or PowerShell.
+In the attached TUI, **`q` detaches** — it does not stop the service. The title
+bar turns blue and says so.
 
-**3. Remove the service**
+The endpoint is a unix socket at `<config dir>/.dicom-gateway-<stem>.sock`
+(mode 0600; deeply nested folders fall back to `$XDG_RUNTIME_DIR` because unix
+socket paths are capped at ~108 bytes), or the named pipe
+`\\.\pipe\dicom-gateway-<stem>` on Windows.
 
-```cmd
-dicom-gateway.exe uninstall
+It carries transfer metadata (study/series/SOP UIDs, peer AE titles), so it is
+restricted to the owning user and is **read-only** unless
+`[observe] allow_control = true`. Disable it entirely with
+`[observe] enabled = false`.
+
+---
+
+## The tray application
+
+```bash
+dicom-gateway-tray              # scan the working directory, start in the tray
+dicom-gateway-tray /path/to/deployment --show
 ```
 
-**Logs** are written to the path configured under `[log] file` in `config.toml`.
-If no file is configured, output goes to stdout (visible when running interactively).
+One row per `.toml`, with install/uninstall, start/stop/restart, an autostart
+toggle, a log viewer, and "Observe" to attach the TUI in a terminal. Running
+instances also show live counters read from the observe endpoint.
+
+The tray performs no privileged work itself: every verb runs
+`dicom-gateway service <verb>`, elevated per action (polkit / UAC) only when the
+scope is system. Status polling never elevates, so it never prompts.
+
+Notes:
+
+* **Linux** uses StatusNotifierItem over D-Bus, which KDE Plasma implements
+  natively. On GNOME it needs the AppIndicator extension; without a tray the
+  application falls back to an ordinary window rather than starting invisibly.
+* Closing the window hides it; click the tray icon to bring it back, and use
+  the tray's *Quit* to exit. On Linux the window is genuinely a separate
+  process from the tray, because Wayland offers no way to hide a window and
+  show it again — closing therefore ends that process while the tray lives on.
+* `DICOM_GATEWAY_TERMINAL` overrides the terminal used by "Observe"; `{cmd}` is
+  replaced by the attach command line.

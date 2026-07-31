@@ -24,3 +24,9 @@ tmp/
 .licenseheader.txt
 
 .claude/
+
+# Single-instance lock taken by dicom-gateway-tray in the folder it scans
+.dicom-gateway-tray.lock
+
+# Observe endpoint socket, created next to a running instance's config
+.dicom-gateway-*.sock

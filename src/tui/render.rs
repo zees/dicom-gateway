@@ -41,6 +41,30 @@ pub struct UiState {
     /// When `Some`, the FHIR subscriptions dialog is open. Holds the
     /// currently-cached list (re-fetched on each render) plus selection state.
     pub subscriptions_dialog: Option<SubscriptionsDialogState>,
+    /// Set when observing another process, so that `q` detaching rather than
+    /// shutting the gateway down is unmistakable.
+    pub attach: Option<AttachBanner>,
+}
+
+impl Default for UiState {
+    fn default() -> Self {
+        Self {
+            focus: FocusPanel::None,
+            incoming_sel: 0,
+            outgoing_sel: 0,
+            detail_entry: None,
+            subscriptions_dialog: None,
+            attach: None,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct AttachBanner {
+    /// Process id of the observed instance.
+    pub pid: u32,
+    /// `None` while connected; the failure text while retrying.
+    pub disconnected: Option<String>,
 }
 
 #[derive(Clone)]
@@ -74,7 +98,7 @@ pub fn render(
         ])
         .areas(area);
 
-    render_title(frame, state, title_area);
+    render_title(frame, state, ui, title_area);
     render_config_strip(frame, state, config_area);
     render_transfer_panels(frame, state, ui, transfers_area);
     let log_max_scroll = render_logs_panel(frame, state, logs_area, log_scroll);
@@ -90,16 +114,32 @@ pub fn render(
     log_max_scroll
 }
 
-fn render_title(frame: &mut Frame, state: &GatewayState, area: Rect) {
-    let text = format!(
-        " dicom-gateway {} · {}  │  Tab focus  ↑↓ select/scroll  Enter details  s subs  c cert  Esc close  q quit",
-        env!("CARGO_PKG_VERSION"),
-        state.cfg.config_name,
-    );
-    frame.render_widget(
-        Paragraph::new(text).style(Style::default().bg(Color::DarkGray).fg(Color::White)),
-        area,
-    );
+fn render_title(frame: &mut Frame, state: &GatewayState, ui: &UiState, area: Rect) {
+    let (text, style) = match &ui.attach {
+        None => (
+            format!(
+                " dicom-gateway {} · {}  │  Tab focus  ↑↓ select/scroll  Enter details  s subs  c cert  Esc close  q quit",
+                env!("CARGO_PKG_VERSION"),
+                state.cfg.config_name,
+            ),
+            Style::default().bg(Color::DarkGray).fg(Color::White),
+        ),
+        Some(banner) => match &banner.disconnected {
+            None => (
+                format!(
+                    " ATTACHED pid {} · {}  │  Tab focus  ↑↓ select/scroll  Enter details  s subs  c cert  q detach (service keeps running)",
+                    banner.pid, state.cfg.config_name,
+                ),
+                Style::default().bg(Color::Blue).fg(Color::White),
+            ),
+            Some(reason) => (
+                format!(" DISCONNECTED — retrying · {reason}  │  q detach "),
+                Style::default().bg(Color::Red).fg(Color::White),
+            ),
+        },
+    };
+
+    frame.render_widget(Paragraph::new(text).style(style), area);
 }
 
 // ── Compact config strip ──────────────────────────────────────────────────────

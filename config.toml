@@ -50,5 +50,25 @@ accept_any_aet = false
 [log]
 # Minimum log level: trace, debug, info, warn, error
 level = "info"
-# Set to true to write logs to logs/<date>_<time>_<config_name>.log on each startup.
+# Write logs to <date>_<time>_<config_name>.log on each startup. A new file is
+# created per start; nothing prunes them automatically.
 file = true
+# Log directory. A relative path resolves against the directory holding THIS
+# file, not the process working directory — a service started by systemd or the
+# Windows SCM inherits a working directory unrelated to the deployment folder.
+#dir = "logs"
+
+[observe]
+# Expose a local endpoint carrying live state (active associations, counters,
+# recent transfers, the in-memory log ring) for `dicom-gateway attach` and the
+# tray application.
+#   unix:    <config dir>/.dicom-gateway-<name>.sock, mode 0600
+#   windows: \\.\pipe\dicom-gateway-<name>
+enabled = true
+# The endpoint carries transfer metadata (study/series/SOP UIDs, peer AE
+# titles), so it is read-only by default. Enabling this permits deleting FHIR
+# subscriptions through it.
+allow_control = false
+# Unix only: group granted read access (mode 0640 instead of 0600). Needed when
+# a system-scope service runs under a different account than the operator.
+#group = "dicom-operators"

@@ -104,6 +104,10 @@ pub enum LogLevel {
 }
 
 pub struct LogLine {
+    /// Monotonic within a process run.  Lets an attached observer ask for
+    /// "everything after N" instead of re-fetching the whole ring buffer on
+    /// every tick.
+    pub seq:     u64,
     pub level:   LogLevel,
     pub message: String,
     pub time:    SystemTime,
@@ -178,6 +182,9 @@ pub struct GatewayState {
     pub incoming:          Mutex<VecDeque<TransferEntry>>,
     pub outgoing:          Mutex<VecDeque<TransferEntry>>,
     pub next_id:           AtomicU64,
+    /// Separate from `next_id` so log traffic does not punch gaps in the
+    /// transfer sequence numbers the UI displays.
+    pub next_log_seq:      AtomicU64,
     /// Set once at startup when the FHIR frontend is active.
     pub subscription_tx:   std::sync::OnceLock<tokio::sync::broadcast::Sender<SubscriptionEvent>>,
     /// Set once at startup when the backend is a local archive. Exposed so the
@@ -198,6 +205,7 @@ impl GatewayState {
             incoming:          Mutex::new(VecDeque::new()),
             outgoing:          Mutex::new(VecDeque::new()),
             next_id:           AtomicU64::new(1),
+            next_log_seq:      AtomicU64::new(1),
             subscription_tx:   std::sync::OnceLock::new(),
             archive_store:     OnceLock::new(),
         })
@@ -217,11 +225,22 @@ impl GatewayState {
     }
 
     pub fn push_log(&self, level: LogLevel, message: String) {
+        let seq = self.next_log_seq.fetch_add(1, Ordering::Relaxed);
         let mut logs = self.logs.lock().unwrap_or_else(|e| e.into_inner());
         if logs.len() >= 1000 {
             logs.pop_front();
         }
-        logs.push_back(LogLine { level, message, time: SystemTime::now() });
+        logs.push_back(LogLine { seq, level, message, time: SystemTime::now() });
+    }
+
+    /// Append a log line that originated in another process (the `attach`
+    /// client replaying a service's ring buffer), preserving its sequence.
+    pub fn push_log_with_seq(&self, seq: u64, level: LogLevel, message: String, time: SystemTime) {
+        let mut logs = self.logs.lock().unwrap_or_else(|e| e.into_inner());
+        if logs.len() >= 1000 {
+            logs.pop_front();
+        }
+        logs.push_back(LogLine { seq, level, message, time });
     }
 
     pub fn push_incoming(&self, entry: TransferEntry) {

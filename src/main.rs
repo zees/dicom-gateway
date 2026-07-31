@@ -21,6 +21,8 @@ mod backend;
 mod fhir;
 mod push;
 mod tui;
+mod observe;
+mod service_ctl;
 #[cfg(windows)]
 mod service;
 
@@ -64,20 +66,33 @@ enum Command {
     /// Run in the foreground (useful for testing and debugging)
     Run,
 
-    /// Install as a Windows service
-    #[cfg(windows)]
+    /// Manage this configuration as a system service
+    Service {
+        #[command(subcommand)]
+        command: service_ctl::ServiceCommand,
+    },
+
+    /// Attach the TUI to a running instance over its observe socket
+    Attach {
+        /// Observe socket / pipe to connect to (default: derived from --config)
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        /// Print a single JSON snapshot and exit instead of rendering the TUI
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Deprecated alias for `service install --scope system`
+    #[command(hide = true)]
     Install,
-
-    /// Remove the Windows service
-    #[cfg(windows)]
+    /// Deprecated alias for `service uninstall --scope system`
+    #[command(hide = true)]
     Uninstall,
-
-    /// Start the Windows service via SCM
-    #[cfg(windows)]
+    /// Deprecated alias for `service start --scope system`
+    #[command(hide = true)]
     Start,
-
-    /// Stop the Windows service via SCM
-    #[cfg(windows)]
+    /// Deprecated alias for `service stop --scope system`
+    #[command(hide = true)]
     Stop,
 }
 
@@ -86,29 +101,63 @@ enum Command {
 fn main() -> Result<()> {
     #[cfg(windows)]
     {
-        let has_subcommand = std::env::args().len() > 1
-            && !matches!(
-                std::env::args().nth(1).as_deref(),
-                Some("-c") | Some("--config") | Some("run") | Some("install")
-                    | Some("uninstall") | Some("start") | Some("stop")
-                    | Some("-h") | Some("--help") | Some("-V") | Some("--version")
-            );
+        // The SCM starts the registered image path, which carries only
+        // `--config <path>` — never a subcommand.  Anything the operator typed
+        // has a subcommand or asks for help, so the dispatcher is only tried
+        // when the arguments look like an SCM launch.  `try_dispatch` itself
+        // fails fast when the process was not started by the SCM.
+        let looks_like_scm_launch = Cli::try_parse()
+            .map(|cli| cli.command.is_none())
+            .unwrap_or(false);
 
-        if !has_subcommand && service::try_dispatch() {
+        if looks_like_scm_launch && service::try_dispatch() {
             return Ok(());
         }
     }
 
     let cli = Cli::parse();
-    let config = config::load(&cli.config)?;
+
+    // Anchor the config path before anything derives from it.  `std::path::absolute`
+    // only prepends the working directory (no filesystem access, no symlink
+    // resolution), so the instance's log directory, archive and observe socket
+    // stay put even when the process is later re-executed elsewhere.
+    let config_path = std::path::absolute(&cli.config).unwrap_or_else(|_| cli.config.clone());
+
+    // Service management runs before the config is loaded: `service status` must
+    // work for an instance whose config no longer parses, and none of the verbs
+    // want a log file of their own.  The bare aliases are deprecated spellings
+    // kept so the shipped install-service.ps1 keeps working.
+    let service_cmd = match &cli.command {
+        Some(Command::Service { command }) => Some(command.clone()),
+        Some(Command::Install) => Some(service_ctl::ServiceCommand::Install {
+            scope: service_ctl::ScopeArg::System,
+            user: None,
+            manual: false,
+        }),
+        Some(Command::Uninstall) => Some(service_ctl::ServiceCommand::Uninstall {
+            scope: service_ctl::ScopeArg::System,
+        }),
+        Some(Command::Start) => {
+            Some(service_ctl::ServiceCommand::Start { scope: service_ctl::ScopeArg::System })
+        }
+        Some(Command::Stop) => {
+            Some(service_ctl::ServiceCommand::Stop { scope: service_ctl::ScopeArg::System })
+        }
+        _ => None,
+    };
+    if let Some(cmd) = service_cmd {
+        return service_ctl::dispatch(&cmd, &config_path);
+    }
+
+    let config = config::load(&config_path)?;
 
     let use_tui = tui::is_tty() && !cli.no_tui;
 
     // Build GatewayConfig from the loaded configuration.
-    let gateway_cfg = build_gateway_config(&config, &cli.config);
+    let gateway_cfg = build_gateway_config(&config, &config_path);
     let gateway = GatewayState::new(gateway_cfg);
 
-    init_logging(&config.log, &cli.config, use_tui, Arc::clone(&gateway))?;
+    init_logging(&config.log, &config_path, use_tui, Arc::clone(&gateway))?;
 
     match cli.command.unwrap_or(Command::Run) {
         Command::Run => {
@@ -135,6 +184,17 @@ fn main() -> Result<()> {
             // clone) so we can flush the archive DB after the runtime stops.
             let gateway_for_shutdown = Arc::clone(&gateway);
 
+            // Captured before `config` is moved into run_frontend.
+            let observe_endpoint = config
+                .observe
+                .enabled
+                .then(|| observe::default_socket(&config, &config_path));
+            let observe_opts = observe::ObserveOptions {
+                instance: config::instance_name(&config_path),
+                allow_control: config.observe.allow_control,
+                group: config.observe.group.clone(),
+            };
+
             let rt = tokio::runtime::Runtime::new()?;
             let result = rt.block_on(async {
                 let restart_requested_for_watcher = Arc::clone(&restart_requested);
@@ -160,10 +220,19 @@ fn main() -> Result<()> {
                 });
 
                 spawn_config_watcher(
-                    cli.config.clone(),
+                    config_path.clone(),
                     Arc::clone(&stop_tx),
                     restart_requested_for_watcher,
                 );
+
+                if let Some(endpoint) = observe_endpoint {
+                    observe::spawn(
+                        endpoint,
+                        observe_opts,
+                        Arc::clone(&gateway),
+                        stop_rx.clone(),
+                    );
+                }
 
                 run_frontend(config, stop_rx, gateway).await
             });
@@ -187,14 +256,22 @@ fn main() -> Result<()> {
             result
         }
 
-        #[cfg(windows)]
-        Command::Install => service::install(cli.config.to_str().unwrap_or("config.toml")),
-        #[cfg(windows)]
-        Command::Uninstall => service::uninstall(),
-        #[cfg(windows)]
-        Command::Start => service::start(),
-        #[cfg(windows)]
-        Command::Stop => service::stop(),
+        // All handled before the config is loaded.
+        Command::Service { .. }
+        | Command::Install
+        | Command::Uninstall
+        | Command::Start
+        | Command::Stop => unreachable!("dispatched above"),
+
+        Command::Attach { socket, json } => {
+            let endpoint = socket.unwrap_or_else(|| observe::default_socket(&config, &config_path));
+            if json {
+                observe::print_snapshot(&endpoint)
+            } else {
+                tui::attach(&endpoint)
+            }
+        }
+
     }
 }
 
@@ -614,79 +691,113 @@ fn build_frontend_tls_cert_info(config: &config::Config) -> Option<FrontendTlsCe
 
 // ── Logging initialisation ────────────────────────────────────────────────────
 
-fn make_log_path(config_path: &Path) -> Result<(std::path::PathBuf, String)> {
-    let config_stem = config_path
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "dicom-gateway".to_string());
+/// Directory and file name for this run's log file.
+///
+/// The directory comes from `[log] dir` after `config::resolve_paths` has
+/// anchored it at the config file's own directory, so it is independent of the
+/// process working directory.  The file name carries the config stem, which is
+/// what lets several instances share one `logs/` folder.
+pub(crate) fn make_log_path(
+    log: &config::LogConfig,
+    config_path: &Path,
+) -> (std::path::PathBuf, String) {
+    let dir = log
+        .dir
+        .clone()
+        .unwrap_or_else(|| config::base_dir(config_path).join("logs"));
 
     let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
-    let fname = format!("{stamp}_{config_stem}.log");
-    Ok((std::path::PathBuf::from("logs"), fname))
+    let fname = format!("{stamp}_{}.log", config::instance_name(config_path));
+    (dir, fname)
 }
 
-fn init_logging(log: &config::LogConfig, config_path: &Path, use_tui: bool, gateway: Arc<GatewayState>) -> Result<()> {
-    use tracing_subscriber::fmt::time::ChronoLocal;
+/// Newest existing log file for an instance, or `None` if it has never logged.
+///
+/// The `%Y%m%d_%H%M%S` prefix sorts lexicographically, so the newest file is
+/// the string maximum — no `stat` calls needed.
+pub fn latest_log_file(log: &config::LogConfig, config_path: &Path) -> Option<std::path::PathBuf> {
+    let dir = log
+        .dir
+        .clone()
+        .unwrap_or_else(|| config::base_dir(config_path).join("logs"));
+    let suffix = format!("_{}.log", config::instance_name(config_path));
 
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new(&log.level));
+    std::fs::read_dir(&dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with(&suffix))
+        })
+        .max_by(|a, b| a.file_name().cmp(&b.file_name()))
+}
+
+pub(crate) fn init_logging(
+    log: &config::LogConfig,
+    config_path: &Path,
+    use_tui: bool,
+    gateway: Arc<GatewayState>,
+) -> Result<()> {
+    use tracing_subscriber::{fmt::time::ChronoLocal, Registry};
+
+    let filter = || {
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(&log.level))
+    };
     let timer = || ChronoLocal::new("%Y-%m-%dT%H:%M:%S%.6f%:z".to_string());
 
-    if use_tui {
-        let tui_layer = tui::log_layer::TuiLogLayer::new(Arc::clone(&gateway))
-            .with_filter(filter);
+    let mut layers: Vec<Box<dyn Layer<Registry> + Send + Sync>> = Vec::new();
 
-        if log.file {
-            let (dir, fname) = make_log_path(config_path)?;
-            std::fs::create_dir_all(&dir)?;
-            let appender = tracing_appender::rolling::never(&dir, &fname);
-            let (non_blocking, guard) = tracing_appender::non_blocking(appender);
-            std::mem::forget(guard);
-            let file_layer = fmt::layer()
-                .with_timer(timer())
-                .with_thread_ids(true)
-                .with_target(true)
-                .with_ansi(false)
-                .with_writer(non_blocking);
-            tracing_subscriber::registry()
-                .with(tui_layer)
-                .with(file_layer)
-                .init();
-        } else {
-            tracing_subscriber::registry().with(tui_layer).init();
-        }
-    } else {
-        if log.file {
-            let (dir, fname) = make_log_path(config_path)?;
-            std::fs::create_dir_all(&dir)?;
-            let appender = tracing_appender::rolling::never(&dir, &fname);
-            let (non_blocking, guard) = tracing_appender::non_blocking(appender);
-            std::mem::forget(guard);
-            let file_layer = fmt::layer()
+    // Ring buffer feeding the TUI and the `attach` observer.  Installed even
+    // when no TUI is rendering: a service is exactly the case where the live
+    // state is worth observing, and it is bounded at 1000 lines.
+    if use_tui || log.ring_buffer {
+        layers.push(
+            tui::log_layer::TuiLogLayer::new(Arc::clone(&gateway))
+                .with_filter(filter())
+                .boxed(),
+        );
+    }
+
+    if log.file {
+        let (dir, fname) = make_log_path(log, config_path);
+        std::fs::create_dir_all(&dir).map_err(|e| {
+            anyhow!("Cannot create log directory {}: {}", dir.display(), e)
+        })?;
+        let appender = tracing_appender::rolling::never(&dir, &fname);
+        let (non_blocking, guard) = tracing_appender::non_blocking(appender);
+        std::mem::forget(guard);
+        layers.push(
+            fmt::layer()
                 .with_timer(timer())
                 .with_thread_ids(true)
                 .with_target(true)
                 .with_ansi(false)
                 .with_writer(non_blocking)
-                .with_filter(filter);
-            let stdout_layer = fmt::layer()
-                .with_timer(timer())
-                .with_thread_ids(true)
-                .with_target(true)
-                .with_filter(EnvFilter::new("info"));
-            tracing_subscriber::registry()
-                .with(file_layer)
-                .with(stdout_layer)
-                .init();
-        } else {
-            fmt()
-                .with_timer(timer())
-                .with_env_filter(filter)
-                .with_thread_ids(true)
-                .with_target(true)
-                .init();
-        }
+                .with_filter(filter())
+                .boxed(),
+        );
     }
+
+    // The TUI owns the terminal; writing to stdout underneath it corrupts the
+    // alternate screen.
+    if !use_tui {
+        // With a log file present stdout is a summary view, so it stays at
+        // info regardless of the configured file level.
+        let stdout_filter = if log.file { EnvFilter::new("info") } else { filter() };
+        layers.push(
+            fmt::layer()
+                .with_timer(timer())
+                .with_thread_ids(true)
+                .with_target(true)
+                .with_filter(stdout_filter)
+                .boxed(),
+        );
+    }
+
+    tracing_subscriber::registry().with(layers).init();
 
     Ok(())
 }

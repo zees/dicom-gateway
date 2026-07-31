@@ -1,0 +1,283 @@
+/*
+ * DICOM Gateway: A DICOM gateway translating DIMSE <-> DICOMWeb
+ * Copyright (C) 2026 IHE-RO Tooling Group
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published by
+ * the Free Software Foundation, version 3.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY. See the GNU Affero General Public License
+ * for more details (https://www.gnu.org/licenses/).
+ */
+//! Find the `*.toml` files in a deployment folder and describe each one.
+
+use std::path::{Path, PathBuf};
+
+use dicom_gateway::{
+    config::{self, Config},
+    instance::Scope,
+};
+
+use super::model::Instance;
+
+/// Scan `folder` for configuration files.
+///
+/// Mirrors the rule `dicom-gateway-config` already uses: every `*.toml` in the
+/// directory is a candidate.  A file that fails to parse is kept as a row with
+/// its error attached rather than dropped, so a typo shows up as a broken
+/// instance instead of a vanished one.
+pub fn scan(folder: &Path, default_scope: Scope) -> (Vec<Instance>, Option<String>) {
+    let entries = match std::fs::read_dir(folder) {
+        Ok(e) => e,
+        Err(e) => {
+            return (
+                Vec::new(),
+                Some(format!("Cannot read {}: {e}", folder.display())),
+            )
+        }
+    };
+
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && p.extension().is_some_and(|x| x == "toml"))
+        .filter(|p| looks_like_gateway_config(p))
+        .collect();
+    files.sort();
+
+    if files.is_empty() {
+        return (
+            Vec::new(),
+            Some(format!(
+                "No gateway configurations in {}",
+                folder.display()
+            )),
+        );
+    }
+
+    let instances = files
+        .into_iter()
+        .map(|path| describe(&path, default_scope))
+        .collect();
+
+    (instances, None)
+}
+
+/// Top-level tables and keys that only a gateway configuration has.
+///
+/// Every field in `Config` has a default, so an unrelated TOML file — a
+/// `Cargo.toml`, a `rust-toolchain.toml` — parses cleanly into a *valid*
+/// default config. Offering to install a service for one of those is worse
+/// than useless, so membership is decided on content rather than extension.
+const GATEWAY_KEYS: &[&str] = &[
+    "frontend",
+    "backend",
+    "scp",
+    "archive",
+    "dicomweb",
+    "dimse_client",
+    "move_destinations",
+    "fhir",
+    "auth",
+    "observe",
+    "log",
+];
+
+/// Whether a `.toml` is plausibly a gateway configuration.
+///
+/// A file that is valid TOML but carries none of the gateway's own keys is
+/// skipped silently — it is somebody else's file, not a broken instance. One
+/// that *does* look like a config but fails to load is kept and shown with its
+/// error, so a typo stays visible.
+fn looks_like_gateway_config(path: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(value) = text.parse::<toml::Table>() else {
+        // Unparseable: keep it only if the name suggests it was meant to be a
+        // config, so genuine syntax errors surface instead of vanishing.
+        return !matches!(
+            path.file_name().and_then(|n| n.to_str()),
+            Some("Cargo.toml") | Some("rust-toolchain.toml")
+        );
+    };
+
+    GATEWAY_KEYS.iter().any(|key| value.contains_key(*key))
+}
+
+fn describe(path: &Path, scope: Scope) -> Instance {
+    let config = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let name = config::instance_name(&config);
+
+    let (summary, config_error) = match config::load(&config) {
+        Ok(cfg) => (Some(summarize(&cfg)), None),
+        Err(e) => (None, Some(e.to_string())),
+    };
+
+    Instance {
+        name,
+        config,
+        scope,
+        status: None,
+        live: None,
+        summary,
+        config_error,
+        busy: None,
+        message: None,
+    }
+}
+
+/// One-line orientation for a row: which ports this instance occupies.
+///
+/// Worth showing even though the service manager does not care — two configs in
+/// one folder claiming the same port is a mistake that is otherwise only
+/// visible as a start failure.
+fn summarize(cfg: &Config) -> String {
+    let mut parts = Vec::new();
+
+    match cfg.frontend.mode {
+        config::FrontendMode::Dimse | config::FrontendMode::Both => {
+            parts.push(format!(
+                "DIMSE {} :{}",
+                cfg.frontend.scp.ae_title, cfg.frontend.scp.port
+            ));
+        }
+        config::FrontendMode::DicomWeb => {}
+    }
+
+    if let Some(dw) = &cfg.frontend.dicomweb
+        && cfg.frontend.mode != config::FrontendMode::Dimse
+    {
+        parts.push(format!("Web {}{}", dw.bind_addr, dw.path));
+    }
+
+    parts.push(match cfg.backend.mode {
+        config::BackendMode::Archive => "archive".to_string(),
+        config::BackendMode::Dimse => "→ DIMSE".to_string(),
+        config::BackendMode::DicomWeb => "→ DICOMweb".to_string(),
+    });
+
+    parts.join(" · ")
+}
+
+/// Ports claimed by an instance, for the cross-instance conflict check.
+pub fn ports(config: &Path) -> Vec<u16> {
+    let Ok(cfg) = config::load(config) else {
+        return Vec::new();
+    };
+
+    let mut ports = Vec::new();
+    if matches!(
+        cfg.frontend.mode,
+        config::FrontendMode::Dimse | config::FrontendMode::Both
+    ) {
+        ports.push(cfg.frontend.scp.port);
+    }
+    if let Some(dw) = &cfg.frontend.dicomweb
+        && cfg.frontend.mode != config::FrontendMode::Dimse
+        && let Some(port) = dw.bind_addr.rsplit(':').next().and_then(|p| p.parse().ok())
+    {
+        ports.push(port);
+    }
+    ports
+}
+
+/// Instances that would fight over the same TCP port.
+///
+/// Reported before install rather than discovered afterwards as a mysterious
+/// "address already in use" in one service's log.
+pub fn port_conflicts(instances: &[Instance]) -> Vec<(u16, Vec<String>)> {
+    use std::collections::BTreeMap;
+
+    let mut by_port: BTreeMap<u16, Vec<String>> = BTreeMap::new();
+    for inst in instances {
+        for port in ports(&inst.config) {
+            by_port.entry(port).or_default().push(inst.name.clone());
+        }
+    }
+
+    by_port
+        .into_iter()
+        .filter(|(_, names)| names.len() > 1)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(dir: &std::path::Path, name: &str, body: &str) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, body).expect("write fixture");
+        path
+    }
+
+    #[test]
+    fn unrelated_toml_files_are_not_instances() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // Both parse into a perfectly valid default `Config`, which is exactly
+        // why extension-based discovery showed them as gateway instances.
+        let cargo = write(
+            dir.path(),
+            "Cargo.toml",
+            "[package]\nname = \"x\"\nversion = \"0.1.0\"\n\n[dependencies]\nserde = \"1\"\n",
+        );
+        let toolchain = write(
+            dir.path(),
+            "rust-toolchain.toml",
+            "[toolchain]\nchannel = \"1.96\"\n",
+        );
+
+        assert!(!looks_like_gateway_config(&cargo));
+        assert!(!looks_like_gateway_config(&toolchain));
+    }
+
+    #[test]
+    fn gateway_configs_are_recognised() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let full = write(
+            dir.path(),
+            "gateway.toml",
+            "[frontend]\nmode = \"both\"\n\n[backend]\nmode = \"archive\"\n",
+        );
+        let minimal = write(dir.path(), "archive.toml", "[archive]\ndir = \"./data\"\n");
+        let log_only = write(dir.path(), "tiny.toml", "[log]\nlevel = \"debug\"\n");
+
+        assert!(looks_like_gateway_config(&full));
+        assert!(looks_like_gateway_config(&minimal));
+        assert!(looks_like_gateway_config(&log_only));
+    }
+
+    #[test]
+    fn a_broken_config_is_kept_so_the_error_is_visible() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let broken = write(dir.path(), "gateway.toml", "[frontend\nmode = broken");
+        assert!(looks_like_gateway_config(&broken));
+    }
+
+    #[test]
+    fn scan_skips_unrelated_files_but_finds_configs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write(dir.path(), "Cargo.toml", "[package]\nname = \"x\"\n");
+        write(dir.path(), "gateway.toml", "[frontend]\nmode = \"dimse\"\n");
+        write(dir.path(), "notes.txt", "not toml at all");
+
+        let (instances, error) = scan(dir.path(), Scope::User);
+        assert!(error.is_none(), "unexpected scan error: {error:?}");
+        assert_eq!(instances.len(), 1);
+        assert_eq!(instances[0].name, "gateway");
+    }
+
+    #[test]
+    fn a_folder_with_no_configs_reports_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write(dir.path(), "Cargo.toml", "[package]\nname = \"x\"\n");
+
+        let (instances, error) = scan(dir.path(), Scope::User);
+        assert!(instances.is_empty());
+        assert!(error.expect("expected an error").contains("No gateway configurations"));
+    }
+}

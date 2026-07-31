@@ -12,6 +12,13 @@
  */
 pub mod auth;
 pub mod config;
+/// Paths, identifiers and service state derived from a config file.
+/// Shared between the gateway and the tray application.
+pub mod instance;
+/// Client side of a running instance's observe endpoint.
+pub mod observe_client;
+/// Wire types for the observe endpoint.
+pub mod snapshot;
 /// Outbound TLS helpers (pinning verifier, reqwest builder).
 ///
 /// Only the `tls` submodule of `backend` is exposed through the library —
