@@ -11,6 +11,19 @@ The gateway is configured via a TOML file (default: `config.toml`). Run with `--
 | Log level | `log.level` | string | `"info"` | `"trace"`, `"debug"`, `"info"`, `"warn"`, `"error"` |
 | Log file | `log.file` | string | — | Path for file logging (optional; stdout if absent) |
 
+**Frontend TLS parameters (shared by the DIMSE SCP and DICOMWeb HTTP frontends — see §8.4.2 for security details):**
+
+| Parameter | TOML Key | Type | Default | Description |
+|-----------|----------|------|---------|-------------|
+| TLS cert | `frontend.tls_cert` | path | — | PEM certificate chain; with `tls_key`, enables TLS on both frontends |
+| TLS key | `frontend.tls_key` | path | — | PEM private key matching `tls_cert` |
+| TLS versions | `frontend.tls_version_mode` | string | `"tls_1_3"` | `"tls_1_3"`, `"tls_1_3_with_fallback_1_2"`, or `"tls_1_2"` |
+| DIMSE TLS | `frontend.tls_dimse_enabled` | bool | auto | Explicit enable/disable for the DIMSE frontend |
+| DICOMWeb TLS | `frontend.tls_dicomweb_enabled` | bool | auto | Explicit enable/disable for the DICOMWeb frontend |
+| Client CA | `frontend.tls_client_ca` | path | — | PEM CA bundle for verifying inbound client certificates (mTLS) |
+| DIMSE client auth | `frontend.tls_client_auth_dimse` | string | `"off"` | `"off"`, `"optional"`, or `"required"` |
+| DICOMWeb client auth | `frontend.tls_client_auth_dicomweb` | string | `"off"` | `"off"`, `"optional"`, or `"required"` |
+
 ## 6.2 Configuration of DIMSE Services
 
 ### 6.2.5 Storage Service Configuration

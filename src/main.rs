@@ -16,6 +16,7 @@ mod config;
 mod error;
 mod dimse;
 mod dicomweb;
+mod frontend_tls;
 mod archive;
 mod backend;
 mod fhir;

@@ -66,6 +66,36 @@ impl FrontendTlsVersionMode {
     }
 }
 
+/// Client-certificate authentication (mTLS) mode for a frontend listener.
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum FrontendClientAuthMode {
+    /// No CertificateRequest is sent; clients are not authenticated.
+    #[default]
+    Off,
+    /// A certificate is requested and verified against `tls_client_ca` when
+    /// presented, but connections without one are still accepted. Intended
+    /// for migration windows and mixed client populations.
+    Optional,
+    /// The handshake is rejected unless the client presents a certificate
+    /// that verifies against `tls_client_ca`.
+    Required,
+}
+
+impl FrontendClientAuthMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FrontendClientAuthMode::Off => "off",
+            FrontendClientAuthMode::Optional => "optional",
+            FrontendClientAuthMode::Required => "required",
+        }
+    }
+
+    pub fn enabled(self) -> bool {
+        self != FrontendClientAuthMode::Off
+    }
+}
+
 fn default_fhir_path() -> String { "/fhir".to_string() }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -97,6 +127,17 @@ pub struct FrontendConfig {
     /// If omitted, TLS is considered enabled when both `tls_cert` and
     /// `tls_key` are present (backward-compatible behavior).
     pub tls_dicomweb_enabled: Option<bool>,
+    /// PEM bundle of CA certificate(s) that inbound client certificates are
+    /// verified against. Shared between both frontend listeners, like
+    /// `tls_cert`/`tls_key`. Required when either `tls_client_auth_*` mode
+    /// is not `off`.
+    pub tls_client_ca: Option<PathBuf>,
+    /// Client-certificate authentication mode for the DIMSE frontend.
+    #[serde(default)]
+    pub tls_client_auth_dimse: FrontendClientAuthMode,
+    /// Client-certificate authentication mode for the DICOMWeb frontend.
+    #[serde(default)]
+    pub tls_client_auth_dicomweb: FrontendClientAuthMode,
 }
 
 impl FrontendConfig {
@@ -189,6 +230,10 @@ pub struct FhirConfig {
     pub endpoint: Option<String>,
     /// Path to a PEM CA certificate to trust for the remote FHIR endpoint.
     pub tls_ca_cert: Option<PathBuf>,
+    /// Client certificate (PEM) for mutual TLS towards the remote FHIR endpoint.
+    pub tls_client_cert: Option<PathBuf>,
+    /// Private key (PEM) for the client certificate.
+    pub tls_client_key: Option<PathBuf>,
     /// OAuth 2.0 client-credentials for the remote destination (mode = "remote").
     pub oauth: Option<FhirOAuthConfig>,
 }
@@ -620,6 +665,44 @@ pub fn validate(config: &Config) -> Result<()> {
         }
     }
 
+    // Frontend client-certificate authentication (mTLS) — fail closed: a
+    // misconfigured client-auth setup must never degrade to an
+    // unauthenticated listener.
+    for (key, mode, tls_enabled) in [
+        (
+            "tls_client_auth_dimse",
+            config.frontend.tls_client_auth_dimse,
+            config.frontend.dimse_tls_enabled(),
+        ),
+        (
+            "tls_client_auth_dicomweb",
+            config.frontend.tls_client_auth_dicomweb,
+            config.frontend.dicomweb_tls_enabled(),
+        ),
+    ] {
+        if !mode.enabled() {
+            continue;
+        }
+        if config.frontend.tls_client_ca.is_none() {
+            return Err(anyhow!(
+                "frontend.{key} = \"{}\" requires frontend.tls_client_ca",
+                mode.as_str()
+            ));
+        }
+        if config.frontend.tls_cert.is_none() || config.frontend.tls_key.is_none() {
+            return Err(anyhow!(
+                "frontend.{key} = \"{}\" requires frontend.tls_cert and frontend.tls_key",
+                mode.as_str()
+            ));
+        }
+        if !tls_enabled {
+            return Err(anyhow!(
+                "frontend.{key} = \"{}\" requires TLS to be enabled for that listener",
+                mode.as_str()
+            ));
+        }
+    }
+
     match config.backend.mode {
         BackendMode::DicomWeb => {
             if config.dicomweb.is_none() {
@@ -935,6 +1018,98 @@ mode = "foobar""#).is_err());
             max_parallel_connections: 20,
         };
         assert!(cfg.use_tls_enabled());
+    }
+
+    // ── Frontend client-certificate authentication (mTLS) ─────────────────────
+
+    #[test]
+    fn client_auth_defaults_to_off() {
+        let cfg = parse("");
+        assert_eq!(cfg.frontend.tls_client_auth_dimse, FrontendClientAuthMode::Off);
+        assert_eq!(cfg.frontend.tls_client_auth_dicomweb, FrontendClientAuthMode::Off);
+        assert!(cfg.frontend.tls_client_ca.is_none());
+    }
+
+    #[test]
+    fn client_auth_modes_parse() {
+        let cfg = parse(
+            r#"
+            [frontend]
+            tls_client_auth_dimse = "required"
+            tls_client_auth_dicomweb = "optional"
+            tls_client_ca = "/pki/clients-ca.pem"
+            "#,
+        );
+        assert_eq!(cfg.frontend.tls_client_auth_dimse, FrontendClientAuthMode::Required);
+        assert_eq!(cfg.frontend.tls_client_auth_dicomweb, FrontendClientAuthMode::Optional);
+        assert!(cfg.frontend.tls_client_auth_dimse.enabled());
+        assert!(!FrontendClientAuthMode::Off.enabled());
+    }
+
+    #[test]
+    fn client_auth_without_client_ca_fails_validate() {
+        let cfg = parse(
+            r#"
+            [frontend]
+            tls_cert = "/pki/server.pem"
+            tls_key = "/pki/server.key"
+            tls_client_auth_dimse = "required"
+            [archive]
+            dir = "/tmp/dicom"
+            "#,
+        );
+        let err = validate(&cfg).unwrap_err().to_string();
+        assert!(err.contains("tls_client_ca"), "{err}");
+    }
+
+    #[test]
+    fn client_auth_without_tls_material_fails_validate() {
+        let cfg = parse(
+            r#"
+            [frontend]
+            tls_client_ca = "/pki/clients-ca.pem"
+            tls_client_auth_dimse = "required"
+            [archive]
+            dir = "/tmp/dicom"
+            "#,
+        );
+        let err = validate(&cfg).unwrap_err().to_string();
+        assert!(err.contains("tls_cert"), "{err}");
+    }
+
+    #[test]
+    fn client_auth_with_listener_tls_disabled_fails_validate() {
+        let cfg = parse(
+            r#"
+            [frontend]
+            tls_cert = "/pki/server.pem"
+            tls_key = "/pki/server.key"
+            tls_dimse_enabled = false
+            tls_client_ca = "/pki/clients-ca.pem"
+            tls_client_auth_dimse = "required"
+            [archive]
+            dir = "/tmp/dicom"
+            "#,
+        );
+        let err = validate(&cfg).unwrap_err().to_string();
+        assert!(err.contains("requires TLS to be enabled"), "{err}");
+    }
+
+    #[test]
+    fn client_auth_fully_configured_validates_ok() {
+        let cfg = parse(
+            r#"
+            [frontend]
+            tls_cert = "/pki/server.pem"
+            tls_key = "/pki/server.key"
+            tls_client_ca = "/pki/clients-ca.pem"
+            tls_client_auth_dimse = "required"
+            tls_client_auth_dicomweb = "optional"
+            [archive]
+            dir = "/tmp/dicom"
+            "#,
+        );
+        assert!(validate(&cfg).is_ok());
     }
 
     // ── SCP defaults ──────────────────────────────────────────────────────────

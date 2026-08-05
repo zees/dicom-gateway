@@ -1,6 +1,8 @@
 # Plan 13 — mTLS (client-certificate authentication) on the frontends
 
-> **Status: proposed.**
+> **Status: implemented.** See "Implementation notes" at the end for where
+> the result differs from this plan — most notably, the local-FHIR loopback
+> concern (G5, validation rule 4) turned out to be unfounded.
 
 ## Motivation
 
@@ -312,3 +314,35 @@ testable without an external PKI. Can ship separately from C1-C3.
   add a `tls_client_crl` key later if needed.
 * Separate client CAs per listener (shared CA mirrors the shared server
   cert; split only if a real deployment needs it).
+
+---
+
+## Implementation notes (what differs from the plan above)
+
+* **The local-FHIR loopback concern was unfounded.** `fhir.dicomweb_endpoint_url`
+  is only *embedded* in ImagingStudy resources for external consumers
+  (src/main.rs `with_fhir_endpoint`); the gateway never calls its own
+  DICOMWeb frontend, and local-FHIR is served from the same axum router.
+  Validation rule 4 and the C2 loopback UI hints were dropped. G5 was
+  reduced to its useful remainder: `fhir.tls_client_cert`/`tls_client_key`
+  now give the *remote* FHIR push client outbound-mTLS parity with the
+  other backend clients (src/fhir/backend_push.rs).
+* **Shared builder lives in `src/frontend_tls.rs`** with a
+  `for_listener(frontend, listener) -> ServerTls` resolver
+  (`Disabled` / `MaterialMissing` / `Enabled`) that centralizes the
+  fail-closed rules; both listeners match on it. As a side effect the
+  DICOMWeb material-missing HTTP fallback now uses
+  `into_make_service_with_connect_info` like the other serve paths
+  (previously it silently lost `ConnectInfo`).
+* **Tests are in-memory rustls handshakes** (client/server `Connection`
+  pairs pumped buffer-to-buffer in `src/frontend_tls.rs` tests) over an
+  rcgen-generated PKI, not socket-level listener integration tests: both
+  listeners hand the identical `ServerConfig` to their acceptor, so the
+  handshake tests exercise the same verification path minus socket
+  plumbing. Config-level rules are covered in `src/config.rs` tests.
+* **C4 (GUI client-PKI generator) was not implemented** — it remains the
+  optional follow-up.
+* Docs: in addition to the files listed under G8, the operator manual
+  (doc/manual/03_configuration_reference.md, doc/manual/05_tls.md) was
+  updated, and doc/dcs/06_configuration.md gained the previously missing
+  frontend-TLS parameter table.

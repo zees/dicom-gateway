@@ -33,6 +33,9 @@ pub struct FrontendEdit {
     pub tls_dicomweb_enabled: bool,
     pub tls_cert: String,
     pub tls_key: String,
+    pub tls_client_ca: String,
+    pub tls_client_auth_dimse: usize, // index into FRONTEND_CLIENT_AUTH_MODES
+    pub tls_client_auth_dicomweb: usize,
 }
 
 #[derive(Default)]
@@ -47,6 +50,8 @@ pub struct FhirEdit {
     // remote mode
     pub endpoint: String,
     pub tls_ca_cert: String,
+    pub tls_client_cert: String,
+    pub tls_client_key: String,
     pub oauth_enabled: bool,
     pub token_endpoint: String,
     pub oauth_tls_ca_cert: String,
@@ -178,6 +183,7 @@ pub const FRONTEND_TLS_VERSION_MODE_LABELS: &[&str] = &[
     "TLS 1.3 with fallback 1.2",
     "TLS 1.2",
 ];
+pub const FRONTEND_CLIENT_AUTH_MODES: &[&str] = &["off", "optional", "required"];
 pub const BACKEND_MODES: &[&str] = &["archive", "dicom_web", "dimse"];
 pub const RETRIEVE_METHODS: &[&str] = &["c_get", "c_move"];
 pub const LOG_LEVELS: &[&str] = &["trace", "debug", "info", "warn", "error"];

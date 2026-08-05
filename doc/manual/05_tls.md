@@ -27,6 +27,24 @@ tls_dicomweb_enabled = false  # keep DICOMWeb on plain HTTP
 
 The IANA well-known port for DICOM-TLS is **2762**. Plain DICOM uses **11112**.
 
+### Client-certificate authentication (mTLS)
+
+Inbound connections can be authenticated by client certificate, per listener:
+
+```toml
+[frontend]
+tls_cert                 = "/path/to/cert.pem"
+tls_key                  = "/path/to/key.pem"
+tls_client_ca            = "/path/to/clients-ca.pem"  # CA bundle the client certs are verified against
+tls_client_auth_dimse    = "required"                 # off (default) | optional | required
+tls_client_auth_dicomweb = "required"
+```
+
+* `required` rejects the TLS handshake unless the client presents a certificate that verifies against `tls_client_ca`.
+* `optional` requests and verifies a certificate when one is presented, but still accepts connections without one — useful while migrating a mixed client population. An *invalid* certificate is always rejected.
+* Verification is transport-level: a rejected certificate terminates the connection before any DICOM association or HTTP request is processed. The certificate identity is not matched against `allowed_callers` or `[auth]` clients.
+* The configuration fails closed: setting a `tls_client_auth_*` mode without `tls_client_ca`, without `tls_cert`/`tls_key`, or with that listener's TLS disabled is a startup error.
+
 ---
 
 ## Backend DICOMWeb TLS

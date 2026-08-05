@@ -12,7 +12,7 @@
  */
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use dicom_gateway::config::{self, BackendMode, FhirMode, FrontendMode, FrontendTlsVersionMode, RetrieveMethod};
+use dicom_gateway::config::{self, BackendMode, FhirMode, FrontendClientAuthMode, FrontendMode, FrontendTlsVersionMode, RetrieveMethod};
 use toml_edit::{value, Array, DocumentMut, Item, Table};
 use super::models::*;
 use super::utils::{
@@ -113,6 +113,17 @@ impl ConfigApp {
                     .as_ref().map(|p| p.display().to_string()).unwrap_or_default();
                 self.frontend.tls_key = cfg.frontend.tls_key
                     .as_ref().map(|p| p.display().to_string()).unwrap_or_default();
+                self.frontend.tls_client_ca = cfg.frontend.tls_client_ca
+                    .as_ref().map(|p| p.display().to_string()).unwrap_or_default();
+                let client_auth_index = |m: FrontendClientAuthMode| match m {
+                    FrontendClientAuthMode::Off => 0,
+                    FrontendClientAuthMode::Optional => 1,
+                    FrontendClientAuthMode::Required => 2,
+                };
+                self.frontend.tls_client_auth_dimse =
+                    client_auth_index(cfg.frontend.tls_client_auth_dimse);
+                self.frontend.tls_client_auth_dicomweb =
+                    client_auth_index(cfg.frontend.tls_client_auth_dicomweb);
 
                 // FHIR (unified)
                 if let Some(fhir) = &cfg.fhir {
@@ -134,6 +145,10 @@ impl ConfigApp {
                         .unwrap_or_else(|| "localhost".into());
                     self.fhir.endpoint = fhir.endpoint.clone().unwrap_or_default();
                     self.fhir.tls_ca_cert = fhir.tls_ca_cert.as_ref()
+                        .map(|p| p.display().to_string()).unwrap_or_default();
+                    self.fhir.tls_client_cert = fhir.tls_client_cert.as_ref()
+                        .map(|p| p.display().to_string()).unwrap_or_default();
+                    self.fhir.tls_client_key = fhir.tls_client_key.as_ref()
                         .map(|p| p.display().to_string()).unwrap_or_default();
                     if let Some(oauth) = &fhir.oauth {
                         self.fhir.oauth_enabled = true;
@@ -346,7 +361,18 @@ impl ConfigApp {
             });
             t["tls_dimse_enabled"] = value(self.frontend.tls_dimse_enabled);
             t["tls_dicomweb_enabled"] = value(self.frontend.tls_dicomweb_enabled);
-
+            set_optional_str(t, "tls_client_ca", &self.frontend.tls_client_ca);
+            // Omit the client-auth keys at "off" so existing configs stay untouched.
+            for (key, mode) in [
+                ("tls_client_auth_dimse", self.frontend.tls_client_auth_dimse),
+                ("tls_client_auth_dicomweb", self.frontend.tls_client_auth_dicomweb),
+            ] {
+                if mode == 0 {
+                    t.remove(key);
+                } else {
+                    t[key] = value(FRONTEND_CLIENT_AUTH_MODES[mode.min(2)]);
+                }
+            }
         }
 
         // [backend]
@@ -545,6 +571,8 @@ impl ConfigApp {
                     t.remove("path");
                     t.remove("dicomweb_endpoint_url");
                     set_optional_str(t, "tls_ca_cert", &self.fhir.tls_ca_cert);
+                    set_optional_str(t, "tls_client_cert", &self.fhir.tls_client_cert);
+                    set_optional_str(t, "tls_client_key", &self.fhir.tls_client_key);
                     if self.fhir.oauth_enabled {
                         let oauth = t["oauth"].or_insert(Item::Table(Table::new()));
                         let ot = oauth.as_table_mut().unwrap();
@@ -799,6 +827,56 @@ impl ConfigApp {
             warnings.push("DICOMWeb frontend TLS is enabled but cert/key files are missing".to_string());
         }
 
+        // Client-certificate authentication (mTLS) — mirror the gateway's
+        // fail-closed startup rules so a config that will not start is
+        // flagged at save time.
+        let mut client_auth_active = false;
+        for (label, mode, tls_enabled, active) in [
+            ("DIMSE", self.frontend.tls_client_auth_dimse, self.frontend.tls_dimse_enabled, dimse_active),
+            ("DICOMWeb", self.frontend.tls_client_auth_dicomweb, self.frontend.tls_dicomweb_enabled, dicomweb_active),
+        ] {
+            if !active || mode == 0 {
+                continue;
+            }
+            client_auth_active = true;
+            if !tls_enabled {
+                warnings.push(format!(
+                    "{label} client cert auth is set but TLS is disabled for that listener"
+                ));
+            } else if missing_material {
+                warnings.push(format!(
+                    "{label} client cert auth requires the TLS cert/key files"
+                ));
+            }
+        }
+        if client_auth_active {
+            let ca = self.frontend.tls_client_ca.trim();
+            if ca.is_empty() {
+                warnings.push("client cert auth is set but no client CA file is configured".to_string());
+            } else if let Some(w) = client_ca_file_warning(ca) {
+                warnings.push(w);
+            }
+        }
+
         warnings
+    }
+}
+
+/// Eagerly check that a client CA path is readable PEM with at least one
+/// certificate, so misconfiguration surfaces at save time instead of at the
+/// gateway's (fail-closed) startup.
+fn client_ca_file_warning(path: &str) -> Option<String> {
+    match std::fs::read(path) {
+        Err(e) => Some(format!("client CA file {path} cannot be read: {e}")),
+        Ok(pem) => {
+            let certs: Result<Vec<_>, _> = rustls_pemfile::certs(&mut pem.as_slice()).collect();
+            match certs {
+                Err(_) => Some(format!("client CA file {path} is not valid certificate PEM")),
+                Ok(v) if v.is_empty() => {
+                    Some(format!("client CA file {path} contains no certificates"))
+                }
+                Ok(_) => None,
+            }
+        }
     }
 }

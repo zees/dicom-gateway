@@ -20,7 +20,7 @@ pub mod send;
 pub mod stow;
 pub mod wado;
 
-use std::{io::BufReader, net::SocketAddr, sync::{Arc, atomic::{AtomicBool, Ordering}}};
+use std::{net::SocketAddr, sync::{Arc, atomic::{AtomicBool, Ordering}}};
 
 use anyhow::{Context, Result};
 use axum::{extract::State, middleware, response::Response, routing::{get, options, post}, Router};
@@ -29,7 +29,11 @@ use tokio::sync::watch;
 use tower_http::trace::TraceLayer;
 use tracing::{info, warn};
 
-use crate::{app_state::AppState, config::{DicomWebFrontendConfig, FrontendConfig}};
+use crate::{
+    app_state::AppState,
+    config::{DicomWebFrontendConfig, FrontendConfig},
+    frontend_tls::{self, FrontendListener, ServerTls},
+};
 
 #[derive(Clone)]
 struct InFlightHttpRequest {
@@ -183,50 +187,36 @@ pub async fn run(
     let addr: std::net::SocketAddr = fe_cfg.bind_addr.parse()
         .with_context(|| format!("Invalid bind address: {}", fe_cfg.bind_addr))?;
 
-    if frontend.dicomweb_tls_enabled() {
-        match (&frontend.tls_cert, &frontend.tls_key) {
-            (Some(cert), Some(key)) => {
-                let tls = RustlsConfig::from_config(Arc::new(build_https_tls_config(
-                    cert,
-                    key,
-                    frontend.tls_protocol_versions(),
-                )?));
-                info!(addr = %addr, "DICOMWeb server listening (HTTPS)");
-                let handle = axum_server::Handle::new();
-                let shutdown_handle = handle.clone();
-                tokio::spawn(async move {
-                    loop {
-                        if shutdown.changed().await.is_err() || *shutdown.borrow() {
-                            break;
-                        }
-                    }
-                    info!("DICOMWeb server shutting down");
-                    shutdown_handle.graceful_shutdown(None);
-                });
-                axum_server::bind_rustls(addr, tls)
-                    .handle(handle)
-                    .serve(router.into_make_service_with_connect_info::<SocketAddr>())
-                    .await?;
-            }
-            _ => {
-                warn!(
-                    addr = %addr,
-                    "DICOMWeb frontend TLS enabled but frontend.tls_cert/frontend.tls_key are missing; falling back to HTTP"
-                );
-                info!(addr = %addr, "DICOMWeb server listening (HTTP)");
-                let listener = tokio::net::TcpListener::bind(addr).await?;
-                axum::serve(listener, router)
-                    .with_graceful_shutdown(async move {
-                        loop {
-                            if shutdown.changed().await.is_err() || *shutdown.borrow() {
-                                break;
-                            }
-                        }
-                        info!("DICOMWeb server shutting down");
-                    })
-                    .await?;
-            }
+    let tls = match frontend_tls::for_listener(frontend, FrontendListener::DicomWeb)? {
+        ServerTls::Enabled { config, client_auth } => Some((config, client_auth)),
+        ServerTls::MaterialMissing => {
+            warn!(
+                addr = %addr,
+                "DICOMWeb frontend TLS enabled but frontend.tls_cert/frontend.tls_key are missing; falling back to HTTP"
+            );
+            None
         }
+        ServerTls::Disabled => None,
+    };
+
+    if let Some((tls_cfg, client_auth)) = tls {
+        let tls = RustlsConfig::from_config(Arc::new(tls_cfg));
+        info!(addr = %addr, client_auth = client_auth.as_str(), "DICOMWeb server listening (HTTPS)");
+        let handle = axum_server::Handle::new();
+        let shutdown_handle = handle.clone();
+        tokio::spawn(async move {
+            loop {
+                if shutdown.changed().await.is_err() || *shutdown.borrow() {
+                    break;
+                }
+            }
+            info!("DICOMWeb server shutting down");
+            shutdown_handle.graceful_shutdown(None);
+        });
+        axum_server::bind_rustls(addr, tls)
+            .handle(handle)
+            .serve(router.into_make_service_with_connect_info::<SocketAddr>())
+            .await?;
     } else {
         info!(addr = %addr, "DICOMWeb server listening (HTTP)");
         let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -244,29 +234,6 @@ pub async fn run(
 
     info!("DICOMWeb server stopped");
     Ok(())
-}
-
-fn build_https_tls_config(
-    cert_path: &std::path::Path,
-    key_path: &std::path::Path,
-    protocol_versions: &'static [&'static rustls::SupportedProtocolVersion],
-) -> Result<rustls::ServerConfig> {
-    let cert_pem = std::fs::read(cert_path)
-        .with_context(|| format!("Cannot read TLS certificate {}", cert_path.display()))?;
-    let certs: Vec<_> = rustls_pemfile::certs(&mut BufReader::new(cert_pem.as_slice()))
-        .collect::<std::result::Result<_, _>>()
-        .with_context(|| "Invalid TLS certificate")?;
-
-    let key_pem = std::fs::read(key_path)
-        .with_context(|| format!("Cannot read TLS private key {}", key_path.display()))?;
-    let key = rustls_pemfile::private_key(&mut BufReader::new(key_pem.as_slice()))
-        .context("Cannot parse TLS private key")?
-        .ok_or_else(|| anyhow::anyhow!("No private key found in {}", key_path.display()))?;
-
-    rustls::ServerConfig::builder_with_protocol_versions(protocol_versions)
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .context("Invalid TLS certificate or key")
 }
 
 #[cfg(test)]

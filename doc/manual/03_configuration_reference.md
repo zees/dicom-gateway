@@ -20,6 +20,9 @@ See [Use Cases](use_cases/index.md) for complete per-scenario configuration exam
 | `tls_version_mode` | string | `"tls_1_3"` | `"tls_1_3"`, `"tls_1_3_with_fallback_1_2"`, or `"tls_1_2"` |
 | `tls_dimse_enabled` | bool | auto | Explicitly enable/disable TLS on the DIMSE frontend (default: enabled when cert+key are set) |
 | `tls_dicomweb_enabled` | bool | auto | Explicitly enable/disable TLS on the DICOMWeb frontend (default: enabled when cert+key are set) |
+| `tls_client_ca` | path | — | PEM CA bundle for verifying inbound client certificates (mTLS); shared by both frontends. Required when a `tls_client_auth_*` mode is not `"off"` |
+| `tls_client_auth_dimse` | string | `"off"` | Client-certificate authentication on the DIMSE frontend: `"off"`, `"optional"`, or `"required"` |
+| `tls_client_auth_dicomweb` | string | `"off"` | Client-certificate authentication on the DICOMWeb frontend: `"off"`, `"optional"`, or `"required"` |
 
 ## `[frontend.scp]` — DIMSE SCP listener
 

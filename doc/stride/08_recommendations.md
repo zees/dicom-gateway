@@ -76,6 +76,8 @@ Add a short section to [INSTALL.md](../../INSTALL.md) recommending full-disk or 
 
 ### 16. Optional mTLS on the HTTP frontend — [§4](04_findings_dicomweb.md)
 
+> **Implemented** (plan 13) — as flat `[frontend]` keys rather than the suggested `[frontend.tls]` sub-table, matching the existing `tls_*` key convention: `frontend.tls_client_ca` plus per-listener modes `tls_client_auth_dimse` / `tls_client_auth_dicomweb` (`off`/`optional`/`required`), covering the DIMSE SCP as well as the HTTP listeners. Fails closed on misconfiguration.
+
 Accept a `[frontend.tls] client_ca = "/path/to/ca.pem"` knob that turns on client-certificate authentication for the HTTP listeners, layered on top of (or instead of) `[auth]`. For deployments that already operate a device PKI this is the strongest available identity binding for the gateway's HTTP surfaces.
 
 ## Summary

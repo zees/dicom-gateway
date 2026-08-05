@@ -2,7 +2,7 @@
 
 ## 8.1 Introduction
 
-The DICOM Gateway supports encrypted transport for all network interfaces using TLS. Both DICOM-TLS (PS3.15) for the DIMSE SCP/SCU and HTTPS for the DICOMWeb HTTP server and client are supported. Authentication is limited to certificate-based mutual TLS (mTLS) by default. Optionally, JWT Bearer token authentication can be enabled via the `[auth]` configuration section, covering both the DICOMWeb HTTP frontend and the DIMSE SCP frontend.
+The DICOM Gateway supports encrypted transport for all network interfaces using TLS. Both DICOM-TLS (PS3.15) for the DIMSE SCP/SCU and HTTPS for the DICOMWeb HTTP server and client are supported. Client authentication is available as certificate-based mutual TLS (mTLS) on both frontend listeners (`frontend.tls_client_auth_*`, see 8.4.2), and/or as JWT Bearer token authentication via the `[auth]` configuration section, covering both the DICOMWeb HTTP frontend and the DIMSE SCP frontend.
 
 ## 8.2 External Network Requirements
 
@@ -53,8 +53,16 @@ The gateway supports the following PS3.15 Annex B profiles:
 **Certificate:** A shared PEM certificate chain and private key file are used for both the DIMSE SCP and the DICOMWeb HTTPS server (`frontend.tls_cert`, `frontend.tls_key`). Independent enable/disable flags (`frontend.tls_dimse_enabled`, `frontend.tls_dicomweb_enabled`) allow fine-grained control.
 
 **Client certificate authentication (mTLS):**
-- Inbound (SCP): client certificates are not required. If presented, they are accepted but not verified against a CA.
-- Outbound (SCU and DICOMWeb client): client certificate and key can be configured per connection (`tls_client_cert`, `tls_client_key`).
+- Inbound (DIMSE SCP and DICOMWeb HTTPS): configurable per listener via `frontend.tls_client_auth_dimse` / `frontend.tls_client_auth_dicomweb`. Client certificates are verified against the CA bundle in `frontend.tls_client_ca` (shared by both listeners, like the server cert/key):
+
+  | Mode | Behavior |
+  |------|----------|
+  | `off` (default) | No CertificateRequest is sent; clients are not authenticated by certificate. |
+  | `optional` | A certificate is requested and verified when presented; connections without one are still accepted. Intended for migration windows. |
+  | `required` | The TLS handshake is rejected unless the client presents a certificate that verifies against `tls_client_ca`. |
+
+  Verification is transport-level: a rejected certificate terminates the handshake before any DIMSE association or HTTP request is processed. The verified certificate identity is not currently mapped to `allowed_callers` or `[auth]` identities. Configuration fails closed: enabling a client-auth mode without `tls_client_ca`, without server cert/key material, or with the listener's TLS disabled is a startup error — it never degrades to an unauthenticated listener.
+- Outbound (SCU, DICOMWeb client and remote-FHIR client): client certificate and key can be configured per connection (`tls_client_cert`, `tls_client_key`).
 
 ### 8.4.3 Media Storage Security Profiles
 
@@ -84,7 +92,7 @@ When `[auth]` is configured: User Identity sub-items are required and validated.
 
 ## 8.6 Web Services Security Features
 
-- HTTPS is supported on the DICOMWeb HTTP frontend (TLS 1.2/1.3).
+- HTTPS is supported on the DICOMWeb HTTP frontend (TLS 1.2/1.3, with optional client-certificate authentication against `frontend.tls_client_ca` — see 8.4.2).
 - HTTPS is supported on the DICOMWeb HTTP backend client (TLS 1.2/1.3, with optional custom CA and mTLS client certificate).
 - HTTP Bearer token authentication is supported and enforced when `[auth]` is configured. All DICOMWeb endpoints require an `Authorization: Bearer <token>` header; requests without a valid token receive `401 Unauthorized`. The `/health` endpoint (top-level, outside the DICOMWeb mount path) is always exempt and suitable for load-balancer health checks. When `[auth]` is absent, all requests are accepted without authentication.
 - CORS headers are not emitted. Cross-origin browser access requires a reverse proxy.
