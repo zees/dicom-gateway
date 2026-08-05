@@ -10,11 +10,16 @@
  * but WITHOUT ANY WARRANTY. See the GNU Affero General Public License
  * for more details (https://www.gnu.org/licenses/).
  */
+pub mod attach;
 pub mod log_layer;
 pub mod render;
+pub mod wire;
 pub mod state;
 
+pub use attach::attach;
 pub use state::{GatewayConfig, GatewayState, ScpAssocGuard, ScpOp};
+
+use crate::archive::SubscriptionRow;
 
 use std::{
     io::{self, IsTerminal},
@@ -54,7 +59,8 @@ pub fn start_tui(
     stop_tx: Arc<watch::Sender<bool>>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
-        if let Err(e) = run_tui_loop(state, &mut stop_rx, &stop_tx) {
+        let mut mode = TuiMode::Embedded { stop_tx };
+        if let Err(e) = run_tui_loop(state, &mut stop_rx, &mut mode) {
             let _ = disable_raw_mode();
             let _ = execute!(io::stdout(), LeaveAlternateScreen);
             eprintln!("TUI error: {e}");
@@ -62,10 +68,54 @@ pub fn start_tui(
     })
 }
 
+// ── Rendering mode ────────────────────────────────────────────────────────────
+
+/// Whether the TUI is drawing its own process's state or observing another's.
+///
+/// The distinction matters for exactly one thing, but it matters a lot: `q`
+/// shuts the gateway down when embedded and merely detaches when attached.
+/// Glancing at a production instance must not stop it.
+pub(crate) enum TuiMode {
+    Embedded { stop_tx: Arc<watch::Sender<bool>> },
+    Attached(attach::AttachSession),
+}
+
+/// Source of the FHIR subscription list, so the dialog works identically
+/// against a local archive store and across the observe socket.
+pub(crate) trait Subscriptions {
+    fn list(&mut self) -> Result<Vec<SubscriptionRow>, String>;
+    fn delete(&mut self, id: &str) -> Result<(), String>;
+}
+
+/// In-process source: the archive store this gateway owns.
+pub(crate) struct LocalSubscriptions<'a>(pub &'a GatewayState);
+
+impl Subscriptions for LocalSubscriptions<'_> {
+    fn list(&mut self) -> Result<Vec<SubscriptionRow>, String> {
+        let Some(store) = self.0.archive_store.get() else {
+            return Err("Archive backend not configured — no subscription store available.".into());
+        };
+        store
+            .list_subscriptions()
+            .map_err(|e| format!("Failed to load subscriptions: {e}"))
+    }
+
+    fn delete(&mut self, id: &str) -> Result<(), String> {
+        let Some(store) = self.0.archive_store.get() else {
+            return Err("Archive backend not configured — cannot delete.".into());
+        };
+        match store.delete_subscription(id) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(format!("No such subscription: {id}")),
+            Err(e) => Err(format!("Delete failed: {e}")),
+        }
+    }
+}
+
 fn run_tui_loop(
     state: Arc<GatewayState>,
     stop_rx: &mut watch::Receiver<bool>,
-    stop_tx: &Arc<watch::Sender<bool>>,
+    mode: &mut TuiMode,
 ) -> anyhow::Result<()> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
@@ -92,8 +142,14 @@ fn run_tui_loop(
     let mut subscriptions_dialog: Option<SubscriptionsDialogState> = None;
 
     loop {
+        // Pull fresh state from the observed process before drawing.
+        if let TuiMode::Attached(session) = &mut *mode {
+            session.refresh(&state);
+        }
+
         if let Some(d) = subscriptions_dialog.as_mut() {
-            refresh_subscriptions_dialog(&state, d);
+            let mut source = mode.subscriptions(&state);
+            refresh_subscriptions_dialog(source.as_mut(), d);
         }
 
         let ui = UiState {
@@ -102,6 +158,10 @@ fn run_tui_loop(
             outgoing_sel,
             detail_entry: detail_entry.clone(),
             subscriptions_dialog: subscriptions_dialog.clone(),
+            attach: match &*mode {
+                TuiMode::Embedded { .. } => None,
+                TuiMode::Attached(session) => Some(session.banner()),
+            },
         };
 
         terminal.draw(|frame| {
@@ -116,14 +176,17 @@ fn run_tui_loop(
 
                 // Subscriptions dialog captures most keys when open.
                 if subscriptions_dialog.is_some() {
-                    let dialog_action = handle_subscriptions_key(
-                        key.code,
-                        &state,
-                        subscriptions_dialog.as_mut().unwrap(),
-                    );
+                    let dialog_action = {
+                        let mut source = mode.subscriptions(&state);
+                        handle_subscriptions_key(
+                            key.code,
+                            source.as_mut(),
+                            subscriptions_dialog.as_mut().unwrap(),
+                        )
+                    };
                     match dialog_action {
                         DialogAction::Close => { subscriptions_dialog = None; }
-                        DialogAction::Quit  => { stop_tx.send(true).ok(); break; }
+                        DialogAction::Quit  => { mode.on_quit(); break; }
                         DialogAction::Stay  => {}
                     }
                     continue;
@@ -131,7 +194,7 @@ fn run_tui_loop(
 
                 match key.code {
                     KeyCode::Char('q') | KeyCode::Char('Q') => {
-                        stop_tx.send(true).ok();
+                        mode.on_quit();
                         break;
                     }
                     KeyCode::Char('s') | KeyCode::Char('S') if detail_entry.is_none() => {
@@ -238,18 +301,33 @@ fn run_tui_loop(
 
 enum DialogAction { Stay, Close, Quit }
 
-/// Re-fetch the subscription list from the archive store and update selection
-/// bounds. Called once per render frame while the dialog is open.
-fn refresh_subscriptions_dialog(state: &GatewayState, dialog: &mut SubscriptionsDialogState) {
-    let Some(store) = state.archive_store.get() else {
-        dialog.rows.clear();
-        dialog.sel = 0;
-        dialog.status = Some(
-            "Archive backend not configured — no subscription store available.".into(),
-        );
-        return;
-    };
-    match store.list_subscriptions() {
+impl TuiMode {
+    /// `q` shuts the gateway down when embedded; when attached it only ends the
+    /// observer, leaving the service running.
+    fn on_quit(&self) {
+        match self {
+            TuiMode::Embedded { stop_tx } => {
+                stop_tx.send(true).ok();
+            }
+            TuiMode::Attached(_) => {}
+        }
+    }
+
+    fn subscriptions<'a>(&'a mut self, state: &'a GatewayState) -> Box<dyn Subscriptions + 'a> {
+        match self {
+            TuiMode::Embedded { .. } => Box::new(LocalSubscriptions(state)),
+            TuiMode::Attached(session) => Box::new(attach::RemoteSubscriptions(session)),
+        }
+    }
+}
+
+/// Re-fetch the subscription list and update selection bounds. Called once per
+/// render frame while the dialog is open.
+fn refresh_subscriptions_dialog(
+    source: &mut dyn Subscriptions,
+    dialog: &mut SubscriptionsDialogState,
+) {
+    match source.list() {
         Ok(rows) => {
             dialog.rows = rows;
             if dialog.rows.is_empty() {
@@ -261,14 +339,14 @@ fn refresh_subscriptions_dialog(state: &GatewayState, dialog: &mut Subscriptions
         Err(e) => {
             dialog.rows.clear();
             dialog.sel = 0;
-            dialog.status = Some(format!("Failed to load subscriptions: {e}"));
+            dialog.status = Some(e);
         }
     }
 }
 
 fn handle_subscriptions_key(
     code: KeyCode,
-    state: &GatewayState,
+    source: &mut dyn Subscriptions,
     dialog: &mut SubscriptionsDialogState,
 ) -> DialogAction {
     match code {
@@ -308,16 +386,10 @@ fn handle_subscriptions_key(
             let row = &dialog.rows[dialog.sel];
             let id = row.id.clone();
             let short_id = if id.len() >= 8 { id[..8].to_string() } else { id.clone() };
-            match state.archive_store.get() {
-                Some(store) => match store.delete_subscription(&id) {
-                    Ok(true)  => dialog.status = Some(format!("Deleted subscription {short_id}")),
-                    Ok(false) => dialog.status = Some(format!("Subscription {short_id} not found (already removed?)")),
-                    Err(e)    => dialog.status = Some(format!("Delete failed: {e}")),
-                },
-                None => dialog.status = Some(
-                    "Archive backend not configured — cannot delete.".into(),
-                ),
-            }
+            dialog.status = Some(match source.delete(&id) {
+                Ok(()) => format!("Deleted subscription {short_id}"),
+                Err(e) => e,
+            });
             dialog.delete_armed = false;
             DialogAction::Stay
         }

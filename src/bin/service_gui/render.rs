@@ -1,0 +1,507 @@
+/*
+ * DICOM Gateway: A DICOM gateway translating DIMSE <-> DICOMWeb
+ * Copyright (C) 2026 IHE-RO Tooling Group
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published by
+ * the Free Software Foundation, version 3.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY. See the GNU Affero General Public License
+ * for more details (https://www.gnu.org/licenses/).
+ */
+//! The instance table and the built-in log viewer.
+
+use std::time::Duration;
+
+use dicom_gateway::instance::Scope;
+use eframe::egui;
+
+use super::{
+    app::{state_color, TrayApp},
+    logs,
+    model::Message,
+    service::Verb,
+};
+
+/// One deferred UI action, so the table can be rendered from `&TrayApp` and
+/// mutated afterwards.
+enum Intent {
+    Action(String, Verb),
+    OpenLog(String),
+    OpenLogFolder(String),
+    Observe(String),
+    EditConfig(String),
+    SetScope(String, Scope),
+    Prune(String),
+    Refresh,
+    DismissHideNotice,
+    ToggleAutostart(String, bool),
+}
+
+pub fn window(app: &mut TrayApp, ui: &mut egui::Ui) {
+    let ctx = ui.ctx().clone();
+    let mut intents: Vec<Intent> = Vec::new();
+
+    egui::Panel::top(egui::Id::new("tray-header")).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.heading("DICOM Gateway instances");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("⟳ Refresh").clicked() {
+                    intents.push(Intent::Refresh);
+                }
+            });
+        });
+        ui.label(
+            egui::RichText::new(app.folder().display().to_string())
+                .monospace()
+                .weak(),
+        );
+        ui.add_space(4.0);
+    });
+
+    egui::CentralPanel::default().show(ui, |ui| {
+        if app.explained_hide() {
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Closing hides this window. The tray icon keeps everything running — click it to bring the window back, or use Quit to exit.");
+                    if ui.button("Got it").clicked() {
+                        intents.push(Intent::DismissHideNotice);
+                    }
+                });
+            });
+            ui.add_space(4.0);
+        }
+
+        if let Some(err) = app.scan_error() {
+            ui.colored_label(egui::Color32::from_rgb(200, 120, 60), err);
+        }
+
+        for (port, names) in app.conflicts() {
+            ui.colored_label(
+                egui::Color32::from_rgb(200, 120, 60),
+                format!(
+                    "⚠ Port {port} is claimed by {} — only one can bind it.",
+                    names.join(" and ")
+                ),
+            );
+        }
+
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for inst in app.instances() {
+                instance_row(ui, inst, &mut intents);
+                ui.separator();
+            }
+        });
+    });
+
+    log_viewer(app, &ctx);
+
+    // Apply everything the table asked for, now that the borrow is released.
+    for intent in intents {
+        match intent {
+            Intent::Refresh => app.on_refresh(),
+            Intent::DismissHideNotice => app.dismiss_hide_notice(),
+            Intent::ToggleAutostart(name, enable) => app.on_action(
+                &name,
+                if enable { Verb::Enable } else { Verb::Disable },
+            ),
+            Intent::Action(name, verb) => app.on_action(&name, verb),
+            Intent::OpenLog(name) => app.on_open_log(&name),
+            Intent::Observe(name) => app.on_observe(&name),
+            Intent::OpenLogFolder(name) => {
+                if let Some(inst) = app.instances().iter().find(|i| i.name == name) {
+                    let dir = logs::dir_for(&inst.config);
+                    if let Err(e) = logs::open_external(&dir) {
+                        app.note(&name, Message::err(e));
+                    }
+                }
+            }
+            Intent::EditConfig(name) => {
+                if let Some(inst) = app.instances().iter().find(|i| i.name == name) {
+                    let config = inst.config.clone();
+                    if let Err(e) = super::service::open_config_editor(&config) {
+                        app.note(&name, Message::err(e));
+                    }
+                }
+            }
+            Intent::SetScope(name, scope) => app.set_scope(&name, scope),
+            Intent::Prune(name) => {
+                if let Some(inst) = app.instances().iter().find(|i| i.name == name) {
+                    let config = inst.config.clone();
+                    let msg = match logs::prune(&config, 30) {
+                        Ok(0) => Message::ok("No log files older than 30 days."),
+                        Ok(n) => Message::ok(format!("Removed {n} log file(s) older than 30 days.")),
+                        Err(e) => Message::err(e),
+                    };
+                    app.note(&name, msg);
+                }
+            }
+        }
+    }
+}
+
+/// A filled circle the size of the current text, vertically centred on it.
+fn status_dot(ui: &mut egui::Ui, color: egui::Color32) {
+    let diameter = ui.text_style_height(&egui::TextStyle::Body) * 0.55;
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(diameter, ui.text_style_height(&egui::TextStyle::Body)),
+        egui::Sense::hover(),
+    );
+    ui.painter()
+        .circle_filled(rect.center(), diameter / 2.0, color);
+}
+
+fn instance_row(ui: &mut egui::Ui, inst: &super::model::Instance, intents: &mut Vec<Intent>) {
+    let broken = inst.config_error.is_some();
+
+    ui.horizontal(|ui| {
+        // Status dot, painted rather than typed: egui bundles only a small
+        // glyph subset, and the one icon font that maps U+25CF renders it as a
+        // box. This is the row's most important signal — it does not get to
+        // depend on font coverage.
+        status_dot(ui, state_color(inst.effective_state()));
+
+        let name = egui::RichText::new(&inst.name).strong();
+        let name = if broken { name.weak() } else { name };
+        ui.label(name);
+
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let busy = inst.busy.is_some();
+
+            if ui
+                .add_enabled(!broken, egui::Button::new("Edit"))
+                .on_hover_text("Open this configuration in dicom-gateway-config")
+                .clicked()
+            {
+                intents.push(Intent::EditConfig(inst.name.clone()));
+            }
+
+            if ui
+                .button("📄 Log")
+                .on_hover_text("Open the newest log file in the built-in viewer")
+                .clicked()
+            {
+                intents.push(Intent::OpenLog(inst.name.clone()));
+            }
+
+            // Gated on the observe endpoint answering, not on service state:
+            // a hand-started instance is attachable and a service with
+            // `[observe] enabled = false` is not.
+            let observe = ui
+                .add_enabled(inst.is_reachable(), egui::Button::new("🖵 Observe"))
+                .on_hover_text("Attach the terminal UI to this running instance");
+            let observe = if inst.is_reachable() {
+                observe
+            } else {
+                observe.on_disabled_hover_text(if inst.is_running() {
+                    "Running, but its observe endpoint is not answering — \
+                     check [observe] enabled in this configuration."
+                } else {
+                    "Nothing is listening: start the instance first."
+                })
+            };
+            if observe.clicked() {
+                intents.push(Intent::Observe(inst.name.clone()));
+            }
+
+            if inst.is_installed() {
+                if ui
+                    .add_enabled(!busy, egui::Button::new("🗑 Uninstall"))
+                    .clicked()
+                {
+                    intents.push(Intent::Action(inst.name.clone(), Verb::Uninstall));
+                }
+                if inst.is_running() {
+                    if ui
+                        .add_enabled(!busy, egui::Button::new("⟳ Restart"))
+                        .on_hover_text("Stop and start again — picks up config changes")
+                        .clicked()
+                    {
+                        intents.push(Intent::Action(inst.name.clone(), Verb::Restart));
+                    }
+                    if ui.add_enabled(!busy, egui::Button::new("⏹ Stop")).clicked() {
+                        intents.push(Intent::Action(inst.name.clone(), Verb::Stop));
+                    }
+                } else if ui.add_enabled(!busy, egui::Button::new("▶ Start")).clicked() {
+                    intents.push(Intent::Action(inst.name.clone(), Verb::Start));
+                }
+            } else if ui
+                .add_enabled(!busy && !broken, egui::Button::new("Install"))
+                .on_hover_text("Install, enable at boot and start")
+                .clicked()
+            {
+                intents.push(Intent::Action(inst.name.clone(), Verb::Install));
+            }
+
+            // Scope is fixed while installed: changing it means uninstall then
+            // reinstall, which the operator should ask for explicitly.
+            let mut scope = inst.scope;
+            ui.add_enabled_ui(!inst.is_installed(), |ui| {
+                egui::ComboBox::from_id_salt(format!("scope-{}", inst.name))
+                    .selected_text(scope.as_str())
+                    .width(70.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut scope, Scope::User, "user");
+                        ui.selectable_value(&mut scope, Scope::System, "system");
+                    });
+            })
+            .response
+            .on_disabled_hover_text("Uninstall first to change scope");
+            if scope != inst.scope {
+                intents.push(Intent::SetScope(inst.name.clone(), scope));
+            }
+        });
+    });
+
+    // Second line: what this instance is, and what it is doing.
+    ui.horizontal(|ui| {
+        ui.add_space(20.0);
+
+        if let Some(err) = &inst.config_error {
+            ui.colored_label(egui::Color32::from_rgb(200, 70, 70), "config error")
+                .on_hover_text(err);
+        } else if let Some(summary) = &inst.summary {
+            ui.label(egui::RichText::new(summary).weak().monospace());
+        }
+
+        ui.label(egui::RichText::new("·").weak());
+        ui.label(
+            egui::RichText::new(match inst.busy {
+                Some(verb) => format!("{verb}…"),
+                None => inst.state_label(),
+            })
+            .color(state_color(inst.effective_state())),
+        );
+
+        if inst.is_unmanaged() {
+            ui.label(egui::RichText::new("· install to manage it").weak())
+                .on_hover_text(
+                    "This instance was started outside the service manager, so \
+                     Start and Stop do not apply to it.",
+                );
+        }
+
+        if inst.is_installed() {
+            ui.label(egui::RichText::new("·").weak());
+            let mut enabled = inst.is_enabled();
+            if ui
+                .add_enabled(
+                    inst.busy.is_none(),
+                    egui::Checkbox::new(&mut enabled, "autostart"),
+                )
+                .on_hover_text(
+                    "Start automatically at boot. Independent of whether it is running now.",
+                )
+                .changed()
+            {
+                intents.push(Intent::ToggleAutostart(inst.name.clone(), enabled));
+            }
+        }
+
+        // Live counters straight off the observe endpoint — the thing a log
+        // file cannot tell you.
+        if let Some(live) = &inst.live {
+            ui.label(egui::RichText::new("·").weak());
+            ui.label(
+                egui::RichText::new(format!(
+                    "pid {} · {} assoc · {} http · {} archive",
+                    live.pid, live.scp_assocs, live.http_active, live.archive_active
+                ))
+                .weak()
+                .monospace(),
+            )
+            .on_hover_text(format!(
+                "version {} · SCU {} · DICOMweb backend {}",
+                live.version, live.scu_active, live.dw_backend_active
+            ));
+        }
+    });
+
+    if let Some(msg) = &inst.message {
+        ui.horizontal(|ui| {
+            ui.add_space(20.0);
+            let color = if msg.error {
+                egui::Color32::from_rgb(200, 70, 70)
+            } else {
+                egui::Color32::from_rgb(60, 170, 90)
+            };
+            ui.colored_label(color, &msg.text);
+        });
+    }
+
+    // Log housekeeping is a per-instance concern; keep it out of the main row.
+    ui.horizontal(|ui| {
+        ui.add_space(20.0);
+        if ui.small_button("logs folder").clicked() {
+            intents.push(Intent::OpenLogFolder(inst.name.clone()));
+        }
+        if ui
+            .small_button("prune >30d")
+            .on_hover_text("The gateway opens a new log file on every start and never prunes")
+            .clicked()
+        {
+            intents.push(Intent::Prune(inst.name.clone()));
+        }
+    });
+}
+
+/// Built-in tail viewer.
+///
+/// Preferred over handing `.log` to the desktop: on Windows that file extension
+/// usually has no registered handler and the shell pops a chooser, and no
+/// external editor follows a live service the way this does.
+fn log_viewer(app: &mut TrayApp, ctx: &egui::Context) {
+    let mut open = app.viewer_mut().is_some();
+    if !open {
+        return;
+    }
+
+    let mut reload = false;
+    let mut open_externally = None;
+
+    let (title, path) = {
+        let viewer = app.viewer_mut().expect("checked above");
+        (
+            format!("{} — {}", viewer.instance, viewer.path.display()),
+            viewer.path.clone(),
+        )
+    };
+
+    egui::Window::new(title)
+        .open(&mut open)
+        .default_size([900.0, 520.0])
+        .show(ctx, |ui| {
+            let viewer = app.viewer_mut().expect("checked above");
+
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut viewer.follow, "Follow");
+                ui.add_space(8.0);
+                ui.label("Filter:");
+                ui.text_edit_singleline(&mut viewer.filter);
+                if ui.button("Reload").clicked() {
+                    reload = true;
+                }
+                if ui.button("Open externally").clicked() {
+                    open_externally = Some(path.clone());
+                }
+            });
+
+            if let Some(err) = &viewer.error {
+                ui.colored_label(egui::Color32::from_rgb(200, 70, 70), err);
+            }
+
+            ui.separator();
+
+            let filter = viewer.filter.to_ascii_lowercase();
+            let body: String = if filter.is_empty() {
+                viewer.text.clone()
+            } else {
+                viewer
+                    .text
+                    .lines()
+                    .filter(|l| l.to_ascii_lowercase().contains(&filter))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+
+            egui::ScrollArea::both()
+                .stick_to_bottom(viewer.follow)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(body).monospace())
+                            .wrap_mode(egui::TextWrapMode::Extend),
+                    );
+                });
+
+            if viewer.follow && viewer.last_reload.elapsed() > Duration::from_secs(1) {
+                reload = true;
+            }
+        });
+
+    if reload {
+        app.reload_viewer();
+        ctx.request_repaint_after(Duration::from_secs(1));
+    }
+    if let Some(path) = open_externally
+        && let Err(e) = logs::open_external(&path)
+        && let Some(viewer) = app.viewer_mut()
+    {
+        viewer.error = Some(e);
+    }
+    if !open {
+        app.close_viewer();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Glyphs egui's bundled proportional stack (Ubuntu-Light, NotoEmoji,
+    /// emoji-icon-font) actually contains.
+    ///
+    /// egui ships a small subset, and anything outside it renders as a tofu
+    /// box — silently, and only on someone else's screen. Every non-ASCII
+    /// character this module puts on screen must appear here.
+    const ALLOWED: &[char] = &[
+        '·', '—', '…', // punctuation, from Ubuntu-Light
+        '▶', '⏹', '⟳', '⚠', // controls and warnings
+        '📄', '🖵', '🗑', // buttons
+    ];
+
+    /// Every non-ASCII character in a string literal in this file.
+    ///
+    /// Stops at the test module: the assertions below necessarily mention the
+    /// characters they forbid, and scanning them would make the test fail on
+    /// its own evidence.
+    fn glyphs_in_source() -> Vec<char> {
+        let full = include_str!("render.rs");
+        let source = full.split("#[cfg(test)]").next().unwrap_or(full);
+        let mut found = Vec::new();
+        let mut in_string = false;
+        let mut escaped = false;
+
+        for ch in source.chars() {
+            match ch {
+                _ if escaped => escaped = false,
+                '\\' if in_string => escaped = true,
+                '"' => in_string = !in_string,
+                c if in_string && !c.is_ascii() && !found.contains(&c) => found.push(c),
+                _ => {}
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn every_glyph_shown_is_one_egui_can_render() {
+        let unknown: Vec<char> = glyphs_in_source()
+            .into_iter()
+            .filter(|c| !ALLOWED.contains(c))
+            .collect();
+
+        assert!(
+            unknown.is_empty(),
+            "these characters are not in egui's bundled fonts and will render as \
+             boxes: {unknown:?}\nEither use an ASCII label or verify the glyph \
+             against Ubuntu-Light / NotoEmoji-Regular / emoji-icon-font first."
+        );
+    }
+
+    #[test]
+    fn the_glyphs_that_were_tofu_stay_gone() {
+        // U+2913 (⤓) and U+270E (✎) shipped as boxes on the Install and Edit
+        // buttons; neither font has them.
+        let source = include_str!("render.rs");
+        for (name, ch) in [("U+2913", '\u{2913}'), ("U+270E", '\u{270E}')] {
+            assert!(
+                !ALLOWED.contains(&ch),
+                "{name} is not renderable and must not be allow-listed"
+            );
+        }
+        let ui_source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        // Written as escapes so this file never contains the glyphs literally.
+        assert!(!ui_source.contains('\u{2913}'));
+        assert!(!ui_source.contains('\u{270E}'));
+    }
+}

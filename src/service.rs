@@ -13,24 +13,49 @@
 //! Windows Service integration.
 //!
 //! Compiled only on Windows (`#[cfg(windows)]`).
+//!
+//! Services are per-instance: the config file's stem becomes part of the SCM
+//! service name, so one machine can run a `gateway` and an `archive` instance
+//! side by side.  The config path travels to the service in the registered
+//! image path and is read back out of the process command line at startup.
 
 use anyhow::{anyhow, Result};
-use std::{ffi::OsString, time::Duration};
+use std::{
+    ffi::OsString,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
 use tracing::{error, info};
 use windows_service::{
     define_windows_service,
     service::{
         ServiceAccess, ServiceControl, ServiceControlAccept, ServiceErrorControl, ServiceExitCode,
-        ServiceInfo, ServiceStartType, ServiceState, ServiceStatus, ServiceType,
+        ServiceInfo, ServiceStartType, ServiceState, ServiceStatus as ScmStatus, ServiceType,
     },
     service_control_handler::{self, ServiceControlHandlerResult},
     service_dispatcher,
     service_manager::{ServiceManager, ServiceManagerAccess},
 };
 
-pub const SERVICE_NAME: &str = "DicomGateway";
-const SERVICE_DISPLAY_NAME: &str = "DICOM Gateway Service";
-const SERVICE_DESCRIPTION: &str = "Gateways DICOM C-FIND requests to DICOMWeb QIDO-RS queries";
+use crate::service_ctl::{RunState, Scope, ServiceStatus};
+
+const SERVICE_DESCRIPTION: &str =
+    "DICOM gateway — configurable DIMSE/DICOMWeb frontend and backend";
+
+/// SCM service name for an instance.
+///
+/// `$` separates the product from the instance the way SQL Server names its
+/// named instances; it is legal in a service name and cannot appear in a
+/// sanitised config stem, so the split back out is unambiguous.
+pub fn service_name(instance: &str) -> String {
+    let mut name = format!("DicomGateway${instance}");
+    name.truncate(255);
+    name
+}
+
+fn display_name(instance: &str) -> String {
+    format!("DICOM Gateway ({instance})")
+}
 
 // ── Service entry (called by SCM) ─────────────────────────────────────────────
 
@@ -42,45 +67,120 @@ fn service_main(arguments: Vec<OsString>) {
     }
 }
 
+/// Config path this process was registered with.
+///
+/// The SCM launches the image path recorded at install time, so the
+/// `--config <path>` pair `install` baked in arrives as ordinary process
+/// arguments.  Falling back to `config.toml` **next to the executable** rather
+/// than next to the working directory matters: a service inherits
+/// `C:\Windows\System32`.
+fn config_path_from_args() -> PathBuf {
+    let args: Vec<OsString> = std::env::args_os().collect();
+    for pair in args.windows(2) {
+        let flag = pair[0].to_string_lossy();
+        if flag == "--config" || flag == "-c" {
+            return PathBuf::from(&pair[1]);
+        }
+    }
+
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|d| d.join("config.toml")))
+        .unwrap_or_else(|| PathBuf::from("config.toml"))
+}
+
 fn run_service(_arguments: Vec<OsString>) -> Result<()> {
+    let config_path = config_path_from_args();
+    let instance = crate::service_ctl::sanitize_instance(&crate::config::instance_name(&config_path));
+
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let stop_tx = std::sync::Arc::new(stop_tx);
     let stop_tx2 = std::sync::Arc::clone(&stop_tx);
 
-    let status_handle =
-        service_control_handler::register(SERVICE_NAME, move |control| match control {
-            ServiceControl::Stop => {
+    let status_handle = service_control_handler::register(
+        service_name(&instance),
+        move |control| match control {
+            ServiceControl::Stop | ServiceControl::Shutdown => {
                 info!("Service stop requested by SCM");
                 stop_tx2.send(true).ok();
                 ServiceControlHandlerResult::NoError
             }
             ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
             _ => ServiceControlHandlerResult::NotImplemented,
-        })
-        .map_err(|e| anyhow!("Failed to register service control handler: {}", e))?;
+        },
+    )
+    .map_err(|e| anyhow!("Failed to register service control handler: {}", e))?;
+
+    let running = |state: ServiceState, accept: ServiceControlAccept| ScmStatus {
+        service_type: ServiceType::OWN_PROCESS,
+        current_state: state,
+        controls_accepted: accept,
+        exit_code: ServiceExitCode::Win32(0),
+        checkpoint: 0,
+        wait_hint: Duration::default(),
+        process_id: None,
+    };
 
     status_handle
-        .set_service_status(ServiceStatus {
-            service_type: ServiceType::OWN_PROCESS,
-            current_state: ServiceState::Running,
-            controls_accepted: ServiceControlAccept::STOP,
-            exit_code: ServiceExitCode::Win32(0),
-            checkpoint: 0,
-            wait_hint: Duration::default(),
-            process_id: None,
-        })
+        .set_service_status(running(
+            ServiceState::StartPending,
+            ServiceControlAccept::empty(),
+        ))
+        .map_err(|e| anyhow!("Failed to set service status StartPending: {}", e))?;
+
+    let config = crate::config::load(&config_path)?;
+
+    let gateway_cfg = crate::build_gateway_config(&config, &config_path);
+    let gateway = crate::tui::GatewayState::new(gateway_cfg);
+
+    // Without this a service produced no log file at all — the config's
+    // `[log] file` setting was simply never acted on.
+    crate::init_logging(
+        &config.log,
+        &config_path,
+        false,
+        std::sync::Arc::clone(&gateway),
+    )?;
+    info!(
+        version = env!("CARGO_PKG_VERSION"),
+        instance = %instance,
+        config = %config_path.display(),
+        "Starting DICOM Gateway as a Windows service"
+    );
+
+    status_handle
+        .set_service_status(running(ServiceState::Running, ServiceControlAccept::STOP))
         .map_err(|e| anyhow!("Failed to set service status Running: {}", e))?;
 
-    let config_path = std::path::Path::new("config.toml");
-    let config = crate::config::load(config_path)?;
+    let gateway_for_shutdown = std::sync::Arc::clone(&gateway);
 
-    let gateway_cfg = crate::build_gateway_config(&config, config_path);
-    let gateway = crate::tui::GatewayState::new(gateway_cfg);
+    let observe_endpoint = config
+        .observe
+        .enabled
+        .then(|| crate::observe::default_socket(&config, &config_path));
+    let observe_opts = crate::observe::ObserveOptions {
+        instance: instance.clone(),
+        allow_control: config.observe.allow_control,
+        group: config.observe.group.clone(),
+    };
 
     let rt = tokio::runtime::Runtime::new()?;
     let result = rt.block_on(async move {
+        if let Some(endpoint) = observe_endpoint {
+            crate::observe::spawn(
+                endpoint,
+                observe_opts,
+                std::sync::Arc::clone(&gateway),
+                stop_rx.clone(),
+            );
+        }
         crate::run_frontend(config, stop_rx, gateway).await
     });
+
+    // Flush the archive WAL before the process exits, matching the foreground path.
+    if let Some(store) = gateway_for_shutdown.archive_store.get() {
+        store.checkpoint();
+    }
 
     let exit_code = match result {
         Ok(()) => ServiceExitCode::Win32(0),
@@ -91,7 +191,7 @@ fn run_service(_arguments: Vec<OsString>) -> Result<()> {
     };
 
     status_handle
-        .set_service_status(ServiceStatus {
+        .set_service_status(ScmStatus {
             service_type: ServiceType::OWN_PROCESS,
             current_state: ServiceState::Stopped,
             controls_accepted: ServiceControlAccept::empty(),
@@ -107,98 +207,195 @@ fn run_service(_arguments: Vec<OsString>) -> Result<()> {
 
 // ── Service dispatcher (try-as-service) ───────────────────────────────────────
 
-/// Try to dispatch as a Windows Service.  Returns `Ok(true)` if the process
-/// was started by SCM, `Ok(false)` if it was started from the command line.
+/// Try to dispatch as a Windows Service.  Returns `true` if the process was
+/// started by the SCM, `false` if it was started from the command line.
+///
+/// The name is irrelevant for `SERVICE_TYPE_OWN_PROCESS` — the SCM matches on
+/// the image path — but it is derived anyway so the logs agree with the SCM.
 pub fn try_dispatch() -> bool {
-    service_dispatcher::start(SERVICE_NAME, ffi_service_main).is_ok()
+    let instance =
+        crate::service_ctl::sanitize_instance(&crate::config::instance_name(&config_path_from_args()));
+    service_dispatcher::start(service_name(&instance), ffi_service_main).is_ok()
 }
 
 // ── SCM management commands ───────────────────────────────────────────────────
 
-pub fn install(config_path: &str) -> Result<()> {
-    let manager =
-        ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CREATE_SERVICE)
-            .map_err(|e| anyhow!("Cannot open Service Manager: {}", e))?;
+fn manager(access: ServiceManagerAccess) -> Result<ServiceManager> {
+    ServiceManager::local_computer(None::<&str>, access).map_err(|e| {
+        anyhow!("Cannot open the Service Control Manager (Administrator required): {}", e)
+    })
+}
 
-    let binary_path = std::env::current_exe()?;
+pub fn install(instance: &str, config_path: &Path, manual: bool) -> Result<()> {
+    let manager = manager(ServiceManagerAccess::CREATE_SERVICE)?;
+    let name = service_name(instance);
 
     let info = ServiceInfo {
-        name: OsString::from(SERVICE_NAME),
-        display_name: OsString::from(SERVICE_DISPLAY_NAME),
+        name: OsString::from(&name),
+        display_name: OsString::from(display_name(instance)),
         service_type: ServiceType::OWN_PROCESS,
-        start_type: ServiceStartType::AutoStart,
+        start_type: if manual {
+            ServiceStartType::OnDemand
+        } else {
+            ServiceStartType::AutoStart
+        },
         error_control: ServiceErrorControl::Normal,
-        executable_path: binary_path,
-        // Pass the config file path so the service finds it
+        executable_path: std::env::current_exe()?,
+        // Baked into the registered image path, and read back by
+        // `config_path_from_args` when the SCM starts the process.
         launch_arguments: vec![
             OsString::from("--config"),
-            OsString::from(config_path),
+            OsString::from(config_path.as_os_str()),
         ],
         dependencies: vec![],
-        account_name: None,  // LocalSystem
+        account_name: None, // LocalSystem
         account_password: None,
     };
 
     let service = manager
         .create_service(&info, ServiceAccess::CHANGE_CONFIG)
-        .map_err(|e| anyhow!("Failed to create service: {}", e))?;
+        .map_err(|e| anyhow!("Failed to create service '{}': {}", name, e))?;
 
-    // Set description
     service
         .set_description(SERVICE_DESCRIPTION)
         .map_err(|e| anyhow!("Failed to set service description: {}", e))?;
 
-    println!("Service '{}' installed successfully.", SERVICE_NAME);
     Ok(())
 }
 
-pub fn uninstall() -> Result<()> {
-    let manager =
-        ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
-            .map_err(|e| anyhow!("Cannot open Service Manager: {}", e))?;
+pub fn uninstall(instance: &str) -> Result<()> {
+    let manager = manager(ServiceManagerAccess::CONNECT)?;
+    let name = service_name(instance);
 
     let service = manager
-        .open_service(SERVICE_NAME, ServiceAccess::DELETE)
-        .map_err(|e| anyhow!("Cannot open service '{}': {}", SERVICE_NAME, e))?;
+        .open_service(
+            &name,
+            ServiceAccess::STOP | ServiceAccess::QUERY_STATUS | ServiceAccess::DELETE,
+        )
+        .map_err(|e| anyhow!("Cannot open service '{}': {}", name, e))?;
+
+    // Deleting a running service leaves it "marked for deletion" until the next
+    // reboot, and a reinstall under the same name then fails.
+    if let Ok(status) = service.query_status()
+        && status.current_state != ServiceState::Stopped
+    {
+        let _ = service.stop();
+        wait_for_stopped(instance, Duration::from_secs(10))?;
+    }
 
     service
         .delete()
-        .map_err(|e| anyhow!("Failed to delete service: {}", e))?;
-
-    println!("Service '{}' uninstalled.", SERVICE_NAME);
+        .map_err(|e| anyhow!("Failed to delete service '{}': {}", name, e))?;
     Ok(())
 }
 
-pub fn start() -> Result<()> {
-    let manager =
-        ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
-            .map_err(|e| anyhow!("Cannot open Service Manager: {}", e))?;
-
+pub fn start(instance: &str) -> Result<()> {
+    let manager = manager(ServiceManagerAccess::CONNECT)?;
+    let name = service_name(instance);
     let service = manager
-        .open_service(SERVICE_NAME, ServiceAccess::START)
-        .map_err(|e| anyhow!("Cannot open service: {}", e))?;
-
+        .open_service(&name, ServiceAccess::START)
+        .map_err(|e| anyhow!("Cannot open service '{}': {}", name, e))?;
     service
         .start::<OsString>(&[])
-        .map_err(|e| anyhow!("Failed to start service: {}", e))?;
-
-    println!("Service '{}' started.", SERVICE_NAME);
+        .map_err(|e| anyhow!("Failed to start service '{}': {}", name, e))?;
     Ok(())
 }
 
-pub fn stop() -> Result<()> {
-    let manager =
-        ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
-            .map_err(|e| anyhow!("Cannot open Service Manager: {}", e))?;
-
+pub fn stop(instance: &str) -> Result<()> {
+    let manager = manager(ServiceManagerAccess::CONNECT)?;
+    let name = service_name(instance);
     let service = manager
-        .open_service(SERVICE_NAME, ServiceAccess::STOP)
-        .map_err(|e| anyhow!("Cannot open service: {}", e))?;
-
+        .open_service(&name, ServiceAccess::STOP)
+        .map_err(|e| anyhow!("Cannot open service '{}': {}", name, e))?;
     service
         .stop()
-        .map_err(|e| anyhow!("Failed to stop service: {}", e))?;
-
-    println!("Service '{}' stopped.", SERVICE_NAME);
+        .map_err(|e| anyhow!("Failed to stop service '{}': {}", name, e))?;
     Ok(())
 }
+
+pub fn wait_for_stopped(instance: &str, timeout: Duration) -> Result<()> {
+    let manager = manager(ServiceManagerAccess::CONNECT)?;
+    let name = service_name(instance);
+    let service = manager
+        .open_service(&name, ServiceAccess::QUERY_STATUS)
+        .map_err(|e| anyhow!("Cannot open service '{}': {}", name, e))?;
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        match service.query_status() {
+            Ok(s) if s.current_state == ServiceState::Stopped => return Ok(()),
+            Ok(_) => {}
+            Err(e) => return Err(anyhow!("Cannot query service '{}': {}", name, e)),
+        }
+        if Instant::now() >= deadline {
+            return Err(anyhow!("Service '{}' did not stop within {:?}", name, timeout));
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+pub fn status(instance: &str, scope: Scope) -> Result<ServiceStatus> {
+    let name = service_name(instance);
+
+    let not_installed = ServiceStatus {
+        instance: instance.to_string(),
+        unit: name.clone(),
+        scope,
+        state: RunState::NotInstalled,
+        enabled: false,
+        detail: None,
+    };
+
+    let manager = manager(ServiceManagerAccess::CONNECT)?;
+    let service = match manager.open_service(
+        &name,
+        ServiceAccess::QUERY_STATUS | ServiceAccess::QUERY_CONFIG,
+    ) {
+        Ok(s) => s,
+        // The only "error" that is really a state: the service does not exist.
+        Err(windows_service::Error::Winapi(e))
+            if e.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST) =>
+        {
+            return Ok(not_installed)
+        }
+        Err(e) => return Err(anyhow!("Cannot open service '{}': {}", name, e)),
+    };
+
+    let scm = service
+        .query_status()
+        .map_err(|e| anyhow!("Cannot query service '{}': {}", name, e))?;
+
+    let mut detail = None;
+    let state = match scm.current_state {
+        ServiceState::Running => RunState::Running,
+        ServiceState::StartPending => RunState::StartPending,
+        ServiceState::StopPending => RunState::StopPending,
+        ServiceState::Stopped => match scm.exit_code {
+            ServiceExitCode::Win32(0) => RunState::Stopped,
+            code => {
+                detail = Some(format!("last exit: {code:?}"));
+                RunState::Failed
+            }
+        },
+        other => {
+            detail = Some(format!("SCM reports {other:?}"));
+            RunState::Stopped
+        }
+    };
+
+    let enabled = service
+        .query_config()
+        .map(|c| c.start_type == ServiceStartType::AutoStart)
+        .unwrap_or(false);
+
+    Ok(ServiceStatus {
+        instance: instance.to_string(),
+        unit: name,
+        scope,
+        state,
+        enabled,
+        detail,
+    })
+}
+
+const ERROR_SERVICE_DOES_NOT_EXIST: i32 = 1060;

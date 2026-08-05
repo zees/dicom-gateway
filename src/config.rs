@@ -213,6 +213,8 @@ pub struct Config {
     pub move_destinations: Vec<MoveDestinationConfig>,
     #[serde(default)]
     pub log: LogConfig,
+    #[serde(default)]
+    pub observe: ObserveConfig,
     pub auth: Option<AuthConfig>,
     /// FHIR R4 integration — local server or push to external server.
     /// Only active when `backend.mode = "archive"`.
@@ -423,12 +425,69 @@ pub struct AuthConfig {
     pub clients: Vec<ClientAuthConfig>,
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct LogConfig {
     #[serde(default = "default_log_level")]
     pub level: String,
     #[serde(default)]
     pub file: bool,
+    /// Directory the log files are written to.
+    ///
+    /// A relative path resolves against the directory holding the config file,
+    /// **not** the process working directory — a service started by systemd or
+    /// the Windows SCM inherits a working directory that has nothing to do with
+    /// the deployment folder.  Defaults to `logs` next to the config file.
+    #[serde(default)]
+    pub dir: Option<PathBuf>,
+    /// Keep the in-memory log ring buffer that feeds the TUI and the `attach`
+    /// observer.  Populated even when no TUI is rendering, so that a service
+    /// can be observed after the fact.
+    #[serde(default = "default_true")]
+    pub ring_buffer: bool,
+}
+
+// Hand-written rather than derived: the derived `Default` would ignore the
+// `#[serde(default = "…")]` attributes and yield `level = ""` /
+// `ring_buffer = false` whenever the `[log]` section is omitted entirely.
+impl Default for LogConfig {
+    fn default() -> Self {
+        Self {
+            level: default_log_level(),
+            file: false,
+            dir: None,
+            ring_buffer: true,
+        }
+    }
+}
+
+/// Observability endpoint — the local socket / named pipe that `dicom-gateway
+/// attach` and the tray application read live state from.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ObserveConfig {
+    /// Expose the endpoint at all.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Allow state-changing commands (currently: deleting FHIR subscriptions).
+    /// Read-only by default — the endpoint carries transfer metadata and is not
+    /// a debug port.
+    #[serde(default)]
+    pub allow_control: bool,
+    /// Override the socket path / pipe name.  Defaults to
+    /// `<config dir>/.dicom-gateway-<stem>.sock` on unix and
+    /// `\\.\pipe\dicom-gateway-<stem>` on Windows.
+    #[serde(default)]
+    pub socket: Option<PathBuf>,
+    /// Unix only: group granted read access to the socket (mode 0640 instead of
+    /// 0600).  Needed when a system-scope service runs under a different
+    /// account than the operator observing it.
+    #[serde(default)]
+    pub group: Option<String>,
+}
+
+impl Default for ObserveConfig {
+    fn default() -> Self {
+        Self { enabled: true, allow_control: false, socket: None, group: None }
+    }
 }
 
 // ── Defaults ──────────────────────────────────────────────────────────────────
@@ -445,11 +504,63 @@ fn default_dicomweb_path() -> String { "/dicomweb".to_string() }
 
 // ── Load & validate ───────────────────────────────────────────────────────────
 
+// ── Instance path resolution ──────────────────────────────────────────────────
+
+/// Directory that an instance's relative paths resolve against: the directory
+/// holding its config file.
+///
+/// Everything an instance owns — its log directory, its archive — lives next to
+/// its config, so a service can be installed to run in place without inheriting
+/// the process working directory (`/` under systemd, `C:\Windows\System32`
+/// under the Windows SCM).
+pub fn base_dir(config_path: &Path) -> PathBuf {
+    config_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn resolve_against(base: &Path, path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        base.join(path)
+    }
+}
+
+/// The file stem of a config path — the instance name used for log file names,
+/// service names and socket names.
+pub fn instance_name(config_path: &Path) -> String {
+    config_path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "dicom-gateway".to_string())
+}
+
+/// Rewrite every instance-owned relative path so it is anchored at the config
+/// file's directory instead of the process working directory.
+///
+/// For the usual interactive invocation (`dicom-gateway --config x.toml run`
+/// from the folder holding `x.toml`) the results are identical to treating them
+/// as CWD-relative; the behaviour only differs where it was previously broken.
+pub fn resolve_paths(config: &mut Config, config_path: &Path) {
+    let base = base_dir(config_path);
+
+    let log_dir = config.log.dir.clone().unwrap_or_else(|| PathBuf::from("logs"));
+    config.log.dir = Some(resolve_against(&base, &log_dir));
+
+    if let Some(archive) = config.archive.as_mut() {
+        archive.dir = resolve_against(&base, &archive.dir.clone());
+    }
+}
+
 pub fn load(path: &Path) -> Result<Config> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| anyhow!("Cannot read config file {}: {}", path.display(), e))?;
-    let config: Config = toml::from_str(&text)
+    let mut config: Config = toml::from_str(&text)
         .map_err(|e| anyhow!("Cannot parse config file {}: {}", path.display(), e))?;
+    resolve_paths(&mut config, path);
     validate(&config)?;
     Ok(config)
 }
@@ -542,6 +653,82 @@ mod tests {
 
     fn parse(toml: &str) -> Config {
         toml::from_str(toml).expect("TOML parse failed")
+    }
+
+    // ── Instance path resolution ──────────────────────────────────────────────
+
+    #[test]
+    fn relative_paths_anchor_at_the_config_directory() {
+        // The bug this guards: under systemd the working directory is `/`, and
+        // under the Windows SCM it is System32 — neither has any relation to
+        // the deployment folder the operator installed from.
+        let mut cfg = parse(
+            r#"
+            [archive]
+            dir = "./dicom-archive"
+            [log]
+            file = true
+        "#,
+        );
+        resolve_paths(&mut cfg, Path::new("/srv/gateways/archive.toml"));
+
+        assert_eq!(
+            cfg.archive.as_ref().unwrap().dir,
+            PathBuf::from("/srv/gateways/./dicom-archive")
+        );
+        assert_eq!(cfg.log.dir, Some(PathBuf::from("/srv/gateways/logs")));
+    }
+
+    #[test]
+    fn absolute_paths_are_left_alone() {
+        let mut cfg = parse(
+            r#"
+            [archive]
+            dir = "/var/lib/dicom/archive"
+            [log]
+            dir = "/var/log/dicom"
+        "#,
+        );
+        resolve_paths(&mut cfg, Path::new("/srv/gateways/archive.toml"));
+
+        assert_eq!(
+            cfg.archive.as_ref().unwrap().dir,
+            PathBuf::from("/var/lib/dicom/archive")
+        );
+        assert_eq!(cfg.log.dir, Some(PathBuf::from("/var/log/dicom")));
+    }
+
+    #[test]
+    fn a_bare_config_name_keeps_todays_cwd_relative_behaviour() {
+        // `dicom-gateway --config config.toml run` from the deployment folder
+        // must resolve exactly as it did before this change.
+        let mut cfg = parse("[archive]\ndir = \"./dicom-archive\"\n");
+        resolve_paths(&mut cfg, Path::new("config.toml"));
+
+        assert_eq!(
+            cfg.archive.as_ref().unwrap().dir,
+            PathBuf::from("./dicom-archive")
+        );
+        assert_eq!(cfg.log.dir, Some(PathBuf::from("./logs")));
+    }
+
+    #[test]
+    fn instance_name_is_the_config_stem() {
+        assert_eq!(instance_name(Path::new("/srv/gw/archive.toml")), "archive");
+        assert_eq!(instance_name(Path::new("gateway.toml")), "gateway");
+        assert_eq!(instance_name(Path::new("/")), "dicom-gateway");
+    }
+
+    #[test]
+    fn omitted_log_section_still_gets_working_defaults() {
+        // `#[serde(default)]` on the field would otherwise hand back a derived
+        // `Default` that ignores the per-field serde defaults, leaving the log
+        // level empty and the ring buffer off.
+        let cfg = parse("");
+        assert_eq!(cfg.log.level, "info");
+        assert!(cfg.log.ring_buffer);
+        assert!(cfg.observe.enabled);
+        assert!(!cfg.observe.allow_control);
     }
 
     // ── Defaults ──────────────────────────────────────────────────────────────
