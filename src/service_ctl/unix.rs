@@ -379,7 +379,7 @@ pub fn status(spec: &InstanceSpec, scope: Scope) -> Result<ServiceStatus> {
                 RunState::Failed
             }
             "inactive" => RunState::Stopped,
-            other if other.is_empty() => RunState::NotInstalled,
+            "" => RunState::NotInstalled,
             other => {
                 detail = Some(format!("systemd reports ActiveState={other}"));
                 RunState::Stopped

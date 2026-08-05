@@ -43,7 +43,9 @@ pub enum ServerTls {
     /// instead: authentication must never silently degrade.)
     MaterialMissing,
     Enabled {
-        config: rustls::ServerConfig,
+        /// Shared by every accepted connection, so it is `Arc`-wrapped here
+        /// rather than at each listener.
+        config: Arc<rustls::ServerConfig>,
         client_auth: FrontendClientAuthMode,
     },
 }
@@ -83,7 +85,10 @@ pub fn for_listener(frontend: &FrontendConfig, listener: FrontendListener) -> Re
                 client_auth,
                 frontend.tls_client_ca.as_deref(),
             )?;
-            Ok(ServerTls::Enabled { config, client_auth })
+            Ok(ServerTls::Enabled {
+                config: Arc::new(config),
+                client_auth,
+            })
         }
         _ if client_auth.enabled() => Err(anyhow!(
             "{name} frontend: client-certificate authentication requires frontend.tls_cert and frontend.tls_key"

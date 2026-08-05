@@ -56,9 +56,14 @@ impl From<std::io::Error> for ClientError {
     }
 }
 
+/// The transport is a Unix socket on unix and a named pipe on Windows, so both
+/// halves of the connection are erased behind trait objects.
+type ReadHalf = Box<dyn Read + Send>;
+type WriteHalf = Box<dyn Write + Send>;
+
 pub struct Client {
-    reader: BufReader<Box<dyn Read + Send>>,
-    writer: Box<dyn Write + Send>,
+    reader: BufReader<ReadHalf>,
+    writer: WriteHalf,
 }
 
 impl Client {
@@ -132,9 +137,7 @@ impl Client {
 }
 
 #[cfg(unix)]
-fn connect_streams(
-    endpoint: &Path,
-) -> Result<(Box<dyn Read + Send>, Box<dyn Write + Send>), ClientError> {
+fn connect_streams(endpoint: &Path) -> Result<(ReadHalf, WriteHalf), ClientError> {
     use std::os::unix::net::UnixStream;
 
     let stream = UnixStream::connect(endpoint).map_err(|e| match e.kind() {
@@ -153,9 +156,7 @@ fn connect_streams(
 }
 
 #[cfg(windows)]
-fn connect_streams(
-    endpoint: &Path,
-) -> Result<(Box<dyn Read + Send>, Box<dyn Write + Send>), ClientError> {
+fn connect_streams(endpoint: &Path) -> Result<(ReadHalf, WriteHalf), ClientError> {
     use std::fs::OpenOptions;
 
     // A named pipe client is an ordinary file handle opened for read+write.

@@ -46,7 +46,7 @@ pub async fn run(
                 client_auth = client_auth.as_str(),
                 "DICOM SCP listening (TLS)"
             );
-            Some(Arc::new(tls))
+            Some(tls)
         }
         ServerTls::MaterialMissing => {
             warn!(

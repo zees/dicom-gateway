@@ -200,7 +200,7 @@ pub async fn run(
     };
 
     if let Some((tls_cfg, client_auth)) = tls {
-        let tls = RustlsConfig::from_config(Arc::new(tls_cfg));
+        let tls = RustlsConfig::from_config(tls_cfg);
         info!(addr = %addr, client_auth = client_auth.as_str(), "DICOMWeb server listening (HTTPS)");
         let handle = axum_server::Handle::new();
         let shutdown_handle = handle.clone();
