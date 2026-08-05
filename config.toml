@@ -50,13 +50,23 @@ accept_any_aet = false
 [log]
 # Minimum log level: trace, debug, info, warn, error
 level = "info"
-# Write logs to <date>_<time>_<config_name>.log on each startup. A new file is
-# created per start; nothing prunes them automatically.
+# Write logs to <date>_<time>_<config_name>.log. A new file is started on each
+# startup and whenever the current one reaches max_file_size.
 file = true
 # Log directory. A relative path resolves against the directory holding THIS
 # file, not the process working directory — a service started by systemd or the
 # Windows SCM inherits a working directory unrelated to the deployment folder.
 #dir = "logs"
+# Start a new file once the current one reaches this size. Accepts "10MB",
+# "512KB" or a plain byte count; 0 keeps one file per start, however large.
+max_file_size = "10MB"
+# Delete this instance's log files once they are older than this many days.
+# 0 keeps them forever. Pruning runs at startup and after every rotation.
+retain_days = 30
+# Cap on files kept per instance, applied after retain_days; 0 disables it.
+# Without it the age limit alone does not bound disk usage — a debug-level
+# instance can roll many files a day, all of them inside the age window.
+max_files = 100
 
 [observe]
 # Expose a local endpoint carrying live state (active associations, counters,

@@ -489,6 +489,64 @@ pub struct LogConfig {
     /// can be observed after the fact.
     #[serde(default = "default_true")]
     pub ring_buffer: bool,
+    /// Start a new log file once the current one reaches this many bytes.
+    ///
+    /// Accepts `"10MB"`, `"512KB"` or a plain byte count in TOML; `0` disables
+    /// size rolling, which is the old behaviour of one file per process start.
+    #[serde(default = "default_max_file_size", deserialize_with = "de_size")]
+    pub max_file_size: u64,
+    /// Delete this instance's log files once they are older than this many
+    /// days.  `0` keeps them forever.
+    #[serde(default = "default_retain_days")]
+    pub retain_days: u64,
+    /// Hard cap on the number of files kept per instance, applied after
+    /// `retain_days`.  `0` disables the cap.
+    ///
+    /// `retain_days` alone does not bound the disk footprint: a debug-level
+    /// instance can roll many files a day, all of them inside the age window.
+    #[serde(default = "default_max_files")]
+    pub max_files: usize,
+}
+
+/// Accept either a byte count (`10485760`) or a human-written size (`"10MB"`).
+///
+/// The suffixes are 1024-based, which is how an operator sizing a log
+/// directory reads them.
+fn de_size<'de, D: serde::Deserializer<'de>>(de: D) -> std::result::Result<u64, D::Error> {
+    use serde::de::Error as _;
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Size {
+        Bytes(u64),
+        Text(String),
+    }
+
+    match Size::deserialize(de)? {
+        Size::Bytes(n) => Ok(n),
+        Size::Text(s) => parse_size(&s).map_err(D::Error::custom),
+    }
+}
+
+fn parse_size(s: &str) -> std::result::Result<u64, String> {
+    let t = s.trim();
+    let digits = t.trim_end_matches(|c: char| c.is_ascii_alphabetic() || c.is_whitespace());
+    let unit = t[digits.len()..].trim().to_ascii_uppercase();
+
+    let factor = match unit.as_str() {
+        "" | "B" => 1,
+        "K" | "KB" | "KIB" => 1024,
+        "M" | "MB" | "MIB" => 1024 * 1024,
+        "G" | "GB" | "GIB" => 1024 * 1024 * 1024,
+        other => return Err(format!("unknown size unit `{other}` in `{s}`")),
+    };
+
+    digits
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| format!("`{s}` is not a size — expected e.g. `10MB` or a byte count"))?
+        .checked_mul(factor)
+        .ok_or_else(|| format!("`{s}` overflows a byte count"))
 }
 
 // Hand-written rather than derived: the derived `Default` would ignore the
@@ -501,6 +559,9 @@ impl Default for LogConfig {
             file: false,
             dir: None,
             ring_buffer: true,
+            max_file_size: default_max_file_size(),
+            retain_days: default_retain_days(),
+            max_files: default_max_files(),
         }
     }
 }
@@ -543,6 +604,11 @@ fn default_port() -> u16 { 11112 }
 fn default_max_pdu() -> u32 { 262_144 }
 fn default_max_associations() -> usize { 10 }
 fn default_log_level() -> String { "info".to_string() }
+fn default_max_file_size() -> u64 { 10 * 1024 * 1024 }
+fn default_retain_days() -> u64 { 30 }
+// 100 files of 10 MB bound an instance at ~1 GB, while leaving ample room for
+// the restart-a-day deployment that fills the 30-day window with 30 files.
+fn default_max_files() -> usize { 100 }
 fn default_true() -> bool { true }
 fn default_bind_addr() -> String { "0.0.0.0:8080".to_string() }
 fn default_dicomweb_path() -> String { "/dicomweb".to_string() }
@@ -736,6 +802,50 @@ mod tests {
 
     fn parse(toml: &str) -> Config {
         toml::from_str(toml).expect("TOML parse failed")
+    }
+
+    // ── Log rotation limits ───────────────────────────────────────────────────
+
+    #[test]
+    fn log_sizes_parse_as_text_or_bytes() {
+        assert_eq!(parse_size("10MB").unwrap(), 10 * 1024 * 1024);
+        assert_eq!(parse_size(" 512 kb ").unwrap(), 512 * 1024);
+        assert_eq!(parse_size("2GiB").unwrap(), 2 * 1024 * 1024 * 1024);
+        assert_eq!(parse_size("4096").unwrap(), 4096);
+        assert_eq!(parse_size("0").unwrap(), 0);
+
+        assert!(parse_size("10 furlongs").is_err());
+        assert!(parse_size("MB").is_err());
+        assert!(parse_size("99999999999999999999GB").is_err());
+
+        let cfg = parse(
+            r#"
+            [log]
+            max_file_size = 4096
+        "#,
+        );
+        assert_eq!(cfg.log.max_file_size, 4096);
+    }
+
+    /// An upgraded config that predates these keys must come up bounded, not
+    /// unlimited — that is the whole point of the defaults.
+    #[test]
+    fn omitted_rotation_keys_fall_back_to_bounded_defaults() {
+        let cfg = parse(
+            r#"
+            [log]
+            file = true
+        "#,
+        );
+        assert_eq!(cfg.log.max_file_size, 10 * 1024 * 1024);
+        assert_eq!(cfg.log.retain_days, 30);
+        assert_eq!(cfg.log.max_files, 100);
+
+        // Same story when `[log]` is absent altogether and `Default` supplies
+        // the section.
+        let cfg = parse("[frontend]\n");
+        assert_eq!(cfg.log.max_file_size, 10 * 1024 * 1024);
+        assert_eq!(cfg.log.retain_days, 30);
     }
 
     // ── Instance path resolution ──────────────────────────────────────────────

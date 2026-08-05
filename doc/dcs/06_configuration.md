@@ -9,7 +9,11 @@ The gateway is configured via a TOML file (default: `config.toml`). Run with `--
 | Frontend mode | `frontend.mode` | string | `"dimse"` | `"dimse"`, `"dicomweb"`, or `"both"` |
 | Backend mode | `backend.mode` | string | `"archive"` | `"archive"`, `"dicomweb"`, or `"dimse"` |
 | Log level | `log.level` | string | `"info"` | `"trace"`, `"debug"`, `"info"`, `"warn"`, `"error"` |
-| Log file | `log.file` | string | — | Path for file logging (optional; stdout if absent) |
+| Log file | `log.file` | bool | `false` | Write timestamped log files under `log.dir` (stdout only if absent) |
+| Log directory | `log.dir` | path | `logs` | Relative paths resolve against the config file's directory |
+| Log rotation size | `log.max_file_size` | string / integer | `"10MB"` | New file once the current one reaches this size; `0` disables |
+| Log retention | `log.retain_days` | integer | `30` | Delete log files older than this; `0` keeps forever |
+| Log file cap | `log.max_files` | integer | `100` | Files kept per instance after the age rule; `0` disables |
 
 **Frontend TLS parameters (shared by the DIMSE SCP and DICOMWeb HTTP frontends — see §8.4.2 for security details):**
 
@@ -167,4 +171,4 @@ Not implemented.
 
 ## 6.6 Configuration of Audit Trail – Syslog
 
-Not implemented. Logging is performed to stdout or a log file via the `tracing` framework. Log entries include timestamps, log level, AE title, peer address, DIMSE command, and relevant UIDs.
+Not implemented. Logging is performed to stdout or a log file via the `tracing` framework. Log entries include timestamps, log level, AE title, peer address, DIMSE command, and relevant UIDs. File logging rotates on size (`log.max_file_size`) and prunes on age and count (`log.retain_days`, `log.max_files`), so the log directory is bounded without operator action.

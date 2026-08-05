@@ -338,7 +338,10 @@ fn instance_row(ui: &mut egui::Ui, inst: &super::model::Instance, intents: &mut 
         }
         if ui
             .small_button("prune >30d")
-            .on_hover_text("The gateway opens a new log file on every start and never prunes")
+            .on_hover_text(
+                "A running gateway prunes by itself; use this for stopped instances \
+                 or when `retain_days = 0`",
+            )
             .clicked()
         {
             intents.push(Intent::Prune(inst.name.clone()));

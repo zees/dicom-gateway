@@ -692,48 +692,18 @@ fn build_frontend_tls_cert_info(config: &config::Config) -> Option<FrontendTlsCe
 
 // ── Logging initialisation ────────────────────────────────────────────────────
 
-/// Directory and file name for this run's log file.
+/// Directory this run's log files are written to.
 ///
 /// The directory comes from `[log] dir` after `config::resolve_paths` has
 /// anchored it at the config file's own directory, so it is independent of the
-/// process working directory.  The file name carries the config stem, which is
-/// what lets several instances share one `logs/` folder.
-pub(crate) fn make_log_path(
-    log: &config::LogConfig,
-    config_path: &Path,
-) -> (std::path::PathBuf, String) {
-    let dir = log
-        .dir
+/// process working directory.  The file names themselves carry the config
+/// stem, which is what lets several instances share one `logs/` folder;
+/// minting them is `log_file`'s job, since it has to do it again on every
+/// rotation.
+pub(crate) fn make_log_dir(log: &config::LogConfig, config_path: &Path) -> std::path::PathBuf {
+    log.dir
         .clone()
-        .unwrap_or_else(|| config::base_dir(config_path).join("logs"));
-
-    let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
-    let fname = format!("{stamp}_{}.log", config::instance_name(config_path));
-    (dir, fname)
-}
-
-/// Newest existing log file for an instance, or `None` if it has never logged.
-///
-/// The `%Y%m%d_%H%M%S` prefix sorts lexicographically, so the newest file is
-/// the string maximum — no `stat` calls needed.
-pub fn latest_log_file(log: &config::LogConfig, config_path: &Path) -> Option<std::path::PathBuf> {
-    let dir = log
-        .dir
-        .clone()
-        .unwrap_or_else(|| config::base_dir(config_path).join("logs"));
-    let suffix = format!("_{}.log", config::instance_name(config_path));
-
-    std::fs::read_dir(&dir)
-        .ok()?
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.is_file()
-                && p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.ends_with(&suffix))
-        })
-        .max_by(|a, b| a.file_name().cmp(&b.file_name()))
+        .unwrap_or_else(|| config::base_dir(config_path).join("logs"))
 }
 
 pub(crate) fn init_logging(
@@ -763,11 +733,18 @@ pub(crate) fn init_logging(
     }
 
     if log.file {
-        let (dir, fname) = make_log_path(log, config_path);
-        std::fs::create_dir_all(&dir).map_err(|e| {
-            anyhow!("Cannot create log directory {}: {}", dir.display(), e)
-        })?;
-        let appender = tracing_appender::rolling::never(&dir, &fname);
+        let dir = make_log_dir(log, config_path);
+        // Opens the first file, and prunes what earlier runs left behind —
+        // a service that is never restarted long enough to roll still has to
+        // shed its old files.
+        let appender = dicom_gateway::log_file::RotatingLogFile::new(
+            &dir,
+            &config::instance_name(config_path),
+            log.max_file_size,
+            log.retain_days,
+            log.max_files,
+        )
+        .map_err(|e| anyhow!("Cannot open log file in {}: {}", dir.display(), e))?;
         let (non_blocking, guard) = tracing_appender::non_blocking(appender);
         std::mem::forget(guard);
         layers.push(

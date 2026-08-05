@@ -154,7 +154,12 @@ This allows a client to pull images to itself using an AE title like `RET104` wi
 | Key | Type | Default | Description |
 |---|---|---|---|
 | `level` | string | `"info"` | `"trace"`, `"debug"`, `"info"`, `"warn"`, or `"error"` |
-| `file` | string / bool | — | Log file path, or `true` to auto-generate a timestamped log file; omit to log to stdout only |
+| `file` | bool | `false` | Write timestamped log files; leave off to log to stdout only |
+| `dir` | string | `logs` | Log directory. A relative path resolves against the directory holding the config file, not the working directory |
+| `max_file_size` | string / integer | `"10MB"` | Start a new file once the current one reaches this size. Accepts `"10MB"`, `"512KB"` or a byte count; `0` disables size rolling |
+| `retain_days` | integer | `30` | Delete this instance's log files once they are older than this many days; `0` keeps them forever |
+| `max_files` | integer | `100` | Cap on files kept per instance, applied after `retain_days`; `0` disables the cap |
+| `ring_buffer` | bool | `true` | Keep the in-memory log ring that feeds the TUI and `dicom-gateway attach` |
 
 ---
 

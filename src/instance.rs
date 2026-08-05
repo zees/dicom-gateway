@@ -56,6 +56,80 @@ pub fn latest_log_file(config_path: &Path, configured_dir: Option<&Path>) -> Opt
         .max_by(|a, b| a.file_name().cmp(&b.file_name()))
 }
 
+/// Every log file belonging to an instance, newest first.
+///
+/// Filtered by the `_<stem>.log` suffix, so several instances sharing one
+/// `logs/` folder never see each other's files.  Ordering is by name for the
+/// same reason `latest_log_file` is: the timestamp prefix sorts.
+pub fn log_files(dir: &Path, stem: &str) -> Vec<PathBuf> {
+    let suffix = format!("_{stem}.log");
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with(&suffix))
+        })
+        .collect();
+    files.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
+    files
+}
+
+/// Delete an instance's old log files, by age and then by count.
+///
+/// `retain_days` of 0 keeps every file regardless of age, `max_files` of 0
+/// imposes no count cap; the two are independent because neither bounds the
+/// directory on its own — an idle instance ages out, a busy one rolls out.
+///
+/// The newest file and `keep` (the file a running gateway holds open) survive
+/// whatever the limits say.  Returns how many files were removed.
+///
+/// Called both from the running gateway, after every rotation, and from the
+/// tray application's prune button, so it must not assume either context —
+/// in particular a file vanishing underneath it is not an error.
+pub fn prune_logs(
+    dir: &Path,
+    stem: &str,
+    retain_days: u64,
+    max_files: usize,
+    keep: Option<&Path>,
+) -> usize {
+    let cutoff = (retain_days > 0)
+        .then(|| {
+            std::time::SystemTime::now()
+                .checked_sub(std::time::Duration::from_secs(retain_days * 86_400))
+        })
+        .flatten();
+
+    let files = log_files(dir, stem);
+    let mut removed = 0;
+
+    // `skip(1)` is the "newest file" exemption: it is the one being written.
+    for (idx, path) in files.iter().enumerate().skip(1) {
+        if keep.is_some_and(|k| k == path) {
+            continue;
+        }
+
+        let too_old = cutoff.is_some_and(|cutoff| {
+            path.metadata()
+                .and_then(|m| m.modified())
+                .is_ok_and(|modified| modified < cutoff)
+        });
+        // `idx` counts newest-first, so everything from `max_files` on is
+        // surplus once the age pass has had its say.
+        let surplus = max_files > 0 && idx >= max_files;
+
+        if (too_old || surplus) && std::fs::remove_file(path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 /// `sockaddr_un.sun_path` is 108 bytes on Linux and 104 on the BSDs; bind()
 /// fails outright above that.  Stay well clear of both.
 #[cfg(unix)]
@@ -213,6 +287,85 @@ mod tests {
     #[test]
     fn config_without_a_parent_falls_back_to_cwd() {
         assert_eq!(log_dir(Path::new("config.toml"), None), PathBuf::from("./logs"));
+    }
+
+    // ── Log retention ─────────────────────────────────────────────────────────
+
+    /// Create a log file whose mtime is `age_days` in the past.
+    fn aged_log(dir: &Path, name: &str, age_days: u64) -> PathBuf {
+        let path = dir.join(name);
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_modified(
+            std::time::SystemTime::now() - std::time::Duration::from_secs(age_days * 86_400),
+        )
+        .unwrap();
+        path
+    }
+
+    #[test]
+    fn prune_removes_files_past_the_age_cutoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = aged_log(dir.path(), "20250101_120000_gw.log", 90);
+        let recent = aged_log(dir.path(), "20260101_120000_gw.log", 5);
+        let newest = aged_log(dir.path(), "20260701_120000_gw.log", 60);
+
+        assert_eq!(prune_logs(dir.path(), "gw", 30, 0, None), 1);
+        assert!(!old.exists());
+        assert!(recent.exists());
+        // Newest by name, so the file a running gateway would hold open — kept
+        // despite being well past the cutoff.
+        assert!(newest.exists());
+    }
+
+    #[test]
+    fn prune_keeps_the_open_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let newest = aged_log(dir.path(), "20260701_120000_gw.log", 0);
+        let open = aged_log(dir.path(), "20260101_120000_gw.log", 90);
+        let stale = aged_log(dir.path(), "20250101_120000_gw.log", 90);
+
+        assert_eq!(prune_logs(dir.path(), "gw", 30, 0, Some(&open)), 1);
+        assert!(newest.exists());
+        assert!(open.exists());
+        assert!(!stale.exists());
+    }
+
+    #[test]
+    fn prune_caps_the_file_count() {
+        let dir = tempfile::tempdir().unwrap();
+        for day in 1..=6 {
+            aged_log(dir.path(), &format!("2026070{day}_120000_gw.log"), 0);
+        }
+
+        assert_eq!(prune_logs(dir.path(), "gw", 0, 2, None), 4);
+        let left = log_files(dir.path(), "gw");
+        assert_eq!(left.len(), 2);
+        // Newest first: the two survivors are the two newest.
+        assert!(left[0].ends_with("20260706_120000_gw.log"));
+        assert!(left[1].ends_with("20260705_120000_gw.log"));
+    }
+
+    #[test]
+    fn zero_limits_delete_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        for day in 1..=4 {
+            aged_log(dir.path(), &format!("2026070{day}_120000_gw.log"), 400);
+        }
+
+        assert_eq!(prune_logs(dir.path(), "gw", 0, 0, None), 0);
+        assert_eq!(log_files(dir.path(), "gw").len(), 4);
+    }
+
+    #[test]
+    fn prune_stays_inside_one_instance() {
+        let dir = tempfile::tempdir().unwrap();
+        let mine = aged_log(dir.path(), "20250101_120000_gw.log", 90);
+        let theirs = aged_log(dir.path(), "20250101_120000_other.log", 90);
+        aged_log(dir.path(), "20260701_120000_gw.log", 0);
+
+        assert_eq!(prune_logs(dir.path(), "gw", 30, 0, None), 1);
+        assert!(!mine.exists());
+        assert!(theirs.exists(), "pruning crossed instance boundaries");
     }
 
     #[cfg(unix)]
