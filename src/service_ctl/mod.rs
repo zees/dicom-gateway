@@ -172,8 +172,13 @@ pub struct InstanceSpec {
     /// Absolute path to the config file.
     pub config: PathBuf,
     /// Directory the service runs in — the config file's directory.
+    ///
+    /// Read by the unix backend only, which writes both into the systemd unit.
+    /// The SCM stores the image path itself, so `windows.rs` never needs them.
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub working_dir: PathBuf,
     /// Absolute path to the gateway binary.
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub binary: PathBuf,
 }
 

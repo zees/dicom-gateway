@@ -26,6 +26,47 @@ use dicom_gateway::instance::{Scope, ServiceStatus};
 
 use super::elevate;
 
+/// Run a child without giving it a console window.
+///
+/// The tray is a GUI-subsystem binary, so it owns no console for a console-mode
+/// child to inherit and Windows allocates a fresh one — a window that pops up
+/// and vanishes for the lifetime of every call.  The status poll runs one such
+/// call per instance every couple of seconds, so without this the desktop
+/// flickers continuously.
+///
+/// Only for the calls whose output the tray reads itself.  `Observe` and the
+/// config editor are launched to be *seen*, and must keep their window.
+fn quiet(cmd: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+/// The scopes this platform actually has, in the order the UI offers them.
+///
+/// Windows has no user-scope services — the SCM is machine-wide — so a "user"
+/// row there could only ever produce `Windows has no user-scope services` from
+/// every verb, the status poll included.  Offering the choice would be offering
+/// a row that cannot work.
+#[cfg(windows)]
+pub const SCOPES: &[Scope] = &[Scope::System];
+#[cfg(not(windows))]
+pub const SCOPES: &[Scope] = &[Scope::User, Scope::System];
+
+/// The scope a newly discovered instance starts in.  `--system` asks for system
+/// scope; where that is the only scope, the flag is redundant but harmless.
+pub fn default_scope(system_requested: bool) -> Scope {
+    if system_requested {
+        Scope::System
+    } else {
+        SCOPES[0]
+    }
+}
+
 /// The verbs the tray can invoke.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verb {
@@ -139,8 +180,9 @@ pub fn run(verb: Verb, scope: Scope, config: &Path) -> Outcome {
 }
 
 pub fn run_direct(binary: &Path, args: &[String]) -> Result<Outcome, String> {
-    let out = Command::new(binary)
-        .args(args)
+    let mut cmd = Command::new(binary);
+    cmd.args(args);
+    let out = quiet(&mut cmd)
         .output()
         .map_err(|e| format!("cannot run {}: {e}", binary.display()))?;
 
@@ -164,16 +206,17 @@ pub fn run_direct(binary: &Path, args: &[String]) -> Result<Outcome, String> {
 /// Query installation and run state.  Never elevates, so it is safe to poll.
 pub fn status(scope: Scope, config: &Path) -> Result<ServiceStatus, String> {
     let binary = gateway_binary();
-    let out = Command::new(&binary)
-        .args([
-            "--config",
-            &config.display().to_string(),
-            "service",
-            "status",
-            "--scope",
-            scope.as_str(),
-            "--json",
-        ])
+    let mut cmd = Command::new(&binary);
+    cmd.args([
+        "--config",
+        &config.display().to_string(),
+        "service",
+        "status",
+        "--scope",
+        scope.as_str(),
+        "--json",
+    ]);
+    let out = quiet(&mut cmd)
         .output()
         .map_err(|e| format!("cannot run {}: {e}", binary.display()))?;
 

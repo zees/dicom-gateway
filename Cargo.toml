@@ -123,4 +123,15 @@ tray-icon = "0.24"
 windows-service = "0.8"
 # Named pipe DACL for the observe endpoint — the default pipe security grants
 # read access to Everyone, which would expose transfer metadata locally.
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    # Per-action UAC elevation in the tray (ShellExecuteEx with the "runas"
+    # verb).  SHELLEXECUTEINFOW carries an HKEY field, so both the struct and
+    # the function sit behind the Registry feature rather than Shell alone.
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }

@@ -26,6 +26,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod app;
+mod autostart;
 mod discovery;
 mod elevate;
 #[cfg(target_os = "linux")]
@@ -59,11 +60,7 @@ fn main() -> eframe::Result<()> {
 
     // Start with the window up rather than only in the tray.
     let start_visible = args.iter().any(|a| a == "--show");
-    let default_scope = if args.iter().any(|a| a == "--system") {
-        Scope::System
-    } else {
-        Scope::User
-    };
+    let default_scope = service::default_scope(args.iter().any(|a| a == "--system"));
 
     let folder = args
         .iter()

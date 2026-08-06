@@ -19,9 +19,9 @@ use eframe::egui;
 
 use super::{
     app::{state_color, TrayApp},
-    logs,
+    autostart, logs,
     model::Message,
-    service::Verb,
+    service::{self, Verb},
 };
 
 /// One deferred UI action, so the table can be rendered from `&TrayApp` and
@@ -37,6 +37,7 @@ enum Intent {
     Refresh,
     DismissHideNotice,
     ToggleAutostart(String, bool),
+    SetTrayAutostart(bool),
 }
 
 pub fn window(app: &mut TrayApp, ui: &mut egui::Ui) {
@@ -49,6 +50,21 @@ pub fn window(app: &mut TrayApp, ui: &mut egui::Ui) {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("⟳ Refresh").clicked() {
                     intents.push(Intent::Refresh);
+                }
+
+                if autostart::SUPPORTED {
+                    let mut on = app.autostart_enabled();
+                    if ui
+                        .checkbox(&mut on, "Start at login")
+                        .on_hover_text(
+                            "Start this tray when you log in, watching this folder. \
+                             Switches itself on when an instance is installed or \
+                             given autostart; clearing it here stays cleared.",
+                        )
+                        .changed()
+                    {
+                        intents.push(Intent::SetTrayAutostart(on));
+                    }
                 }
             });
         });
@@ -74,6 +90,10 @@ pub fn window(app: &mut TrayApp, ui: &mut egui::Ui) {
         }
 
         if let Some(err) = app.scan_error() {
+            ui.colored_label(egui::Color32::from_rgb(200, 120, 60), err);
+        }
+
+        if let Some(err) = app.autostart_error() {
             ui.colored_label(egui::Color32::from_rgb(200, 120, 60), err);
         }
 
@@ -106,6 +126,7 @@ pub fn window(app: &mut TrayApp, ui: &mut egui::Ui) {
                 &name,
                 if enable { Verb::Enable } else { Verb::Disable },
             ),
+            Intent::SetTrayAutostart(on) => app.set_autostart(on),
             Intent::Action(name, verb) => app.on_action(&name, verb),
             Intent::OpenLog(name) => app.on_open_log(&name),
             Intent::Observe(name) => app.on_observe(&name),
@@ -235,21 +256,26 @@ fn instance_row(ui: &mut egui::Ui, inst: &super::model::Instance, intents: &mut 
             }
 
             // Scope is fixed while installed: changing it means uninstall then
-            // reinstall, which the operator should ask for explicitly.
-            let mut scope = inst.scope;
-            ui.add_enabled_ui(!inst.is_installed(), |ui| {
-                egui::ComboBox::from_id_salt(format!("scope-{}", inst.name))
-                    .selected_text(scope.as_str())
-                    .width(70.0)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut scope, Scope::User, "user");
-                        ui.selectable_value(&mut scope, Scope::System, "system");
-                    });
-            })
-            .response
-            .on_disabled_hover_text("Uninstall first to change scope");
-            if scope != inst.scope {
-                intents.push(Intent::SetScope(inst.name.clone(), scope));
+            // reinstall, which the operator should ask for explicitly.  A
+            // platform with only one scope has nothing to choose, so the row
+            // drops the control rather than showing one that cannot move.
+            if service::SCOPES.len() > 1 {
+                let mut scope = inst.scope;
+                ui.add_enabled_ui(!inst.is_installed(), |ui| {
+                    egui::ComboBox::from_id_salt(format!("scope-{}", inst.name))
+                        .selected_text(scope.as_str())
+                        .width(70.0)
+                        .show_ui(ui, |ui| {
+                            for option in service::SCOPES {
+                                ui.selectable_value(&mut scope, *option, option.as_str());
+                            }
+                        });
+                })
+                .response
+                .on_disabled_hover_text("Uninstall first to change scope");
+                if scope != inst.scope {
+                    intents.push(Intent::SetScope(inst.name.clone(), scope));
+                }
             }
         });
     });

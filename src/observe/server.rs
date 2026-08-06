@@ -38,7 +38,10 @@ pub struct ObserveOptions {
     pub instance: String,
     /// Permit state-changing commands (deleting FHIR subscriptions).
     pub allow_control: bool,
-    /// Unix only: group granted read access to the socket.
+    /// Unix only: group granted read access to the socket.  The named pipe
+    /// backend carries its DACL in `security.rs` instead, so nothing reads
+    /// this on Windows.
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub group: Option<String>,
 }
 
