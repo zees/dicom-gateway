@@ -99,7 +99,7 @@ impl TrayApp {
 
         let (tx, updates) = std::sync::mpsc::channel();
         let repaint_ctx = ctx.clone();
-        let poller = Poller::spawn(tx, move || repaint_ctx.request_repaint());
+        let poller = Poller::spawn(tx, move || repaint_ctx.request_repaint(), start_visible);
         let tray_available = tray.is_some();
 
         let (actions_tx, actions) = std::sync::mpsc::channel();
@@ -190,8 +190,10 @@ impl TrayApp {
         // instance's autostart says nothing about whether you still want the
         // tray at login.
         let mut follow_autostart = false;
+        let mut acted = false;
 
         while let Ok(result) = self.actions.try_recv() {
+            acted = true;
             follow_autostart |= result.ok && matches!(result.verb, Verb::Install | Verb::Enable);
 
             let Some(inst) = self.instances.iter_mut().find(|i| i.name == result.instance) else {
@@ -224,8 +226,16 @@ impl TrayApp {
             self.set_autostart(true);
         }
 
-        // Whatever changed, re-read the real state rather than guessing it.
-        self.poller.poke();
+        // Only when an action actually landed, and never merely because a
+        // frame was drawn.  This runs on every frame, and a frame is exactly
+        // what a finished poll round asks for — so an unconditional poke here
+        // closes a feedback loop with the poller's own repaint, and the poll
+        // thread never reaches its sleep at all: round, repaint, frame, poke,
+        // round, as fast as the machine allows.
+        if acted {
+            // Whatever changed, re-read the real state rather than guessing it.
+            self.poller.poke();
+        }
     }
 
     /// Register or unregister this tray for login, and remember which it is.
