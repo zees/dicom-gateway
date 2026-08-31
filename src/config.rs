@@ -583,9 +583,18 @@ pub struct ObserveConfig {
     /// `\\.\pipe\dicom-gateway-<stem>` on Windows.
     #[serde(default)]
     pub socket: Option<PathBuf>,
-    /// Unix only: group granted read access to the socket (mode 0640 instead of
-    /// 0600).  Needed when a system-scope service runs under a different
-    /// account than the operator observing it.
+    /// Principal admitted to the endpoint besides the account the instance runs
+    /// as — needed when a system-scope service runs under a different account
+    /// than the operator observing it.
+    ///
+    /// Unix: a group name, granted read access to the socket (mode 0640 instead
+    /// of 0600).
+    ///
+    /// Windows: an account or group (`DOMAIN\user`, `.\Operators`, `Remote
+    /// Desktop Users`) or a literal SID, added to the named pipe's DACL with
+    /// read/write access to the byte stream and nothing more.  Defaults to the
+    /// owner of this configuration file, since the SCM runs every service as
+    /// LocalSystem and the operator's tray never elevates.
     #[serde(default)]
     pub group: Option<String>,
 }

@@ -179,6 +179,31 @@ restricted to the owning user and is **read-only** unless
 `[observe] allow_control = true`. Disable it entirely with
 `[observe] enabled = false`.
 
+An instance run as a service runs as a different account than the operator
+watching it — `root` or the `--user` account under systemd, and always
+LocalSystem under the Windows SCM, since the SCM has no user-scope services.
+`[observe] group` admits one further principal so that `attach` and the tray,
+neither of which elevates, can still reach the endpoint:
+
+```toml
+[observe]
+group = "dicom-operators"          # unix: a group; the socket becomes 0640
+group = 'BRAINLAB\christof.schadt' # windows: an account, a group, or a SID
+```
+
+On Windows this **defaults to the owner of the configuration file** — normally
+the operator who deployed the instance — so a service installed the usual way is
+observable without configuring anything. Anyone owning that file already
+dictates what the service does, so the default grants no authority they do not
+already hold. The ACE covers reading and writing the endpoint's byte stream and
+nothing else: not rewriting the pipe's permissions, and not creating a second
+instance of the pipe name to answer clients in the service's place.
+
+Set `group` explicitly when the operator is not the config's owner — a shared
+deployment folder, or a config checked out by a build account. A name that does
+not resolve is logged as a warning and leaves the endpoint owner-only, so watch
+for `Cannot admit this account to the observe endpoint` in the instance log.
+
 ---
 
 ## The tray application

@@ -79,6 +79,12 @@ enabled = true
 # titles), so it is read-only by default. Enabling this permits deleting FHIR
 # subscriptions through it.
 allow_control = false
-# Unix only: group granted read access (mode 0640 instead of 0600). Needed when
-# a system-scope service runs under a different account than the operator.
+# One further principal admitted to the endpoint, for when the service runs
+# under a different account than the operator observing it.
+#   unix:    a group, granted read access (mode 0640 instead of 0600)
+#   windows: an account, a group or a SID, added to the pipe's DACL with
+#            read/write access to the byte stream and nothing more.  Defaults
+#            to the owner of this file, because the SCM runs every service as
+#            LocalSystem while the tray and `attach` never elevate.
 #group = "dicom-operators"
+#group = 'DOMAIN\operator'      # windows

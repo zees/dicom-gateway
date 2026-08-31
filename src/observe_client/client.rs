@@ -39,6 +39,18 @@ use crate::snapshot::{Hello, Snapshot, PROTOCOL_VERSION};
 /// round", so a slow answer is worth no more than a missed round.
 const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Windows only: the access a client of the observe pipe asks for.
+///
+/// `FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE` —
+/// enough to carry the request/response exchange and nothing else.  Opening
+/// with plain `read(true).write(true)` would ask for `GENERIC_WRITE`, which
+/// expands to `FILE_GENERIC_WRITE` and so carries `FILE_CREATE_PIPE_INSTANCE`
+/// (0x0004): the right to stand up another instance of this pipe name and
+/// answer clients in the service's place.  The server grants an operator
+/// exactly this mask, so asking for more would simply be denied.
+#[cfg(windows)]
+pub const PIPE_CLIENT_ACCESS: u32 = 0x0010_0083;
+
 #[derive(Debug)]
 pub enum ClientError {
     /// Nothing is listening — the instance is not running.
@@ -263,7 +275,7 @@ fn connect_streams(endpoint: &Path) -> Result<(ReadHalf, WriteHalf), ClientError
 
 #[cfg(windows)]
 fn connect_streams(endpoint: &Path) -> Result<(ReadHalf, WriteHalf), ClientError> {
-    use std::fs::OpenOptions;
+    use std::{fs::OpenOptions, os::windows::fs::OpenOptionsExt};
 
     // A named pipe client is an ordinary file handle opened for read+write.
     //
@@ -274,6 +286,7 @@ fn connect_streams(endpoint: &Path) -> Result<(ReadHalf, WriteHalf), ClientError
     let file = OpenOptions::new()
         .read(true)
         .write(true)
+        .access_mode(PIPE_CLIENT_ACCESS)
         .open(endpoint)
         .map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => {

@@ -193,7 +193,7 @@ fn main() -> Result<()> {
             let observe_opts = observe::ObserveOptions {
                 instance: config::instance_name(&config_path),
                 allow_control: config.observe.allow_control,
-                group: config.observe.group.clone(),
+                observer: observe::observer(&config, &config_path),
             };
 
             let rt = tokio::runtime::Runtime::new()?;

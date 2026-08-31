@@ -46,6 +46,44 @@ pub fn default_socket(config: &Config, config_path: &Path) -> PathBuf {
     socket_for(config_path)
 }
 
+/// Principal admitted to the endpoint besides the account the instance runs as.
+///
+/// `[observe] group` when it is set.  On Windows it otherwise defaults to the
+/// owner of the configuration file, because the SCM runs every service as
+/// LocalSystem: without that default, the operator's tray — which never
+/// elevates — could not reach the endpoint of the instance it manages, and the
+/// pipe's own `OW` ace would resolve to LocalSystem rather than to them.  Unix
+/// needs no such default, where a user-scope service already runs as the
+/// operator and the socket is theirs.
+pub fn observer(config: &Config, config_path: &Path) -> Option<String> {
+    if let Some(explicit) = &config.observe.group {
+        let explicit = explicit.trim();
+        if !explicit.is_empty() {
+            return Some(explicit.to_string());
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        match security::owner_sid(config_path) {
+            Ok(sid) => Some(sid),
+            Err(e) => {
+                tracing::warn!(
+                    config = %config_path.display(),
+                    error = %e,
+                    "Cannot read the configuration's owner; the observe endpoint stays owner-only"
+                );
+                None
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        let _ = config_path;
+        None
+    }
+}
+
 /// Endpoint for a config path, without needing the parsed config.
 ///
 /// Delegates to the library so the tray application, which has to find the same
