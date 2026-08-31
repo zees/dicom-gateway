@@ -1135,7 +1135,7 @@ async fn per_client_limit_sheds_independently_of_the_global_cap() {
     let limits = Arc::new(RequestLimits {
         // Global cap wide open, so only the per-client cap can reject.
         global: Arc::new(tokio::sync::Semaphore::new(64)),
-        per_client: Some(crate::limits::PeerLimiter::new(1)),
+        per_client: Some(crate::limits::PeerLimiter::new(crate::config::PeerCap::Fixed(1))),
     });
     let held = limits
         .per_client

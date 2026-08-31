@@ -39,26 +39,16 @@ pub(super) fn set_optional_int(table: &mut Table, key: &str, val: &str) {
     }
 }
 
-/// Hint text for a blank "per peer / per client" field: the value the gateway
-/// would derive from the global cap beside it, mirroring
-/// `ScpConfig::effective_max_associations_per_peer` and
-/// `DicomWebFrontendConfig::per_client_request_limit`.
+/// Hint text for a blank "per peer / per client" field.
 ///
-/// An unparseable global (mid-edit, or empty) yields no hint rather than a
-/// misleading number.
-pub(super) fn derived_quarter(total: &str) -> String {
-    match total.trim().parse::<usize>() {
-        Ok(n) => (n / 4).max(1).to_string(),
-        Err(_) => String::new(),
-    }
-}
-
-/// As [`derived_quarter`], for a global cap where `0` means "no cap at all" —
-/// a per-client cap cannot outlive the global one it subdivides.
-pub(super) fn derived_quarter_or_off(total: &str) -> String {
+/// Blank means the elastic default: the global cap divided by however many
+/// peers are connected, so a lone caller gets all of it. There is no single
+/// number to show, hence a word.
+pub(super) fn elastic_hint(total: &str) -> String {
     match total.trim().parse::<usize>() {
         Ok(0) => "no cap".to_string(),
-        _ => derived_quarter(total),
+        Ok(_) => "shared".to_string(),
+        Err(_) => String::new(),
     }
 }
 
@@ -356,24 +346,21 @@ mod tests {
     }
 
     #[test]
-    fn derived_hint_matches_the_gateways_own_derivation() {
-        assert_eq!(derived_quarter("200"), "50");
-        assert_eq!(derived_quarter("100"), "25");
-        // Never rounds down to zero, which would refuse everything.
-        assert_eq!(derived_quarter("2"), "1");
+    fn a_blank_per_peer_field_hints_that_the_cap_is_shared_not_fixed() {
+        // Deliberately not a number: the elastic default has no fixed value,
+        // and showing one would imply a ceiling a lone caller does not have.
+        assert_eq!(elastic_hint("200"), "shared");
+        assert_eq!(elastic_hint("100"), "shared");
     }
 
     #[test]
-    fn derived_hint_is_empty_while_the_global_field_is_unparseable() {
-        assert_eq!(derived_quarter(""), "");
-        assert_eq!(derived_quarter("abc"), "");
+    fn a_disabled_global_cap_hints_that_the_per_peer_cap_is_off_too() {
+        assert_eq!(elastic_hint("0"), "no cap");
     }
 
     #[test]
-    fn a_disabled_global_cap_hints_that_the_per_client_cap_is_off_too() {
-        assert_eq!(derived_quarter_or_off("0"), "no cap");
-        assert_eq!(derived_quarter_or_off("100"), "25");
-        // The SCP variant has no "off" state: 0 associations still derives 1.
-        assert_eq!(derived_quarter("0"), "1");
+    fn the_hint_is_empty_while_the_global_field_is_unparseable() {
+        assert_eq!(elastic_hint(""), "");
+        assert_eq!(elastic_hint("abc"), "");
     }
 }

@@ -97,6 +97,7 @@ where
         calling_ae_title: config.frontend.scp.ae_title.clone(),
         called_ae_title: dest_aet.clone(),
         max_connections: 1,
+        acquire_timeout_secs: 300,
         use_tls: Some(dest_cfg.tls_server_name.is_some()),
         tls_server_name: dest_cfg.tls_server_name.clone(),
         tls_ca_cert: dest_cfg.tls_ca_cert.clone(),

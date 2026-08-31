@@ -83,6 +83,7 @@ pub struct DicomWebBackendEdit {
     /// Empty string = disabled; a number enables parallel retrieval above that threshold.
     pub parallel_retrieve_threshold: String,
     pub max_parallel_connections: String,
+    pub acquire_timeout_secs: String,
 }
 
 #[derive(Default)]
@@ -106,6 +107,7 @@ pub struct DimseClientEdit {
     pub calling_aet: String,
     pub called_aet: String,
     pub max_connections: String,
+    pub acquire_timeout_secs: String,
     pub retrieve_method: usize, // 0=c_get 1=c_move
     pub move_aet: String,
     pub move_port: String,

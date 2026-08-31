@@ -17,10 +17,11 @@ use std::sync::Arc;
 use anyhow::{anyhow, Result};
 use dicom_core::Tag;
 use dicom_object::InMemDicomObject;
-use tokio::sync::{mpsc, Semaphore};
+use tokio::sync::mpsc;
 use tracing::warn;
 
 use crate::config::DicomWebConfig;
+use crate::limits::{FairPool, PoolError};
 use crate::dicomweb::client::{
     echo::echo_dicomweb, qido::QidoClient, stow::StowClient, wado::WadoClient,
 };
@@ -121,7 +122,7 @@ pub(super) async fn retrieve(
     config: &Arc<DicomWebConfig>,
     qido: &Arc<QidoClient>,
     wado: &Arc<WadoClient>,
-    retrieve_sem: &Arc<Semaphore>,
+    retrieve_pool: &Arc<FairPool>,
     id: &InstanceId,
     token: Option<&str>,
 ) -> Result<mpsc::Receiver<Result<InstanceData>>> {
@@ -142,7 +143,7 @@ pub(super) async fn retrieve(
                         study_uid.clone(),
                         series_uid.clone(),
                         sop_uids,
-                        Arc::clone(retrieve_sem),
+                        Arc::clone(retrieve_pool),
                         buffer,
                         token.map(String::from),
                     ));
@@ -180,29 +181,36 @@ pub(super) async fn store(
 
 /// Retrieve a set of instances in parallel, each via a dedicated WADO-RS instance-level GET.
 ///
-/// Concurrency is bounded by the caller-supplied `sem`, which is shared by every
-/// retrieve on this backend so `max_parallel_connections` caps the gateway as a
-/// whole rather than each request individually. Each instance is sent into the
-/// returned channel as soon as its download completes, so the consumer overlaps
-/// DIMSE sub-ops with the remaining downloads; completion order is not
-/// preserved. Instance errors are delivered as channel items, consistent with
-/// the serial path. The channel closes once every download task has finished
-/// (all senders dropped).
+/// Concurrency is bounded by `pool`, shared by every retrieve on this backend
+/// so `max_parallel_connections` caps the gateway as a whole rather than each
+/// request individually. This retrieve takes one lease, so however many
+/// instances it has to fetch it only ever queues its own share of the pool —
+/// a second retrieve starting mid-transfer gets connections straight away
+/// instead of waiting behind every one of this one's downloads.
+///
+/// Each instance is sent into the returned channel as soon as its download
+/// completes, so the consumer overlaps DIMSE sub-ops with the remaining
+/// downloads; completion order is not preserved. Instance errors are delivered
+/// as channel items, consistent with the serial path. The channel closes once
+/// every download task has finished (all senders dropped).
 fn retrieve_series_parallel(
     wado: Arc<WadoClient>,
     study_uid: String,
     series_uid: String,
     sop_uids: Vec<String>,
-    sem: Arc<Semaphore>,
+    pool: Arc<FairPool>,
     buffer: usize,
     token: Option<String>,
 ) -> mpsc::Receiver<Result<InstanceData>> {
     // The channel buffer stays request-local; only the permits are shared.
     let (tx, rx) = mpsc::channel(buffer.max(1));
+    // One lease for the whole retrieve. The last download task to finish drops
+    // it, which widens every other retrieve's share.
+    let lease = pool.lease();
 
     for sop_uid in sop_uids {
         let wado = Arc::clone(&wado);
-        let sem = Arc::clone(&sem);
+        let lease = Arc::clone(&lease);
         let study_uid = study_uid.clone();
         let series_uid = series_uid.clone();
         let tok = token.clone();
@@ -211,8 +219,18 @@ fn retrieve_series_parallel(
             // Hold the permit across the send: this bounds instances held in
             // memory (in-flight downloads + channel buffer) to ~2×max_parallel_connections
             // when the consumer is slower than the downloads.
-            let Ok(_permit) = sem.acquire_owned().await else {
-                return; // semaphore closed — receiver is gone too
+            let _permit = match lease.acquire().await {
+                Ok(permit) => permit,
+                // A timeout is the caller's business — report it like any other
+                // instance failure. A closed pool means shutdown, and the
+                // receiver is gone with it, so there is nobody to tell.
+                Err(PoolError::Timeout) => {
+                    let _ = tx.send(Err(anyhow!(
+                        "timed out waiting for a WADO-RS connection for instance {sop_uid}"
+                    ))).await;
+                    return;
+                }
+                Err(PoolError::Closed) => return,
             };
             let result = async {
                 let mut rx = wado.retrieve_instance(&study_uid, &series_uid, &sop_uid, tok.as_deref()).await?;
@@ -249,6 +267,7 @@ mod tests {
             tls_client_key: None,
             parallel_retrieve_threshold: threshold,
             max_parallel_connections: 4,
+            acquire_timeout_secs: 300,
         }
     }
 
@@ -322,7 +341,7 @@ mod tests {
         let config = Arc::new(test_cfg(format!("http://{addr}"), None));
         let qido = Arc::new(QidoClient::new(&config));
         let wado = Arc::new(WadoClient::new(&config));
-        let sem = Arc::new(Semaphore::new(config.max_parallel_connections));
+        let pool = FairPool::new(config.max_parallel_connections, config.acquire_timeout());
         let id = InstanceId::Series {
             study_uid: "S1".to_string(),
             series_uid: "SE1".to_string(),
@@ -330,7 +349,7 @@ mod tests {
         // The timeout covers `retrieve` as well: the pre-streaming code drained
         // the full response inside `retrieve`, before handing out the receiver.
         let (mut rx, first) = tokio::time::timeout(Duration::from_secs(5), async {
-            let mut rx = retrieve(&config, &qido, &wado, &sem, &id, None).await.unwrap();
+            let mut rx = retrieve(&config, &qido, &wado, &pool, &id, None).await.unwrap();
             let first = rx.recv().await;
             (rx, first)
         })
@@ -377,12 +396,12 @@ mod tests {
         let config = Arc::new(test_cfg(server.uri(), Some(2))); // threshold met by 2 instances
         let qido = Arc::new(QidoClient::new(&config));
         let wado = Arc::new(WadoClient::new(&config));
-        let sem = Arc::new(Semaphore::new(config.max_parallel_connections));
+        let pool = FairPool::new(config.max_parallel_connections, config.acquire_timeout());
         let id = InstanceId::Series {
             study_uid: "S1".to_string(),
             series_uid: "SE1".to_string(),
         };
-        let mut rx = retrieve(&config, &qido, &wado, &sem, &id, None).await.unwrap();
+        let mut rx = retrieve(&config, &qido, &wado, &pool, &id, None).await.unwrap();
 
         let mut uids = Vec::new();
         while let Some(item) = rx.recv().await {
@@ -390,5 +409,101 @@ mod tests {
         }
         uids.sort();
         assert_eq!(uids, vec!["1.2.3.1".to_string(), "1.2.3.2".to_string()]);
+    }
+
+    /// End-to-end version of the fairness property: the pool is far narrower
+    /// than the first retrieve's workload, and a second retrieve must still
+    /// complete promptly rather than queueing behind all of the first's
+    /// downloads.
+    #[tokio::test]
+    async fn a_second_retrieve_shares_the_pool_with_a_large_one() {
+        let server = MockServer::start().await;
+        let boundary = "share_boundary";
+        let ct = format!("multipart/related; type=\"application/dicom\"; boundary={boundary}");
+
+        let big_uids: Vec<String> = (0..40).map(|i| format!("1.2.3.{i}")).collect();
+        Mock::given(method("GET"))
+            .and(path("/studies/S1/series/BIG/instances"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                big_uids
+                    .iter()
+                    .map(|u| json!({"00080018": {"vr": "UI", "Value": [u]}}))
+                    .collect::<Vec<_>>(),
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/studies/S1/series/SMALL/instances"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"00080018": {"vr": "UI", "Value": ["9.9.9.1"]}},
+                {"00080018": {"vr": "UI", "Value": ["9.9.9.2"]}},
+            ])))
+            .mount(&server)
+            .await;
+
+        let small_uids = ["9.9.9.1".to_string(), "9.9.9.2".to_string()];
+        for uid in big_uids.iter().chain(small_uids.iter()) {
+            let series = if uid.starts_with("9.9.9") { "SMALL" } else { "BIG" };
+            let mut body =
+                format!("--{boundary}\r\nContent-Type: application/dicom\r\n\r\n").into_bytes();
+            body.extend_from_slice(&make_dicom_part(uid));
+            body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+            Mock::given(method("GET"))
+                .and(path(format!("/studies/S1/series/{series}/instances/{uid}")))
+                // Slow enough that a FIFO pool would make the small retrieve
+                // wait out most of the big one.
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_delay(Duration::from_millis(20))
+                        .set_body_raw(body, &ct),
+                )
+                .mount(&server)
+                .await;
+        }
+
+        let config = Arc::new(test_cfg(server.uri(), Some(2)));
+        let qido = Arc::new(QidoClient::new(&config));
+        let wado = Arc::new(WadoClient::new(&config));
+        // Deliberately narrow: 4 connections for 42 instances.
+        let pool = FairPool::new(4, Some(Duration::from_secs(30)));
+
+        let big_id = InstanceId::Series {
+            study_uid: "S1".to_string(),
+            series_uid: "BIG".to_string(),
+        };
+        let small_id = InstanceId::Series {
+            study_uid: "S1".to_string(),
+            series_uid: "SMALL".to_string(),
+        };
+
+        let mut big_rx = retrieve(&config, &qido, &wado, &pool, &big_id, None).await.unwrap();
+        let big_task = tokio::spawn(async move {
+            let mut n = 0;
+            while let Some(item) = big_rx.recv().await {
+                item.unwrap();
+                n += 1;
+            }
+            n
+        });
+        // Let the big retrieve claim the pool before the small one starts.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let mut small_rx = retrieve(&config, &qido, &wado, &pool, &small_id, None).await.unwrap();
+        let mut got = Vec::new();
+        while let Some(item) = small_rx.recv().await {
+            got.push(item.unwrap().sop_instance_uid);
+        }
+
+        // The discriminating check: the small retrieve is done while the big
+        // one is still going. If it had to queue behind all 40 downloads it
+        // could only finish once the big retrieve had essentially finished too.
+        assert!(
+            !big_task.is_finished(),
+            "small retrieve only completed after the big one; it queued behind it"
+        );
+
+        got.sort();
+        assert_eq!(got, small_uids);
+        assert_eq!(big_task.await.unwrap(), 40, "the big retrieve still completes in full");
     }
 }

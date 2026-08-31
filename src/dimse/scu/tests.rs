@@ -30,6 +30,7 @@ fn mock_cfg(port: u16) -> DimseClientConfig {
         calling_ae_title: "TEST-SCU".to_string(),
         called_ae_title: "TEST-SCP".to_string(),
         max_connections: 1,
+        acquire_timeout_secs: 300,
         use_tls: Some(false),
         tls_server_name: None,
         tls_ca_cert: None,

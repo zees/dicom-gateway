@@ -61,7 +61,7 @@ impl RequestLimits {
         let global = cfg.request_limit()?;
         Some(Arc::new(Self {
             global: Arc::new(Semaphore::new(global)),
-            per_client: cfg.per_client_request_limit().map(PeerLimiter::new),
+            per_client: cfg.per_client_cap().map(PeerLimiter::new),
         }))
     }
 }
@@ -99,7 +99,7 @@ async fn limit_concurrency(
             None => {
                 warn!(
                     client = %addr.ip(),
-                    max_per_client = per_client.max_per_peer(),
+                    cap_now = per_client.current_cap_for(addr.ip()),
                     uri = %request.uri(),
                     "DICOMWeb request rejected: per-client concurrency limit reached"
                 );
@@ -274,7 +274,7 @@ pub async fn run(
     let limits = RequestLimits::from_config(fe_cfg);
     info!(
         max_concurrent_requests = fe_cfg.max_concurrent_requests,
-        max_per_client = ?fe_cfg.per_client_request_limit(),
+        per_client = ?fe_cfg.per_client_cap(),
         "DICOMWeb frontend request limits"
     );
     let router = build_router(Arc::clone(&state), &fe_cfg.path, fhir_path, limits);

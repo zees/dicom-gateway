@@ -176,9 +176,11 @@ pub struct DicomWebFrontendConfig {
     /// the (much smaller) backend connection pool. `0` disables the cap.
     #[serde(default = "default_max_concurrent_requests")]
     pub max_concurrent_requests: usize,
-    /// Maximum concurrent HTTP requests from a single client IP. When omitted,
-    /// a quarter of `max_concurrent_requests` (at least 1) is reserved per
-    /// client; `0` disables the per-client cap.
+    /// Maximum concurrent HTTP requests from a single client IP. When omitted
+    /// the cap is *elastic*: `max_concurrent_requests` divided by the number of
+    /// clients actually connected, so a lone client may use the whole budget
+    /// and only gives ground when another client appears. Set a number for a
+    /// fixed ceiling, or `0` to disable the per-client cap.
     #[serde(default)]
     pub max_concurrent_requests_per_client: Option<usize>,
 }
@@ -189,16 +191,16 @@ impl DicomWebFrontendConfig {
         (self.max_concurrent_requests > 0).then_some(self.max_concurrent_requests)
     }
 
-    /// Per-client in-flight request cap, or `None` when disabled (also when the
-    /// global cap is off — a per-client cap without a global one is meaningless
-    /// against many clients).
-    pub fn per_client_request_limit(&self) -> Option<usize> {
+    /// Per-client in-flight request cap. `None` when there is no global cap to
+    /// subdivide — a per-client cap without a global one is meaningless against
+    /// many clients.
+    pub fn per_client_cap(&self) -> Option<PeerCap> {
         let global = self.request_limit()?;
-        match self.max_concurrent_requests_per_client {
-            Some(0) => None,
-            Some(n) => Some(n),
-            None => Some((global / 4).max(1)),
-        }
+        Some(match self.max_concurrent_requests_per_client {
+            Some(0) => PeerCap::Unlimited,
+            Some(n) => PeerCap::Fixed(n),
+            None => PeerCap::Elastic { total: global },
+        })
     }
 }
 
@@ -297,6 +299,25 @@ pub struct Config {
     pub fhir: Option<FhirConfig>,
 }
 
+/// How much of the global pool a single peer may take.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerCap {
+    /// Divide the pool between the peers actually using it: a lone peer may
+    /// take all of it, and only yields ground when another peer appears.
+    ///
+    /// This is the default because the alternative — a fixed fraction — makes
+    /// the *common* case (one client, working alone) slower in order to
+    /// protect against a case that may never occur. Real DICOM clients open
+    /// one association per image and fan out a whole series at once; a fixed
+    /// quarter-share rejects most of that burst even on an otherwise idle
+    /// gateway.
+    Elastic { total: usize },
+    /// A fixed ceiling regardless of how many peers are active.
+    Fixed(usize),
+    /// No per-peer cap; only the global limit applies.
+    Unlimited,
+}
+
 // ── Section structs ───────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Deserialize)]
@@ -313,10 +334,12 @@ pub struct ScpConfig {
     pub max_associations: usize,
     /// Maximum concurrent associations from a single peer IP.
     ///
-    /// Without this cap one noisy caller can consume the whole
-    /// `max_associations` pool and starve every other AE. When omitted, a
-    /// quarter of `max_associations` (at least 1) is reserved per peer;
-    /// set `0` to disable the per-peer cap entirely.
+    /// Without a per-peer cap one noisy caller can consume the whole
+    /// `max_associations` pool and starve every other AE. When omitted the cap
+    /// is *elastic*: `max_associations` divided by the number of peers actually
+    /// connected, so a lone caller may use the whole pool and only gives ground
+    /// when another peer appears. Set a number for a fixed ceiling, or `0` to
+    /// disable the per-peer cap entirely.
     #[serde(default)]
     pub max_associations_per_peer: Option<usize>,
     /// Tear down an association after this many seconds without any inbound
@@ -343,12 +366,12 @@ impl Default for ScpConfig {
 }
 
 impl ScpConfig {
-    /// Per-peer association cap actually enforced: `usize::MAX` when disabled.
-    pub fn effective_max_associations_per_peer(&self) -> usize {
+    /// Per-peer association cap actually enforced.
+    pub fn peer_cap(&self) -> PeerCap {
         match self.max_associations_per_peer {
-            Some(0) => usize::MAX,
-            Some(n) => n,
-            None => (self.max_associations / 4).max(1),
+            Some(0) => PeerCap::Unlimited,
+            Some(n) => PeerCap::Fixed(n),
+            None => PeerCap::Elastic { total: self.max_associations },
         }
     }
 
@@ -382,6 +405,12 @@ pub struct DicomWebConfig {
     /// is active. Ignored when `parallel_retrieve_threshold` is absent.
     #[serde(default = "default_max_parallel_connections")]
     pub max_parallel_connections: usize,
+    /// How long a retrieve may wait for a slot in the WADO-RS connection pool
+    /// before failing. Without a bound, a caller queued behind long transfers
+    /// waits indefinitely with no way to signal back-pressure. `0` waits
+    /// forever (the pre-timeout behaviour). Default: 300.
+    #[serde(default = "default_acquire_timeout_secs")]
+    pub acquire_timeout_secs: u64,
 }
 
 fn default_max_parallel_connections() -> usize {
@@ -389,6 +418,12 @@ fn default_max_parallel_connections() -> usize {
 }
 
 impl DicomWebConfig {
+    /// Ceiling on the wait for a pool slot, or `None` to wait indefinitely.
+    pub fn acquire_timeout(&self) -> Option<std::time::Duration> {
+        (self.acquire_timeout_secs > 0)
+            .then(|| std::time::Duration::from_secs(self.acquire_timeout_secs))
+    }
+
     pub fn use_tls_enabled(&self) -> bool {
         self.use_tls.unwrap_or_else(|| {
             self.base_url
@@ -472,6 +507,13 @@ pub struct DimseClientConfig {
     pub called_ae_title: String,
     #[serde(default = "default_max_associations")]
     pub max_connections: usize,
+    /// How long an operation may wait for a slot in the outbound association
+    /// pool before failing. A permit is held for a whole C-GET/C-MOVE transfer,
+    /// so without a bound a queued caller can wait for minutes with no way to
+    /// signal back-pressure. `0` waits forever (the pre-timeout behaviour).
+    /// Default: 300.
+    #[serde(default = "default_acquire_timeout_secs")]
+    pub acquire_timeout_secs: u64,
     /// Explicitly enable TLS for the outbound DIMSE backend connection.
     ///
     /// If omitted, TLS is inferred from TLS-related fields.
@@ -500,6 +542,12 @@ pub struct DimseClientConfig {
 }
 
 impl DimseClientConfig {
+    /// Ceiling on the wait for a pool slot, or `None` to wait indefinitely.
+    pub fn acquire_timeout(&self) -> Option<std::time::Duration> {
+        (self.acquire_timeout_secs > 0)
+            .then(|| std::time::Duration::from_secs(self.acquire_timeout_secs))
+    }
+
     pub fn use_tls_enabled(&self) -> bool {
         self.use_tls.unwrap_or_else(|| {
             self.tls_server_name.is_some()
@@ -678,6 +726,7 @@ fn default_port() -> u16 { 11112 }
 fn default_max_pdu() -> u32 { 262_144 }
 fn default_max_associations() -> usize { 10 }
 fn default_scp_idle_timeout_secs() -> u64 { 300 }
+fn default_acquire_timeout_secs() -> u64 { 300 }
 fn default_log_level() -> String { "info".to_string() }
 fn default_max_file_size() -> u64 { 10 * 1024 * 1024 }
 fn default_retain_days() -> u64 { 30 }
@@ -926,19 +975,13 @@ mod tests {
     // ── Concurrency limits ────────────────────────────────────────────────────
 
     #[test]
-    fn per_peer_association_cap_defaults_to_a_quarter_of_the_pool() {
-        // The point of the default: no single caller can take the whole pool,
-        // so a slot is always left for another AE.
+    fn per_peer_association_cap_defaults_to_elastic() {
+        // A fixed fraction would penalise the ordinary case of one client
+        // working alone — exactly the case that should run fastest.
         let scp = parse("[frontend.scp]
 max_associations = 200
 ").frontend.scp;
-        assert_eq!(scp.effective_max_associations_per_peer(), 50);
-
-        // Never rounds down to zero, which would refuse every association.
-        let scp = parse("[frontend.scp]
-max_associations = 2
-").frontend.scp;
-        assert_eq!(scp.effective_max_associations_per_peer(), 1);
+        assert_eq!(scp.peer_cap(), PeerCap::Elastic { total: 200 });
     }
 
     #[test]
@@ -946,16 +989,12 @@ max_associations = 2
         let scp = parse("[frontend.scp]
 max_associations_per_peer = 3
 ").frontend.scp;
-        assert_eq!(scp.effective_max_associations_per_peer(), 3);
+        assert_eq!(scp.peer_cap(), PeerCap::Fixed(3));
 
         let scp = parse("[frontend.scp]
 max_associations_per_peer = 0
 ").frontend.scp;
-        assert_eq!(
-            scp.effective_max_associations_per_peer(),
-            usize::MAX,
-            "0 opts out of the per-peer cap"
-        );
+        assert_eq!(scp.peer_cap(), PeerCap::Unlimited, "0 opts out of the per-peer cap");
     }
 
     #[test]
@@ -971,7 +1010,7 @@ idle_timeout_secs = 0
     }
 
     #[test]
-    fn dicomweb_request_limits_derive_a_per_client_share() {
+    fn dicomweb_request_limits_default_to_an_elastic_per_client_share() {
         let cfg = parse(
             "[frontend.dicomweb]
 bind_addr = \"0.0.0.0:8080\"
@@ -980,7 +1019,7 @@ max_concurrent_requests = 100
         );
         let fe = cfg.frontend.dicomweb.unwrap();
         assert_eq!(fe.request_limit(), Some(100));
-        assert_eq!(fe.per_client_request_limit(), Some(25));
+        assert_eq!(fe.per_client_cap(), Some(PeerCap::Elastic { total: 100 }));
     }
 
     #[test]
@@ -996,7 +1035,7 @@ max_concurrent_requests_per_client = 5
         );
         let fe = cfg.frontend.dicomweb.unwrap();
         assert_eq!(fe.request_limit(), None);
-        assert_eq!(fe.per_client_request_limit(), None);
+        assert_eq!(fe.per_client_cap(), None);
     }
 
     #[test]
@@ -1006,7 +1045,39 @@ bind_addr = \"0.0.0.0:8080\"
 ");
         let fe = cfg.frontend.dicomweb.unwrap();
         assert_eq!(fe.max_concurrent_requests, 100);
-        assert_eq!(fe.per_client_request_limit(), Some(25));
+        assert_eq!(fe.per_client_cap(), Some(PeerCap::Elastic { total: 100 }));
+    }
+
+    #[test]
+    fn backend_acquire_timeouts_default_on_and_zero_waits_forever() {
+        // 0 restores the pre-timeout behaviour (wait indefinitely) rather than
+        // meaning "fail immediately", which would break every busy gateway.
+        let cfg = parse("[dimse_client]
+host = \"p\"
+port = 104
+                         calling_ae_title = \"A\"
+called_ae_title = \"B\"
+");
+        let dc = cfg.dimse_client.unwrap();
+        assert_eq!(dc.acquire_timeout(), Some(std::time::Duration::from_secs(300)));
+
+        let cfg = parse("[dimse_client]
+host = \"p\"
+port = 104
+                         calling_ae_title = \"A\"
+called_ae_title = \"B\"
+                         acquire_timeout_secs = 0
+");
+        assert_eq!(cfg.dimse_client.unwrap().acquire_timeout(), None);
+
+        let cfg = parse("[dicomweb]
+base_url = \"http://x/dicomweb\"
+acquire_timeout_secs = 45
+");
+        assert_eq!(
+            cfg.dicomweb.unwrap().acquire_timeout(),
+            Some(std::time::Duration::from_secs(45))
+        );
     }
 
     // ── Instance path resolution ──────────────────────────────────────────────
@@ -1257,6 +1328,7 @@ mode = "foobar""#).is_err());
             tls_client_key: None,
             parallel_retrieve_threshold: None,
             max_parallel_connections: 20,
+            acquire_timeout_secs: 300,
         };
         assert!(cfg.use_tls_enabled());
     }
@@ -1272,6 +1344,7 @@ mode = "foobar""#).is_err());
             tls_client_key: None,
             parallel_retrieve_threshold: None,
             max_parallel_connections: 20,
+            acquire_timeout_secs: 300,
         };
         assert!(!cfg.use_tls_enabled());
     }
@@ -1287,6 +1360,7 @@ mode = "foobar""#).is_err());
             tls_client_key: None,
             parallel_retrieve_threshold: None,
             max_parallel_connections: 20,
+            acquire_timeout_secs: 300,
         };
         assert!(cfg.use_tls_enabled());
     }

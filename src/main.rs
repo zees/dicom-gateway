@@ -296,7 +296,10 @@ pub async fn run_frontend(
                     let dimse_cfg = config.dimse_client.clone()
                         .ok_or_else(|| anyhow!("[dimse_client] section missing"))?;
                     let max_conn = dimse_cfg.max_connections;
-                    info!(host = %dimse_cfg.host, port = dimse_cfg.port, "Backend: DIMSE SCU");
+                    info!(host = %dimse_cfg.host, port = dimse_cfg.port,
+                          max_connections = dimse_cfg.max_connections,
+                          acquire_timeout_secs = dimse_cfg.acquire_timeout_secs,
+                          "Backend: DIMSE SCU");
                     Backend::Dimse {
                         config: Arc::new(dimse_cfg),
                         semaphore: Arc::new(tokio::sync::Semaphore::new(max_conn)),
@@ -487,7 +490,9 @@ fn build_scp_backend(config: &config::Config, gateway: &Arc<GatewayState>) -> Re
         BackendMode::DicomWeb => {
             let dw = config.dicomweb.as_ref()
                 .ok_or_else(|| anyhow!("[dicomweb] section missing"))?;
-            info!("Backend: DICOMWeb — {}", dw.base_url);
+            info!(max_parallel_connections = dw.max_parallel_connections,
+                  acquire_timeout_secs = dw.acquire_timeout_secs,
+                  "Backend: DICOMWeb — {}", dw.base_url);
             // One HTTP client shared across QIDO / WADO / STOW / echo: one
             // connection pool, so TCP+TLS connections are reused between the
             // request kinds and HTTP/2 can multiplex parallel GETs.
@@ -501,15 +506,19 @@ fn build_scp_backend(config: &config::Config, gateway: &Arc<GatewayState>) -> Re
                 http,
                 // One semaphore for the whole backend: the parallel retrieve
                 // cap is process-wide, not per request.
-                retrieve_sem: Arc::new(tokio::sync::Semaphore::new(
-                    dw.max_parallel_connections.max(1),
-                )),
+                retrieve_pool: crate::limits::FairPool::new(
+                    dw.max_parallel_connections,
+                    dw.acquire_timeout(),
+                ),
             })
         }
         BackendMode::Dimse => {
             let dmc = config.dimse_client.as_ref()
                 .ok_or_else(|| anyhow!("[dimse_client] section missing for DIMSE backend"))?;
-            info!(host = %dmc.host, port = dmc.port, ae = %dmc.called_ae_title, "Backend: DIMSE SCU");
+            info!(host = %dmc.host, port = dmc.port, ae = %dmc.called_ae_title,
+                  max_connections = dmc.max_connections,
+                  acquire_timeout_secs = dmc.acquire_timeout_secs,
+                  "Backend: DIMSE SCU");
             Ok(Backend::Dimse {
                 config: Arc::new(dmc.clone()),
                 semaphore: Arc::new(tokio::sync::Semaphore::new(dmc.max_connections)),

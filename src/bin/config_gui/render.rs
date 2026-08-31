@@ -13,7 +13,7 @@
 use eframe::egui;
 use super::models::*;
 use super::components::{show_archive, show_allowed_callers, show_auth_panel, show_dw_backend, show_dimse_client};
-use super::utils::{derived_quarter, derived_quarter_or_off};
+use super::utils::elastic_hint;
 
 impl eframe::App for ConfigApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -162,10 +162,10 @@ impl eframe::App for ConfigApp {
                                 ui.add(
                                     egui::TextEdit::singleline(&mut self.scp.max_assoc_per_peer)
                                         .desired_width(50.0)
-                                        .hint_text(derived_quarter(&self.scp.max_assoc)),
+                                        .hint_text(elastic_hint(&self.scp.max_assoc)),
                                 )
                                 .on_hover_text(
-                                    "Concurrent associations allowed from one source IP, so a busy                                      caller cannot take every slot. Blank = a quarter of the total;                                      0 = no per-peer cap.",
+                                    "Concurrent associations allowed from one source IP, so a busy                                      caller cannot take every slot. Blank = shared: the total                                      divided by the peers connected, so a lone caller gets all of                                      it. A number sets a fixed ceiling; 0 = no per-peer cap.",
                                 );
                             });
                             ui.end_row();
@@ -221,12 +221,12 @@ impl eframe::App for ConfigApp {
                                         &mut self.frontend.max_concurrent_requests_per_client,
                                     )
                                     .desired_width(50.0)
-                                    .hint_text(derived_quarter_or_off(
+                                    .hint_text(elastic_hint(
                                         &self.frontend.max_concurrent_requests,
                                     )),
                                 )
                                 .on_hover_text(
-                                    "Concurrent requests allowed from one source IP. Blank = a                                      quarter of the total; 0 = no per-client cap.",
+                                    "Concurrent requests allowed from one source IP. Blank =                                      shared: the total divided by the clients connected, so a lone                                      client gets all of it. A number sets a fixed ceiling;                                      0 = no per-client cap.",
                                 );
                             });
                             ui.end_row();

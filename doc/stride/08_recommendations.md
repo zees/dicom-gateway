@@ -40,6 +40,8 @@ Add `secret_key_file = "/run/secrets/dicom-gateway.key"` and equivalent knobs fo
 
 **Partly implemented.** The DIMSE SCP now enforces a per-source-IP association cap (`max_associations_per_peer`) and an inactivity timeout (`idle_timeout_secs`); the DICOMWeb frontend now enforces global and per-source-IP request concurrency caps (`max_concurrent_requests`, `max_concurrent_requests_per_client`), shedding excess with `503` + `Retry-After` rather than queueing.
 
+Backend pools are bounded too: the DICOMWeb retrieve pool divides itself between the retrieves in flight, so one large retrieve cannot queue its whole workload ahead of the next caller's first request, and both backend pools fail an acquire after `acquire_timeout_secs` rather than blocking indefinitely.
+
 Still outstanding for `D3` / `D12`:
 
 - **Per-AE rate limiting.** All current caps bound concurrency, not request rate, so a peer churning short-lived associations or requests stays under them.

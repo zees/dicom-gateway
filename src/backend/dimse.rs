@@ -20,7 +20,7 @@ use dicom_object::InMemDicomObject;
 use dicom_transfer_syntax_registry::entries::IMPLICIT_VR_LITTLE_ENDIAN;
 use dicom_ul::association::{CloseSocket, SyncAssociation};
 use dicom_ul::ClientAssociation;
-use tokio::sync::{mpsc, Semaphore};
+use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 
 use crate::config::{aet_implied_port, DimseClientConfig, RetrieveMethod};
 use crate::dimse::scu::{
@@ -51,11 +51,40 @@ impl From<CGetResult> for InstanceData {
     }
 }
 
+/// Take an outbound-association permit, giving up after
+/// `acquire_timeout_secs`.
+///
+/// A permit is held for a whole operation — including an entire C-GET/C-MOVE
+/// transfer — so a queued caller can otherwise wait for minutes with no way to
+/// surface back-pressure. Failing with a clear error lets the frontend answer
+/// the peer instead of hanging.
+///
+/// Unlike the DICOMWeb retrieve pool, this one needs no fair-share leases: each
+/// operation takes exactly one permit, so FIFO already shares it evenly between
+/// operations. Only the unbounded wait needed fixing.
+async fn acquire_permit(
+    config: &DimseClientConfig,
+    semaphore: &Arc<Semaphore>,
+) -> Result<OwnedSemaphorePermit> {
+    let acquire = Arc::clone(semaphore).acquire_owned();
+    match config.acquire_timeout() {
+        Some(limit) => tokio::time::timeout(limit, acquire)
+            .await
+            .map_err(|_| anyhow!(
+                "timed out after {}s waiting for an outbound DIMSE association                  (all {} in use)",
+                limit.as_secs(),
+                config.max_connections,
+            ))?
+            .map_err(|e| anyhow!("connection semaphore closed: {e}")),
+        None => acquire.await.map_err(|e| anyhow!("connection semaphore closed: {e}")),
+    }
+}
+
 pub(super) async fn echo(
     config: &Arc<DimseClientConfig>,
     semaphore: &Arc<Semaphore>,
 ) -> Result<()> {
-    let _permit = semaphore.acquire().await?;
+    let _permit = acquire_permit(config, semaphore).await?;
     let cfg = Arc::clone(config);
     tokio::task::spawn_blocking(move || -> Result<()> {
         if cfg.use_tls_enabled() {
@@ -74,7 +103,7 @@ pub(super) async fn find(
     query: &FindQuery,
     token: Option<&str>,
 ) -> Result<Vec<InMemDicomObject>> {
-    let permit = Arc::clone(semaphore).acquire_owned().await?;
+    let permit = acquire_permit(config, semaphore).await?;
     let cfg = Arc::clone(config);
     let tok = token.map(String::from);
     // Re-encode identifier to IMPLICIT_VR_LE bytes for execute_cfind.
@@ -99,7 +128,7 @@ pub(super) async fn retrieve(
     id: &InstanceId,
     token: Option<&str>,
 ) -> Result<mpsc::Receiver<Result<InstanceData>>> {
-    let permit = Arc::clone(semaphore).acquire_owned().await?;
+    let permit = acquire_permit(config, semaphore).await?;
     let cfg = Arc::clone(config);
     let tok = token.map(String::from);
     let id_bytes = instance_id_to_bytes(id);
@@ -164,9 +193,9 @@ pub(super) async fn store_batch(
         (0..n).map(|_| Err(anyhow!("{msg}"))).collect()
     };
 
-    let _permit = match semaphore.acquire().await {
+    let _permit = match acquire_permit(config, semaphore).await {
         Ok(p) => p,
-        Err(e) => return all_err(format!("connection semaphore closed: {e}")),
+        Err(e) => return all_err(e.to_string()),
     };
     let cfg = Arc::clone(config);
     let tok = token.map(String::from);
@@ -243,7 +272,7 @@ pub(super) async fn store(
     instance: &InstanceData,
     token: Option<&str>,
 ) -> Result<()> {
-    let _permit = semaphore.acquire().await?;
+    let _permit = acquire_permit(config, semaphore).await?;
     let cfg = Arc::clone(config);
     let tok = token.map(String::from);
     let sop_classes = vec![(

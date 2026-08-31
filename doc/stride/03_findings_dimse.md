@@ -51,7 +51,9 @@ The gateway does not emit DICOM Audit Trail messages (PS3.15 chapter 12 / IHE AT
 
 `max_associations` (in `[frontend.scp]`) caps total concurrent associations, mitigating `D3` and `D12` at the process level. On its own it did not distinguish a single misbehaving peer from many well-behaved ones, so a noisy caller could crowd out legitimate traffic.
 
-`max_associations_per_peer` adds a second cap keyed on source IP, evaluated *before* the global one, defaulting to a quarter of `max_associations`. A peer at its own cap is rejected with A-ASSOCIATE-RJ (Local Limit Exceeded) while slots remain for everyone else.
+`max_associations_per_peer` adds a second cap keyed on source IP, evaluated *before* the global one. A peer at its own cap is rejected with A-ASSOCIATE-RJ (Local Limit Exceeded) while slots remain for everyone else.
+
+The cap is elastic by default: `max_associations` divided by the number of peers currently connected. A fixed fraction was tried first and rejected — it throttles the ordinary single-client case, which is precisely the case that should run at full speed. DICOM viewers routinely open one association per image and fan out an entire series at once, so a fixed quarter-share rejects most of a normal burst on an otherwise idle gateway.
 
 Two limits remain:
 

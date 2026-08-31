@@ -66,11 +66,11 @@ pub async fn run(
     let semaphore = Arc::new(Semaphore::new(config.frontend.scp.max_associations));
     // Second, per-source-IP cap: the global semaphore bounds the process but
     // lets one caller take every slot, so a noisy AE could lock out all others.
-    let peers = PeerLimiter::new(config.frontend.scp.effective_max_associations_per_peer());
+    let peers = PeerLimiter::new(config.frontend.scp.peer_cap());
     let idle_timeout = config.frontend.scp.idle_timeout();
     info!(
         max_associations = config.frontend.scp.max_associations,
-        max_per_peer = peers.max_per_peer(),
+        per_peer = ?config.frontend.scp.peer_cap(),
         idle_timeout_secs = config.frontend.scp.idle_timeout_secs,
         "SCP admission limits"
     );
@@ -111,7 +111,7 @@ pub async fn run(
                             None => {
                                 warn!(
                                     peer = %peer_addr,
-                                    max_per_peer = peers.max_per_peer(),
+                                    cap_now = peers.current_cap_for(peer_addr.ip()),
                                     "Per-peer association limit reached, sending A-ASSOCIATE-RJ"
                                 );
                                 tokio::task::spawn_blocking(move || reject_connection(std_stream));

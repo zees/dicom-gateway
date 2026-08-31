@@ -34,7 +34,11 @@ impl ConfigApp {
             backend: BackendEdit::default(),
             dw_backend: DicomWebBackendEdit::default(),
             archive: ArchiveEdit { accept_any_aet: true, allow_delete: true, ..Default::default() },
-            dimse_client: DimseClientEdit { max_connections: "10".into(), ..Default::default() },
+            dimse_client: DimseClientEdit {
+                max_connections: "10".into(),
+                acquire_timeout_secs: "300".into(),
+                ..Default::default()
+            },
             move_destinations: vec![],
             log: LogEdit { level: 2, ..Default::default() },
             auth: AuthEdit::default(),
@@ -64,7 +68,11 @@ impl ConfigApp {
             backend: BackendEdit::default(),
             dw_backend: DicomWebBackendEdit::default(),
             archive: ArchiveEdit { accept_any_aet: true, allow_delete: true, ..Default::default() },
-            dimse_client: DimseClientEdit { max_connections: "10".into(), ..Default::default() },
+            dimse_client: DimseClientEdit {
+                max_connections: "10".into(),
+                acquire_timeout_secs: "300".into(),
+                ..Default::default()
+            },
             move_destinations: vec![],
             log: LogEdit { level: 2, ..Default::default() },
             auth: AuthEdit::default(),
@@ -231,6 +239,11 @@ impl ConfigApp {
                     .as_ref()
                     .map(|c| c.max_parallel_connections.to_string())
                     .unwrap_or_else(|| "20".to_string());
+                self.dw_backend.acquire_timeout_secs = cfg
+                    .dicomweb
+                    .as_ref()
+                    .map(|c| c.acquire_timeout_secs.to_string())
+                    .unwrap_or_else(|| "300".to_string());
 
                 // Archive backend
                 if let Some(arc) = &cfg.archive {
@@ -250,6 +263,7 @@ impl ConfigApp {
                     self.dimse_client.calling_aet = dc.calling_ae_title.clone();
                     self.dimse_client.called_aet = dc.called_ae_title.clone();
                     self.dimse_client.max_connections = dc.max_connections.to_string();
+                    self.dimse_client.acquire_timeout_secs = dc.acquire_timeout_secs.to_string();
                     self.dimse_client.retrieve_method = match dc.retrieve_method {
                         RetrieveMethod::CGet => 0,
                         RetrieveMethod::CMove => 1,
@@ -436,9 +450,15 @@ impl ConfigApp {
                     } else {
                         t.remove("max_parallel_connections");
                     }
+                    if let Ok(s) = self.dw_backend.acquire_timeout_secs.trim().parse::<i64>() {
+                        t["acquire_timeout_secs"] = value(s);
+                    } else {
+                        t.remove("acquire_timeout_secs");
+                    }
                 } else {
                     t.remove("parallel_retrieve_threshold");
                     t.remove("max_parallel_connections");
+                    t.remove("acquire_timeout_secs");
                 }
             }
             _ => { doc.remove("dicomweb"); }
@@ -488,6 +508,9 @@ impl ConfigApp {
                 t["calling_ae_title"] = value(self.dimse_client.calling_aet.trim());
                 t["called_ae_title"] = value(self.dimse_client.called_aet.trim());
                 if let Ok(p) = self.dimse_client.max_connections.trim().parse::<i64>() { t["max_connections"] = value(p); }
+                if let Ok(s) = self.dimse_client.acquire_timeout_secs.trim().parse::<i64>() {
+                    t["acquire_timeout_secs"] = value(s);
+                }
                 t["retrieve_method"] = value(RETRIEVE_METHODS[self.dimse_client.retrieve_method]);
                 t["use_tls"] = value(self.dimse_client.use_tls);
                 set_optional_str(t, "move_aet", &self.dimse_client.move_aet);
