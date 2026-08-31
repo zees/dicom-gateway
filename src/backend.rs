@@ -96,6 +96,12 @@ pub enum Backend {
         /// Shared HTTP client (same pool as the QIDO/WADO/STOW clients);
         /// used directly for the echo health check.
         http: reqwest::Client,
+        /// Process-wide cap on concurrent instance-level WADO-RS GETs issued by
+        /// the parallel retrieve path. Built once per backend so
+        /// `max_parallel_connections` bounds the whole gateway; a per-call
+        /// semaphore would let N concurrent retrieves fan out to
+        /// N x max_parallel_connections in-flight requests.
+        retrieve_sem: Arc<Semaphore>,
     },
     /// Reach a PACS via DIMSE SCU (used by DICOMWeb HTTP frontend or DIMSE SCP proxy).
     Dimse {
@@ -179,8 +185,8 @@ impl BackendTrait for Backend {
 
     async fn retrieve(&self, id: &InstanceId, token: Option<&str>) -> Result<mpsc::Receiver<Result<InstanceData>>> {
         match self {
-            Backend::DicomWeb { config, qido, wado, .. } =>
-                dicomweb::retrieve(config, qido, wado, id, token).await,
+            Backend::DicomWeb { config, qido, wado, retrieve_sem, .. } =>
+                dicomweb::retrieve(config, qido, wado, retrieve_sem, id, token).await,
             Backend::Dimse { config, semaphore } => dimse::retrieve(config, semaphore, id, token).await,
             Backend::LocalArchive(store) => archive::retrieve(store, id).await,
             #[cfg(test)]

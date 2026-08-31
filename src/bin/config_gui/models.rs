@@ -21,6 +21,9 @@ pub struct ScpEdit {
     pub port: String,
     pub max_pdu: String,
     pub max_assoc: String,
+    /// Empty string = key absent, i.e. derive a quarter of `max_assoc`; `0` disables the cap.
+    pub max_assoc_per_peer: String,
+    pub idle_timeout_secs: String,
 }
 
 #[derive(Default)]
@@ -28,6 +31,10 @@ pub struct FrontendEdit {
     pub mode: usize, // 0=dimse 1=dicomweb 2=both
     pub bind_addr: String,
     pub path: String,
+    pub max_concurrent_requests: String,
+    /// Empty string = key absent, i.e. derive a quarter of `max_concurrent_requests`;
+    /// `0` disables the per-client cap.
+    pub max_concurrent_requests_per_client: String,
     pub tls_version_mode: usize, // 0=tls13 1=tls13_fallback_tls12 2=tls12
     pub tls_dimse_enabled: bool,
     pub tls_dicomweb_enabled: bool,

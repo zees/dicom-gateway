@@ -121,6 +121,7 @@ pub(super) async fn retrieve(
     config: &Arc<DicomWebConfig>,
     qido: &Arc<QidoClient>,
     wado: &Arc<WadoClient>,
+    retrieve_sem: &Arc<Semaphore>,
     id: &InstanceId,
     token: Option<&str>,
 ) -> Result<mpsc::Receiver<Result<InstanceData>>> {
@@ -128,7 +129,7 @@ pub(super) async fn retrieve(
     // and issue concurrent instance-level WADO-RS GETs.
     if let InstanceId::Series { study_uid, series_uid } = id
         && let Some(threshold) = config.parallel_retrieve_threshold {
-            let max_conn = config.max_parallel_connections;
+            let buffer = config.max_parallel_connections;
             match qido_instances_for(qido, id, token).await {
                 Err(e) => warn!(
                     error = %e,
@@ -141,7 +142,8 @@ pub(super) async fn retrieve(
                         study_uid.clone(),
                         series_uid.clone(),
                         sop_uids,
-                        max_conn,
+                        Arc::clone(retrieve_sem),
+                        buffer,
                         token.map(String::from),
                     ));
                 }
@@ -178,23 +180,25 @@ pub(super) async fn store(
 
 /// Retrieve a set of instances in parallel, each via a dedicated WADO-RS instance-level GET.
 ///
-/// Concurrency is bounded by `max_connections` via a semaphore. Each instance
-/// is sent into the returned channel as soon as its download completes, so the
-/// consumer overlaps DIMSE sub-ops with the remaining downloads; completion
-/// order is not preserved. Instance errors are delivered as channel items,
-/// consistent with the serial path. The channel closes once every download
-/// task has finished (all senders dropped).
+/// Concurrency is bounded by the caller-supplied `sem`, which is shared by every
+/// retrieve on this backend so `max_parallel_connections` caps the gateway as a
+/// whole rather than each request individually. Each instance is sent into the
+/// returned channel as soon as its download completes, so the consumer overlaps
+/// DIMSE sub-ops with the remaining downloads; completion order is not
+/// preserved. Instance errors are delivered as channel items, consistent with
+/// the serial path. The channel closes once every download task has finished
+/// (all senders dropped).
 fn retrieve_series_parallel(
     wado: Arc<WadoClient>,
     study_uid: String,
     series_uid: String,
     sop_uids: Vec<String>,
-    max_connections: usize,
+    sem: Arc<Semaphore>,
+    buffer: usize,
     token: Option<String>,
 ) -> mpsc::Receiver<Result<InstanceData>> {
-    let max_connections = max_connections.max(1);
-    let sem = Arc::new(Semaphore::new(max_connections));
-    let (tx, rx) = mpsc::channel(max_connections);
+    // The channel buffer stays request-local; only the permits are shared.
+    let (tx, rx) = mpsc::channel(buffer.max(1));
 
     for sop_uid in sop_uids {
         let wado = Arc::clone(&wado);
@@ -205,7 +209,7 @@ fn retrieve_series_parallel(
         let tx = tx.clone();
         tokio::spawn(async move {
             // Hold the permit across the send: this bounds instances held in
-            // memory (in-flight downloads + channel buffer) to ~2×max_connections
+            // memory (in-flight downloads + channel buffer) to ~2×max_parallel_connections
             // when the consumer is slower than the downloads.
             let Ok(_permit) = sem.acquire_owned().await else {
                 return; // semaphore closed — receiver is gone too
@@ -318,6 +322,7 @@ mod tests {
         let config = Arc::new(test_cfg(format!("http://{addr}"), None));
         let qido = Arc::new(QidoClient::new(&config));
         let wado = Arc::new(WadoClient::new(&config));
+        let sem = Arc::new(Semaphore::new(config.max_parallel_connections));
         let id = InstanceId::Series {
             study_uid: "S1".to_string(),
             series_uid: "SE1".to_string(),
@@ -325,7 +330,7 @@ mod tests {
         // The timeout covers `retrieve` as well: the pre-streaming code drained
         // the full response inside `retrieve`, before handing out the receiver.
         let (mut rx, first) = tokio::time::timeout(Duration::from_secs(5), async {
-            let mut rx = retrieve(&config, &qido, &wado, &id, None).await.unwrap();
+            let mut rx = retrieve(&config, &qido, &wado, &sem, &id, None).await.unwrap();
             let first = rx.recv().await;
             (rx, first)
         })
@@ -372,11 +377,12 @@ mod tests {
         let config = Arc::new(test_cfg(server.uri(), Some(2))); // threshold met by 2 instances
         let qido = Arc::new(QidoClient::new(&config));
         let wado = Arc::new(WadoClient::new(&config));
+        let sem = Arc::new(Semaphore::new(config.max_parallel_connections));
         let id = InstanceId::Series {
             study_uid: "S1".to_string(),
             series_uid: "SE1".to_string(),
         };
-        let mut rx = retrieve(&config, &qido, &wado, &id, None).await.unwrap();
+        let mut rx = retrieve(&config, &qido, &wado, &sem, &id, None).await.unwrap();
 
         let mut uids = Vec::new();
         while let Some(item) = rx.recv().await {

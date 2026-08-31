@@ -20,6 +20,7 @@ use tracing::{error, info, warn};
 
 use crate::{
     backend::Backend,
+    limits::PeerLimiter,
     config::Config,
     frontend_tls::{self, FrontendListener, ServerTls},
     tui::GatewayState,
@@ -63,6 +64,16 @@ pub async fn run(
     };
     let config = Arc::new(config);
     let semaphore = Arc::new(Semaphore::new(config.frontend.scp.max_associations));
+    // Second, per-source-IP cap: the global semaphore bounds the process but
+    // lets one caller take every slot, so a noisy AE could lock out all others.
+    let peers = PeerLimiter::new(config.frontend.scp.effective_max_associations_per_peer());
+    let idle_timeout = config.frontend.scp.idle_timeout();
+    info!(
+        max_associations = config.frontend.scp.max_associations,
+        max_per_peer = peers.max_per_peer(),
+        idle_timeout_secs = config.frontend.scp.idle_timeout_secs,
+        "SCP admission limits"
+    );
 
     loop {
         tokio::select! {
@@ -82,6 +93,31 @@ pub async fn run(
                             error!(peer = %peer_addr, error = %e, "Failed to set blocking mode");
                             continue;
                         }
+                        // Inactivity guard. A read timeout only fires while the
+                        // gateway is actually waiting for peer data, so it never
+                        // interrupts an active transfer — but it does reclaim the
+                        // association slot from a peer that connects and goes
+                        // silent, or that never sends A-ASSOCIATE-RQ at all.
+                        if let Some(idle) = idle_timeout
+                            && let Err(e) = std_stream.set_read_timeout(Some(idle)) {
+                                warn!(peer = %peer_addr, error = %e,
+                                      "Failed to set association idle timeout");
+                            }
+
+                        // Per-peer cap first: rejecting the over-eager caller here
+                        // is what keeps slots available for everyone else.
+                        let peer_slot = match peers.try_admit(peer_addr.ip()) {
+                            Some(slot) => slot,
+                            None => {
+                                warn!(
+                                    peer = %peer_addr,
+                                    max_per_peer = peers.max_per_peer(),
+                                    "Per-peer association limit reached, sending A-ASSOCIATE-RJ"
+                                );
+                                tokio::task::spawn_blocking(move || reject_connection(std_stream));
+                                continue;
+                            }
+                        };
 
                         let permit = match Arc::clone(&semaphore).try_acquire_owned() {
                             Ok(p) => p,
@@ -103,6 +139,7 @@ pub async fn run(
 
                         tokio::spawn(async move {
                             let _permit = permit;
+                            let _peer_slot = peer_slot;
                             if let Err(e) = handle_connection(std_stream, &config, &backend, tls, guard).await {
                                 error!(peer = %peer_addr, error = %e, "Connection handler error");
                             }

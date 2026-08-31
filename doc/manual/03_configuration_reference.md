@@ -35,6 +35,8 @@ Used when `frontend.mode = "dimse"` or `"both"`.
 | `port` | integer | `11112` | Listener TCP port (2762 is the IANA well-known port for DICOM-TLS) |
 | `max_pdu_length` | integer | `262144` | Maximum PDU size in bytes |
 | `max_associations` | integer | `10` | Maximum concurrent associations |
+| `max_associations_per_peer` | integer | quarter of `max_associations`, at least 1 | Maximum concurrent associations from a single source IP. Stops one busy caller from consuming every slot. `0` disables the cap. |
+| `idle_timeout_secs` | integer | `300` | Close an association after this long with no inbound data. Only counts time spent waiting for the peer, so active transfers are never cut off. `0` disables the timeout. |
 
 ## `[frontend.dicomweb]` — DICOMWeb HTTP frontend
 
@@ -45,6 +47,8 @@ Required when `frontend.mode = "dicom_web"` or `"both"`.
 | `bind_addr` | string | `"0.0.0.0:8080"` | Bind address and port |
 | `path` | string | `"/dicomweb"` | URL path prefix |
 | `send_request_ttl_secs` | integer | `3600` | Seconds a completed SEND-RS transaction remains queryable before returning 410 Gone; active (Pending) transactions are never expired |
+| `max_concurrent_requests` | integer | `100` | HTTP requests handled at once. Requests above the cap are answered `503 Service Unavailable` with `Retry-After: 1` instead of being queued, so callers back off rather than piling work onto the much smaller backend connection pool. `0` disables the cap. |
+| `max_concurrent_requests_per_client` | integer | quarter of `max_concurrent_requests`, at least 1 | Concurrent requests allowed from a single source IP, so one client cannot consume the whole request budget. `0` disables the per-client cap. Ignored when `max_concurrent_requests = 0`. |
 
 ---
 
@@ -66,6 +70,8 @@ Required when `backend.mode = "dicom_web"`.
 | `tls_ca_cert` | path | — | Custom CA certificate (default: OS trust store) |
 | `tls_client_cert` | path | — | Client certificate for mutual TLS |
 | `tls_client_key` | path | — | Private key for the client certificate |
+| `parallel_retrieve_threshold` | integer | — | Instances in a series needed before retrieval switches from one series-level WADO-RS GET to concurrent instance-level GETs. Absent = always serial. |
+| `max_parallel_connections` | integer | `20` | Ceiling on concurrent WADO-RS GETs. Process-wide: the cap is shared by every retrieve in flight, not applied per request. Ignored when `parallel_retrieve_threshold` is absent. |
 
 ## `[dimse_client]` — DIMSE SCU backend
 
@@ -77,7 +83,7 @@ Required when `backend.mode = "dimse"`.
 | `port` | integer | — | Target PACS TCP port |
 | `calling_ae_title` | string | — | Local AE title for outbound connections |
 | `called_ae_title` | string | — | Remote PACS AE title |
-| `max_connections` | integer | `10` | Maximum concurrent connections |
+| `max_connections` | integer | `10` | Maximum concurrent connections. A permit is held for the whole operation — including an entire C-GET/C-MOVE transfer — and callers queue rather than fail when the pool is full. |
 | `use_tls` | bool | auto | Explicitly enable/disable TLS (default: inferred from presence of TLS fields) |
 | `tls_server_name` | string | — | SNI hostname; presence enables DICOM-TLS |
 | `tls_ca_cert` | path | — | Custom CA certificate (default: OS trust store) |

@@ -16,7 +16,7 @@ use dicom_gateway::config::{self, BackendMode, FhirMode, FrontendClientAuthMode,
 use toml_edit::{value, Array, DocumentMut, Item, Table};
 use super::models::*;
 use super::utils::{
-    set_optional_str, extract_host_from_bind_addr, merge_csv_values,
+    set_optional_int, set_optional_str, extract_host_from_bind_addr, merge_csv_values,
     create_self_signed_cert_and_key, normalize_dicomweb_endpoint, compose_dicomweb_base_url,
     split_dicomweb_base_url,
 };
@@ -91,6 +91,9 @@ impl ConfigApp {
                 self.scp.port = cfg.frontend.scp.port.to_string();
                 self.scp.max_pdu = cfg.frontend.scp.max_pdu_length.to_string();
                 self.scp.max_assoc = cfg.frontend.scp.max_associations.to_string();
+                self.scp.max_assoc_per_peer = cfg.frontend.scp.max_associations_per_peer
+                    .map(|n| n.to_string()).unwrap_or_default();
+                self.scp.idle_timeout_secs = cfg.frontend.scp.idle_timeout_secs.to_string();
 
                 // Frontend
                 self.frontend.mode = match cfg.frontend.mode {
@@ -102,6 +105,12 @@ impl ConfigApp {
                     .as_ref().map(|c| c.bind_addr.clone()).unwrap_or_default();
                 self.frontend.path = cfg.frontend.dicomweb
                     .as_ref().map(|c| c.path.clone()).unwrap_or_else(|| "/dicomweb".to_string());
+                self.frontend.max_concurrent_requests = cfg.frontend.dicomweb
+                    .as_ref().map(|c| c.max_concurrent_requests.to_string())
+                    .unwrap_or_else(|| "100".to_string());
+                self.frontend.max_concurrent_requests_per_client = cfg.frontend.dicomweb
+                    .as_ref().and_then(|c| c.max_concurrent_requests_per_client.map(|n| n.to_string()))
+                    .unwrap_or_default();
                 self.frontend.tls_version_mode = match cfg.frontend.tls_version_mode {
                     FrontendTlsVersionMode::Tls13 => 0,
                     FrontendTlsVersionMode::Tls13WithFallback12 => 1,
@@ -336,6 +345,13 @@ impl ConfigApp {
                 if let Ok(p) = self.scp.port.trim().parse::<i64>() { st["port"] = value(p); }
                 if let Ok(p) = self.scp.max_pdu.trim().parse::<i64>() { st["max_pdu_length"] = value(p); }
                 if let Ok(p) = self.scp.max_assoc.trim().parse::<i64>() { st["max_associations"] = value(p); }
+                // Blank means "let the gateway derive it" — write no key at all,
+                // so the file keeps tracking `max_associations` instead of
+                // pinning whatever the derived value happened to be today.
+                set_optional_int(st, "max_associations_per_peer", &self.scp.max_assoc_per_peer);
+                if let Ok(p) = self.scp.idle_timeout_secs.trim().parse::<i64>() {
+                    st["idle_timeout_secs"] = value(p);
+                }
             }
 
             let has_dw = self.frontend.mode == 1 || self.frontend.mode == 2;
@@ -348,6 +364,14 @@ impl ConfigApp {
                     if trimmed.is_empty() { "/dicomweb" } else { trimmed }
                 };
                 dt["path"] = value(dicomweb_path);
+                if let Ok(n) = self.frontend.max_concurrent_requests.trim().parse::<i64>() {
+                    dt["max_concurrent_requests"] = value(n);
+                }
+                set_optional_int(
+                    dt,
+                    "max_concurrent_requests_per_client",
+                    &self.frontend.max_concurrent_requests_per_client,
+                );
             } else {
                 t.remove("dicomweb");
             }

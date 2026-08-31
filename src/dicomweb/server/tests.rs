@@ -7,7 +7,7 @@ use crate::app_state::AppState;
 use crate::backend::{Backend, InstanceData};
 use crate::tui::state::{GatewayConfig, GatewayState};
 
-use super::build_router;
+use super::{build_router, RequestLimits};
 
 const CT_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.2";
 const IMPLICIT_VR_LE: &str = "1.2.840.10008.1.2";
@@ -42,7 +42,7 @@ async fn start_test_server(
         fhir_remote_endpoint: None,
     });
     let state = Arc::new(AppState::new(backend, gateway, None, 3600));
-    let router = build_router(state, "/dicomweb", None);
+    let router = build_router(state, "/dicomweb", None, None);
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -591,7 +591,7 @@ async fn wado_streams_first_part_before_backend_completes() {
         fhir_remote_endpoint: None,
     });
     let state = Arc::new(AppState::new(backend, gateway, None, 3600));
-    let router = build_router(state, "/dicomweb", None);
+    let router = build_router(state, "/dicomweb", None, None);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
     let handle = tokio::spawn(async move {
@@ -661,7 +661,7 @@ async fn start_archive_test_server(
         fhir_remote_endpoint: None,
     });
     let state = Arc::new(AppState::new(backend, gateway, None, 3600).with_allow_delete(allow_delete));
-    let router = build_router(state, "/dicomweb", None);
+    let router = build_router(state, "/dicomweb", None, None);
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -825,7 +825,7 @@ async fn start_fhir_test_server(
         fhir_remote_endpoint: None,
     });
     let state = Arc::new(AppState::new(backend, gateway, None, 3600));
-    let router = build_router(state, "/dicomweb", Some(fhir_mount));
+    let router = build_router(state, "/dicomweb", Some(fhir_mount), None);
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1058,5 +1058,117 @@ async fn fhir_subscription_list_supports_count_and_fullurl() {
     assert_eq!(full_url, &format!("{base}/fhir/Subscription/{id}"));
     let read = client().get(full_url).send().await.unwrap();
     assert_eq!(read.status().as_u16(), 200);
+    handle.abort();
+}
+
+
+// ── Load shedding ─────────────────────────────────────────────────────────────
+
+/// Start a server whose only distinguishing feature is its request caps.
+async fn start_limited_server(
+    limits: Arc<RequestLimits>,
+) -> (String, tokio::task::JoinHandle<()>) {
+    let backend = Backend::Test {
+        echo_ok: true,
+        find_result: Arc::new(Mutex::new(Vec::new())),
+        find_fail: false,
+        retrieve_result: Arc::new(Mutex::new(Vec::new())),
+        store_calls: Arc::new(Mutex::new(Vec::new())),
+        retrieve_stream: Arc::new(Mutex::new(None)),
+    };
+    let gateway = GatewayState::new(GatewayConfig {
+        config_name: "test".to_string(),
+        dimse_scp: None,
+        dicomweb_frontend: None,
+        dicomweb_frontend_path: None,
+        dimse_tls: false,
+        dicomweb_tls: false,
+        frontend_tls_cert: None,
+        dimse_scu: None,
+        dicomweb_backend: None,
+        archive: None,
+        auth_enabled: false,
+        fhir_frontend_path: None,
+        fhir_remote_endpoint: None,
+    });
+    let state = Arc::new(AppState::new(backend, gateway, None, 3600));
+    let router = build_router(state, "/dicomweb", None, Some(limits));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://127.0.0.1:{}", addr.port());
+    let handle = tokio::spawn(async move {
+        axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>())
+            .await
+            .unwrap();
+    });
+    (base_url, handle)
+}
+
+#[tokio::test]
+async fn global_limit_sheds_with_503_and_retry_after() {
+    let limits = Arc::new(RequestLimits {
+        global: Arc::new(tokio::sync::Semaphore::new(1)),
+        per_client: None,
+    });
+    // Occupy the only slot, standing in for a request already in flight.
+    let held = Arc::clone(&limits.global).try_acquire_owned().unwrap();
+
+    let (base, handle) = start_limited_server(Arc::clone(&limits)).await;
+    let resp = client().get(format!("{base}/health")).send().await.unwrap();
+    assert_eq!(resp.status().as_u16(), 503, "request over the cap must be shed");
+    assert_eq!(
+        resp.headers().get("retry-after").and_then(|v| v.to_str().ok()),
+        Some("1"),
+        "a shed request must tell the client when to retry"
+    );
+
+    // Freeing the slot restores service — the cap sheds, it does not latch.
+    drop(held);
+    let resp = client().get(format!("{base}/health")).send().await.unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    handle.abort();
+}
+
+#[tokio::test]
+async fn per_client_limit_sheds_independently_of_the_global_cap() {
+    let limits = Arc::new(RequestLimits {
+        // Global cap wide open, so only the per-client cap can reject.
+        global: Arc::new(tokio::sync::Semaphore::new(64)),
+        per_client: Some(crate::limits::PeerLimiter::new(1)),
+    });
+    let held = limits
+        .per_client
+        .as_ref()
+        .unwrap()
+        .try_admit("127.0.0.1".parse().unwrap())
+        .unwrap();
+
+    let (base, handle) = start_limited_server(Arc::clone(&limits)).await;
+    let resp = client().get(format!("{base}/health")).send().await.unwrap();
+    assert_eq!(resp.status().as_u16(), 503, "this client is already at its cap");
+
+    drop(held);
+    let resp = client().get(format!("{base}/health")).send().await.unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    handle.abort();
+}
+
+#[tokio::test]
+async fn requests_below_the_cap_are_untouched() {
+    let limits = RequestLimits::from_config(&crate::config::DicomWebFrontendConfig {
+        bind_addr: "127.0.0.1:0".to_string(),
+        path: "/dicomweb".to_string(),
+        send_request_ttl_secs: 3600,
+        max_concurrent_requests: 8,
+        max_concurrent_requests_per_client: None,
+    })
+    .expect("a positive cap yields limits");
+
+    let (base, handle) = start_limited_server(limits).await;
+    for _ in 0..4 {
+        let resp = client().get(format!("{base}/health")).send().await.unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+    }
     handle.abort();
 }

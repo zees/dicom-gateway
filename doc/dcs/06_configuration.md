@@ -39,6 +39,8 @@ The gateway is configured via a TOML file (default: `config.toml`). Run with `--
 | SCP port | `frontend.scp.port` | integer | `11112` | TCP port |
 | Max PDU length | `frontend.scp.max_pdu_length` | integer | `262144` | Maximum PDU size in bytes |
 | Max associations | `frontend.scp.max_associations` | integer | `10` | Max concurrent inbound associations |
+| Max associations per peer | `frontend.scp.max_associations_per_peer` | integer | `max_associations / 4` (min 1) | Max concurrent associations from one source IP; `0` disables the cap |
+| Association idle timeout | `frontend.scp.idle_timeout_secs` | integer | `300` | Close an association after this many seconds without inbound data; `0` disables |
 
 ### 6.2.7 Query/Retrieve Service Configuration
 
@@ -122,6 +124,8 @@ send_rs_url = "https://remote.pacs.example.org/wado/studies"
 |-----------|----------|------|---------|-------------|
 | Bind address | `frontend.dicomweb.bind_addr` | string | `"0.0.0.0:8080"` | HTTP server bind address:port |
 | Base path | `frontend.dicomweb.path` | string | `"/dicomweb"` | URL prefix for all DICOMWeb endpoints |
+| Max concurrent requests | `frontend.dicomweb.max_concurrent_requests` | integer | `100` | In-flight HTTP requests handled at once; excess requests get `503` with `Retry-After`. `0` disables the cap |
+| Max concurrent requests per client | `frontend.dicomweb.max_concurrent_requests_per_client` | integer | `max_concurrent_requests / 4` (min 1) | In-flight HTTP requests per source IP; `0` disables the per-client cap |
 
 **User Agent (backend client — `backend.mode = "dicomweb"`):**
 
@@ -133,6 +137,8 @@ send_rs_url = "https://remote.pacs.example.org/wado/studies"
 | TLS CA cert | `dicomweb.tls_ca_cert` | path | Custom PEM CA certificate |
 | TLS client cert | `dicomweb.tls_client_cert` | path | PEM client certificate for mTLS |
 | TLS client key | `dicomweb.tls_client_key` | path | PEM private key for mTLS |
+| Parallel retrieve threshold | `dicomweb.parallel_retrieve_threshold` | integer | Instances in a series needed to switch to parallel instance-level WADO-RS GETs; absent = always serial |
+| Max parallel connections | `dicomweb.max_parallel_connections` | integer | Process-wide cap on concurrent WADO-RS GETs across all parallel retrieves (default `20`) |
 
 #### 6.3.2.2 Store Transaction (STOW-RS) Configuration
 

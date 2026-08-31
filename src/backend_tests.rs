@@ -3,6 +3,7 @@ use std::sync::Arc;
 use dicom_core::{DataElement, PrimitiveValue, Tag, VR};
 use dicom_object::InMemDicomObject;
 use dicom_transfer_syntax_registry::entries::IMPLICIT_VR_LITTLE_ENDIAN;
+use tokio::sync::Semaphore;
 use wiremock::matchers::{header_regex, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -35,6 +36,7 @@ fn dicomweb_backend(cfg: &DicomWebConfig) -> Backend {
         wado: Arc::new(WadoClient::with_client(cfg, http.clone())),
         stow: Arc::new(StowClient::with_client(cfg, http.clone())),
         http,
+        retrieve_sem: Arc::new(Semaphore::new(cfg.max_parallel_connections.max(1))),
     }
 }
 

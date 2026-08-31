@@ -26,12 +26,14 @@ The SCP processes one DIMSE command at a time per association. Multiple concurre
 2. Repeat: receive and dispatch DIMSE command until A-RELEASE-RQ or A-ABORT.
 3. On A-RELEASE-RQ: send A-RELEASE-RP and close.
 4. On internal error: send A-ABORT and close.
+5. On idle timeout (`idle_timeout_secs` elapsed with no inbound data): send A-ABORT and close. The timeout only runs while the SCP is waiting for peer data, so it never interrupts an active transfer.
 
 #### 7.2.1.2 Association Parameters of DICOM-GATEWAY-SCP
 
 **Association Acceptance Policy:**
 - Any calling AE title is accepted (configurable allowlist in archive mode; see 6.2.7).
-- A-ASSOCIATE-RJ (Reason: Local Limit Exceeded) is sent if `max_associations` is exceeded.
+- A-ASSOCIATE-RJ (Reason: Local Limit Exceeded) is sent if `max_associations` is exceeded, or if the requesting source IP already holds `max_associations_per_peer` associations. The per-peer cap is evaluated first, so one caller cannot exhaust the global pool and starve other AEs.
+- The per-peer cap is keyed on source IP, not calling AE title: the association slot is claimed before the A-ASSOCIATE-RQ is read, so the AE title is not yet known at admission time.
 
 **Proposed/Accepted Presentation Contexts:**
 
@@ -79,7 +81,7 @@ The SCP accepts C-STORE-RQ for any Storage SOP class listed in 9. It forwards th
 #### 7.2.2.1 Sequencing of Real-World Activities
 
 The SCU backend is invoked by the BackendTrait interface. For each invocation, it:
-1. Acquires a connection semaphore permit (max `max_connections` concurrent outbound associations).
+1. Acquires a connection semaphore permit (max `max_connections` concurrent outbound associations). The permit is held for the whole operation, including the full duration of a C-GET/C-MOVE transfer, and callers queue rather than fail when the pool is full.
 2. Opens a new TCP connection and negotiates the association.
 3. Executes the requested DIMSE operation.
 4. Releases the association and the semaphore permit.

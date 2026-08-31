@@ -13,6 +13,7 @@
 use eframe::egui;
 use super::models::*;
 use super::components::{show_archive, show_allowed_callers, show_auth_panel, show_dw_backend, show_dimse_client};
+use super::utils::{derived_quarter, derived_quarter_or_off};
 
 impl eframe::App for ConfigApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -152,7 +153,34 @@ impl eframe::App for ConfigApp {
                             ui.text_edit_singleline(&mut self.scp.max_pdu);
                             ui.end_row();
                             ui.label("Max associations");
-                            ui.text_edit_singleline(&mut self.scp.max_assoc);
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.scp.max_assoc)
+                                        .desired_width(50.0),
+                                );
+                                ui.label("total   Per peer");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.scp.max_assoc_per_peer)
+                                        .desired_width(50.0)
+                                        .hint_text(derived_quarter(&self.scp.max_assoc)),
+                                )
+                                .on_hover_text(
+                                    "Concurrent associations allowed from one source IP, so a busy                                      caller cannot take every slot. Blank = a quarter of the total;                                      0 = no per-peer cap.",
+                                );
+                            });
+                            ui.end_row();
+                            ui.label("Idle timeout");
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.scp.idle_timeout_secs)
+                                        .desired_width(50.0)
+                                        .hint_text("300"),
+                                )
+                                .on_hover_text(
+                                    "Close an association after this many seconds with no inbound                                      data. Only counts time spent waiting for the peer, so active                                      transfers are never cut off. 0 = no timeout.",
+                                );
+                                ui.label("seconds");
+                            });
                             ui.end_row();
                         });
                         // Allowed callers live in [archive] in the TOML but are an SCP access-control concern
@@ -173,6 +201,33 @@ impl eframe::App for ConfigApp {
                                 ui.text_edit_singleline(&mut self.frontend.bind_addr);
                                 ui.label("Path");
                                 ui.text_edit_singleline(&mut self.frontend.path);
+                            });
+                            ui.end_row();
+                            ui.label("Max concurrent requests");
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(
+                                        &mut self.frontend.max_concurrent_requests,
+                                    )
+                                    .desired_width(50.0)
+                                    .hint_text("100"),
+                                )
+                                .on_hover_text(
+                                    "In-flight HTTP requests handled at once. Requests above the                                      cap get 503 with Retry-After instead of queueing. 0 = no cap.",
+                                );
+                                ui.label("total   Per client");
+                                ui.add(
+                                    egui::TextEdit::singleline(
+                                        &mut self.frontend.max_concurrent_requests_per_client,
+                                    )
+                                    .desired_width(50.0)
+                                    .hint_text(derived_quarter_or_off(
+                                        &self.frontend.max_concurrent_requests,
+                                    )),
+                                )
+                                .on_hover_text(
+                                    "Concurrent requests allowed from one source IP. Blank = a                                      quarter of the total; 0 = no per-client cap.",
+                                );
                             });
                             ui.end_row();
                         });

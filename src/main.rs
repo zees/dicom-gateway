@@ -17,6 +17,7 @@ mod error;
 mod dimse;
 mod dicomweb;
 mod frontend_tls;
+mod limits;
 mod archive;
 mod backend;
 mod fhir;
@@ -498,6 +499,11 @@ fn build_scp_backend(config: &config::Config, gateway: &Arc<GatewayState>) -> Re
                 wado: Arc::new(WadoClient::with_client(dw, http.clone())),
                 stow: Arc::new(StowClient::with_client(dw, http.clone())),
                 http,
+                // One semaphore for the whole backend: the parallel retrieve
+                // cap is process-wide, not per request.
+                retrieve_sem: Arc::new(tokio::sync::Semaphore::new(
+                    dw.max_parallel_connections.max(1),
+                )),
             })
         }
         BackendMode::Dimse => {

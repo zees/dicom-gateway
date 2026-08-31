@@ -14,7 +14,7 @@
 
 use std::io::{Read, Write};
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use dicom_core::{header::Header, DataElement, PrimitiveValue, Tag, VR};
 use dicom_encoding::transfer_syntax::TransferSyntaxIndex;
 use dicom_object::InMemDicomObject;
@@ -69,7 +69,9 @@ where
         }
 
         let pdu = assoc.receive()
-            .map_err(|e| anyhow!("PDU receive error: {}", e))?;
+            // `context` rather than a formatted `anyhow!`: the association loop
+            // inspects the source chain to tell an idle timeout from a real fault.
+            .context("PDU receive error")?;
 
         match pdu {
             Pdu::PData { data } => {

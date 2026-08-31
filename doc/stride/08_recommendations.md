@@ -38,7 +38,13 @@ Add `secret_key_file = "/run/secrets/dicom-gateway.key"` and equivalent knobs fo
 
 ### 7. Add inbound request and association limits — [§3](03_findings_dimse.md), [§4](04_findings_dicomweb.md)
 
-Per-AE rate limiting and per-source-IP association limits on the DIMSE SCP; a configurable `max_request_size` on the HTTP frontends; a `max_request_concurrency` to bound per-host thread occupancy. The current `max_associations` is necessary but not sufficient. Closes `D3`, `D12`.
+**Partly implemented.** The DIMSE SCP now enforces a per-source-IP association cap (`max_associations_per_peer`) and an inactivity timeout (`idle_timeout_secs`); the DICOMWeb frontend now enforces global and per-source-IP request concurrency caps (`max_concurrent_requests`, `max_concurrent_requests_per_client`), shedding excess with `503` + `Retry-After` rather than queueing.
+
+Still outstanding for `D3` / `D12`:
+
+- **Per-AE rate limiting.** All current caps bound concurrency, not request rate, so a peer churning short-lived associations or requests stays under them.
+- **A configurable `max_request_size` on the HTTP frontends.** Request bodies are still unbounded.
+- **Identity-keyed rather than IP-keyed limits**, so AEs sharing a proxy do not share a budget.
 
 ### 8. Emit DICOM Audit Trail (or equivalent) for gateway-mediated operations — [§3](03_findings_dimse.md), [§4](04_findings_dicomweb.md)
 

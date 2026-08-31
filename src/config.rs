@@ -170,9 +170,40 @@ pub struct DicomWebFrontendConfig {
     /// After this TTL the GET endpoint returns 410 Gone.  Default: 3600.
     #[serde(default = "default_send_request_ttl_secs")]
     pub send_request_ttl_secs: u64,
+    /// Maximum HTTP requests handled concurrently. Requests beyond the cap are
+    /// answered `503 Service Unavailable` with a `Retry-After` header rather
+    /// than queued, so a client learns to back off instead of piling work onto
+    /// the (much smaller) backend connection pool. `0` disables the cap.
+    #[serde(default = "default_max_concurrent_requests")]
+    pub max_concurrent_requests: usize,
+    /// Maximum concurrent HTTP requests from a single client IP. When omitted,
+    /// a quarter of `max_concurrent_requests` (at least 1) is reserved per
+    /// client; `0` disables the per-client cap.
+    #[serde(default)]
+    pub max_concurrent_requests_per_client: Option<usize>,
+}
+
+impl DicomWebFrontendConfig {
+    /// Global in-flight request cap, or `None` when disabled.
+    pub fn request_limit(&self) -> Option<usize> {
+        (self.max_concurrent_requests > 0).then_some(self.max_concurrent_requests)
+    }
+
+    /// Per-client in-flight request cap, or `None` when disabled (also when the
+    /// global cap is off — a per-client cap without a global one is meaningless
+    /// against many clients).
+    pub fn per_client_request_limit(&self) -> Option<usize> {
+        let global = self.request_limit()?;
+        match self.max_concurrent_requests_per_client {
+            Some(0) => None,
+            Some(n) => Some(n),
+            None => Some((global / 4).max(1)),
+        }
+    }
 }
 
 fn default_send_request_ttl_secs() -> u64 { 3600 }
+fn default_max_concurrent_requests() -> usize { 100 }
 
 // ── Backend ───────────────────────────────────────────────────────────────────
 
@@ -280,6 +311,21 @@ pub struct ScpConfig {
     pub max_pdu_length: u32,
     #[serde(default = "default_max_associations")]
     pub max_associations: usize,
+    /// Maximum concurrent associations from a single peer IP.
+    ///
+    /// Without this cap one noisy caller can consume the whole
+    /// `max_associations` pool and starve every other AE. When omitted, a
+    /// quarter of `max_associations` (at least 1) is reserved per peer;
+    /// set `0` to disable the per-peer cap entirely.
+    #[serde(default)]
+    pub max_associations_per_peer: Option<usize>,
+    /// Tear down an association after this many seconds without any inbound
+    /// data. Guards the association slot against peers that connect and go
+    /// silent — the slot is held for the association's whole lifetime, so an
+    /// idle association is an indefinitely leaked slot. `0` disables the
+    /// timeout. Default: 300.
+    #[serde(default = "default_scp_idle_timeout_secs")]
+    pub idle_timeout_secs: u64,
 }
 
 impl Default for ScpConfig {
@@ -290,7 +336,26 @@ impl Default for ScpConfig {
             port: default_port(),
             max_pdu_length: default_max_pdu(),
             max_associations: default_max_associations(),
+            max_associations_per_peer: None,
+            idle_timeout_secs: default_scp_idle_timeout_secs(),
         }
+    }
+}
+
+impl ScpConfig {
+    /// Per-peer association cap actually enforced: `usize::MAX` when disabled.
+    pub fn effective_max_associations_per_peer(&self) -> usize {
+        match self.max_associations_per_peer {
+            Some(0) => usize::MAX,
+            Some(n) => n,
+            None => (self.max_associations / 4).max(1),
+        }
+    }
+
+    /// Inbound inactivity timeout, or `None` when disabled.
+    pub fn idle_timeout(&self) -> Option<std::time::Duration> {
+        (self.idle_timeout_secs > 0)
+            .then(|| std::time::Duration::from_secs(self.idle_timeout_secs))
     }
 }
 
@@ -612,6 +677,7 @@ fn default_host() -> String { "0.0.0.0".to_string() }
 fn default_port() -> u16 { 11112 }
 fn default_max_pdu() -> u32 { 262_144 }
 fn default_max_associations() -> usize { 10 }
+fn default_scp_idle_timeout_secs() -> u64 { 300 }
 fn default_log_level() -> String { "info".to_string() }
 fn default_max_file_size() -> u64 { 10 * 1024 * 1024 }
 fn default_retain_days() -> u64 { 30 }
@@ -855,6 +921,92 @@ mod tests {
         let cfg = parse("[frontend]\n");
         assert_eq!(cfg.log.max_file_size, 10 * 1024 * 1024);
         assert_eq!(cfg.log.retain_days, 30);
+    }
+
+    // ── Concurrency limits ────────────────────────────────────────────────────
+
+    #[test]
+    fn per_peer_association_cap_defaults_to_a_quarter_of_the_pool() {
+        // The point of the default: no single caller can take the whole pool,
+        // so a slot is always left for another AE.
+        let scp = parse("[frontend.scp]
+max_associations = 200
+").frontend.scp;
+        assert_eq!(scp.effective_max_associations_per_peer(), 50);
+
+        // Never rounds down to zero, which would refuse every association.
+        let scp = parse("[frontend.scp]
+max_associations = 2
+").frontend.scp;
+        assert_eq!(scp.effective_max_associations_per_peer(), 1);
+    }
+
+    #[test]
+    fn per_peer_association_cap_is_explicitly_settable_and_disablable() {
+        let scp = parse("[frontend.scp]
+max_associations_per_peer = 3
+").frontend.scp;
+        assert_eq!(scp.effective_max_associations_per_peer(), 3);
+
+        let scp = parse("[frontend.scp]
+max_associations_per_peer = 0
+").frontend.scp;
+        assert_eq!(
+            scp.effective_max_associations_per_peer(),
+            usize::MAX,
+            "0 opts out of the per-peer cap"
+        );
+    }
+
+    #[test]
+    fn scp_idle_timeout_defaults_on_and_zero_disables_it() {
+        let scp = parse("[frontend.scp]
+").frontend.scp;
+        assert_eq!(scp.idle_timeout(), Some(std::time::Duration::from_secs(300)));
+
+        let scp = parse("[frontend.scp]
+idle_timeout_secs = 0
+").frontend.scp;
+        assert_eq!(scp.idle_timeout(), None);
+    }
+
+    #[test]
+    fn dicomweb_request_limits_derive_a_per_client_share() {
+        let cfg = parse(
+            "[frontend.dicomweb]
+bind_addr = \"0.0.0.0:8080\"
+max_concurrent_requests = 100
+",
+        );
+        let fe = cfg.frontend.dicomweb.unwrap();
+        assert_eq!(fe.request_limit(), Some(100));
+        assert_eq!(fe.per_client_request_limit(), Some(25));
+    }
+
+    #[test]
+    fn disabling_the_global_request_cap_disables_the_per_client_one() {
+        // A per-client cap without a global cap bounds nothing once enough
+        // distinct clients connect, so it must not survive on its own.
+        let cfg = parse(
+            "[frontend.dicomweb]
+bind_addr = \"0.0.0.0:8080\"
+             max_concurrent_requests = 0
+max_concurrent_requests_per_client = 5
+",
+        );
+        let fe = cfg.frontend.dicomweb.unwrap();
+        assert_eq!(fe.request_limit(), None);
+        assert_eq!(fe.per_client_request_limit(), None);
+    }
+
+    #[test]
+    fn dicomweb_request_caps_default_when_the_section_omits_them() {
+        let cfg = parse("[frontend.dicomweb]
+bind_addr = \"0.0.0.0:8080\"
+");
+        let fe = cfg.frontend.dicomweb.unwrap();
+        assert_eq!(fe.max_concurrent_requests, 100);
+        assert_eq!(fe.per_client_request_limit(), Some(25));
     }
 
     // ── Instance path resolution ──────────────────────────────────────────────
