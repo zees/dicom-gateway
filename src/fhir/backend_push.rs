@@ -83,7 +83,11 @@ impl FhirPushClient {
             ca_paths.push(p);
         }
 
-        let http = match tls::build_reqwest_client_multi_pin(&ca_paths, None, None) {
+        let http = match tls::build_reqwest_client_multi_pin(
+            &ca_paths,
+            cfg.tls_client_cert.as_deref(),
+            cfg.tls_client_key.as_deref(),
+        ) {
             Ok(c) => c,
             Err(e) => {
                 warn!(

@@ -38,7 +38,15 @@ Add `secret_key_file = "/run/secrets/dicom-gateway.key"` and equivalent knobs fo
 
 ### 7. Add inbound request and association limits — [§3](03_findings_dimse.md), [§4](04_findings_dicomweb.md)
 
-Per-AE rate limiting and per-source-IP association limits on the DIMSE SCP; a configurable `max_request_size` on the HTTP frontends; a `max_request_concurrency` to bound per-host thread occupancy. The current `max_associations` is necessary but not sufficient. Closes `D3`, `D12`.
+**Partly implemented.** The DIMSE SCP now enforces a per-source-IP association cap (`max_associations_per_peer`) and an inactivity timeout (`idle_timeout_secs`); the DICOMWeb frontend now enforces global and per-source-IP request concurrency caps (`max_concurrent_requests`, `max_concurrent_requests_per_client`), shedding excess with `503` + `Retry-After` rather than queueing.
+
+Backend pools are bounded too: the DICOMWeb retrieve pool divides itself between the retrieves in flight, so one large retrieve cannot queue its whole workload ahead of the next caller's first request, and both backend pools fail an acquire after `acquire_timeout_secs` rather than blocking indefinitely.
+
+Still outstanding for `D3` / `D12`:
+
+- **Per-AE rate limiting.** All current caps bound concurrency, not request rate, so a peer churning short-lived associations or requests stays under them.
+- **A configurable `max_request_size` on the HTTP frontends.** Request bodies are still unbounded.
+- **Identity-keyed rather than IP-keyed limits**, so AEs sharing a proxy do not share a budget.
 
 ### 8. Emit DICOM Audit Trail (or equivalent) for gateway-mediated operations — [§3](03_findings_dimse.md), [§4](04_findings_dicomweb.md)
 
@@ -75,6 +83,8 @@ Add a small suite that drives each HTTP frontend with malformed input and assert
 Add a short section to [INSTALL.md](../../INSTALL.md) recommending full-disk or filesystem-level encryption for the host that runs the local archive, and noting that backups inherit the same PHI sensitivity as the live data. Closes `I21` at the documentation level.
 
 ### 16. Optional mTLS on the HTTP frontend — [§4](04_findings_dicomweb.md)
+
+> **Implemented** (plan 13) — as flat `[frontend]` keys rather than the suggested `[frontend.tls]` sub-table, matching the existing `tls_*` key convention: `frontend.tls_client_ca` plus per-listener modes `tls_client_auth_dimse` / `tls_client_auth_dicomweb` (`off`/`optional`/`required`), covering the DIMSE SCP as well as the HTTP listeners. Fails closed on misconfiguration.
 
 Accept a `[frontend.tls] client_ca = "/path/to/ca.pem"` knob that turns on client-certificate authentication for the HTTP listeners, layered on top of (or instead of) `[auth]`. For deployments that already operate a device PKI this is the strongest available identity binding for the gateway's HTTP surfaces.
 

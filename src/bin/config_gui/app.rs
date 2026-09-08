@@ -12,11 +12,11 @@
  */
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use dicom_gateway::config::{self, BackendMode, FhirMode, FrontendMode, FrontendTlsVersionMode, RetrieveMethod};
+use dicom_gateway::config::{self, BackendMode, FhirMode, FrontendClientAuthMode, FrontendMode, FrontendTlsVersionMode, RetrieveMethod};
 use toml_edit::{value, Array, DocumentMut, Item, Table};
 use super::models::*;
 use super::utils::{
-    set_optional_str, extract_host_from_bind_addr, merge_csv_values,
+    set_optional_int, set_optional_str, extract_host_from_bind_addr, merge_csv_values,
     create_self_signed_cert_and_key, normalize_dicomweb_endpoint, compose_dicomweb_base_url,
     split_dicomweb_base_url,
 };
@@ -34,7 +34,11 @@ impl ConfigApp {
             backend: BackendEdit::default(),
             dw_backend: DicomWebBackendEdit::default(),
             archive: ArchiveEdit { accept_any_aet: true, allow_delete: true, ..Default::default() },
-            dimse_client: DimseClientEdit { max_connections: "10".into(), ..Default::default() },
+            dimse_client: DimseClientEdit {
+                max_connections: "10".into(),
+                acquire_timeout_secs: "300".into(),
+                ..Default::default()
+            },
             move_destinations: vec![],
             log: LogEdit { level: 2, ..Default::default() },
             auth: AuthEdit::default(),
@@ -64,7 +68,11 @@ impl ConfigApp {
             backend: BackendEdit::default(),
             dw_backend: DicomWebBackendEdit::default(),
             archive: ArchiveEdit { accept_any_aet: true, allow_delete: true, ..Default::default() },
-            dimse_client: DimseClientEdit { max_connections: "10".into(), ..Default::default() },
+            dimse_client: DimseClientEdit {
+                max_connections: "10".into(),
+                acquire_timeout_secs: "300".into(),
+                ..Default::default()
+            },
             move_destinations: vec![],
             log: LogEdit { level: 2, ..Default::default() },
             auth: AuthEdit::default(),
@@ -91,6 +99,9 @@ impl ConfigApp {
                 self.scp.port = cfg.frontend.scp.port.to_string();
                 self.scp.max_pdu = cfg.frontend.scp.max_pdu_length.to_string();
                 self.scp.max_assoc = cfg.frontend.scp.max_associations.to_string();
+                self.scp.max_assoc_per_peer = cfg.frontend.scp.max_associations_per_peer
+                    .map(|n| n.to_string()).unwrap_or_default();
+                self.scp.idle_timeout_secs = cfg.frontend.scp.idle_timeout_secs.to_string();
 
                 // Frontend
                 self.frontend.mode = match cfg.frontend.mode {
@@ -102,6 +113,12 @@ impl ConfigApp {
                     .as_ref().map(|c| c.bind_addr.clone()).unwrap_or_default();
                 self.frontend.path = cfg.frontend.dicomweb
                     .as_ref().map(|c| c.path.clone()).unwrap_or_else(|| "/dicomweb".to_string());
+                self.frontend.max_concurrent_requests = cfg.frontend.dicomweb
+                    .as_ref().map(|c| c.max_concurrent_requests.to_string())
+                    .unwrap_or_else(|| "100".to_string());
+                self.frontend.max_concurrent_requests_per_client = cfg.frontend.dicomweb
+                    .as_ref().and_then(|c| c.max_concurrent_requests_per_client.map(|n| n.to_string()))
+                    .unwrap_or_default();
                 self.frontend.tls_version_mode = match cfg.frontend.tls_version_mode {
                     FrontendTlsVersionMode::Tls13 => 0,
                     FrontendTlsVersionMode::Tls13WithFallback12 => 1,
@@ -113,6 +130,17 @@ impl ConfigApp {
                     .as_ref().map(|p| p.display().to_string()).unwrap_or_default();
                 self.frontend.tls_key = cfg.frontend.tls_key
                     .as_ref().map(|p| p.display().to_string()).unwrap_or_default();
+                self.frontend.tls_client_ca = cfg.frontend.tls_client_ca
+                    .as_ref().map(|p| p.display().to_string()).unwrap_or_default();
+                let client_auth_index = |m: FrontendClientAuthMode| match m {
+                    FrontendClientAuthMode::Off => 0,
+                    FrontendClientAuthMode::Optional => 1,
+                    FrontendClientAuthMode::Required => 2,
+                };
+                self.frontend.tls_client_auth_dimse =
+                    client_auth_index(cfg.frontend.tls_client_auth_dimse);
+                self.frontend.tls_client_auth_dicomweb =
+                    client_auth_index(cfg.frontend.tls_client_auth_dicomweb);
 
                 // FHIR (unified)
                 if let Some(fhir) = &cfg.fhir {
@@ -134,6 +162,10 @@ impl ConfigApp {
                         .unwrap_or_else(|| "localhost".into());
                     self.fhir.endpoint = fhir.endpoint.clone().unwrap_or_default();
                     self.fhir.tls_ca_cert = fhir.tls_ca_cert.as_ref()
+                        .map(|p| p.display().to_string()).unwrap_or_default();
+                    self.fhir.tls_client_cert = fhir.tls_client_cert.as_ref()
+                        .map(|p| p.display().to_string()).unwrap_or_default();
+                    self.fhir.tls_client_key = fhir.tls_client_key.as_ref()
                         .map(|p| p.display().to_string()).unwrap_or_default();
                     if let Some(oauth) = &fhir.oauth {
                         self.fhir.oauth_enabled = true;
@@ -207,6 +239,11 @@ impl ConfigApp {
                     .as_ref()
                     .map(|c| c.max_parallel_connections.to_string())
                     .unwrap_or_else(|| "20".to_string());
+                self.dw_backend.acquire_timeout_secs = cfg
+                    .dicomweb
+                    .as_ref()
+                    .map(|c| c.acquire_timeout_secs.to_string())
+                    .unwrap_or_else(|| "300".to_string());
 
                 // Archive backend
                 if let Some(arc) = &cfg.archive {
@@ -226,6 +263,7 @@ impl ConfigApp {
                     self.dimse_client.calling_aet = dc.calling_ae_title.clone();
                     self.dimse_client.called_aet = dc.called_ae_title.clone();
                     self.dimse_client.max_connections = dc.max_connections.to_string();
+                    self.dimse_client.acquire_timeout_secs = dc.acquire_timeout_secs.to_string();
                     self.dimse_client.retrieve_method = match dc.retrieve_method {
                         RetrieveMethod::CGet => 0,
                         RetrieveMethod::CMove => 1,
@@ -321,6 +359,13 @@ impl ConfigApp {
                 if let Ok(p) = self.scp.port.trim().parse::<i64>() { st["port"] = value(p); }
                 if let Ok(p) = self.scp.max_pdu.trim().parse::<i64>() { st["max_pdu_length"] = value(p); }
                 if let Ok(p) = self.scp.max_assoc.trim().parse::<i64>() { st["max_associations"] = value(p); }
+                // Blank means "let the gateway derive it" — write no key at all,
+                // so the file keeps tracking `max_associations` instead of
+                // pinning whatever the derived value happened to be today.
+                set_optional_int(st, "max_associations_per_peer", &self.scp.max_assoc_per_peer);
+                if let Ok(p) = self.scp.idle_timeout_secs.trim().parse::<i64>() {
+                    st["idle_timeout_secs"] = value(p);
+                }
             }
 
             let has_dw = self.frontend.mode == 1 || self.frontend.mode == 2;
@@ -333,6 +378,14 @@ impl ConfigApp {
                     if trimmed.is_empty() { "/dicomweb" } else { trimmed }
                 };
                 dt["path"] = value(dicomweb_path);
+                if let Ok(n) = self.frontend.max_concurrent_requests.trim().parse::<i64>() {
+                    dt["max_concurrent_requests"] = value(n);
+                }
+                set_optional_int(
+                    dt,
+                    "max_concurrent_requests_per_client",
+                    &self.frontend.max_concurrent_requests_per_client,
+                );
             } else {
                 t.remove("dicomweb");
             }
@@ -346,7 +399,18 @@ impl ConfigApp {
             });
             t["tls_dimse_enabled"] = value(self.frontend.tls_dimse_enabled);
             t["tls_dicomweb_enabled"] = value(self.frontend.tls_dicomweb_enabled);
-
+            set_optional_str(t, "tls_client_ca", &self.frontend.tls_client_ca);
+            // Omit the client-auth keys at "off" so existing configs stay untouched.
+            for (key, mode) in [
+                ("tls_client_auth_dimse", self.frontend.tls_client_auth_dimse),
+                ("tls_client_auth_dicomweb", self.frontend.tls_client_auth_dicomweb),
+            ] {
+                if mode == 0 {
+                    t.remove(key);
+                } else {
+                    t[key] = value(FRONTEND_CLIENT_AUTH_MODES[mode.min(2)]);
+                }
+            }
         }
 
         // [backend]
@@ -386,9 +450,15 @@ impl ConfigApp {
                     } else {
                         t.remove("max_parallel_connections");
                     }
+                    if let Ok(s) = self.dw_backend.acquire_timeout_secs.trim().parse::<i64>() {
+                        t["acquire_timeout_secs"] = value(s);
+                    } else {
+                        t.remove("acquire_timeout_secs");
+                    }
                 } else {
                     t.remove("parallel_retrieve_threshold");
                     t.remove("max_parallel_connections");
+                    t.remove("acquire_timeout_secs");
                 }
             }
             _ => { doc.remove("dicomweb"); }
@@ -438,6 +508,9 @@ impl ConfigApp {
                 t["calling_ae_title"] = value(self.dimse_client.calling_aet.trim());
                 t["called_ae_title"] = value(self.dimse_client.called_aet.trim());
                 if let Ok(p) = self.dimse_client.max_connections.trim().parse::<i64>() { t["max_connections"] = value(p); }
+                if let Ok(s) = self.dimse_client.acquire_timeout_secs.trim().parse::<i64>() {
+                    t["acquire_timeout_secs"] = value(s);
+                }
                 t["retrieve_method"] = value(RETRIEVE_METHODS[self.dimse_client.retrieve_method]);
                 t["use_tls"] = value(self.dimse_client.use_tls);
                 set_optional_str(t, "move_aet", &self.dimse_client.move_aet);
@@ -545,6 +618,8 @@ impl ConfigApp {
                     t.remove("path");
                     t.remove("dicomweb_endpoint_url");
                     set_optional_str(t, "tls_ca_cert", &self.fhir.tls_ca_cert);
+                    set_optional_str(t, "tls_client_cert", &self.fhir.tls_client_cert);
+                    set_optional_str(t, "tls_client_key", &self.fhir.tls_client_key);
                     if self.fhir.oauth_enabled {
                         let oauth = t["oauth"].or_insert(Item::Table(Table::new()));
                         let ot = oauth.as_table_mut().unwrap();
@@ -799,6 +874,56 @@ impl ConfigApp {
             warnings.push("DICOMWeb frontend TLS is enabled but cert/key files are missing".to_string());
         }
 
+        // Client-certificate authentication (mTLS) — mirror the gateway's
+        // fail-closed startup rules so a config that will not start is
+        // flagged at save time.
+        let mut client_auth_active = false;
+        for (label, mode, tls_enabled, active) in [
+            ("DIMSE", self.frontend.tls_client_auth_dimse, self.frontend.tls_dimse_enabled, dimse_active),
+            ("DICOMWeb", self.frontend.tls_client_auth_dicomweb, self.frontend.tls_dicomweb_enabled, dicomweb_active),
+        ] {
+            if !active || mode == 0 {
+                continue;
+            }
+            client_auth_active = true;
+            if !tls_enabled {
+                warnings.push(format!(
+                    "{label} client cert auth is set but TLS is disabled for that listener"
+                ));
+            } else if missing_material {
+                warnings.push(format!(
+                    "{label} client cert auth requires the TLS cert/key files"
+                ));
+            }
+        }
+        if client_auth_active {
+            let ca = self.frontend.tls_client_ca.trim();
+            if ca.is_empty() {
+                warnings.push("client cert auth is set but no client CA file is configured".to_string());
+            } else if let Some(w) = client_ca_file_warning(ca) {
+                warnings.push(w);
+            }
+        }
+
         warnings
+    }
+}
+
+/// Eagerly check that a client CA path is readable PEM with at least one
+/// certificate, so misconfiguration surfaces at save time instead of at the
+/// gateway's (fail-closed) startup.
+fn client_ca_file_warning(path: &str) -> Option<String> {
+    match std::fs::read(path) {
+        Err(e) => Some(format!("client CA file {path} cannot be read: {e}")),
+        Ok(pem) => {
+            let certs: Result<Vec<_>, _> = rustls_pemfile::certs(&mut pem.as_slice()).collect();
+            match certs {
+                Err(_) => Some(format!("client CA file {path} is not valid certificate PEM")),
+                Ok(v) if v.is_empty() => {
+                    Some(format!("client CA file {path} contains no certificates"))
+                }
+                Ok(_) => None,
+            }
+        }
     }
 }

@@ -536,6 +536,7 @@ mod tests {
             calling_ae_title: "GATEWAY".to_string(),
             called_ae_title: "DEST-SCP".to_string(),
             max_connections: 1,
+            acquire_timeout_secs: 300,
             use_tls: Some(false),
             tls_server_name: None,
             tls_ca_cert: None,

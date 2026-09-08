@@ -9,7 +9,24 @@ The gateway is configured via a TOML file (default: `config.toml`). Run with `--
 | Frontend mode | `frontend.mode` | string | `"dimse"` | `"dimse"`, `"dicomweb"`, or `"both"` |
 | Backend mode | `backend.mode` | string | `"archive"` | `"archive"`, `"dicomweb"`, or `"dimse"` |
 | Log level | `log.level` | string | `"info"` | `"trace"`, `"debug"`, `"info"`, `"warn"`, `"error"` |
-| Log file | `log.file` | string | — | Path for file logging (optional; stdout if absent) |
+| Log file | `log.file` | bool | `false` | Write timestamped log files under `log.dir` (stdout only if absent) |
+| Log directory | `log.dir` | path | `logs` | Relative paths resolve against the config file's directory |
+| Log rotation size | `log.max_file_size` | string / integer | `"10MB"` | New file once the current one reaches this size; `0` disables |
+| Log retention | `log.retain_days` | integer | `30` | Delete log files older than this; `0` keeps forever |
+| Log file cap | `log.max_files` | integer | `100` | Files kept per instance after the age rule; `0` disables |
+
+**Frontend TLS parameters (shared by the DIMSE SCP and DICOMWeb HTTP frontends — see §8.4.2 for security details):**
+
+| Parameter | TOML Key | Type | Default | Description |
+|-----------|----------|------|---------|-------------|
+| TLS cert | `frontend.tls_cert` | path | — | PEM certificate chain; with `tls_key`, enables TLS on both frontends |
+| TLS key | `frontend.tls_key` | path | — | PEM private key matching `tls_cert` |
+| TLS versions | `frontend.tls_version_mode` | string | `"tls_1_3"` | `"tls_1_3"`, `"tls_1_3_with_fallback_1_2"`, or `"tls_1_2"` |
+| DIMSE TLS | `frontend.tls_dimse_enabled` | bool | auto | Explicit enable/disable for the DIMSE frontend |
+| DICOMWeb TLS | `frontend.tls_dicomweb_enabled` | bool | auto | Explicit enable/disable for the DICOMWeb frontend |
+| Client CA | `frontend.tls_client_ca` | path | — | PEM CA bundle for verifying inbound client certificates (mTLS) |
+| DIMSE client auth | `frontend.tls_client_auth_dimse` | string | `"off"` | `"off"`, `"optional"`, or `"required"` |
+| DICOMWeb client auth | `frontend.tls_client_auth_dicomweb` | string | `"off"` | `"off"`, `"optional"`, or `"required"` |
 
 ## 6.2 Configuration of DIMSE Services
 
@@ -22,6 +39,8 @@ The gateway is configured via a TOML file (default: `config.toml`). Run with `--
 | SCP port | `frontend.scp.port` | integer | `11112` | TCP port |
 | Max PDU length | `frontend.scp.max_pdu_length` | integer | `262144` | Maximum PDU size in bytes |
 | Max associations | `frontend.scp.max_associations` | integer | `10` | Max concurrent inbound associations |
+| Max associations per peer | `frontend.scp.max_associations_per_peer` | integer | elastic | Max concurrent associations from one source IP. Omitted = `max_associations` divided by the number of peers connected, so a lone caller may use the whole pool; a number sets a fixed ceiling; `0` disables the cap |
+| Association idle timeout | `frontend.scp.idle_timeout_secs` | integer | `300` | Close an association after this many seconds without inbound data; `0` disables |
 
 ### 6.2.7 Query/Retrieve Service Configuration
 
@@ -34,6 +53,7 @@ The gateway is configured via a TOML file (default: `config.toml`). Run with `--
 | Calling AE title | `dimse_client.calling_ae_title` | string | — | AE title used for outbound associations |
 | Called AE title | `dimse_client.called_ae_title` | string | — | AE title of the upstream PACS |
 | Max connections | `dimse_client.max_connections` | integer | `10` | Max concurrent outbound associations |
+| Acquire timeout | `dimse_client.acquire_timeout_secs` | integer | `300` | Seconds an operation waits for a free outbound association before failing; `0` waits indefinitely |
 | Retrieve method | `dimse_client.retrieve_method` | string | `"c_get"` | `"c_get"` or `"c_move"` |
 | Move AE title | `dimse_client.move_aet` | string | — | Local AE title for C-MOVE listener (required when `retrieve_method = "c_move"`) |
 | Move port | `dimse_client.move_port` | integer | — | Local TCP port for C-MOVE listener (optional if encoded in `move_aet` via `RET<port>`) |
@@ -105,6 +125,8 @@ send_rs_url = "https://remote.pacs.example.org/wado/studies"
 |-----------|----------|------|---------|-------------|
 | Bind address | `frontend.dicomweb.bind_addr` | string | `"0.0.0.0:8080"` | HTTP server bind address:port |
 | Base path | `frontend.dicomweb.path` | string | `"/dicomweb"` | URL prefix for all DICOMWeb endpoints |
+| Max concurrent requests | `frontend.dicomweb.max_concurrent_requests` | integer | `100` | In-flight HTTP requests handled at once; excess requests get `503` with `Retry-After`. `0` disables the cap |
+| Max concurrent requests per client | `frontend.dicomweb.max_concurrent_requests_per_client` | integer | elastic | In-flight HTTP requests per source IP. Omitted = `max_concurrent_requests` divided by the number of clients connected, so a lone client may use the whole budget; a number sets a fixed ceiling; `0` disables the per-client cap |
 
 **User Agent (backend client — `backend.mode = "dicomweb"`):**
 
@@ -116,6 +138,9 @@ send_rs_url = "https://remote.pacs.example.org/wado/studies"
 | TLS CA cert | `dicomweb.tls_ca_cert` | path | Custom PEM CA certificate |
 | TLS client cert | `dicomweb.tls_client_cert` | path | PEM client certificate for mTLS |
 | TLS client key | `dicomweb.tls_client_key` | path | PEM private key for mTLS |
+| Parallel retrieve threshold | `dicomweb.parallel_retrieve_threshold` | integer | Instances in a series needed to switch to parallel instance-level WADO-RS GETs; absent = always serial |
+| Max parallel connections | `dicomweb.max_parallel_connections` | integer | Process-wide cap on concurrent WADO-RS GETs across all parallel retrieves (default `20`); the pool is divided between the retrieves in flight |
+| Acquire timeout | `dicomweb.acquire_timeout_secs` | integer | Seconds a retrieve waits for a free WADO-RS connection before failing (default `300`; `0` waits indefinitely) |
 
 #### 6.3.2.2 Store Transaction (STOW-RS) Configuration
 
@@ -154,4 +179,4 @@ Not implemented.
 
 ## 6.6 Configuration of Audit Trail – Syslog
 
-Not implemented. Logging is performed to stdout or a log file via the `tracing` framework. Log entries include timestamps, log level, AE title, peer address, DIMSE command, and relevant UIDs.
+Not implemented. Logging is performed to stdout or a log file via the `tracing` framework. Log entries include timestamps, log level, AE title, peer address, DIMSE command, and relevant UIDs. File logging rotates on size (`log.max_file_size`) and prunes on age and count (`log.retain_days`, `log.max_files`), so the log directory is bounded without operator action.

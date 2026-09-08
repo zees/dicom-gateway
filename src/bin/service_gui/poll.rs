@@ -63,9 +63,19 @@ pub struct Poller {
 }
 
 impl Poller {
-    pub fn spawn(tx: Sender<Update>, repaint: impl Fn() + Send + 'static) -> Self {
+    /// `active` is the *starting* cadence, and must match whether a window is
+    /// on screen right now.  Assuming `true` here would leave a tray that
+    /// starts minimised — the ordinary case — polling every two seconds for
+    /// the rest of the session: nothing calls [`Poller::set_active`] until a
+    /// window is opened and closed again, so the idle cadence would never once
+    /// be reached.
+    pub fn spawn(
+        tx: Sender<Update>,
+        repaint: impl Fn() + Send + 'static,
+        active: bool,
+    ) -> Self {
         let targets: Arc<std::sync::Mutex<Vec<Target>>> = Arc::default();
-        let active = Arc::new(AtomicBool::new(true));
+        let active = Arc::new(AtomicBool::new(active));
         let wake = Arc::new(AtomicBool::new(true));
 
         let poller = Self {

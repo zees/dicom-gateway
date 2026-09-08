@@ -22,7 +22,7 @@ use dicom_gateway::instance::{RunState, Scope};
 use eframe::egui;
 
 use super::{
-    discovery, logs,
+    autostart, discovery, logs,
     model::{Instance, Message},
     poll::{Poller, Target, Update},
     service::{self, Verb},
@@ -35,9 +35,17 @@ const MESSAGE_TTL: Duration = Duration::from_secs(20);
 
 pub struct TrayApp {
     folder: PathBuf,
+    /// Scope a row starts in when the folder is rescanned and something new
+    /// turns up — the per-row choice is preserved separately.
+    default_scope: Scope,
     instances: Vec<Instance>,
     scan_error: Option<String>,
     conflicts: Vec<(u16, Vec<String>)>,
+
+    /// Whether this tray starts at login for this folder.  Cached because the
+    /// UI asks every frame and the answer lives in the registry or on disk.
+    autostart: bool,
+    autostart_error: Option<String>,
 
     poller: Poller,
     updates: Receiver<Update>,
@@ -45,6 +53,8 @@ pub struct TrayApp {
     actions: Receiver<ActionResult>,
 
     tray: Option<TrayHandle>,
+    /// Last model pushed to the tray, so an unchanged one is not pushed again.
+    last_tray: Option<TrayModel>,
     tray_rx: Receiver<TrayCommand>,
     /// `None` when there is no system tray: the window then behaves like an
     /// ordinary application and closing it exits.
@@ -89,13 +99,16 @@ impl TrayApp {
 
         let (tx, updates) = std::sync::mpsc::channel();
         let repaint_ctx = ctx.clone();
-        let poller = Poller::spawn(tx, move || repaint_ctx.request_repaint());
+        let poller = Poller::spawn(tx, move || repaint_ctx.request_repaint(), start_visible);
         let tray_available = tray.is_some();
 
         let (actions_tx, actions) = std::sync::mpsc::channel();
 
         let app = Self {
+            autostart: autostart::is_enabled(&folder),
+            autostart_error: None,
             folder,
+            default_scope,
             instances,
             scan_error,
             conflicts,
@@ -104,6 +117,7 @@ impl TrayApp {
             actions_tx,
             actions,
             tray,
+            last_tray: None,
             tray_rx,
             tray_available,
             explained_hide: false,
@@ -137,7 +151,7 @@ impl TrayApp {
             .map(|i| (i.name.clone(), i.scope))
             .collect();
 
-        let (mut instances, scan_error) = discovery::scan(&self.folder, Scope::User);
+        let (mut instances, scan_error) = discovery::scan(&self.folder, self.default_scope);
         for inst in &mut instances {
             if let Some((_, scope)) = scopes.iter().find(|(n, _)| n == &inst.name) {
                 inst.scope = *scope;
@@ -170,7 +184,18 @@ impl TrayApp {
     }
 
     fn drain_actions(&mut self) {
+        // Something was just asked to come up on its own, and the tray is what
+        // watches it — so the tray follows along.  Only ever on the way on:
+        // clearing the tray's own checkbox has to stick, and dropping an
+        // instance's autostart says nothing about whether you still want the
+        // tray at login.
+        let mut follow_autostart = false;
+        let mut acted = false;
+
         while let Ok(result) = self.actions.try_recv() {
+            acted = true;
+            follow_autostart |= result.ok && matches!(result.verb, Verb::Install | Verb::Enable);
+
             let Some(inst) = self.instances.iter_mut().find(|i| i.name == result.instance) else {
                 continue;
             };
@@ -196,8 +221,42 @@ impl TrayApp {
                 ))
             });
         }
-        // Whatever changed, re-read the real state rather than guessing it.
-        self.poller.poke();
+
+        if follow_autostart && !self.autostart && autostart::SUPPORTED {
+            self.set_autostart(true);
+        }
+
+        // Only when an action actually landed, and never merely because a
+        // frame was drawn.  This runs on every frame, and a frame is exactly
+        // what a finished poll round asks for — so an unconditional poke here
+        // closes a feedback loop with the poller's own repaint, and the poll
+        // thread never reaches its sleep at all: round, repaint, frame, poke,
+        // round, as fast as the machine allows.
+        if acted {
+            // Whatever changed, re-read the real state rather than guessing it.
+            self.poller.poke();
+        }
+    }
+
+    /// Register or unregister this tray for login, and remember which it is.
+    pub fn set_autostart(&mut self, on: bool) {
+        match autostart::set(&self.folder, on) {
+            Ok(()) => {
+                self.autostart = on;
+                self.autostart_error = None;
+            }
+            // Leave the cached flag alone: it still describes reality, so the
+            // checkbox snaps back to what is actually registered.
+            Err(e) => self.autostart_error = Some(format!("Start at login: {e}")),
+        }
+    }
+
+    pub fn autostart_enabled(&self) -> bool {
+        self.autostart
+    }
+
+    pub fn autostart_error(&self) -> Option<&str> {
+        self.autostart_error.as_deref()
     }
 
     fn drain_tray(&mut self, ctx: &egui::Context) {
@@ -230,9 +289,12 @@ impl TrayApp {
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
     }
 
-    fn refresh_tray(&self) {
-        let Some(tray) = &self.tray else { return };
-        tray.update(TrayModel {
+    fn refresh_tray(&mut self) {
+        if self.tray.is_none() {
+            return;
+        }
+
+        let model = TrayModel {
             folder: self.folder.display().to_string(),
             instances: self
                 .instances
@@ -244,7 +306,20 @@ impl TrayApp {
                     reachable: i.is_reachable(),
                 })
                 .collect(),
-        });
+        };
+
+        // Only when something actually changed.  This runs every frame, and on
+        // Windows an update swaps in a newly built menu: doing that while the
+        // context menu is open destroys the menu under the pointer, so it
+        // vanishes the moment a mouse move wakes the next frame.
+        if self.last_tray.as_ref() == Some(&model) {
+            return;
+        }
+
+        if let Some(tray) = &self.tray {
+            tray.update(model.clone());
+        }
+        self.last_tray = Some(model);
     }
 
     /// Run a verb on a worker thread so the UI never blocks on an elevation

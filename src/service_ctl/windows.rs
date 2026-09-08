@@ -19,6 +19,7 @@
 use anyhow::{anyhow, Result};
 
 use super::{InstanceSpec, Scope, ServiceStatus};
+use crate::service::Installed;
 
 pub fn unit_name(instance: &str) -> String {
     crate::service::service_name(instance)
@@ -51,8 +52,20 @@ pub fn install(
         return Err(anyhow!("Config file not found: {}", spec.config.display()));
     }
 
-    crate::service::install(&spec.instance, &spec.config, manual)?;
-    crate::service::start(&spec.instance)?;
+    match crate::service::install(&spec.instance, &spec.config, manual)? {
+        Installed::Created => crate::service::start(&spec.instance)?,
+        // A service that was already running still holds the *old* image, so a
+        // plain start would report it as already running and quietly leave the
+        // previous binary serving.
+        Installed::Reconfigured => {
+            notes.push(format!(
+                "'{}' was already installed; its registration was updated \
+                 and the service restarted",
+                unit_name(&spec.instance)
+            ));
+            restart(spec, scope)?;
+        }
+    }
     Ok(notes)
 }
 

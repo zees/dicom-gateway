@@ -2,7 +2,7 @@
 
 ## TLS
 
-All four network paths (DIMSE inbound, DICOMWeb inbound, DICOMWeb outbound, DIMSE outbound) support TLS independently via `rustls`. A single PEM certificate + key enables TLS on both frontends simultaneously. Each backend has its own TLS knobs (SNI, CA, mTLS). See [../configuration.md — TLS reference](../configuration.md#tls-reference).
+All four network paths (DIMSE inbound, DICOMWeb inbound, DICOMWeb outbound, DIMSE outbound) support TLS independently via `rustls`. A single PEM certificate + key enables TLS on both frontends simultaneously; a shared `frontend.tls_client_ca` with per-listener `tls_client_auth_*` modes (`off`/`optional`/`required`) adds inbound client-certificate authentication (mTLS), enforced at the handshake by a shared `ServerConfig` builder (`src/frontend_tls.rs`). Each backend has its own TLS knobs (SNI, CA, mTLS). See [../configuration.md — TLS reference](../configuration.md#tls-reference).
 
 ## Async / Blocking boundary
 

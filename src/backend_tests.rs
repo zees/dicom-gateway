@@ -8,6 +8,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use crate::archive::ArchiveStore;
 use crate::config::DicomWebConfig;
+use crate::limits::FairPool;
 use crate::dicomweb::client::{qido::QidoClient, stow::StowClient, wado::WadoClient};
 
 use super::{Backend, BackendTrait, FindQuery, InstanceData, InstanceId};
@@ -24,6 +25,7 @@ fn dw_cfg(base_url: String) -> DicomWebConfig {
         tls_client_key: None,
         parallel_retrieve_threshold: None,
         max_parallel_connections: 20,
+        acquire_timeout_secs: 300,
     }
 }
 
@@ -35,6 +37,7 @@ fn dicomweb_backend(cfg: &DicomWebConfig) -> Backend {
         wado: Arc::new(WadoClient::with_client(cfg, http.clone())),
         stow: Arc::new(StowClient::with_client(cfg, http.clone())),
         http,
+        retrieve_pool: FairPool::new(cfg.max_parallel_connections, cfg.acquire_timeout()),
     }
 }
 
@@ -302,6 +305,7 @@ async fn dimse_backend_retrieve_streams_during_cget() {
             calling_ae_title: "TEST-SCU".to_string(),
             called_ae_title: "TEST-SCP".to_string(),
             max_connections: 1,
+            acquire_timeout_secs: 300,
             use_tls: Some(false),
             tls_server_name: None,
             tls_ca_cert: None,
@@ -408,6 +412,7 @@ async fn dimse_backend_store_batch_uses_one_association() {
             calling_ae_title: "GATEWAY".to_string(),
             called_ae_title: "DEST-SCP".to_string(),
             max_connections: 1,
+            acquire_timeout_secs: 300,
             use_tls: Some(false),
             tls_server_name: None,
             tls_ca_cert: None,

@@ -126,6 +126,16 @@ pub(super) fn show_dw_backend(ui: &mut egui::Ui, dw: &mut DicomWebBackendEdit) -
                     .desired_width(50.0)
                     .hint_text("20"),
             );
+            ui.label("Acquire timeout");
+            ui.add(
+                egui::TextEdit::singleline(&mut dw.acquire_timeout_secs)
+                    .desired_width(50.0)
+                    .hint_text("300"),
+            )
+            .on_hover_text(
+                "Seconds a retrieve waits for a free connection before failing.                  The pool is shared between concurrent retrieves, so no single                  one can monopolise it. 0 = wait forever.",
+            );
+            ui.label("s");
         });
         ui.end_row();
         ui.label("");
@@ -230,7 +240,19 @@ pub(super) fn show_dimse_client(ui: &mut egui::Ui, dc: &mut DimseClientEdit) -> 
         ui.text_edit_singleline(&mut dc.called_aet);
         ui.end_row();
         ui.label("Max connections");
-        ui.text_edit_singleline(&mut dc.max_connections);
+        ui.horizontal(|ui| {
+            ui.add(egui::TextEdit::singleline(&mut dc.max_connections).desired_width(50.0));
+            ui.label("Acquire timeout");
+            ui.add(
+                egui::TextEdit::singleline(&mut dc.acquire_timeout_secs)
+                    .desired_width(50.0)
+                    .hint_text("300"),
+            )
+            .on_hover_text(
+                "Seconds an operation waits for a free outbound association before                  failing. A connection is held for a whole C-GET/C-MOVE transfer,                  so without this a queued caller can wait minutes. 0 = wait forever.",
+            );
+            ui.label("s");
+        });
         ui.end_row();
         ui.label("Retrieve method");
         egui::ComboBox::from_id_salt("retrieve_method")

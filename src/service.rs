@@ -161,7 +161,7 @@ fn run_service(_arguments: Vec<OsString>) -> Result<()> {
     let observe_opts = crate::observe::ObserveOptions {
         instance: instance.clone(),
         allow_control: config.observe.allow_control,
-        group: config.observe.group.clone(),
+        observer: crate::observe::observer(&config, &config_path),
     };
 
     let rt = tokio::runtime::Runtime::new()?;
@@ -226,8 +226,17 @@ fn manager(access: ServiceManagerAccess) -> Result<ServiceManager> {
     })
 }
 
-pub fn install(instance: &str, config_path: &Path, manual: bool) -> Result<()> {
-    let manager = manager(ServiceManagerAccess::CREATE_SERVICE)?;
+/// What [`install`] had to do, so the caller can tell a fresh registration from
+/// one that replaced an existing service and therefore needs restarting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Installed {
+    Created,
+    Reconfigured,
+}
+
+pub fn install(instance: &str, config_path: &Path, manual: bool) -> Result<Installed> {
+    let manager =
+        manager(ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE)?;
     let name = service_name(instance);
 
     let info = ServiceInfo {
@@ -252,15 +261,34 @@ pub fn install(instance: &str, config_path: &Path, manual: bool) -> Result<()> {
         account_password: None,
     };
 
-    let service = manager
-        .create_service(&info, ServiceAccess::CHANGE_CONFIG)
-        .map_err(|e| anyhow!("Failed to create service '{}': {}", name, e))?;
+    // Installing over an existing service is how an operator moves an instance
+    // to a new binary or flips its start type, and on unix it is simply a unit
+    // file being overwritten.  Failing here instead would leave the operator to
+    // uninstall by hand — and uninstalling a *running* service is exactly what
+    // strands a name "marked for deletion" until the next reboot.
+    let (service, outcome) = match manager.create_service(&info, ServiceAccess::CHANGE_CONFIG) {
+        Ok(service) => (service, Installed::Created),
+        Err(windows_service::Error::Winapi(e))
+            if e.raw_os_error() == Some(ERROR_SERVICE_EXISTS) =>
+        {
+            let service = manager
+                .open_service(&name, ServiceAccess::CHANGE_CONFIG)
+                .map_err(|e| {
+                    anyhow!("Service '{}' exists but cannot be opened to update it: {}", name, e)
+                })?;
+            service.change_config(&info).map_err(|e| {
+                anyhow!("Failed to update the existing service '{}': {}", name, e)
+            })?;
+            (service, Installed::Reconfigured)
+        }
+        Err(e) => return Err(anyhow!("Failed to create service '{}': {}", name, e)),
+    };
 
     service
         .set_description(SERVICE_DESCRIPTION)
         .map_err(|e| anyhow!("Failed to set service description: {}", e))?;
 
-    Ok(())
+    Ok(outcome)
 }
 
 pub fn uninstall(instance: &str) -> Result<()> {
@@ -399,3 +427,4 @@ pub fn status(instance: &str, scope: Scope) -> Result<ServiceStatus> {
 }
 
 const ERROR_SERVICE_DOES_NOT_EXIST: i32 = 1060;
+const ERROR_SERVICE_EXISTS: i32 = 1073;

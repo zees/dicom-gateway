@@ -36,10 +36,28 @@ Log entries include timestamp, level, AE title, peer address, DIMSE command, and
 ```toml
 [log]
 level = "info"
-file  = "/var/log/dicom-gateway/dicom-gateway.log"
+file  = true
+#dir  = "/var/log/dicom-gateway"
 ```
 
-Set `file = true` to auto-generate a timestamped filename (`logs/<date>_<time>_<config_name>.log`) on each startup.
+`file = true` writes to `<dir>/<date>_<time>_<config_name>.log`, where `dir` defaults to a `logs` folder next to the config file. The config stem in the name is what lets several instances share one log directory.
+
+### Rotation and retention
+
+A new file is started on each startup **and** whenever the current one reaches `max_file_size`, so neither a service that restarts daily nor one that runs for months without a restart can produce an unbounded file:
+
+```toml
+[log]
+max_file_size = "10MB"   # 0 disables size rolling
+retain_days   = 30       # 0 keeps files forever
+max_files     = 100      # 0 disables the cap
+```
+
+Rolled files simply carry a fresh timestamp — there is no `.1`/`.2` renaming — so the newest file is always the last one alphabetically. Old files are deleted at startup and after every rotation: first anything past `retain_days`, then anything beyond `max_files`. The file currently being written is never deleted. With the defaults an instance is capped at roughly 1 GB.
+
+Both limits matter. `retain_days` alone does not bound disk usage, since a `debug`-level instance can roll many files a day, all of them inside the age window; `max_files` alone does not bound age on an instance that logs very little.
+
+The tray application's per-instance **prune >30d** button applies the same age rule on demand — useful for instances that are stopped, or configured with `retain_days = 0`.
 
 ### systemd journal (Linux)
 

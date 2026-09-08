@@ -124,7 +124,7 @@ pub fn run_elevated(binary: &Path, args: &[String]) -> Result<Outcome, String> {
     info.lpVerb = verb.as_ptr();
     info.lpFile = file.as_ptr();
     info.lpParameters = params.as_ptr();
-    info.nShow = SW_HIDE as i32;
+    info.nShow = SW_HIDE;
 
     // SAFETY: every pointer field references a NUL-terminated buffer that
     // outlives the call, and `info` is fully initialised above.

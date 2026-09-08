@@ -20,16 +20,98 @@ pub mod send;
 pub mod stow;
 pub mod wado;
 
-use std::{io::BufReader, net::SocketAddr, sync::{Arc, atomic::{AtomicBool, Ordering}}};
+use std::{net::SocketAddr, sync::{Arc, atomic::{AtomicBool, Ordering}}};
 
 use anyhow::{Context, Result};
-use axum::{extract::State, middleware, response::Response, routing::{get, options, post}, Router};
+use axum::{
+    extract::{ConnectInfo, State},
+    http::{header, StatusCode},
+    middleware,
+    response::{IntoResponse, Response},
+    routing::{get, options, post},
+    Router,
+};
 use axum_server::tls_rustls::RustlsConfig;
-use tokio::sync::watch;
+use tokio::sync::{watch, Semaphore};
 use tower_http::trace::TraceLayer;
 use tracing::{info, warn};
 
-use crate::{app_state::AppState, config::{DicomWebFrontendConfig, FrontendConfig}};
+use crate::{
+    app_state::AppState,
+    config::{DicomWebFrontendConfig, FrontendConfig},
+    frontend_tls::{self, FrontendListener, ServerTls},
+    limits::PeerLimiter,
+};
+
+/// In-flight request caps for the DICOMWeb frontend.
+///
+/// Unlike the DIMSE listener, the HTTP frontend has no natural admission point:
+/// axum accepts everything the OS hands it. Without a cap, N concurrent clients
+/// pile arbitrarily many requests onto a backend connection pool an order of
+/// magnitude smaller, so the queue — not the client — absorbs the overload.
+/// Requests over the cap are shed with 503 so callers back off instead.
+pub struct RequestLimits {
+    global: Arc<Semaphore>,
+    per_client: Option<Arc<PeerLimiter>>,
+}
+
+impl RequestLimits {
+    /// `None` when the frontend config disables the global cap.
+    pub fn from_config(cfg: &DicomWebFrontendConfig) -> Option<Arc<Self>> {
+        let global = cfg.request_limit()?;
+        Some(Arc::new(Self {
+            global: Arc::new(Semaphore::new(global)),
+            per_client: cfg.per_client_cap().map(PeerLimiter::new),
+        }))
+    }
+}
+
+/// 503 with `Retry-After`, so a client that floods the frontend backs off
+/// rather than deepening a queue it cannot see.
+fn overloaded(reason: &'static str) -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [(header::RETRY_AFTER, "1")],
+        reason,
+    )
+        .into_response()
+}
+
+/// Sheds load above the configured caps before any routing or auth work.
+async fn limit_concurrency(
+    State(limits): State<Arc<RequestLimits>>,
+    request: axum::extract::Request,
+    next: middleware::Next,
+) -> Response {
+    // Non-blocking: queueing here would just relocate the overload.
+    let Ok(_permit) = Arc::clone(&limits.global).try_acquire_owned() else {
+        warn!(uri = %request.uri(), "DICOMWeb request rejected: global concurrency limit reached");
+        return overloaded("Gateway busy: too many concurrent requests
+");
+    };
+
+    // ConnectInfo is present because the service is built with
+    // `into_make_service_with_connect_info`; without it the per-client cap
+    // cannot be applied and only the global cap governs.
+    let _client_slot = match (&limits.per_client, request.extensions().get::<ConnectInfo<SocketAddr>>()) {
+        (Some(per_client), Some(ConnectInfo(addr))) => match per_client.try_admit(addr.ip()) {
+            Some(slot) => Some(slot),
+            None => {
+                warn!(
+                    client = %addr.ip(),
+                    cap_now = per_client.current_cap_for(addr.ip()),
+                    uri = %request.uri(),
+                    "DICOMWeb request rejected: per-client concurrency limit reached"
+                );
+                return overloaded("Gateway busy: too many concurrent requests from this client
+");
+            }
+        },
+        _ => None,
+    };
+
+    next.run(request).await
+}
 
 #[derive(Clone)]
 struct InFlightHttpRequest {
@@ -88,6 +170,7 @@ pub fn build_router(
     state: Arc<AppState>,
     mount_path: &str,
     fhir_path: Option<&str>,
+    limits: Option<Arc<RequestLimits>>,
 ) -> Router {
     let mount_path = normalize_mount_path(mount_path);
 
@@ -149,8 +232,17 @@ pub fn build_router(
         tracing::info!(path = %fhir_mount, "FHIR frontend mounted");
     }
 
+    let router = router
+        .layer(middleware::from_fn_with_state(Arc::clone(&state), track_http_request));
+
+    // Inside TraceLayer so shed requests are still traced, outside the in-flight
+    // counter so a shed request is never counted as work in progress.
+    let router = match limits {
+        Some(limits) => router.layer(middleware::from_fn_with_state(limits, limit_concurrency)),
+        None => router,
+    };
+
     router
-        .layer(middleware::from_fn_with_state(Arc::clone(&state), track_http_request))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }
@@ -179,54 +271,46 @@ pub async fn run(
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
     AppState::start_cleanup_task(&state);
-    let router = build_router(Arc::clone(&state), &fe_cfg.path, fhir_path);
+    let limits = RequestLimits::from_config(fe_cfg);
+    info!(
+        max_concurrent_requests = fe_cfg.max_concurrent_requests,
+        per_client = ?fe_cfg.per_client_cap(),
+        "DICOMWeb frontend request limits"
+    );
+    let router = build_router(Arc::clone(&state), &fe_cfg.path, fhir_path, limits);
     let addr: std::net::SocketAddr = fe_cfg.bind_addr.parse()
         .with_context(|| format!("Invalid bind address: {}", fe_cfg.bind_addr))?;
 
-    if frontend.dicomweb_tls_enabled() {
-        match (&frontend.tls_cert, &frontend.tls_key) {
-            (Some(cert), Some(key)) => {
-                let tls = RustlsConfig::from_config(Arc::new(build_https_tls_config(
-                    cert,
-                    key,
-                    frontend.tls_protocol_versions(),
-                )?));
-                info!(addr = %addr, "DICOMWeb server listening (HTTPS)");
-                let handle = axum_server::Handle::new();
-                let shutdown_handle = handle.clone();
-                tokio::spawn(async move {
-                    loop {
-                        if shutdown.changed().await.is_err() || *shutdown.borrow() {
-                            break;
-                        }
-                    }
-                    info!("DICOMWeb server shutting down");
-                    shutdown_handle.graceful_shutdown(None);
-                });
-                axum_server::bind_rustls(addr, tls)
-                    .handle(handle)
-                    .serve(router.into_make_service_with_connect_info::<SocketAddr>())
-                    .await?;
-            }
-            _ => {
-                warn!(
-                    addr = %addr,
-                    "DICOMWeb frontend TLS enabled but frontend.tls_cert/frontend.tls_key are missing; falling back to HTTP"
-                );
-                info!(addr = %addr, "DICOMWeb server listening (HTTP)");
-                let listener = tokio::net::TcpListener::bind(addr).await?;
-                axum::serve(listener, router)
-                    .with_graceful_shutdown(async move {
-                        loop {
-                            if shutdown.changed().await.is_err() || *shutdown.borrow() {
-                                break;
-                            }
-                        }
-                        info!("DICOMWeb server shutting down");
-                    })
-                    .await?;
-            }
+    let tls = match frontend_tls::for_listener(frontend, FrontendListener::DicomWeb)? {
+        ServerTls::Enabled { config, client_auth } => Some((config, client_auth)),
+        ServerTls::MaterialMissing => {
+            warn!(
+                addr = %addr,
+                "DICOMWeb frontend TLS enabled but frontend.tls_cert/frontend.tls_key are missing; falling back to HTTP"
+            );
+            None
         }
+        ServerTls::Disabled => None,
+    };
+
+    if let Some((tls_cfg, client_auth)) = tls {
+        let tls = RustlsConfig::from_config(tls_cfg);
+        info!(addr = %addr, client_auth = client_auth.as_str(), "DICOMWeb server listening (HTTPS)");
+        let handle = axum_server::Handle::new();
+        let shutdown_handle = handle.clone();
+        tokio::spawn(async move {
+            loop {
+                if shutdown.changed().await.is_err() || *shutdown.borrow() {
+                    break;
+                }
+            }
+            info!("DICOMWeb server shutting down");
+            shutdown_handle.graceful_shutdown(None);
+        });
+        axum_server::bind_rustls(addr, tls)
+            .handle(handle)
+            .serve(router.into_make_service_with_connect_info::<SocketAddr>())
+            .await?;
     } else {
         info!(addr = %addr, "DICOMWeb server listening (HTTP)");
         let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -244,29 +328,6 @@ pub async fn run(
 
     info!("DICOMWeb server stopped");
     Ok(())
-}
-
-fn build_https_tls_config(
-    cert_path: &std::path::Path,
-    key_path: &std::path::Path,
-    protocol_versions: &'static [&'static rustls::SupportedProtocolVersion],
-) -> Result<rustls::ServerConfig> {
-    let cert_pem = std::fs::read(cert_path)
-        .with_context(|| format!("Cannot read TLS certificate {}", cert_path.display()))?;
-    let certs: Vec<_> = rustls_pemfile::certs(&mut BufReader::new(cert_pem.as_slice()))
-        .collect::<std::result::Result<_, _>>()
-        .with_context(|| "Invalid TLS certificate")?;
-
-    let key_pem = std::fs::read(key_path)
-        .with_context(|| format!("Cannot read TLS private key {}", key_path.display()))?;
-    let key = rustls_pemfile::private_key(&mut BufReader::new(key_pem.as_slice()))
-        .context("Cannot parse TLS private key")?
-        .ok_or_else(|| anyhow::anyhow!("No private key found in {}", key_path.display()))?;
-
-    rustls::ServerConfig::builder_with_protocol_versions(protocol_versions)
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .context("Invalid TLS certificate or key")
 }
 
 #[cfg(test)]

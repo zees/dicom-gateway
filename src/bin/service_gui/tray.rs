@@ -38,7 +38,7 @@ pub enum TrayCommand {
 }
 
 /// A tray-menu entry for one instance.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrayInstance {
     pub name: String,
     /// The service manager reports it as running. Gates Start/Stop.
@@ -50,7 +50,10 @@ pub struct TrayInstance {
 }
 
 /// Snapshot the tray renders from — deliberately tiny, so updating it is cheap.
-#[derive(Debug, Clone, Default)]
+///
+/// Compared before every push: on Windows an update rebuilds the menu, and
+/// rebuilding it while it is open destroys what the user is pointing at.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TrayModel {
     pub instances: Vec<TrayInstance>,
     pub folder: String,
@@ -269,7 +272,7 @@ mod imp {
         pub fn update(&self, model: TrayModel) {
             let (menu, routes) = build_menu(&model);
             *self.routes.lock().unwrap_or_else(|e| e.into_inner()) = routes;
-            let _ = self.icon.set_menu(Some(Box::new(menu)));
+            self.icon.set_menu(Some(Box::new(menu)));
             let _ = self.icon.set_tooltip(Some(model.tooltip()));
             if let Ok(image) = tray_image(&model) {
                 let _ = self.icon.set_icon(Some(image));

@@ -12,7 +12,7 @@ This section is shared between inbound (SCP) and outbound (SCU) because the thre
 | Tampering | `T3`, `T4`, `T9`, `T17`, `T18` | Without DICOM-TLS, C-STORE / C-MOVE payloads — including RT Plan beam parameters — can be modified in transit. The vendored `dicom-ul-patched` upper layer is the only PDU parser in the path; integrity of the parsed PDU stream depends on it. |
 | Repudiation | `R3`, `R7` | Operations are logged (SOP UIDs, AE titles, status codes) but no signed transfer record is produced and Storage Commitment is not implemented in the gateway. A peer that denies sending or receiving a study cannot be cryptographically refuted. |
 | Information Disclosure | `I2`, `I4`, `I9` | Plaintext DIMSE on any network the gateway shares with an attacker exposes patient identifiers, study metadata, and pixel data to anyone with traffic visibility. |
-| Denial of Service | `D3`, `D12`, `D13` | `max_associations` caps concurrent associations. There is no per-AE rate limit. Malformed PDUs are handled by `dicom-ul-patched`; the parser's behaviour under sustained malformed input is not formally fuzzed. |
+| Denial of Service | `D3`, `D12`, `D13` | `max_associations` caps concurrent associations and `max_associations_per_peer` caps them per source IP, so one caller cannot take the whole pool; `idle_timeout_secs` reclaims slots from peers that connect and go silent. There is still no per-AE *rate* limit (only a concurrency cap), and the cap is keyed on IP, so many AEs behind one proxy share a budget. Malformed PDUs are handled by `dicom-ul-patched`; the parser's behaviour under sustained malformed input is not formally fuzzed. |
 | Elevation of Privilege | `E4` | A bug in DIMSE parsing or in role-negotiation handling would execute in the gateway process's privilege context (LocalSystem on Windows by default — see [§7](07_findings_platform.md)). Rust mitigates memory-safety classes but does not prevent panics, denial-of-service via resource exhaustion, or logic errors. |
 
 ## Details
@@ -47,9 +47,18 @@ The gateway ships a forked copy of the `dicom-ul` upper-layer crate (`dicom-ul-p
 
 The gateway does not emit DICOM Audit Trail messages (PS3.15 chapter 12 / IHE ATNA). For deployments where the gateway sits in the path between a modality and a PACS, this leaves a gap between what those two devices log and what the gateway did in between. Closing `R3` properly requires either ATNA emission or an equivalent signed transfer log — see [§8](08_recommendations.md).
 
-### Connection-flooding cap is per-process, not per-peer
+### Connection-flooding caps are per-process *and* per-peer
 
-`max_associations` (in `[scp]`) caps total concurrent associations, mitigating `D3` and `D12` at the process level, but the gateway does not distinguish a single misbehaving peer from many well-behaved ones. A noisy AE title can crowd out legitimate traffic until its associations time out.
+`max_associations` (in `[frontend.scp]`) caps total concurrent associations, mitigating `D3` and `D12` at the process level. On its own it did not distinguish a single misbehaving peer from many well-behaved ones, so a noisy caller could crowd out legitimate traffic.
+
+`max_associations_per_peer` adds a second cap keyed on source IP, evaluated *before* the global one. A peer at its own cap is rejected with A-ASSOCIATE-RJ (Local Limit Exceeded) while slots remain for everyone else.
+
+The cap is elastic by default: `max_associations` divided by the number of peers currently connected. A fixed fraction was tried first and rejected — it throttles the ordinary single-client case, which is precisely the case that should run at full speed. DICOM viewers routinely open one association per image and fan out an entire series at once, so a fixed quarter-share rejects most of a normal burst on an otherwise idle gateway.
+
+Two limits remain:
+
+- **The key is the source IP, not the calling AE title.** The association slot is claimed before the A-ASSOCIATE-RQ is parsed, so the AE title is not yet known. Several AEs behind one host or proxy therefore share a single budget.
+- **It is a concurrency cap, not a rate limit.** A peer that opens and closes associations rapidly stays under the cap while still consuming disproportionate service. `idle_timeout_secs` bounds how long a *silent* peer can hold a slot but does not throttle churn.
 
 ---
 

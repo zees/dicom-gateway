@@ -13,6 +13,7 @@
 use eframe::egui;
 use super::models::*;
 use super::components::{show_archive, show_allowed_callers, show_auth_panel, show_dw_backend, show_dimse_client};
+use super::utils::elastic_hint;
 
 impl eframe::App for ConfigApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -125,7 +126,19 @@ impl eframe::App for ConfigApp {
                         ui.add_space(8.0);
                         ui.label(egui::RichText::new("DIMSE SCP listener").strong());
                         ui.separator();
-                        ui.checkbox(&mut self.frontend.tls_dimse_enabled, "Enable TLS for DIMSE frontend");
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut self.frontend.tls_dimse_enabled, "Enable TLS for DIMSE frontend");
+                            ui.add_enabled_ui(self.frontend.tls_dimse_enabled, |ui| {
+                                ui.label("Client cert auth");
+                                egui::ComboBox::from_id_salt("fe_client_auth_dimse")
+                                    .selected_text(FRONTEND_CLIENT_AUTH_MODES[self.frontend.tls_client_auth_dimse.min(2)])
+                                    .show_ui(ui, |ui| {
+                                        for (i, &m) in FRONTEND_CLIENT_AUTH_MODES.iter().enumerate() {
+                                            ui.selectable_value(&mut self.frontend.tls_client_auth_dimse, i, m);
+                                        }
+                                    });
+                            });
+                        });
                         egui::Grid::new("scp_grid").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
                             ui.label("AE Title");
                             ui.text_edit_singleline(&mut self.scp.ae_title);
@@ -140,7 +153,34 @@ impl eframe::App for ConfigApp {
                             ui.text_edit_singleline(&mut self.scp.max_pdu);
                             ui.end_row();
                             ui.label("Max associations");
-                            ui.text_edit_singleline(&mut self.scp.max_assoc);
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.scp.max_assoc)
+                                        .desired_width(50.0),
+                                );
+                                ui.label("total   Per peer");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.scp.max_assoc_per_peer)
+                                        .desired_width(50.0)
+                                        .hint_text(elastic_hint(&self.scp.max_assoc)),
+                                )
+                                .on_hover_text(
+                                    "Concurrent associations allowed from one source IP, so a busy                                      caller cannot take every slot. Blank = shared: the total                                      divided by the peers connected, so a lone caller gets all of                                      it. A number sets a fixed ceiling; 0 = no per-peer cap.",
+                                );
+                            });
+                            ui.end_row();
+                            ui.label("Idle timeout");
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.scp.idle_timeout_secs)
+                                        .desired_width(50.0)
+                                        .hint_text("300"),
+                                )
+                                .on_hover_text(
+                                    "Close an association after this many seconds with no inbound                                      data. Only counts time spent waiting for the peer, so active                                      transfers are never cut off. 0 = no timeout.",
+                                );
+                                ui.label("seconds");
+                            });
                             ui.end_row();
                         });
                         // Allowed callers live in [archive] in the TOML but are an SCP access-control concern
@@ -163,6 +203,33 @@ impl eframe::App for ConfigApp {
                                 ui.text_edit_singleline(&mut self.frontend.path);
                             });
                             ui.end_row();
+                            ui.label("Max concurrent requests");
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(
+                                        &mut self.frontend.max_concurrent_requests,
+                                    )
+                                    .desired_width(50.0)
+                                    .hint_text("100"),
+                                )
+                                .on_hover_text(
+                                    "In-flight HTTP requests handled at once. Requests above the                                      cap get 503 with Retry-After instead of queueing. 0 = no cap.",
+                                );
+                                ui.label("total   Per client");
+                                ui.add(
+                                    egui::TextEdit::singleline(
+                                        &mut self.frontend.max_concurrent_requests_per_client,
+                                    )
+                                    .desired_width(50.0)
+                                    .hint_text(elastic_hint(
+                                        &self.frontend.max_concurrent_requests,
+                                    )),
+                                )
+                                .on_hover_text(
+                                    "Concurrent requests allowed from one source IP. Blank =                                      shared: the total divided by the clients connected, so a lone                                      client gets all of it. A number sets a fixed ceiling;                                      0 = no per-client cap.",
+                                );
+                            });
+                            ui.end_row();
                         });
                     }
 
@@ -170,7 +237,19 @@ impl eframe::App for ConfigApp {
                     // TLS enable for HTTP frontends (DICOMWeb + FHIR share one listener)
                     if self.frontend.mode == 1 || self.frontend.mode == 2 {
                         ui.add_space(4.0);
-                        ui.checkbox(&mut self.frontend.tls_dicomweb_enabled, "Enable TLS for http frontends (DICOMweb + local FHIR)");
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut self.frontend.tls_dicomweb_enabled, "Enable TLS for http frontends (DICOMweb + local FHIR)");
+                            ui.add_enabled_ui(self.frontend.tls_dicomweb_enabled, |ui| {
+                                ui.label("Client cert auth");
+                                egui::ComboBox::from_id_salt("fe_client_auth_dicomweb")
+                                    .selected_text(FRONTEND_CLIENT_AUTH_MODES[self.frontend.tls_client_auth_dicomweb.min(2)])
+                                    .show_ui(ui, |ui| {
+                                        for (i, &m) in FRONTEND_CLIENT_AUTH_MODES.iter().enumerate() {
+                                            ui.selectable_value(&mut self.frontend.tls_client_auth_dicomweb, i, m);
+                                        }
+                                    });
+                            });
+                        });
                     }
 
                     // TLS — always shown (shared between SCP and HTTP)
@@ -207,6 +286,16 @@ impl eframe::App for ConfigApp {
                             if ui.small_button("…").clicked()
                                 && let Some(p) = rfd::FileDialog::new().pick_file() {
                                     self.frontend.tls_key = p.display().to_string();
+                                }
+                        });
+                        ui.end_row();
+                        ui.label("Client CA (mTLS)");
+                        ui.horizontal(|ui| {
+                            ui.add(egui::TextEdit::singleline(&mut self.frontend.tls_client_ca)
+                                .hint_text("(CA bundle for client cert auth)"));
+                            if ui.small_button("…").clicked()
+                                && let Some(p) = rfd::FileDialog::new().pick_file() {
+                                    self.frontend.tls_client_ca = p.display().to_string();
                                 }
                         });
                         ui.end_row();
@@ -418,6 +507,26 @@ impl eframe::App for ConfigApp {
                                             if ui.small_button("…").clicked()
                                                 && let Some(p) = rfd::FileDialog::new().pick_file() {
                                                     self.fhir.tls_ca_cert = p.display().to_string();
+                                                }
+                                        });
+                                        ui.end_row();
+                                        ui.label("TLS client cert");
+                                        ui.horizontal(|ui| {
+                                            ui.add(egui::TextEdit::singleline(&mut self.fhir.tls_client_cert)
+                                                .hint_text("(optional, for mTLS)"));
+                                            if ui.small_button("…").clicked()
+                                                && let Some(p) = rfd::FileDialog::new().pick_file() {
+                                                    self.fhir.tls_client_cert = p.display().to_string();
+                                                }
+                                        });
+                                        ui.end_row();
+                                        ui.label("TLS client key");
+                                        ui.horizontal(|ui| {
+                                            ui.add(egui::TextEdit::singleline(&mut self.fhir.tls_client_key)
+                                                .hint_text("(optional, for mTLS)"));
+                                            if ui.small_button("…").clicked()
+                                                && let Some(p) = rfd::FileDialog::new().pick_file() {
+                                                    self.fhir.tls_client_key = p.display().to_string();
                                                 }
                                         });
                                         ui.end_row();

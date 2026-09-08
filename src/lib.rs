@@ -15,6 +15,8 @@ pub mod config;
 /// Paths, identifiers and service state derived from a config file.
 /// Shared between the gateway and the tray application.
 pub mod instance;
+/// Size-rolling log file with age- and count-based retention.
+pub mod log_file;
 /// Client side of a running instance's observe endpoint.
 pub mod observe_client;
 /// Wire types for the observe endpoint.

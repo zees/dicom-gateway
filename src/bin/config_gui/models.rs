@@ -21,6 +21,9 @@ pub struct ScpEdit {
     pub port: String,
     pub max_pdu: String,
     pub max_assoc: String,
+    /// Empty string = key absent, i.e. derive a quarter of `max_assoc`; `0` disables the cap.
+    pub max_assoc_per_peer: String,
+    pub idle_timeout_secs: String,
 }
 
 #[derive(Default)]
@@ -28,11 +31,18 @@ pub struct FrontendEdit {
     pub mode: usize, // 0=dimse 1=dicomweb 2=both
     pub bind_addr: String,
     pub path: String,
+    pub max_concurrent_requests: String,
+    /// Empty string = key absent, i.e. derive a quarter of `max_concurrent_requests`;
+    /// `0` disables the per-client cap.
+    pub max_concurrent_requests_per_client: String,
     pub tls_version_mode: usize, // 0=tls13 1=tls13_fallback_tls12 2=tls12
     pub tls_dimse_enabled: bool,
     pub tls_dicomweb_enabled: bool,
     pub tls_cert: String,
     pub tls_key: String,
+    pub tls_client_ca: String,
+    pub tls_client_auth_dimse: usize, // index into FRONTEND_CLIENT_AUTH_MODES
+    pub tls_client_auth_dicomweb: usize,
 }
 
 #[derive(Default)]
@@ -47,6 +57,8 @@ pub struct FhirEdit {
     // remote mode
     pub endpoint: String,
     pub tls_ca_cert: String,
+    pub tls_client_cert: String,
+    pub tls_client_key: String,
     pub oauth_enabled: bool,
     pub token_endpoint: String,
     pub oauth_tls_ca_cert: String,
@@ -71,6 +83,7 @@ pub struct DicomWebBackendEdit {
     /// Empty string = disabled; a number enables parallel retrieval above that threshold.
     pub parallel_retrieve_threshold: String,
     pub max_parallel_connections: String,
+    pub acquire_timeout_secs: String,
 }
 
 #[derive(Default)]
@@ -94,6 +107,7 @@ pub struct DimseClientEdit {
     pub calling_aet: String,
     pub called_aet: String,
     pub max_connections: String,
+    pub acquire_timeout_secs: String,
     pub retrieve_method: usize, // 0=c_get 1=c_move
     pub move_aet: String,
     pub move_port: String,
@@ -178,6 +192,7 @@ pub const FRONTEND_TLS_VERSION_MODE_LABELS: &[&str] = &[
     "TLS 1.3 with fallback 1.2",
     "TLS 1.2",
 ];
+pub const FRONTEND_CLIENT_AUTH_MODES: &[&str] = &["off", "optional", "required"];
 pub const BACKEND_MODES: &[&str] = &["archive", "dicom_web", "dimse"];
 pub const RETRIEVE_METHODS: &[&str] = &["c_get", "c_move"];
 pub const LOG_LEVELS: &[&str] = &["trace", "debug", "info", "warn", "error"];

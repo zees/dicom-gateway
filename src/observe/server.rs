@@ -38,8 +38,11 @@ pub struct ObserveOptions {
     pub instance: String,
     /// Permit state-changing commands (deleting FHIR subscriptions).
     pub allow_control: bool,
-    /// Unix only: group granted read access to the socket.
-    pub group: Option<String>,
+    /// Principal admitted to the endpoint besides the account the instance
+    /// runs as: a group granted read access to the socket on unix (mode 0640
+    /// instead of 0600), and an account, group or SID added to the pipe's DACL
+    /// on Windows.  `None` leaves the endpoint owner-only.
+    pub observer: Option<String>,
 }
 
 /// Start the endpoint listener.  Runs until `stop_rx` signals shutdown.
@@ -206,9 +209,9 @@ async fn serve(
 
     // Restrict before announcing: between bind() and chmod() the socket carries
     // the process umask, so narrow it immediately.
-    let mode = if opts.group.is_some() { 0o640 } else { 0o600 };
+    let mode = if opts.observer.is_some() { 0o640 } else { 0o600 };
     std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(mode))?;
-    if let Some(group) = &opts.group {
+    if let Some(group) = &opts.observer {
         let status = std::process::Command::new("chgrp")
             .arg(group)
             .arg(&endpoint)
@@ -240,7 +243,7 @@ async fn serve(
                 // permissions were relaxed underneath us.
                 if let (Some(owner), Ok(cred)) = (owner_uid, stream.peer_cred()) {
                     let peer = cred.uid();
-                    let group_shared = opts.group.is_some();
+                    let group_shared = opts.observer.is_some();
                     if peer != owner && peer != 0 && !group_shared {
                         debug!(peer_uid = peer, "Rejected observe connection from another user");
                         continue;
@@ -276,9 +279,27 @@ async fn serve(
     use tokio::net::windows::named_pipe::ServerOptions;
 
     let name = endpoint.to_string_lossy().into_owned();
-    let sd = super::security::PipeSecurity::new()?;
 
-    info!(endpoint = %name, "Observe endpoint listening");
+    // A service runs as LocalSystem, so without this ACE the pipe is closed to
+    // the operator who deployed the instance.  A name that will not resolve is
+    // worth a warning rather than the endpoint: an owner-only pipe still serves
+    // an elevated `attach`, while no pipe at all serves nobody.
+    let observer = opts.observer.as_deref().and_then(|account| {
+        match super::security::resolve_sid(account) {
+            Ok(sid) => Some(sid),
+            Err(e) => {
+                warn!(
+                    account,
+                    error = %e,
+                    "Cannot admit this account to the observe endpoint; leaving it owner-only"
+                );
+                None
+            }
+        }
+    });
+    let sd = super::security::PipeSecurity::new(observer.as_deref())?;
+
+    info!(endpoint = %name, observer = observer.as_deref(), "Observe endpoint listening");
 
     let opts = Arc::new(opts);
     let mut server = unsafe {

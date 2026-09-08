@@ -23,3 +23,9 @@ mod protocol;
 
 pub use client::{Client, ClientError};
 pub use protocol::{Request, Response, SubscriptionDto};
+
+/// Windows only: the access mask a client opens the pipe with, and therefore
+/// the one the server has to grant.  Public so that the server side, which
+/// builds the pipe's DACL, cannot drift from the client that has to get in.
+#[cfg(windows)]
+pub use client::PIPE_CLIENT_ACCESS;

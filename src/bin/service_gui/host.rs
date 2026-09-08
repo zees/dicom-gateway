@@ -279,7 +279,9 @@ pub fn run(
     start_visible: bool,
 ) {
     let (tx, updates) = std::sync::mpsc::channel();
-    // Nothing to repaint here: this process has no window of its own.
-    let poller = Poller::spawn(tx, || {});
+    // Nothing to repaint here: this process has no window of its own.  The
+    // window child, when there is one, does its own active polling — so this
+    // host is only ever the idle poller unless it starts with a window up.
+    let poller = Poller::spawn(tx, || {}, start_visible);
     Host::new(folder, scope, tray, updates, poller).run(commands, start_visible);
 }

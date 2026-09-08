@@ -23,6 +23,35 @@ pub(super) fn set_optional_str(table: &mut Table, key: &str, val: &str) {
     }
 }
 
+/// Integer counterpart of [`set_optional_str`]: a blank field removes the key so
+/// the gateway falls back to its derived default, rather than freezing the
+/// current derived value into the file.
+///
+/// A non-blank but unparseable field leaves the existing key untouched, matching
+/// how the other numeric fields silently skip a bad parse instead of clobbering
+/// a good stored value.
+pub(super) fn set_optional_int(table: &mut Table, key: &str, val: &str) {
+    let v = val.trim();
+    if v.is_empty() {
+        table.remove(key);
+    } else if let Ok(n) = v.parse::<i64>() {
+        table[key] = value(n);
+    }
+}
+
+/// Hint text for a blank "per peer / per client" field.
+///
+/// Blank means the elastic default: the global cap divided by however many
+/// peers are connected, so a lone caller gets all of it. There is no single
+/// number to show, hence a word.
+pub(super) fn elastic_hint(total: &str) -> String {
+    match total.trim().parse::<usize>() {
+        Ok(0) => "no cap".to_string(),
+        Ok(_) => "shared".to_string(),
+        Err(_) => String::new(),
+    }
+}
+
 pub(super) fn extract_host_from_bind_addr(bind_addr: &str) -> Option<String> {
     let trimmed = bind_addr.trim();
     if trimmed.is_empty() {
@@ -277,3 +306,61 @@ pub(super) fn split_dicomweb_base_url(base_url: &str) -> (String, String) {
     (endpoint, path)
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn table_with(key: &str, val: i64) -> Table {
+        let mut t = Table::new();
+        t[key] = value(val);
+        t
+    }
+
+    #[test]
+    fn a_blank_optional_int_removes_the_key() {
+        // Removal, not a written-out zero: an absent key is what makes the
+        // gateway derive the value from the global cap beside it.
+        let mut t = table_with("max_associations_per_peer", 25);
+        set_optional_int(&mut t, "max_associations_per_peer", "   ");
+        assert!(t.get("max_associations_per_peer").is_none());
+    }
+
+    #[test]
+    fn an_explicit_zero_is_written_not_treated_as_blank() {
+        // 0 means "disable this cap" and must survive a save round-trip.
+        let mut t = Table::new();
+        set_optional_int(&mut t, "max_associations_per_peer", "0");
+        assert_eq!(
+            t["max_associations_per_peer"].as_integer(),
+            Some(0),
+            "0 opts out of the cap and is not the same as leaving the field blank"
+        );
+    }
+
+    #[test]
+    fn an_unparseable_optional_int_leaves_the_stored_value_alone() {
+        // Mid-edit garbage must not clobber a good stored value.
+        let mut t = table_with("max_associations_per_peer", 25);
+        set_optional_int(&mut t, "max_associations_per_peer", "abc");
+        assert_eq!(t["max_associations_per_peer"].as_integer(), Some(25));
+    }
+
+    #[test]
+    fn a_blank_per_peer_field_hints_that_the_cap_is_shared_not_fixed() {
+        // Deliberately not a number: the elastic default has no fixed value,
+        // and showing one would imply a ceiling a lone caller does not have.
+        assert_eq!(elastic_hint("200"), "shared");
+        assert_eq!(elastic_hint("100"), "shared");
+    }
+
+    #[test]
+    fn a_disabled_global_cap_hints_that_the_per_peer_cap_is_off_too() {
+        assert_eq!(elastic_hint("0"), "no cap");
+    }
+
+    #[test]
+    fn the_hint_is_empty_while_the_global_field_is_unparseable() {
+        assert_eq!(elastic_hint(""), "");
+        assert_eq!(elastic_hint("abc"), "");
+    }
+}

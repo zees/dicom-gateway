@@ -66,6 +66,36 @@ impl FrontendTlsVersionMode {
     }
 }
 
+/// Client-certificate authentication (mTLS) mode for a frontend listener.
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum FrontendClientAuthMode {
+    /// No CertificateRequest is sent; clients are not authenticated.
+    #[default]
+    Off,
+    /// A certificate is requested and verified against `tls_client_ca` when
+    /// presented, but connections without one are still accepted. Intended
+    /// for migration windows and mixed client populations.
+    Optional,
+    /// The handshake is rejected unless the client presents a certificate
+    /// that verifies against `tls_client_ca`.
+    Required,
+}
+
+impl FrontendClientAuthMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FrontendClientAuthMode::Off => "off",
+            FrontendClientAuthMode::Optional => "optional",
+            FrontendClientAuthMode::Required => "required",
+        }
+    }
+
+    pub fn enabled(self) -> bool {
+        self != FrontendClientAuthMode::Off
+    }
+}
+
 fn default_fhir_path() -> String { "/fhir".to_string() }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -97,6 +127,17 @@ pub struct FrontendConfig {
     /// If omitted, TLS is considered enabled when both `tls_cert` and
     /// `tls_key` are present (backward-compatible behavior).
     pub tls_dicomweb_enabled: Option<bool>,
+    /// PEM bundle of CA certificate(s) that inbound client certificates are
+    /// verified against. Shared between both frontend listeners, like
+    /// `tls_cert`/`tls_key`. Required when either `tls_client_auth_*` mode
+    /// is not `off`.
+    pub tls_client_ca: Option<PathBuf>,
+    /// Client-certificate authentication mode for the DIMSE frontend.
+    #[serde(default)]
+    pub tls_client_auth_dimse: FrontendClientAuthMode,
+    /// Client-certificate authentication mode for the DICOMWeb frontend.
+    #[serde(default)]
+    pub tls_client_auth_dicomweb: FrontendClientAuthMode,
 }
 
 impl FrontendConfig {
@@ -129,9 +170,42 @@ pub struct DicomWebFrontendConfig {
     /// After this TTL the GET endpoint returns 410 Gone.  Default: 3600.
     #[serde(default = "default_send_request_ttl_secs")]
     pub send_request_ttl_secs: u64,
+    /// Maximum HTTP requests handled concurrently. Requests beyond the cap are
+    /// answered `503 Service Unavailable` with a `Retry-After` header rather
+    /// than queued, so a client learns to back off instead of piling work onto
+    /// the (much smaller) backend connection pool. `0` disables the cap.
+    #[serde(default = "default_max_concurrent_requests")]
+    pub max_concurrent_requests: usize,
+    /// Maximum concurrent HTTP requests from a single client IP. When omitted
+    /// the cap is *elastic*: `max_concurrent_requests` divided by the number of
+    /// clients actually connected, so a lone client may use the whole budget
+    /// and only gives ground when another client appears. Set a number for a
+    /// fixed ceiling, or `0` to disable the per-client cap.
+    #[serde(default)]
+    pub max_concurrent_requests_per_client: Option<usize>,
+}
+
+impl DicomWebFrontendConfig {
+    /// Global in-flight request cap, or `None` when disabled.
+    pub fn request_limit(&self) -> Option<usize> {
+        (self.max_concurrent_requests > 0).then_some(self.max_concurrent_requests)
+    }
+
+    /// Per-client in-flight request cap. `None` when there is no global cap to
+    /// subdivide — a per-client cap without a global one is meaningless against
+    /// many clients.
+    pub fn per_client_cap(&self) -> Option<PeerCap> {
+        let global = self.request_limit()?;
+        Some(match self.max_concurrent_requests_per_client {
+            Some(0) => PeerCap::Unlimited,
+            Some(n) => PeerCap::Fixed(n),
+            None => PeerCap::Elastic { total: global },
+        })
+    }
 }
 
 fn default_send_request_ttl_secs() -> u64 { 3600 }
+fn default_max_concurrent_requests() -> usize { 100 }
 
 // ── Backend ───────────────────────────────────────────────────────────────────
 
@@ -189,6 +263,10 @@ pub struct FhirConfig {
     pub endpoint: Option<String>,
     /// Path to a PEM CA certificate to trust for the remote FHIR endpoint.
     pub tls_ca_cert: Option<PathBuf>,
+    /// Client certificate (PEM) for mutual TLS towards the remote FHIR endpoint.
+    pub tls_client_cert: Option<PathBuf>,
+    /// Private key (PEM) for the client certificate.
+    pub tls_client_key: Option<PathBuf>,
     /// OAuth 2.0 client-credentials for the remote destination (mode = "remote").
     pub oauth: Option<FhirOAuthConfig>,
 }
@@ -221,6 +299,25 @@ pub struct Config {
     pub fhir: Option<FhirConfig>,
 }
 
+/// How much of the global pool a single peer may take.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerCap {
+    /// Divide the pool between the peers actually using it: a lone peer may
+    /// take all of it, and only yields ground when another peer appears.
+    ///
+    /// This is the default because the alternative — a fixed fraction — makes
+    /// the *common* case (one client, working alone) slower in order to
+    /// protect against a case that may never occur. Real DICOM clients open
+    /// one association per image and fan out a whole series at once; a fixed
+    /// quarter-share rejects most of that burst even on an otherwise idle
+    /// gateway.
+    Elastic { total: usize },
+    /// A fixed ceiling regardless of how many peers are active.
+    Fixed(usize),
+    /// No per-peer cap; only the global limit applies.
+    Unlimited,
+}
+
 // ── Section structs ───────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Deserialize)]
@@ -235,6 +332,23 @@ pub struct ScpConfig {
     pub max_pdu_length: u32,
     #[serde(default = "default_max_associations")]
     pub max_associations: usize,
+    /// Maximum concurrent associations from a single peer IP.
+    ///
+    /// Without a per-peer cap one noisy caller can consume the whole
+    /// `max_associations` pool and starve every other AE. When omitted the cap
+    /// is *elastic*: `max_associations` divided by the number of peers actually
+    /// connected, so a lone caller may use the whole pool and only gives ground
+    /// when another peer appears. Set a number for a fixed ceiling, or `0` to
+    /// disable the per-peer cap entirely.
+    #[serde(default)]
+    pub max_associations_per_peer: Option<usize>,
+    /// Tear down an association after this many seconds without any inbound
+    /// data. Guards the association slot against peers that connect and go
+    /// silent — the slot is held for the association's whole lifetime, so an
+    /// idle association is an indefinitely leaked slot. `0` disables the
+    /// timeout. Default: 300.
+    #[serde(default = "default_scp_idle_timeout_secs")]
+    pub idle_timeout_secs: u64,
 }
 
 impl Default for ScpConfig {
@@ -245,7 +359,26 @@ impl Default for ScpConfig {
             port: default_port(),
             max_pdu_length: default_max_pdu(),
             max_associations: default_max_associations(),
+            max_associations_per_peer: None,
+            idle_timeout_secs: default_scp_idle_timeout_secs(),
         }
+    }
+}
+
+impl ScpConfig {
+    /// Per-peer association cap actually enforced.
+    pub fn peer_cap(&self) -> PeerCap {
+        match self.max_associations_per_peer {
+            Some(0) => PeerCap::Unlimited,
+            Some(n) => PeerCap::Fixed(n),
+            None => PeerCap::Elastic { total: self.max_associations },
+        }
+    }
+
+    /// Inbound inactivity timeout, or `None` when disabled.
+    pub fn idle_timeout(&self) -> Option<std::time::Duration> {
+        (self.idle_timeout_secs > 0)
+            .then(|| std::time::Duration::from_secs(self.idle_timeout_secs))
     }
 }
 
@@ -272,6 +405,12 @@ pub struct DicomWebConfig {
     /// is active. Ignored when `parallel_retrieve_threshold` is absent.
     #[serde(default = "default_max_parallel_connections")]
     pub max_parallel_connections: usize,
+    /// How long a retrieve may wait for a slot in the WADO-RS connection pool
+    /// before failing. Without a bound, a caller queued behind long transfers
+    /// waits indefinitely with no way to signal back-pressure. `0` waits
+    /// forever (the pre-timeout behaviour). Default: 300.
+    #[serde(default = "default_acquire_timeout_secs")]
+    pub acquire_timeout_secs: u64,
 }
 
 fn default_max_parallel_connections() -> usize {
@@ -279,6 +418,12 @@ fn default_max_parallel_connections() -> usize {
 }
 
 impl DicomWebConfig {
+    /// Ceiling on the wait for a pool slot, or `None` to wait indefinitely.
+    pub fn acquire_timeout(&self) -> Option<std::time::Duration> {
+        (self.acquire_timeout_secs > 0)
+            .then(|| std::time::Duration::from_secs(self.acquire_timeout_secs))
+    }
+
     pub fn use_tls_enabled(&self) -> bool {
         self.use_tls.unwrap_or_else(|| {
             self.base_url
@@ -362,6 +507,13 @@ pub struct DimseClientConfig {
     pub called_ae_title: String,
     #[serde(default = "default_max_associations")]
     pub max_connections: usize,
+    /// How long an operation may wait for a slot in the outbound association
+    /// pool before failing. A permit is held for a whole C-GET/C-MOVE transfer,
+    /// so without a bound a queued caller can wait for minutes with no way to
+    /// signal back-pressure. `0` waits forever (the pre-timeout behaviour).
+    /// Default: 300.
+    #[serde(default = "default_acquire_timeout_secs")]
+    pub acquire_timeout_secs: u64,
     /// Explicitly enable TLS for the outbound DIMSE backend connection.
     ///
     /// If omitted, TLS is inferred from TLS-related fields.
@@ -390,6 +542,12 @@ pub struct DimseClientConfig {
 }
 
 impl DimseClientConfig {
+    /// Ceiling on the wait for a pool slot, or `None` to wait indefinitely.
+    pub fn acquire_timeout(&self) -> Option<std::time::Duration> {
+        (self.acquire_timeout_secs > 0)
+            .then(|| std::time::Duration::from_secs(self.acquire_timeout_secs))
+    }
+
     pub fn use_tls_enabled(&self) -> bool {
         self.use_tls.unwrap_or_else(|| {
             self.tls_server_name.is_some()
@@ -444,6 +602,64 @@ pub struct LogConfig {
     /// can be observed after the fact.
     #[serde(default = "default_true")]
     pub ring_buffer: bool,
+    /// Start a new log file once the current one reaches this many bytes.
+    ///
+    /// Accepts `"10MB"`, `"512KB"` or a plain byte count in TOML; `0` disables
+    /// size rolling, which is the old behaviour of one file per process start.
+    #[serde(default = "default_max_file_size", deserialize_with = "de_size")]
+    pub max_file_size: u64,
+    /// Delete this instance's log files once they are older than this many
+    /// days.  `0` keeps them forever.
+    #[serde(default = "default_retain_days")]
+    pub retain_days: u64,
+    /// Hard cap on the number of files kept per instance, applied after
+    /// `retain_days`.  `0` disables the cap.
+    ///
+    /// `retain_days` alone does not bound the disk footprint: a debug-level
+    /// instance can roll many files a day, all of them inside the age window.
+    #[serde(default = "default_max_files")]
+    pub max_files: usize,
+}
+
+/// Accept either a byte count (`10485760`) or a human-written size (`"10MB"`).
+///
+/// The suffixes are 1024-based, which is how an operator sizing a log
+/// directory reads them.
+fn de_size<'de, D: serde::Deserializer<'de>>(de: D) -> std::result::Result<u64, D::Error> {
+    use serde::de::Error as _;
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Size {
+        Bytes(u64),
+        Text(String),
+    }
+
+    match Size::deserialize(de)? {
+        Size::Bytes(n) => Ok(n),
+        Size::Text(s) => parse_size(&s).map_err(D::Error::custom),
+    }
+}
+
+fn parse_size(s: &str) -> std::result::Result<u64, String> {
+    let t = s.trim();
+    let digits = t.trim_end_matches(|c: char| c.is_ascii_alphabetic() || c.is_whitespace());
+    let unit = t[digits.len()..].trim().to_ascii_uppercase();
+
+    let factor = match unit.as_str() {
+        "" | "B" => 1,
+        "K" | "KB" | "KIB" => 1024,
+        "M" | "MB" | "MIB" => 1024 * 1024,
+        "G" | "GB" | "GIB" => 1024 * 1024 * 1024,
+        other => return Err(format!("unknown size unit `{other}` in `{s}`")),
+    };
+
+    digits
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| format!("`{s}` is not a size — expected e.g. `10MB` or a byte count"))?
+        .checked_mul(factor)
+        .ok_or_else(|| format!("`{s}` overflows a byte count"))
 }
 
 // Hand-written rather than derived: the derived `Default` would ignore the
@@ -456,6 +672,9 @@ impl Default for LogConfig {
             file: false,
             dir: None,
             ring_buffer: true,
+            max_file_size: default_max_file_size(),
+            retain_days: default_retain_days(),
+            max_files: default_max_files(),
         }
     }
 }
@@ -477,9 +696,18 @@ pub struct ObserveConfig {
     /// `\\.\pipe\dicom-gateway-<stem>` on Windows.
     #[serde(default)]
     pub socket: Option<PathBuf>,
-    /// Unix only: group granted read access to the socket (mode 0640 instead of
-    /// 0600).  Needed when a system-scope service runs under a different
-    /// account than the operator observing it.
+    /// Principal admitted to the endpoint besides the account the instance runs
+    /// as — needed when a system-scope service runs under a different account
+    /// than the operator observing it.
+    ///
+    /// Unix: a group name, granted read access to the socket (mode 0640 instead
+    /// of 0600).
+    ///
+    /// Windows: an account or group (`DOMAIN\user`, `.\Operators`, `Remote
+    /// Desktop Users`) or a literal SID, added to the named pipe's DACL with
+    /// read/write access to the byte stream and nothing more.  Defaults to the
+    /// owner of this configuration file, since the SCM runs every service as
+    /// LocalSystem and the operator's tray never elevates.
     #[serde(default)]
     pub group: Option<String>,
 }
@@ -497,7 +725,14 @@ fn default_host() -> String { "0.0.0.0".to_string() }
 fn default_port() -> u16 { 11112 }
 fn default_max_pdu() -> u32 { 262_144 }
 fn default_max_associations() -> usize { 10 }
+fn default_scp_idle_timeout_secs() -> u64 { 300 }
+fn default_acquire_timeout_secs() -> u64 { 300 }
 fn default_log_level() -> String { "info".to_string() }
+fn default_max_file_size() -> u64 { 10 * 1024 * 1024 }
+fn default_retain_days() -> u64 { 30 }
+// 100 files of 10 MB bound an instance at ~1 GB, while leaving ample room for
+// the restart-a-day deployment that fills the 30-day window with 30 files.
+fn default_max_files() -> usize { 100 }
 fn default_true() -> bool { true }
 fn default_bind_addr() -> String { "0.0.0.0:8080".to_string() }
 fn default_dicomweb_path() -> String { "/dicomweb".to_string() }
@@ -620,6 +855,44 @@ pub fn validate(config: &Config) -> Result<()> {
         }
     }
 
+    // Frontend client-certificate authentication (mTLS) — fail closed: a
+    // misconfigured client-auth setup must never degrade to an
+    // unauthenticated listener.
+    for (key, mode, tls_enabled) in [
+        (
+            "tls_client_auth_dimse",
+            config.frontend.tls_client_auth_dimse,
+            config.frontend.dimse_tls_enabled(),
+        ),
+        (
+            "tls_client_auth_dicomweb",
+            config.frontend.tls_client_auth_dicomweb,
+            config.frontend.dicomweb_tls_enabled(),
+        ),
+    ] {
+        if !mode.enabled() {
+            continue;
+        }
+        if config.frontend.tls_client_ca.is_none() {
+            return Err(anyhow!(
+                "frontend.{key} = \"{}\" requires frontend.tls_client_ca",
+                mode.as_str()
+            ));
+        }
+        if config.frontend.tls_cert.is_none() || config.frontend.tls_key.is_none() {
+            return Err(anyhow!(
+                "frontend.{key} = \"{}\" requires frontend.tls_cert and frontend.tls_key",
+                mode.as_str()
+            ));
+        }
+        if !tls_enabled {
+            return Err(anyhow!(
+                "frontend.{key} = \"{}\" requires TLS to be enabled for that listener",
+                mode.as_str()
+            ));
+        }
+    }
+
     match config.backend.mode {
         BackendMode::DicomWeb => {
             if config.dicomweb.is_none() {
@@ -653,6 +926,158 @@ mod tests {
 
     fn parse(toml: &str) -> Config {
         toml::from_str(toml).expect("TOML parse failed")
+    }
+
+    // ── Log rotation limits ───────────────────────────────────────────────────
+
+    #[test]
+    fn log_sizes_parse_as_text_or_bytes() {
+        assert_eq!(parse_size("10MB").unwrap(), 10 * 1024 * 1024);
+        assert_eq!(parse_size(" 512 kb ").unwrap(), 512 * 1024);
+        assert_eq!(parse_size("2GiB").unwrap(), 2 * 1024 * 1024 * 1024);
+        assert_eq!(parse_size("4096").unwrap(), 4096);
+        assert_eq!(parse_size("0").unwrap(), 0);
+
+        assert!(parse_size("10 furlongs").is_err());
+        assert!(parse_size("MB").is_err());
+        assert!(parse_size("99999999999999999999GB").is_err());
+
+        let cfg = parse(
+            r#"
+            [log]
+            max_file_size = 4096
+        "#,
+        );
+        assert_eq!(cfg.log.max_file_size, 4096);
+    }
+
+    /// An upgraded config that predates these keys must come up bounded, not
+    /// unlimited — that is the whole point of the defaults.
+    #[test]
+    fn omitted_rotation_keys_fall_back_to_bounded_defaults() {
+        let cfg = parse(
+            r#"
+            [log]
+            file = true
+        "#,
+        );
+        assert_eq!(cfg.log.max_file_size, 10 * 1024 * 1024);
+        assert_eq!(cfg.log.retain_days, 30);
+        assert_eq!(cfg.log.max_files, 100);
+
+        // Same story when `[log]` is absent altogether and `Default` supplies
+        // the section.
+        let cfg = parse("[frontend]\n");
+        assert_eq!(cfg.log.max_file_size, 10 * 1024 * 1024);
+        assert_eq!(cfg.log.retain_days, 30);
+    }
+
+    // ── Concurrency limits ────────────────────────────────────────────────────
+
+    #[test]
+    fn per_peer_association_cap_defaults_to_elastic() {
+        // A fixed fraction would penalise the ordinary case of one client
+        // working alone — exactly the case that should run fastest.
+        let scp = parse("[frontend.scp]
+max_associations = 200
+").frontend.scp;
+        assert_eq!(scp.peer_cap(), PeerCap::Elastic { total: 200 });
+    }
+
+    #[test]
+    fn per_peer_association_cap_is_explicitly_settable_and_disablable() {
+        let scp = parse("[frontend.scp]
+max_associations_per_peer = 3
+").frontend.scp;
+        assert_eq!(scp.peer_cap(), PeerCap::Fixed(3));
+
+        let scp = parse("[frontend.scp]
+max_associations_per_peer = 0
+").frontend.scp;
+        assert_eq!(scp.peer_cap(), PeerCap::Unlimited, "0 opts out of the per-peer cap");
+    }
+
+    #[test]
+    fn scp_idle_timeout_defaults_on_and_zero_disables_it() {
+        let scp = parse("[frontend.scp]
+").frontend.scp;
+        assert_eq!(scp.idle_timeout(), Some(std::time::Duration::from_secs(300)));
+
+        let scp = parse("[frontend.scp]
+idle_timeout_secs = 0
+").frontend.scp;
+        assert_eq!(scp.idle_timeout(), None);
+    }
+
+    #[test]
+    fn dicomweb_request_limits_default_to_an_elastic_per_client_share() {
+        let cfg = parse(
+            "[frontend.dicomweb]
+bind_addr = \"0.0.0.0:8080\"
+max_concurrent_requests = 100
+",
+        );
+        let fe = cfg.frontend.dicomweb.unwrap();
+        assert_eq!(fe.request_limit(), Some(100));
+        assert_eq!(fe.per_client_cap(), Some(PeerCap::Elastic { total: 100 }));
+    }
+
+    #[test]
+    fn disabling_the_global_request_cap_disables_the_per_client_one() {
+        // A per-client cap without a global cap bounds nothing once enough
+        // distinct clients connect, so it must not survive on its own.
+        let cfg = parse(
+            "[frontend.dicomweb]
+bind_addr = \"0.0.0.0:8080\"
+             max_concurrent_requests = 0
+max_concurrent_requests_per_client = 5
+",
+        );
+        let fe = cfg.frontend.dicomweb.unwrap();
+        assert_eq!(fe.request_limit(), None);
+        assert_eq!(fe.per_client_cap(), None);
+    }
+
+    #[test]
+    fn dicomweb_request_caps_default_when_the_section_omits_them() {
+        let cfg = parse("[frontend.dicomweb]
+bind_addr = \"0.0.0.0:8080\"
+");
+        let fe = cfg.frontend.dicomweb.unwrap();
+        assert_eq!(fe.max_concurrent_requests, 100);
+        assert_eq!(fe.per_client_cap(), Some(PeerCap::Elastic { total: 100 }));
+    }
+
+    #[test]
+    fn backend_acquire_timeouts_default_on_and_zero_waits_forever() {
+        // 0 restores the pre-timeout behaviour (wait indefinitely) rather than
+        // meaning "fail immediately", which would break every busy gateway.
+        let cfg = parse("[dimse_client]
+host = \"p\"
+port = 104
+                         calling_ae_title = \"A\"
+called_ae_title = \"B\"
+");
+        let dc = cfg.dimse_client.unwrap();
+        assert_eq!(dc.acquire_timeout(), Some(std::time::Duration::from_secs(300)));
+
+        let cfg = parse("[dimse_client]
+host = \"p\"
+port = 104
+                         calling_ae_title = \"A\"
+called_ae_title = \"B\"
+                         acquire_timeout_secs = 0
+");
+        assert_eq!(cfg.dimse_client.unwrap().acquire_timeout(), None);
+
+        let cfg = parse("[dicomweb]
+base_url = \"http://x/dicomweb\"
+acquire_timeout_secs = 45
+");
+        assert_eq!(
+            cfg.dicomweb.unwrap().acquire_timeout(),
+            Some(std::time::Duration::from_secs(45))
+        );
     }
 
     // ── Instance path resolution ──────────────────────────────────────────────
@@ -903,6 +1328,7 @@ mode = "foobar""#).is_err());
             tls_client_key: None,
             parallel_retrieve_threshold: None,
             max_parallel_connections: 20,
+            acquire_timeout_secs: 300,
         };
         assert!(cfg.use_tls_enabled());
     }
@@ -918,6 +1344,7 @@ mode = "foobar""#).is_err());
             tls_client_key: None,
             parallel_retrieve_threshold: None,
             max_parallel_connections: 20,
+            acquire_timeout_secs: 300,
         };
         assert!(!cfg.use_tls_enabled());
     }
@@ -933,8 +1360,101 @@ mode = "foobar""#).is_err());
             tls_client_key: None,
             parallel_retrieve_threshold: None,
             max_parallel_connections: 20,
+            acquire_timeout_secs: 300,
         };
         assert!(cfg.use_tls_enabled());
+    }
+
+    // ── Frontend client-certificate authentication (mTLS) ─────────────────────
+
+    #[test]
+    fn client_auth_defaults_to_off() {
+        let cfg = parse("");
+        assert_eq!(cfg.frontend.tls_client_auth_dimse, FrontendClientAuthMode::Off);
+        assert_eq!(cfg.frontend.tls_client_auth_dicomweb, FrontendClientAuthMode::Off);
+        assert!(cfg.frontend.tls_client_ca.is_none());
+    }
+
+    #[test]
+    fn client_auth_modes_parse() {
+        let cfg = parse(
+            r#"
+            [frontend]
+            tls_client_auth_dimse = "required"
+            tls_client_auth_dicomweb = "optional"
+            tls_client_ca = "/pki/clients-ca.pem"
+            "#,
+        );
+        assert_eq!(cfg.frontend.tls_client_auth_dimse, FrontendClientAuthMode::Required);
+        assert_eq!(cfg.frontend.tls_client_auth_dicomweb, FrontendClientAuthMode::Optional);
+        assert!(cfg.frontend.tls_client_auth_dimse.enabled());
+        assert!(!FrontendClientAuthMode::Off.enabled());
+    }
+
+    #[test]
+    fn client_auth_without_client_ca_fails_validate() {
+        let cfg = parse(
+            r#"
+            [frontend]
+            tls_cert = "/pki/server.pem"
+            tls_key = "/pki/server.key"
+            tls_client_auth_dimse = "required"
+            [archive]
+            dir = "/tmp/dicom"
+            "#,
+        );
+        let err = validate(&cfg).unwrap_err().to_string();
+        assert!(err.contains("tls_client_ca"), "{err}");
+    }
+
+    #[test]
+    fn client_auth_without_tls_material_fails_validate() {
+        let cfg = parse(
+            r#"
+            [frontend]
+            tls_client_ca = "/pki/clients-ca.pem"
+            tls_client_auth_dimse = "required"
+            [archive]
+            dir = "/tmp/dicom"
+            "#,
+        );
+        let err = validate(&cfg).unwrap_err().to_string();
+        assert!(err.contains("tls_cert"), "{err}");
+    }
+
+    #[test]
+    fn client_auth_with_listener_tls_disabled_fails_validate() {
+        let cfg = parse(
+            r#"
+            [frontend]
+            tls_cert = "/pki/server.pem"
+            tls_key = "/pki/server.key"
+            tls_dimse_enabled = false
+            tls_client_ca = "/pki/clients-ca.pem"
+            tls_client_auth_dimse = "required"
+            [archive]
+            dir = "/tmp/dicom"
+            "#,
+        );
+        let err = validate(&cfg).unwrap_err().to_string();
+        assert!(err.contains("requires TLS to be enabled"), "{err}");
+    }
+
+    #[test]
+    fn client_auth_fully_configured_validates_ok() {
+        let cfg = parse(
+            r#"
+            [frontend]
+            tls_cert = "/pki/server.pem"
+            tls_key = "/pki/server.key"
+            tls_client_ca = "/pki/clients-ca.pem"
+            tls_client_auth_dimse = "required"
+            tls_client_auth_dicomweb = "optional"
+            [archive]
+            dir = "/tmp/dicom"
+            "#,
+        );
+        assert!(validate(&cfg).is_ok());
     }
 
     // ── SCP defaults ──────────────────────────────────────────────────────────

@@ -26,12 +26,14 @@ The SCP processes one DIMSE command at a time per association. Multiple concurre
 2. Repeat: receive and dispatch DIMSE command until A-RELEASE-RQ or A-ABORT.
 3. On A-RELEASE-RQ: send A-RELEASE-RP and close.
 4. On internal error: send A-ABORT and close.
+5. On idle timeout (`idle_timeout_secs` elapsed with no inbound data): send A-ABORT and close. The timeout only runs while the SCP is waiting for peer data, so it never interrupts an active transfer.
 
 #### 7.2.1.2 Association Parameters of DICOM-GATEWAY-SCP
 
 **Association Acceptance Policy:**
 - Any calling AE title is accepted (configurable allowlist in archive mode; see 6.2.7).
-- A-ASSOCIATE-RJ (Reason: Local Limit Exceeded) is sent if `max_associations` is exceeded.
+- A-ASSOCIATE-RJ (Reason: Local Limit Exceeded) is sent if `max_associations` is exceeded, or if the requesting source IP is already at its per-peer cap. The per-peer cap is evaluated first, so one caller cannot exhaust the global pool and starve other AEs. By default that cap is elastic — `max_associations` divided by the number of peers connected — so a lone caller is limited only by `max_associations`.
+- The per-peer cap is keyed on source IP, not calling AE title: the association slot is claimed before the A-ASSOCIATE-RQ is read, so the AE title is not yet known at admission time.
 
 **Proposed/Accepted Presentation Contexts:**
 
@@ -79,7 +81,7 @@ The SCP accepts C-STORE-RQ for any Storage SOP class listed in 9. It forwards th
 #### 7.2.2.1 Sequencing of Real-World Activities
 
 The SCU backend is invoked by the BackendTrait interface. For each invocation, it:
-1. Acquires a connection semaphore permit (max `max_connections` concurrent outbound associations).
+1. Acquires a connection semaphore permit (max `max_connections` concurrent outbound associations). The permit is held for the whole operation, including the full duration of a C-GET/C-MOVE transfer. Callers queue when the pool is full, in arrival order, and give up after `acquire_timeout_secs` so a queued caller can be told the gateway is busy instead of waiting indefinitely.
 2. Opens a new TCP connection and negotiates the association.
 3. Executes the requested DIMSE operation.
 4. Releases the association and the semaphore permit.

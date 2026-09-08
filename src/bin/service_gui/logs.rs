@@ -87,45 +87,19 @@ pub fn tail(path: &Path) -> Result<String, String> {
     Ok(text)
 }
 
-/// Every log file belonging to an instance, newest first.
-pub fn all_for(config_path: &Path) -> Vec<PathBuf> {
-    let suffix = format!("_{}.log", config::instance_name(config_path));
-    let mut files: Vec<PathBuf> = std::fs::read_dir(dir_for(config_path))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.is_file()
-                && p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.ends_with(&suffix))
-        })
-        .collect();
-    files.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
-    files
-}
-
 /// Delete an instance's log files older than `days`.
 ///
-/// The gateway opens a new log on every start and never prunes, so a
-/// long-lived deployment folder grows without bound.  Returns how many files
-/// were removed.
+/// A running gateway prunes on its own, on startup and after every rotation.
+/// This stays because the tray also manages instances that are stopped, or
+/// that were configured with `retain_days = 0`, and because an operator who
+/// has just freed disk space wants the effect now rather than at the next
+/// rotation.  Returns how many files were removed.
 pub fn prune(config_path: &Path, days: u64) -> Result<usize, String> {
-    let cutoff = std::time::SystemTime::now()
-        .checked_sub(std::time::Duration::from_secs(days * 86_400))
-        .ok_or_else(|| "retention window is out of range".to_string())?;
-
-    let mut removed = 0;
-    // Keep the newest file whatever its age: it is the one the running service
-    // is writing to.
-    for path in all_for(config_path).into_iter().skip(1) {
-        let Ok(modified) = path.metadata().and_then(|m| m.modified()) else {
-            continue;
-        };
-        if modified < cutoff && std::fs::remove_file(&path).is_ok() {
-            removed += 1;
-        }
-    }
-    Ok(removed)
+    Ok(instance::prune_logs(
+        &dir_for(config_path),
+        &config::instance_name(config_path),
+        days,
+        0,
+        None,
+    ))
 }

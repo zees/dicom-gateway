@@ -157,8 +157,14 @@ and can delete FHIR subscriptions. It is not a debug port.
 * Unix: `0600`, owned by the service user, plus an `SO_PEERCRED` check that the
   peer uid matches the service uid or is 0. `--observe-group <grp>` relaxes to
   `0640` for a system-scope service running under a different account.
-* Windows: named pipe with an explicit DACL — installing user + Administrators,
-  and `PIPE_REJECT_REMOTE_CLIENTS`.
+* Windows: named pipe with an explicit protected DACL and
+  `PIPE_REJECT_REMOTE_CLIENTS`. LocalSystem, Administrators and the pipe's
+  owner get full access; one further principal — `[observe] group`, defaulting
+  to the owner of the config file — gets read/write on the byte stream only.
+  That default is what makes a service observable at all: the SCM has no
+  user-scope services, so every instance runs as LocalSystem while the tray
+  never elevates, and the owner ACE resolves to LocalSystem rather than to the
+  operator.
 * **Read-only by default.** `list_subscriptions` and `delete_subscription`
   require `[observe] allow_control = true`; when it is off the attached TUI
   greys the `s` dialog's delete action and says why. "Stop the service" is

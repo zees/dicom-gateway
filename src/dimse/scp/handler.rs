@@ -221,6 +221,14 @@ where
     loop {
         let msg = match tokio::task::block_in_place(|| receive_message(&mut assoc)) {
             Ok(m) => m,
+            Err(e) if is_idle_timeout(&e) => {
+                // The socket read timeout fired: no inbound data for the whole
+                // idle window. Reclaim the association slot rather than let a
+                // silent peer hold it indefinitely.
+                info!(peer = %peer, "Association idle timeout; closing");
+                let _ = tokio::task::block_in_place(|| assoc.abort());
+                break;
+            }
             Err(e) => {
                 error!(error = %e, "Error receiving DIMSE message; aborting association");
                 let _ = tokio::task::block_in_place(|| assoc.abort());
@@ -367,6 +375,24 @@ where
 
 // ── Connection rejection ──────────────────────────────────────────────────────
 
+/// Whether `err` was caused by the socket read timeout expiring.
+///
+/// A read timeout surfaces as `TimedOut` on Windows and `WouldBlock` on Unix;
+/// both mean "no inbound data within the idle window", not a protocol fault.
+/// dicom-ul wraps the `io::Error` in its snafu error types, so walk the chain.
+fn is_idle_timeout(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io_err| {
+                matches!(
+                    io_err.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                )
+            })
+    })
+}
+
 pub fn reject_connection(mut socket: TcpStream) {
     let peer = socket.peer_addr().map(|a| a.to_string()).unwrap_or_else(|_| "unknown".to_string());
     let rj = AssociationRJ {
@@ -465,6 +491,7 @@ mod tests {
             calling_ae_title: "TEST-SCU".to_string(),
             called_ae_title: "GATEWAY".to_string(),
             max_connections: 1,
+            acquire_timeout_secs: 300,
             use_tls: Some(false),
             tls_server_name: None,
             tls_ca_cert: None,
