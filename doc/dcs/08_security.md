@@ -90,7 +90,9 @@ Not implemented.
 
 ### 8.5.1 Association Initiation
 
-When the backend is a DIMSE SCP and the client presented a token on the inbound interface, the gateway includes a User Identity sub-item (`IdentityType = 5, JWT`) in the outbound A-ASSOCIATE-RQ. The JWT is the same token that was received inbound — either via `Authorization: Bearer` header (DICOMWeb frontend) or via an inbound DIMSE User Identity sub-item — forwarded byte-for-byte. Forwarding is unconditional: it does not require the `[auth]` section, and the token is not validated by the gateway first. No User Identity sub-item is sent when the client presented no token, or when the backend is not DIMSE.
+When the backend is a DIMSE SCP and the client presented a token on the inbound interface, the gateway includes a User Identity sub-item (`IdentityType = 5, JWT`) in the outbound A-ASSOCIATE-RQ. The JWT is the same token that was received inbound — either via `Authorization: Bearer` header (DICOMWeb frontend) or via an inbound DIMSE User Identity sub-item — forwarded byte-for-byte. Forwarding is unconditional: it does not require the `[auth]` section, and the token is not validated by the gateway first.
+
+When the client presented no token and `dimse_client.auth_token` is configured, that configured JWT is sent instead. A client-presented token always takes precedence over the configured one. No User Identity sub-item is sent when the client presented no token and none is configured, or when the backend is not DIMSE.
 
 ### 8.5.2 Association Acceptance
 
@@ -152,13 +154,15 @@ The gateway transparently forwards a client-presented token to the backend using
 | DIMSE User Identity (JWT) | DICOMWeb HTTP | `Authorization: Bearer <token>` request header |
 | Either | Local archive | No forwarding (local store, no remote auth) |
 
-Forwarding is unconditional: it does not require the `[auth]` section, and the forwarded token is not validated by the gateway beforehand. A client that presents no token has its request forwarded with no credential attached. The gateway's own client list grants nothing downstream — the backend must independently recognize the forwarded token, or the request fails at the backend.
+Forwarding is unconditional: it does not require the `[auth]` section, and the forwarded token is not validated by the gateway beforehand. The gateway's own client list grants nothing downstream — the backend must independently recognize the forwarded token, or the request fails at the backend.
+
+**Configured fallback token.** A token may be configured on the backend connection (`dicomweb.auth_token`, `dimse_client.auth_token`) for clients that cannot authenticate themselves — typically a DIMSE SCU with no User Identity Negotiation support reaching a backend that requires a credential. It is presented only when the client supplied none; a client-presented token always takes precedence, so a client that authenticates for itself keeps its own identity toward the backend. Where neither exists, the request is forwarded with no credential attached. The configured token is opaque to the gateway, issued by whatever service the backend trusts, and is also presented on the `echo` health probe so that an authenticated backend reports a real result rather than appearing unreachable. It does not apply to C-MOVE destinations or SEND-RS destination URLs, which are separate peers.
 
 **Limitations (test implementation):**
 
 - In gateway mode the gateway does not authenticate clients at all; access control depends entirely on the backend target and on transport-level controls (mTLS, network filtering).
 - Tokens do not expire.
 - No token blocklist; revocation requires editing the config file and restarting.
-- The HMAC signing key is stored in the TOML config file in plaintext.
+- The HMAC signing key, and any configured backend `auth_token`, are stored in the TOML config file in plaintext.
 - JWT signature is not re-verified on each request.
 - Calling AE title is not matched against the token's `sub` claim.

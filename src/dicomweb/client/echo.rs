@@ -16,12 +16,21 @@ use crate::config::DicomWebConfig;
 
 pub async fn echo_dicomweb(cfg: &DicomWebConfig, client: &reqwest::Client) -> Result<()> {
     let base = cfg.base_url.trim_end_matches('/');
+    // A backend that requires authentication would answer every probe below with
+    // 401, which reads as "unreachable" rather than "unauthenticated" — so the
+    // configured token has to be presented here too.
+    let bearer = |req: reqwest::RequestBuilder| match cfg.auth_token.as_deref() {
+        Some(tok) => req.header(reqwest::header::AUTHORIZATION, format!("Bearer {tok}")),
+        None => req,
+    };
 
     // OPTIONS on the base URL: the DICOMweb capabilities probe (PS3.18 §8.9).
     // Some archives implement this but expose neither /health nor HEAD.
-    let options_status = match client
-        .request(reqwest::Method::OPTIONS, base)
-        .header("Accept", "application/dicom+json")
+    let options_status = match bearer(
+        client
+            .request(reqwest::Method::OPTIONS, base)
+            .header("Accept", "application/dicom+json"),
+    )
         .send()
         .await
     {
@@ -31,8 +40,7 @@ pub async fn echo_dicomweb(cfg: &DicomWebConfig, client: &reqwest::Client) -> Re
     };
 
     let health_url = format!("{}/health", base);
-    let health_resp = client
-        .get(&health_url)
+    let health_resp = bearer(client.get(&health_url))
         .send()
         .await
         .map_err(|e| anyhow!("DICOMWeb /health request failed: {}", e))?;
@@ -42,8 +50,7 @@ pub async fn echo_dicomweb(cfg: &DicomWebConfig, client: &reqwest::Client) -> Re
     }
 
     let head_url = base.to_string();
-    let head_resp = client
-        .head(&head_url)
+    let head_resp = bearer(client.head(&head_url))
         .send()
         .await
         .map_err(|e| anyhow!("DICOMWeb HEAD request failed: {}", e))?;
@@ -74,6 +81,7 @@ mod tests {
             tls_ca_cert: None,
             tls_client_cert: None,
             tls_client_key: None,
+            auth_token: None,
             parallel_retrieve_threshold: None,
             max_parallel_connections: 20,
             acquire_timeout_secs: 300,

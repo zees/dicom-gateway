@@ -70,6 +70,7 @@ Required when `backend.mode = "dicom_web"`.
 | `tls_ca_cert` | path | — | Custom CA certificate (default: OS trust store) |
 | `tls_client_cert` | path | — | Client certificate for mutual TLS |
 | `tls_client_key` | path | — | Private key for the client certificate |
+| `auth_token` | string | — | Bearer token presented to the backend for clients that cannot authenticate themselves. Used only when the client presented no credential; a client-presented one is relayed instead. See [Authentication](04_authentication.md). |
 | `parallel_retrieve_threshold` | integer | — | Instances in a series needed before retrieval switches from one series-level WADO-RS GET to concurrent instance-level GETs. Absent = always serial. |
 | `max_parallel_connections` | integer | `20` | Ceiling on concurrent WADO-RS GETs. Process-wide: the cap is shared by every retrieve in flight, not applied per request. The pool divides itself between concurrent retrieves, so a large one cannot monopolise it and a retrieve starting mid-transfer gets connections straight away. Ignored when `parallel_retrieve_threshold` is absent. |
 | `acquire_timeout_secs` | integer | `300` | Seconds a retrieve waits for a free connection in that pool before failing the instance. `0` waits indefinitely. Ignored when `parallel_retrieve_threshold` is absent. |
@@ -91,6 +92,7 @@ Required when `backend.mode = "dimse"`.
 | `tls_ca_cert` | path | — | Custom CA certificate (default: OS trust store) |
 | `tls_client_cert` | path | — | Client certificate for mutual TLS |
 | `tls_client_key` | path | — | Private key for the client certificate |
+| `auth_token` | string | — | JWT sent as a User Identity sub-item for clients that cannot authenticate themselves. Used only when the client presented no credential; a client-presented one is relayed instead. See [Authentication](04_authentication.md). |
 | `retrieve_method` | string | `"c_get"` | `"c_get"` or `"c_move"` |
 | `move_aet` | string | — | Local AE title for the C-MOVE listener; required when `retrieve_method = "c_move"`. Accepts `RET<port>` convention. |
 | `move_port` | integer | — | TCP port for the local C-MOVE listener; optional when encoded in `move_aet` via `RET<port>` |

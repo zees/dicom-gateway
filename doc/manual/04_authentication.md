@@ -5,7 +5,7 @@ What the gateway does with a client credential depends entirely on **which backe
 | Backend | Behaviour |
 |---|---|
 | Local archive | **Access control.** The gateway owns the data, so it validates the presented token against its own registered client list and rejects anything unrecognized. Configured via `[auth]`. |
-| DICOMWeb / DIMSE SCU (gateway mode) | **Transparent relay.** The gateway does not own the data — the backend target does. Nothing is validated here; whatever the client presents is forwarded unchanged to the backend, which decides whether to trust it. Nothing to configure. |
+| DICOMWeb / DIMSE SCU (gateway mode) | **Transparent relay.** The gateway does not own the data — the backend target does. Nothing is validated here; whatever the client presents is forwarded unchanged to the backend, which decides whether to trust it. A fallback token can be configured for clients that cannot authenticate at all. |
 
 Clients present a credential the same way in both cases:
 
@@ -90,7 +90,7 @@ With `backend.mode = "dicom_web"` or `"dimse"`, the gateway performs **no creden
 
 Concretely:
 
-- A client that presents **no** credential is not rejected. The request is translated and forwarded with no credential attached.
+- A client that presents **no** credential is not rejected. The request is translated and forwarded with no credential attached — unless a backend token is configured, see [Injecting a token](#injecting-a-token-for-clients-that-cannot-authenticate) below.
 - A client that presents a credential has it forwarded **byte-for-byte** to the backend, whether or not it corresponds to any token this gateway ever issued.
 - Forwarding is unconditional. The `[auth]` section is not required, and if one is present (e.g. left over from an archive-mode configuration) it is silently ignored — the client list has no effect in this mode.
 - The Config GUI hides the Authentication section entirely when the backend is not the local archive. An existing `[auth]` block in the file is preserved untouched, so switching the backend mode back to archive restores it.
@@ -107,3 +107,39 @@ The protocol changes across the gateway (a DIMSE User Identity item on the inbou
 > **The backend must independently trust the token.** Registering a client in a gateway-mode configuration grants nothing downstream: the backend PACS or DICOMWeb server applies its own authorization rules to the forwarded credential. If the backend does not recognize it, the request fails at the backend, not at the gateway.
 
 To restrict _who may connect to the gateway itself_ in this mode, use transport-level controls — mutual TLS on the frontends (see [TLS](05_tls.md)) or network-level filtering.
+
+### Injecting a token for clients that cannot authenticate
+
+Relaying only works for clients that can present a credential in the first place. An older DIMSE SCU that does not implement User Identity Negotiation has no way to do so, yet may still need to reach a DICOMWeb server that requires authentication.
+
+For this, configure a token on the **backend connection**. The gateway presents it to the backend on behalf of such clients:
+
+```toml
+[dicomweb]
+base_url   = "https://pacs.example.com/dicomweb"
+auth_token = "eyJhbGciOi..."   # issued by the backend's operator
+```
+
+```toml
+[dimse_client]
+host       = "pacs.example.com"
+port       = 11112
+auth_token = "eyJhbGciOi..."
+```
+
+The rule is **relay if the client sent one, else inject**:
+
+| Client presented | Backend receives |
+|---|---|
+| A credential | The client's credential, relayed unchanged |
+| Nothing, `auth_token` set | The configured `auth_token` |
+| Nothing, no `auth_token` | No credential |
+
+A client that can authenticate for itself therefore keeps its own identity toward the backend — the configured token never masks it. This matters when several different clients share one gateway: only those that cannot authenticate fall back to the shared credential.
+
+Notes:
+
+- The token is opaque to the gateway. It is issued by whatever service the backend trusts, and pasted in by the operator; it is unrelated to `[auth].secret_key`, which only signs archive-mode tokens.
+- It is stored in plaintext in `config.toml`, like the other secrets there. Protect the file with filesystem permissions.
+- The Echo test (both in the Config GUI and the backend health check) presents the token too, so a backend requiring authentication reports a real result instead of appearing unreachable.
+- It does not apply to C-MOVE destinations or SEND-RS `destination` URLs — those are separate peers, not the configured backend, and continue to receive the client's own credential.

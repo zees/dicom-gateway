@@ -41,6 +41,12 @@ pub(super) fn dimse_echo_from_edit(dc: &DimseClientEdit) -> std::result::Result<
         .read_timeout(Duration::from_secs(30))
         .with_presentation_context("1.2.840.10008.1.1", vec!["1.2.840.10008.1.2", "1.2.840.10008.1.2.1"]);
 
+    // Present the configured token, so the Echo button can actually verify it
+    // against a PACS that requires one.
+    if !dc.auth_token.trim().is_empty() {
+        options = options.jwt(dc.auth_token.trim());
+    }
+
     if dc.use_tls {
         let tls = build_gui_dimse_tls(dc)?;
         let server_name = if dc.tls_server_name.trim().is_empty() {
@@ -222,12 +228,25 @@ pub(super) fn dicomweb_echo_from_edit(
         .build()
         .map_err(|e| format!("Cannot create async runtime: {e}"))?;
 
+    // Present the configured token, so the Echo button can actually verify it
+    // against a backend that requires one.
+    let token = dw.auth_token.trim().to_string();
+    let bearer = move |req: reqwest::RequestBuilder| {
+        if token.is_empty() {
+            req
+        } else {
+            req.header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"))
+        }
+    };
+
     rt.block_on(async {
         // OPTIONS on the base URL: the DICOMweb capabilities probe (PS3.18 §8.9).
         // Some archives implement this but expose neither /health nor HEAD.
-        let options_status = match client
-            .request(reqwest::Method::OPTIONS, &base)
-            .header("Accept", "application/dicom+json")
+        let options_status = match bearer(
+            client
+                .request(reqwest::Method::OPTIONS, &base)
+                .header("Accept", "application/dicom+json"),
+        )
             .send()
             .await
         {
@@ -239,8 +258,7 @@ pub(super) fn dicomweb_echo_from_edit(
         };
 
         let health_url = format!("{}/health", endpoint);
-        let health_resp = client
-            .get(&health_url)
+        let health_resp = bearer(client.get(&health_url))
             .send()
             .await
             .map_err(|e| format!("DICOMWeb /health request failed: {e}"))?;
@@ -249,8 +267,7 @@ pub(super) fn dicomweb_echo_from_edit(
             return Ok((health_url, health_resp.status().to_string(), "GET /health"));
         }
 
-        let head_resp = client
-            .head(&base)
+        let head_resp = bearer(client.head(&base))
             .send()
             .await
             .map_err(|e| format!("DICOMWeb HEAD request failed: {e}"))?;

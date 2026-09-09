@@ -502,6 +502,7 @@ mod tests {
             tls_ca_cert: None,
             tls_client_cert: None,
             tls_client_key: None,
+            auth_token: None,
             retrieve_method: RetrieveMethod::CGet,
             move_aet: None,
             move_port: None,

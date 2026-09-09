@@ -156,6 +156,21 @@ pub trait BackendTrait: Send + Sync {
 // `archive`); the protocol-specific logic lives there, not here. The `Test` stub
 // stays inline — it is trivial and only exists under `cfg(test)`.
 
+impl Backend {
+    /// Credential to present to the backend for this operation.
+    ///
+    /// A client that authenticated for itself keeps its own identity: its token
+    /// is relayed unchanged. The configured `auth_token` is only a fallback, for
+    /// clients (typically legacy DIMSE SCUs) that cannot present one at all.
+    fn effective_token<'a>(&'a self, client_token: Option<&'a str>) -> Option<&'a str> {
+        match self {
+            Backend::DicomWeb { config, .. } => client_token.or(config.auth_token.as_deref()),
+            Backend::Dimse { config, .. } => client_token.or(config.auth_token.as_deref()),
+            _ => client_token,
+        }
+    }
+}
+
 impl BackendTrait for Backend {
     async fn echo(&self) -> Result<()> {
         match self {
@@ -170,6 +185,7 @@ impl BackendTrait for Backend {
     }
 
     async fn find(&self, query: &FindQuery, token: Option<&str>) -> Result<Vec<InMemDicomObject>> {
+        let token = self.effective_token(token);
         match self {
             Backend::DicomWeb { qido, .. } => dicomweb::find(qido, query, token).await,
             Backend::Dimse { config, semaphore } => dimse::find(config, semaphore, query, token).await,
@@ -186,6 +202,7 @@ impl BackendTrait for Backend {
     }
 
     async fn retrieve(&self, id: &InstanceId, token: Option<&str>) -> Result<mpsc::Receiver<Result<InstanceData>>> {
+        let token = self.effective_token(token);
         match self {
             Backend::DicomWeb { config, qido, wado, retrieve_pool, .. } =>
                 dicomweb::retrieve(config, qido, wado, retrieve_pool, id, token).await,
@@ -202,6 +219,7 @@ impl BackendTrait for Backend {
     }
 
     async fn store(&self, instance: &InstanceData, token: Option<&str>) -> Result<()> {
+        let token = self.effective_token(token);
         match self {
             Backend::DicomWeb { stow, .. } => dicomweb::store(stow, instance, token).await,
             Backend::Dimse { config, semaphore } => dimse::store(config, semaphore, instance, token).await,
@@ -215,6 +233,7 @@ impl BackendTrait for Backend {
     }
 
     async fn list_sop_classes(&self, id: &InstanceId, token: Option<&str>) -> Result<Option<Vec<String>>> {
+        let token = self.effective_token(token);
         match self {
             Backend::DicomWeb { qido, .. } =>
                 dicomweb::list_sop_classes(qido, id, token).await.map(Some),
@@ -229,6 +248,7 @@ impl BackendTrait for Backend {
     }
 
     async fn store_batch(&self, instances: &[InstanceData], token: Option<&str>) -> Vec<Result<()>> {
+        let token = self.effective_token(token);
         match self {
             Backend::Dimse { config, semaphore } =>
                 dimse::store_batch(config, semaphore, instances, token).await,
