@@ -588,15 +588,20 @@ impl eframe::App for ConfigApp {
                     }
                 }
 
-                ui.add_space(8.0);
-                ui.separator();
-                ui.heading("Authentication");
-                ui.separator();
-                if let Some((idx, token)) = show_auth_panel(ui, &mut self.auth) {
-                    let hash = dicom_gateway::auth::hash_token(&token);
-                    let ae = self.auth.clients[idx].ae_title.clone();
-                    self.auth.clients[idx].token_hash = hash;
-                    self.token_dialog = Some(TokenDialogState { ae_title: ae, token });
+                // Archive backend only (mode 0): in gateway mode the frontend relays
+                // credentials to the backend instead of checking them, so there is no
+                // client list to configure. Any existing [auth] block stays untouched.
+                if self.backend.mode == 0 {
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.heading("Authentication");
+                    ui.separator();
+                    if let Some((idx, token)) = show_auth_panel(ui, &mut self.auth) {
+                        let hash = dicom_gateway::auth::hash_token(&token);
+                        let ae = self.auth.clients[idx].ae_title.clone();
+                        self.auth.clients[idx].token_hash = hash;
+                        self.token_dialog = Some(TokenDialogState { ae_title: ae, token });
+                    }
                 }
 
             });

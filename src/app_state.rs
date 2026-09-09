@@ -35,6 +35,10 @@ pub struct AppState {
     pub gateway:  Arc<GatewayState>,
     /// Present when `[auth]` is configured; `None` means auth is disabled.
     pub auth: Option<Arc<AuthConfig>>,
+    /// True only for the local archive backend, where the frontend is the access
+    /// control authority. In gateway mode a presented credential is relayed to the
+    /// backend unchecked — the backend target decides whether to trust it.
+    pub enforce_auth: bool,
     /// In-flight and recently completed SEND-RS transactions, keyed by transaction UID.
     pub send_requests: Arc<RwLock<HashMap<String, SendState>>>,
     /// How long to keep a completed transaction visible for polling (seconds).
@@ -58,11 +62,17 @@ impl AppState {
             backend: Arc::new(backend),
             gateway,
             auth: auth.map(Arc::new),
+            enforce_auth: true,
             send_requests: Arc::new(RwLock::new(HashMap::new())),
             send_request_ttl_secs,
             fhir_dicomweb_endpoint: None,
             allow_delete: false,
         }
+    }
+
+    pub fn with_enforce_auth(mut self, enforce: bool) -> Self {
+        self.enforce_auth = enforce;
+        self
     }
 
     pub fn with_fhir_endpoint(mut self, url: Option<String>) -> Self {

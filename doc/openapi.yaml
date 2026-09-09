@@ -1007,16 +1007,21 @@ components:
       scheme: bearer
       bearerFormat: JWT
       description: >
-        JWT issued by the dicom-gateway-config GUI. Only enforced when the
-        `[auth]` section is present in the gateway configuration. When auth
-        is not configured, all requests are accepted without a token.
-        When a DIMSE backend is active, the validated token is transparently
-        forwarded to the backend as a PS3.7 User Identity Negotiation sub-item
-        (IdentityType = 5, JWT).
+        JWT issued by the dicom-gateway-config GUI. Enforced only when the
+        backend is the local archive and the `[auth]` section is present in the
+        gateway configuration; otherwise all requests are accepted without a
+        token.
+        In gateway mode (DICOMWeb or DIMSE SCU backend) the gateway performs no
+        validation of its own: any Bearer token presented is relayed unchanged
+        to the backend target — as an `Authorization: Bearer` header for a
+        DICOMWeb backend, or as a PS3.7 User Identity Negotiation sub-item
+        (IdentityType = 5, JWT) for a DIMSE backend — and that backend decides
+        whether to trust it. Relaying is unconditional; the `[auth]` section is
+        not required and has no effect in that mode.
 
   responses:
     Unauthorized:
-      description: Missing or invalid Bearer token (only returned when [auth] is configured)
+      description: Missing or invalid Bearer token (only returned in archive mode with [auth] configured)
       content:
         application/json:
           schema:
