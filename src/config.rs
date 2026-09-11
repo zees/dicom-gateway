@@ -397,6 +397,10 @@ pub struct DicomWebConfig {
     pub tls_client_cert: Option<PathBuf>,
     /// Private key (PEM) for the client certificate.
     pub tls_client_key: Option<PathBuf>,
+    /// Fallback bearer token for clients that cannot supply one themselves.
+    /// Used only when the client presented no credential; a client-presented
+    /// credential is always relayed in preference to this.
+    pub auth_token: Option<String>,
     /// Minimum number of instances in a series to trigger parallel WADO-RS retrieval.
     /// When absent (default), the single-request series-level GET is always used.
     #[serde(default)]
@@ -528,6 +532,10 @@ pub struct DimseClientConfig {
     pub tls_client_cert: Option<PathBuf>,
     /// Private key (PEM) for the client certificate.
     pub tls_client_key: Option<PathBuf>,
+    /// Fallback JWT for clients that cannot supply one themselves, sent as a
+    /// User Identity sub-item. Used only when the client presented no
+    /// credential; a client-presented credential is always relayed instead.
+    pub auth_token: Option<String>,
     /// Whether to use C-GET (default) or C-MOVE for retrieval.
     #[serde(default)]
     pub retrieve_method: RetrieveMethod,
@@ -1326,6 +1334,7 @@ mode = "foobar""#).is_err());
             tls_ca_cert: None,
             tls_client_cert: None,
             tls_client_key: None,
+            auth_token: None,
             parallel_retrieve_threshold: None,
             max_parallel_connections: 20,
             acquire_timeout_secs: 300,
@@ -1342,6 +1351,7 @@ mode = "foobar""#).is_err());
             tls_ca_cert: None,
             tls_client_cert: None,
             tls_client_key: None,
+            auth_token: None,
             parallel_retrieve_threshold: None,
             max_parallel_connections: 20,
             acquire_timeout_secs: 300,
@@ -1358,6 +1368,7 @@ mode = "foobar""#).is_err());
             tls_ca_cert: None,
             tls_client_cert: None,
             tls_client_key: None,
+            auth_token: None,
             parallel_retrieve_threshold: None,
             max_parallel_connections: 20,
             acquire_timeout_secs: 300,

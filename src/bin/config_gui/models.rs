@@ -80,6 +80,8 @@ pub struct DicomWebBackendEdit {
     pub tls_ca_cert: String,
     pub tls_client_cert: String,
     pub tls_client_key: String,
+    /// Fallback token for clients that cannot authenticate themselves. Empty = none.
+    pub auth_token: String,
     /// Empty string = disabled; a number enables parallel retrieval above that threshold.
     pub parallel_retrieve_threshold: String,
     pub max_parallel_connections: String,
@@ -116,6 +118,8 @@ pub struct DimseClientEdit {
     pub tls_ca_cert: String,
     pub tls_client_cert: String,
     pub tls_client_key: String,
+    /// Fallback token for clients that cannot authenticate themselves. Empty = none.
+    pub auth_token: String,
 }
 
 #[derive(Default, Clone)]

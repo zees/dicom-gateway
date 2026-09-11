@@ -87,10 +87,14 @@ pub(super) async fn echo(
     let _permit = acquire_permit(config, semaphore).await?;
     let cfg = Arc::clone(config);
     tokio::task::spawn_blocking(move || -> Result<()> {
+        // No client request stands behind an echo, so the configured token is
+        // the only credential available — a PACS that requires one would
+        // otherwise reject the probe and look unreachable.
+        let token = cfg.auth_token.as_deref();
         if cfg.use_tls_enabled() {
-            do_echo(establish_association_echo_tls(&cfg, None)?)
+            do_echo(establish_association_echo_tls(&cfg, token)?)
         } else {
-            do_echo(establish_association_echo(&cfg, None)?)
+            do_echo(establish_association_echo(&cfg, token)?)
         }
     })
     .await??;

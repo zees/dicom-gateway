@@ -176,6 +176,9 @@ async fn push_stow(
             };
 
             let sop = data.sop_instance_uid.clone();
+            // The SEND-RS destination is a third party named per request, not the
+            // configured backend, so it gets the client's own token — never the
+            // backend's fallback `auth_token`.
             match client.store_instance(&data, token).await {
                 Ok(()) => {
                     info!(sop = %sop, "execute_push: delivered via STOW-RS");
@@ -542,6 +545,7 @@ mod tests {
             tls_ca_cert: None,
             tls_client_cert: None,
             tls_client_key: None,
+            auth_token: None,
             retrieve_method: RetrieveMethod::CGet,
             move_aet: None,
             move_port: None,

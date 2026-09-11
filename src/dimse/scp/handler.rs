@@ -33,7 +33,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::{
     backend::Backend,
-    config::Config,
+    config::{BackendMode, Config},
     dimse::auth::GatewayAccessControl,
     tui::{ScpAssocGuard, ScpOp},
     tui::state::{SubscriptionEvent, TransferEntry, TransferProtocol},
@@ -76,8 +76,13 @@ pub async fn handle_connection(
 
     info!(peer = %peer, "Accepted DICOM connection");
 
+    // Only the archive backend validates the presented JWT. In gateway mode the
+    // token belongs to the backend target, so the association is accepted here
+    // and the token relayed onward by `extract_jwt_from_assoc` below.
     let access_ctrl = GatewayAccessControl::new(
-        config.auth.as_ref().map(|a| Arc::new(a.clone()))
+        config.auth.as_ref()
+            .filter(|_| config.backend.mode == BackendMode::Archive)
+            .map(|a| Arc::new(a.clone()))
     );
 
     let mut opts = ServerAssociationOptions::new()
@@ -497,6 +502,7 @@ mod tests {
             tls_ca_cert: None,
             tls_client_cert: None,
             tls_client_key: None,
+            auth_token: None,
             retrieve_method: RetrieveMethod::CGet,
             move_aet: None,
             move_port: None,

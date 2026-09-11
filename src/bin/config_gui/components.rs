@@ -113,6 +113,18 @@ pub(super) fn show_dw_backend(ui: &mut egui::Ui, dw: &mut DicomWebBackendEdit) -
             });
             ui.end_row();
         }
+        ui.label("Backend token");
+        ui.add(
+            egui::TextEdit::singleline(&mut dw.auth_token)
+                .password(true)
+                .hint_text("(none)"),
+        )
+        .on_hover_text(
+            "Token presented to the backend for clients that cannot authenticate \
+             themselves (e.g. a DIMSE SCU with no User Identity support). A token \
+             presented by the client is relayed instead of this one.",
+        );
+        ui.end_row();
         ui.label("Parallel retrieve threshold");
         ui.horizontal(|ui| {
             ui.add(
@@ -306,6 +318,18 @@ pub(super) fn show_dimse_client(ui: &mut egui::Ui, dc: &mut DimseClientEdit) -> 
             });
             ui.end_row();
         }
+        ui.label("Backend token");
+        ui.add(
+            egui::TextEdit::singleline(&mut dc.auth_token)
+                .password(true)
+                .hint_text("(none)"),
+        )
+        .on_hover_text(
+            "JWT presented to the PACS as a User Identity sub-item for clients that \
+             cannot authenticate themselves. A token presented by the client is \
+             relayed instead of this one.",
+        );
+        ui.end_row();
         ui.label("");
         if ui.button("Echo").clicked() {
             echo_clicked = true;

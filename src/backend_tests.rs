@@ -23,6 +23,7 @@ fn dw_cfg(base_url: String) -> DicomWebConfig {
         tls_ca_cert: None,
         tls_client_cert: None,
         tls_client_key: None,
+        auth_token: None,
         parallel_retrieve_threshold: None,
         max_parallel_connections: 20,
         acquire_timeout_secs: 300,
@@ -163,6 +164,68 @@ async fn dicomweb_backend_find_study_parses_qido_response() {
     let query = FindQuery { level: "STUDY".to_string(), identifier: minimal_obj() };
     let results = backend.find(&query, None).await.unwrap();
     assert_eq!(results.len(), 1);
+}
+
+// ── Backend credential resolution ─────────────────────────────────────────
+//
+// A client that authenticated for itself keeps its own identity; the configured
+// `auth_token` is only a fallback for clients that cannot present one.
+
+#[test]
+fn client_token_wins_over_configured_fallback() {
+    let mut cfg = dw_cfg("http://localhost".to_string());
+    cfg.auth_token = Some("configured".to_string());
+    let backend = dicomweb_backend(&cfg);
+    assert_eq!(backend.effective_token(Some("client")), Some("client"));
+}
+
+#[test]
+fn configured_fallback_used_when_client_sent_none() {
+    let mut cfg = dw_cfg("http://localhost".to_string());
+    cfg.auth_token = Some("configured".to_string());
+    let backend = dicomweb_backend(&cfg);
+    assert_eq!(backend.effective_token(None), Some("configured"));
+}
+
+#[test]
+fn client_token_relayed_when_nothing_configured() {
+    let backend = dicomweb_backend(&dw_cfg("http://localhost".to_string()));
+    assert_eq!(backend.effective_token(Some("client")), Some("client"));
+    assert_eq!(backend.effective_token(None), None);
+}
+
+#[tokio::test]
+async fn configured_token_is_injected_for_a_client_that_sent_none() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/studies"))
+        .and(header_regex("authorization", "^Bearer configured$"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+        .mount(&server)
+        .await;
+
+    let mut cfg = dw_cfg(server.uri());
+    cfg.auth_token = Some("configured".to_string());
+    let query = FindQuery { level: "STUDY".to_string(), identifier: minimal_obj() };
+    // Unmatched requests get no mock response, so this only succeeds if the
+    // Authorization header carried the configured token.
+    dicomweb_backend(&cfg).find(&query, None).await.unwrap();
+}
+
+#[tokio::test]
+async fn configured_token_does_not_mask_a_client_that_authenticated() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/studies"))
+        .and(header_regex("authorization", "^Bearer client$"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+        .mount(&server)
+        .await;
+
+    let mut cfg = dw_cfg(server.uri());
+    cfg.auth_token = Some("configured".to_string());
+    let query = FindQuery { level: "STUDY".to_string(), identifier: minimal_obj() };
+    dicomweb_backend(&cfg).find(&query, Some("client")).await.unwrap();
 }
 
 #[tokio::test]
@@ -311,6 +374,7 @@ async fn dimse_backend_retrieve_streams_during_cget() {
             tls_ca_cert: None,
             tls_client_cert: None,
             tls_client_key: None,
+            auth_token: None,
             retrieve_method: RetrieveMethod::CGet,
             move_aet: None,
             move_port: None,
@@ -418,6 +482,7 @@ async fn dimse_backend_store_batch_uses_one_association() {
             tls_ca_cert: None,
             tls_client_cert: None,
             tls_client_key: None,
+            auth_token: None,
             retrieve_method: RetrieveMethod::CGet,
             move_aet: None,
             move_port: None,

@@ -24,32 +24,41 @@ use axum::{
 
 use crate::{app_state::AppState, auth};
 
-/// Validated Bearer token, inserted into request extensions by [`require_auth`].
+/// Bearer token, inserted into request extensions by [`require_auth`].
 ///
 /// Downstream handlers can extract `Extension<Option<AuthToken>>` to retrieve
 /// the raw token string and forward it to the backend.
 #[derive(Clone)]
 pub struct AuthToken(pub String);
 
+/// Archive backend: validate the Bearer token against the registered client list
+/// and reject unrecognized ones. Gateway backends: never reject — the token is a
+/// credential for the backend target, not for this gateway, so it is extracted
+/// and relayed unchecked (and unconditionally, whether or not `[auth]` exists).
 pub async fn require_auth(
     State(state): State<Arc<AppState>>,
     mut request: axum::extract::Request,
     next: Next,
 ) -> Response {
+    let bearer = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .map(str::to_owned);
+
+    if !state.enforce_auth {
+        request.extensions_mut().insert(bearer.map(AuthToken));
+        return next.run(request).await;
+    }
+
     let Some(auth_cfg) = state.auth.as_deref() else {
         request.extensions_mut().insert(None::<AuthToken>);
         return next.run(request).await;
     };
 
-    let token = match request
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer "))
-        .map(str::to_owned)
-    {
-        Some(t) => t,
-        None => return StatusCode::UNAUTHORIZED.into_response(),
+    let Some(token) = bearer else {
+        return StatusCode::UNAUTHORIZED.into_response();
     };
 
     if auth::validate_token(auth_cfg, &token).is_err() {

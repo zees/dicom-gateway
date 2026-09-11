@@ -103,6 +103,9 @@ where
         tls_ca_cert: dest_cfg.tls_ca_cert.clone(),
         tls_client_cert: dest_cfg.tls_client_cert.clone(),
         tls_client_key: dest_cfg.tls_client_key.clone(),
+        // A C-MOVE destination is its own peer, not the configured backend, so
+        // the backend's fallback token does not apply to it.
+        auth_token: None,
         retrieve_method: RetrieveMethod::CGet,
         move_aet: None,
         move_port: None,

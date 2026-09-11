@@ -229,6 +229,11 @@ impl ConfigApp {
                     .as_ref()
                     .and_then(|c| c.tls_client_key.as_ref().map(|p| p.display().to_string()))
                     .unwrap_or_default();
+                self.dw_backend.auth_token = cfg
+                    .dicomweb
+                    .as_ref()
+                    .and_then(|c| c.auth_token.clone())
+                    .unwrap_or_default();
                 self.dw_backend.parallel_retrieve_threshold = cfg
                     .dicomweb
                     .as_ref()
@@ -275,6 +280,7 @@ impl ConfigApp {
                     self.dimse_client.tls_ca_cert = dc.tls_ca_cert.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
                     self.dimse_client.tls_client_cert = dc.tls_client_cert.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
                     self.dimse_client.tls_client_key = dc.tls_client_key.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
+                    self.dimse_client.auth_token = dc.auth_token.clone().unwrap_or_default();
                 }
 
                 // Move destinations
@@ -443,6 +449,7 @@ impl ConfigApp {
                     t.remove("tls_client_cert");
                     t.remove("tls_client_key");
                 }
+                set_optional_str(t, "auth_token", &self.dw_backend.auth_token);
                 if let Ok(n) = self.dw_backend.parallel_retrieve_threshold.trim().parse::<i64>() {
                     t["parallel_retrieve_threshold"] = value(n);
                     if let Ok(m) = self.dw_backend.max_parallel_connections.trim().parse::<i64>() {
@@ -535,6 +542,7 @@ impl ConfigApp {
                     t.remove("tls_client_cert");
                     t.remove("tls_client_key");
                 }
+                set_optional_str(t, "auth_token", &self.dimse_client.auth_token);
             }
             _ => { doc.remove("dimse_client"); }
         }

@@ -331,12 +331,14 @@ pub async fn run_frontend(
                 .map(|f| f.path.clone());
             let (sub_tx, sub_rx) = tokio::sync::broadcast::channel::<tui::state::SubscriptionEvent>(256);
             gateway.subscription_tx.set(sub_tx).ok();
-            let allow_delete = config.backend.mode == BackendMode::Archive
+            let is_archive = config.backend.mode == BackendMode::Archive;
+            let allow_delete = is_archive
                 && config.archive.as_ref().is_some_and(|a| a.allow_delete);
             let state = Arc::new(
                 AppState::new(backend, Arc::clone(&gateway), config.auth.clone(), ttl)
                     .with_fhir_endpoint(fhir_dicomweb_endpoint)
-                    .with_allow_delete(allow_delete),
+                    .with_allow_delete(allow_delete)
+                    .with_enforce_auth(is_archive),
             );
             if let Some(fhir_cfg) = &config.fhir {
                 match fhir_cfg.mode {
@@ -379,7 +381,8 @@ pub async fn run_frontend(
                     fe_cfg.send_request_ttl_secs,
                 )
                 .with_fhir_endpoint(fhir_dicomweb_endpoint)
-                .with_allow_delete(arc_cfg.allow_delete),
+                .with_allow_delete(arc_cfg.allow_delete)
+                .with_enforce_auth(true),
             );
             if let Some(fhir_cfg) = &config.fhir {
                 match fhir_cfg.mode {
@@ -609,7 +612,7 @@ fn build_gateway_config(config: &config::Config, config_path: &Path) -> GatewayC
         dimse_scu,
         dicomweb_backend,
         archive,
-        auth_enabled: config.auth.is_some(),
+        auth_enabled: config.auth.is_some() && config.backend.mode == BackendMode::Archive,
     }
 }
 
