@@ -70,7 +70,13 @@ pub fn build_capabilities(changes_enabled: bool) -> serde_json::Value {
             "CHANGES-RS": {
                 "description": "Monotonic change log for the local archive (private extension)",
                 "mimeTypes": ["application/json"],
-                "queryParameters": ["since", "limit", "patient", "level"]
+                "queryParameters": ["since", "limit", "patient", "level"],
+                // `queryParameters` says the parameter exists; it cannot say
+                // which values work. A client that needs a particular collapse
+                // level has to be able to check for it, so the accepted values
+                // are advertised too — adding one here is how a new level ships
+                // without a version number.
+                "levels": ["instance", "patient", "series"]
             }
         });
     }

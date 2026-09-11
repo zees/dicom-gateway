@@ -63,6 +63,15 @@ pub struct ChangeRow {
     pub recorded_at: i64,
 }
 
+/// One distinct `(patient, study, series)` the log touched, for
+/// `level=series`. Empty strings stand for a coordinate the entry did not name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangedSeries {
+    pub patient_id: String,
+    pub study_instance_uid: String,
+    pub series_instance_uid: String,
+}
+
 /// A change about to be appended. All coordinates are optional: a `Deleted`
 /// entry names only the UIDs its scope names, and `Lagged` names none.
 #[derive(Default)]
@@ -292,6 +301,46 @@ impl ArchiveStore {
         let rows = stmt.query_map(
             rusqlite::params![since, head, patient, cap.saturating_add(1) as i64],
             |row| row.get::<_, String>(0),
+        )?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// Distinct `(PatientID, StudyInstanceUID, SeriesInstanceUID)` touched in
+    /// `since < seq <= head`, at most `cap + 1` so the caller can tell
+    /// "exactly `cap`" from "more than `cap`".
+    ///
+    /// The collapse level a tree-shaped client wants: it names *where* to put a
+    /// marker without making the client page through one row per instance. A
+    /// `Deleted` entry for a whole study has no series UID, and an instance
+    /// stored without a patient has no patient ID — both stay in the result with
+    /// the missing part empty, because "this study changed, series unknown" is
+    /// still actionable and dropping it would hide a real change.
+    pub fn query_changed_series(
+        &self,
+        since: i64,
+        head: i64,
+        patient: Option<&str>,
+        cap: usize,
+    ) -> Result<Vec<ChangedSeries>> {
+        let conn = self.db.get()?;
+        let mut stmt = conn.prepare(
+            "SELECT COALESCE(patient_id, ''), \
+                    COALESCE(study_instance_uid, ''), \
+                    COALESCE(series_instance_uid, '') \
+               FROM changes \
+              WHERE seq > ?1 AND seq <= ?2 AND (?3 IS NULL OR patient_id = ?3) \
+              GROUP BY patient_id, study_instance_uid, series_instance_uid \
+              LIMIT ?4",
+        )?;
+        let rows = stmt.query_map(
+            rusqlite::params![since, head, patient, cap.saturating_add(1) as i64],
+            |row| {
+                Ok(ChangedSeries {
+                    patient_id: row.get(0)?,
+                    study_instance_uid: row.get(1)?,
+                    series_instance_uid: row.get(2)?,
+                })
+            },
         )?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }

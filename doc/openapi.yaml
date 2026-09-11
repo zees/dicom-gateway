@@ -99,7 +99,7 @@ paths:
           example: 4200
         - name: limit
           in: query
-          description: Maximum entries returned; capped server-side at 1000. Ignored at `level=patient`.
+          description: Maximum entries returned; capped server-side at 1000. Ignored at `level=patient` and `level=series`.
           schema:
             type: integer
             minimum: 1
@@ -115,10 +115,14 @@ paths:
           description: >
             `instance` returns the raw log; `patient` collapses it to the set
             of patients touched, which is what a client maintaining a patient
-            list needs.
+            list needs; `series` collapses to the distinct
+            (patient, study, series) triples, which is what a client showing a
+            tree needs in order to mark where something changed. The accepted
+            values are advertised in the capabilities document under
+            `changes.CHANGES-RS.levels`.
           schema:
             type: string
-            enum: [instance, patient]
+            enum: [instance, patient, series]
             default: instance
       responses:
         "200":
@@ -129,6 +133,7 @@ paths:
                 oneOf:
                   - $ref: "#/components/schemas/InstanceChanges"
                   - $ref: "#/components/schemas/PatientChanges"
+                  - $ref: "#/components/schemas/SeriesChanges"
         "400":
           description: Unparseable `since` or `limit`, or unknown `level`
         "401":
@@ -990,7 +995,7 @@ components:
 
     ChangeCursor:
       type: object
-      description: Cursor fields common to both levels of the change feed.
+      description: Cursor fields common to every level of the change feed.
       properties:
         last:
           type: integer
@@ -1035,6 +1040,32 @@ components:
               items:
                 type: string
               example: ["P4711", "P0815"]
+
+    SeriesChanges:
+      allOf:
+        - $ref: "#/components/schemas/ChangeCursor"
+        - type: object
+          properties:
+            series:
+              type: array
+              description: >
+                Distinct (patient, study, series) triples touched since the
+                cursor. A coordinate the entry did not name — a study-scoped
+                deletion has no series UID — is reported as the empty string
+                rather than dropped. Not paginated; above 1000 distinct series
+                the list is empty and `truncated` is true.
+              items:
+                type: object
+                properties:
+                  patient_id:
+                    type: string
+                    example: "P4711"
+                  study_instance_uid:
+                    type: string
+                    example: "1.2.826.0.1.3680043.8.498.1"
+                  series_instance_uid:
+                    type: string
+                    example: "1.2.826.0.1.3680043.8.498.2"
 
     DeleteResult:
       type: object

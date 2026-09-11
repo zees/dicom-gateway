@@ -529,3 +529,38 @@ study UID and NULL series/SOP. A restart left the cursor valid and continued
 `seq` above the pre-restart head. With `changes = false` the key was absent from
 the capabilities document, `GET /changes` returned 404, and the recorder did not
 start.
+
+---
+
+## Addendum — `level=series` (implemented)
+
+Added after plan 41 shipped: the browser could mark the patient but not say
+*where* under it something changed, and `level=instance` is the wrong tool for
+that (a 3000-instance send would be paged through to learn one fact).
+
+**`query_changed_series`** is the same `GROUP BY` as `query_changed_patients`,
+one level deeper — `(patient_id, study_instance_uid, series_instance_uid)` —
+sharing the 1000-group cap and the not-paginated reasoning of §4.2. Coordinates
+the underlying entry did not name (a study-scoped `Deleted` has no series UID)
+collapse to the empty string rather than being dropped: "this study changed,
+series unknown" is still actionable, and dropping it would hide a real change.
+
+**`collapse: bool` became a `Level` enum.** A third state was the point at which
+the boolean stopped naming what it decided.
+
+**`levels` joins `queryParameters` in the capabilities document.** §3.1 argued
+that `queryParameters` makes the contract self-describing, which was only half
+right: it says the `level` *parameter* exists, and cannot say which *values*
+work. A client that needs `series` could not feature-test for it. `levels`
+enumerates the accepted values, and the advertisement test now asserts every
+level it lists is actually accepted — advertising a value the handler 400s is
+the same class of bug as advertising an unregistered route.
+
+**A test had pinned `level=series` as invalid**, written when only two levels
+existed. It now uses `study`, which is still not a level. Worth noting as the
+shape of assertion that ages badly: pinning a specific *unsupported* value
+asserts more than "reject what you do not know".
+
+Also updated: `doc/openapi.yaml` (the `level` enum and a `SeriesChanges`
+schema) and `doc/dcs/05_3_dicomweb_services.md` (§5.3.2.6.2 and the capabilities
+block).

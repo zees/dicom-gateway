@@ -74,6 +74,33 @@ struct PatientLevelResponse {
     truncated: bool,
 }
 
+#[derive(Serialize)]
+struct ChangedSeriesEntry {
+    patient_id: String,
+    study_instance_uid: String,
+    series_instance_uid: String,
+}
+
+#[derive(Serialize)]
+struct SeriesLevelResponse {
+    series: Vec<ChangedSeriesEntry>,
+    last: i64,
+    done: bool,
+    truncated: bool,
+}
+
+/// How far the feed collapses before answering.
+///
+/// `Instance` is the raw log. The other two are `GROUP BY`s that let a client
+/// learn *where* something changed without paging through one row per stored
+/// instance — the difference between one response and thirty for a bulk send.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Level {
+    Instance,
+    Patient,
+    Series,
+}
+
 fn bad_request(detail: impl std::fmt::Display) -> Response {
     (StatusCode::BAD_REQUEST, detail.to_string()).into_response()
 }
@@ -134,15 +161,19 @@ pub async fn get_changes(
 
     let patient = params.get("patient").cloned();
 
-    let level = params.get("level").map(String::as_str).unwrap_or("instance");
-    let collapse = match level {
-        "instance" => false,
-        "patient" => true,
-        other => return bad_request(format!("Unknown 'level': {other} (expected instance|patient)")),
+    let level = match params.get("level").map(String::as_str).unwrap_or("instance") {
+        "instance" => Level::Instance,
+        "patient" => Level::Patient,
+        "series" => Level::Series,
+        other => {
+            return bad_request(format!(
+                "Unknown 'level': {other} (expected instance|patient|series)"
+            ));
+        }
     };
 
     let result = tokio::task::block_in_place(|| {
-        read_feed(&store, since, limit, patient.as_deref(), collapse)
+        read_feed(&store, since, limit, patient.as_deref(), level)
     });
 
     match result {
@@ -159,7 +190,7 @@ fn read_feed(
     since: Option<i64>,
     limit: usize,
     patient: Option<&str>,
-    collapse: bool,
+    level: Level,
 ) -> anyhow::Result<Response> {
     // Read the head *before* the rows and bind the query to it. The other order
     // would let a change that arrived mid-query land above the `last` handed to
@@ -167,12 +198,19 @@ fn read_feed(
     let head = store.changes_head()?;
 
     let Some(since) = since else {
-        return Ok(if collapse {
-            Json(PatientLevelResponse { patients: vec![], last: head, done: true, truncated: false })
-                .into_response()
-        } else {
-            Json(InstanceLevelResponse { changes: vec![], last: head, done: true, truncated: false })
-                .into_response()
+        return Ok(match level {
+            Level::Patient => {
+                Json(PatientLevelResponse { patients: vec![], last: head, done: true, truncated: false })
+                    .into_response()
+            }
+            Level::Series => {
+                Json(SeriesLevelResponse { series: vec![], last: head, done: true, truncated: false })
+                    .into_response()
+            }
+            Level::Instance => {
+                Json(InstanceLevelResponse { changes: vec![], last: head, done: true, truncated: false })
+                    .into_response()
+            }
         });
     };
 
@@ -182,7 +220,36 @@ fn read_feed(
     let truncated = retention_lost(since, store.changes_oldest_cached())
         || store.changes_lagged_in_range(since, head)?;
 
-    if collapse {
+    if level == Level::Series {
+        let mut series = store.query_changed_series(since, head, patient, MAX_PATIENT_GROUPS)?;
+        // Same reasoning as the patient level below: not paginated, and over the
+        // cap an empty list plus `truncated` beats a partial answer. The cap is
+        // shared because a client over either limit wants the same refresh.
+        let over_cap = series.len() > MAX_PATIENT_GROUPS;
+        if over_cap {
+            warn!(
+                since,
+                head, "Change feed: more than {MAX_PATIENT_GROUPS} series changed; asking the client to refresh"
+            );
+            series.clear();
+        }
+        return Ok(Json(SeriesLevelResponse {
+            series: series
+                .into_iter()
+                .map(|s| ChangedSeriesEntry {
+                    patient_id: s.patient_id,
+                    study_instance_uid: s.study_instance_uid,
+                    series_instance_uid: s.series_instance_uid,
+                })
+                .collect(),
+            last: head,
+            done: true,
+            truncated: truncated || over_cap,
+        })
+        .into_response());
+    }
+
+    if level == Level::Patient {
         let mut patients =
             store.query_changed_patients(since, head, patient, MAX_PATIENT_GROUPS)?;
         // Deliberately not paginated: the number of *distinct* patients touched

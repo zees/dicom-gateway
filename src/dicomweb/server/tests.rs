@@ -1235,7 +1235,13 @@ async fn get_json(url: String) -> (u16, serde_json::Value) {
 /// in the log, not about how fast.
 async fn changes_when_settled(base: &str, query: &str, expected: usize) -> serde_json::Value {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    let key = if query.contains("level=patient") { "patients" } else { "changes" };
+    let key = if query.contains("level=patient") {
+        "patients"
+    } else if query.contains("level=series") {
+        "series"
+    } else {
+        "changes"
+    };
     loop {
         let (status, body) = get_json(format!("{base}/dicomweb/changes?{query}")).await;
         assert_eq!(status, 200, "change feed must answer 200: {body}");
@@ -1341,6 +1347,50 @@ async fn changes_level_patient_collapses_a_study_into_one_name() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn changes_series_level_collapses_to_distinct_series() {
+    // The level a tree-shaped client wants: five instances in one series and one
+    // in another must name two places to mark, not six.
+    let (base, handle, _dir, _store) = start_archive_server(true, true).await;
+    for i in 0..5 {
+        stow_instance(&base, "1.2.3", "1.2.3.4", &format!("1.2.3.4.{i}"), Some("P1")).await;
+    }
+    stow_instance(&base, "1.2.3", "1.2.3.9", "1.2.3.9.1", Some("P1")).await;
+
+    let body = changes_when_settled(&base, "since=0&level=series", 2).await;
+    let mut series: Vec<&str> = body["series"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["series_instance_uid"].as_str().unwrap())
+        .collect();
+    series.sort();
+    assert_eq!(series, vec!["1.2.3.4", "1.2.3.9"]);
+    // Every entry carries its ancestors, so a client can mark the chain without
+    // a second lookup.
+    for entry in body["series"].as_array().unwrap() {
+        assert_eq!(entry["patient_id"], "P1");
+        assert_eq!(entry["study_instance_uid"], "1.2.3");
+    }
+    assert_eq!(body["last"], 6);
+    assert_eq!(body["done"], true);
+    handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn changes_series_level_without_since_establishes_a_cursor() {
+    let (base, handle, _dir, _store) = start_archive_server(true, true).await;
+    stow_instance(&base, "1.2.3", "1.2.3.4", "1.2.3.4.5", Some("P1")).await;
+    changes_when_settled(&base, "since=0&level=series", 1).await;
+
+    let (status, body) = get_json(format!("{base}/dicomweb/changes?level=series")).await;
+    assert_eq!(status, 200);
+    assert!(body["series"].as_array().unwrap().is_empty(), "no history is replayed");
+    assert_eq!(body["last"], 1, "the cursor is still handed out");
+    handle.abort();
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
 async fn changes_reports_a_delete() {
     let (base, handle, _dir, _store) = start_archive_server(true, true).await;
     stow_instance(&base, "1.2.3", "1.2.3.4", "1.2.3.4.5", Some("P4711")).await;
@@ -1361,7 +1411,9 @@ async fn changes_reports_a_delete() {
 #[tokio::test(flavor = "multi_thread")]
 async fn changes_rejects_unparseable_parameters() {
     let (base, handle, _dir, _store) = start_archive_server(true, true).await;
-    for query in ["since=abc", "since=-1", "limit=0", "limit=x", "level=series"] {
+    // `level=series` was invalid when only two levels existed; `study` stands in
+    // as a level that is still not a level.
+    for query in ["since=abc", "since=-1", "limit=0", "limit=x", "level=study"] {
         let resp = client()
             .get(format!("{base}/dicomweb/changes?{query}"))
             .send()
@@ -1394,6 +1446,17 @@ async fn changes_is_advertised_exactly_when_it_is_served() {
     let caps = capabilities(&base).await;
     let params = caps["changes"]["CHANGES-RS"]["queryParameters"].as_array().unwrap();
     assert!(params.iter().any(|p| p == "level"), "queryParameters must be self-describing");
+    // Every advertised level must actually be accepted: a client feature-tests
+    // against this list, so a name here that the handler rejects is a 400 the
+    // client cannot predict.
+    let levels = caps["changes"]["CHANGES-RS"]["levels"].as_array().unwrap();
+    assert!(levels.iter().any(|l| l == "series"), "levels must advertise 'series'");
+    for level in levels {
+        let level = level.as_str().unwrap();
+        let (status, body) =
+            get_json(format!("{base}/dicomweb/changes?since=0&level={level}")).await;
+        assert_eq!(status, 200, "advertised level '{level}' was rejected: {body}");
+    }
     let (status, _) = get_json(format!("{base}/dicomweb/changes")).await;
     assert_eq!(status, 200, "an advertised feed must answer");
     handle.abort();

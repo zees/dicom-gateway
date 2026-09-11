@@ -272,26 +272,29 @@ capabilities document carries a `changes` resource alongside `studies`:
   "CHANGES-RS": {
     "description": "Monotonic change log for the local archive (private extension)",
     "mimeTypes": ["application/json"],
-    "queryParameters": ["since", "limit", "patient", "level"]
+    "queryParameters": ["since", "limit", "patient", "level"],
+    "levels": ["instance", "patient", "series"]
   }
 }
 ```
 
 The presence of the key is the feature flag, and `queryParameters` is
 self-describing: a user agent that needs a particular parameter checks for it
-rather than assuming it. The list may grow; a user agent must ignore what it
-does not recognise.
+rather than assuming it. `queryParameters` can only say that `level` exists,
+not which values it accepts, so `levels` enumerates those separately — a user
+agent that requires a particular collapse level checks for it there. Both lists
+may grow; a user agent must ignore what it does not recognise.
 
 #### 5.3.2.6.2 Origin Server
 
 ```
-GET {mount}/changes?since={seq}&limit={n}&patient={PatientID}&level={instance|patient}
+GET {mount}/changes?since={seq}&limit={n}&patient={PatientID}&level={instance|patient|series}
 ```
 
 | Parameter | Default | Meaning |
 |---|---|---|
 | `since` | *absent* | Return changes with `seq` greater than this value. **Absent means "report the current head and no changes"** — how a user agent establishes a cursor without replaying history. |
-| `limit` | 100 | Maximum entries returned; capped at 1000. Not applicable at `level=patient`. |
+| `limit` | 100 | Maximum entries returned; capped at 1000. Not applicable at `level=patient` or `level=series`. |
 | `patient` | *absent* | Exact match on `PatientID`. Absent means all patients. |
 | `level` | `instance` | Granularity. |
 
@@ -331,6 +334,26 @@ paginated: the number of *distinct* patients touched since a cursor is small by
 nature. Above 1000 distinct patients the response is an empty list with
 `truncated: true`, which asks the user agent to refresh — the correct response
 to "everything changed" in any case.
+
+At `level=series` the log is collapsed to the distinct
+(patient, study, series) triples touched, which is what a user agent presenting
+a tree needs in order to mark *where* something changed:
+
+```json
+{ "series": [
+    { "patient_id": "P4711",
+      "study_instance_uid":  "1.2.826…",
+      "series_instance_uid": "1.2.826…" }
+  ],
+  "last": 4213, "done": true, "truncated": false }
+```
+
+Each entry carries its ancestors, so a user agent can mark the whole chain
+without a second lookup. A coordinate the underlying entry did not name — a
+study-scoped deletion has no Series Instance UID — is reported as the empty
+string rather than dropped, because "this study changed, series unknown" is
+still actionable. Like `level=patient` this level is not paginated and applies
+the same 1000-group ceiling.
 
 | Field | Meaning |
 |---|---|
