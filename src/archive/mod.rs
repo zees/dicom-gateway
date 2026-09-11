@@ -29,13 +29,16 @@
 //! * [`retrieve`] — C-GET/C-MOVE file lookup;
 //! * [`metadata`] — extracting indexed attributes from a dataset;
 //! * [`part10`] — Part-10 (de)serialization of on-disk files;
-//! * [`subscriptions`] — FHIR subscription persistence.
+//! * [`subscriptions`] — FHIR subscription persistence;
+//! * [`changes`] — the monotonic change log behind the `/changes` feed.
 
 use anyhow::{Context, Result};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicI64};
 use tracing::{debug, info, warn};
 
 mod cfind;
+mod changes;
 mod delete;
 mod ingest;
 mod metadata;
@@ -49,10 +52,11 @@ mod schema;
 mod subscriptions;
 
 use pool::{open_db_connection, ConnectionPool};
-use schema::{CREATE_SCHEMA_SQL, CREATE_SUBSCRIPTIONS_SQL, MIGRATE_ADD_COLUMNS};
+use schema::{CREATE_CHANGES_SQL, CREATE_SCHEMA_SQL, CREATE_SUBSCRIPTIONS_SQL, MIGRATE_ADD_COLUMNS};
 
 // Public API surface, re-exported so callers use `crate::archive::*`.
 pub use cfind::{cfind_to_archive_filters, requested_tags};
+pub use changes::{start_change_recorder_task, ChangeRow};
 pub use metadata::extract_instance_metadata;
 pub(crate) use metadata::ARCHIVE_INDEXED_TAGS;
 pub use part10::read_instance_bytes;
@@ -73,12 +77,21 @@ use metadata::compute_patient_age;
 use part10::sanitize_uid;
 #[cfg(test)]
 use response::elem_str;
+// `pub` so the DICOMWeb server's tests can seed a change log directly; the
+// production callers of these all live inside this module.
+#[cfg(test)]
+pub use changes::{NewChange, CHANGE_DELETED, CHANGE_LAGGED, CHANGE_NEW_INSTANCE};
 
 // ── ArchiveStore ──────────────────────────────────────────────────────────────
 
 pub struct ArchiveStore {
     db: ConnectionPool,
     pub dir: PathBuf,
+    /// `[archive] changes` — whether ingest and delete append to the change log.
+    changes_enabled: AtomicBool,
+    /// Cached lowest retained `seq`, so a `/changes` poll can answer
+    /// `truncated` without querying `MIN(seq)` every time.
+    changes_oldest: AtomicI64,
 }
 
 impl ArchiveStore {
@@ -96,9 +109,18 @@ impl ArchiveStore {
         }
         conn.execute_batch(CREATE_SUBSCRIPTIONS_SQL)
             .context("Failed to create subscriptions schema")?;
+        conn.execute_batch(CREATE_CHANGES_SQL)
+            .context("Failed to create changes schema")?;
 
         info!(db = %db_path.display(), "Archive database opened");
-        Ok(Self { db: ConnectionPool::new(conn, db_path), dir })
+        let store = Self {
+            db: ConnectionPool::new(conn, db_path),
+            dir,
+            changes_enabled: AtomicBool::new(false),
+            changes_oldest: AtomicI64::new(0),
+        };
+        store.refresh_changes_oldest();
+        Ok(store)
     }
 
     pub fn ping(&self) -> Result<()> {

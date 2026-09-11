@@ -238,7 +238,138 @@ Not implemented. The gateway does not currently issue SEND-RS requests to remote
 - Cancellation of Send Transactions (Supplement 248, open issue 3) is not implemented.
 - The gateway makes no attempt to resume a failed transaction; each POST creates a new send attempt.
 - Concurrent delivery is not implemented; instances are sent one at a time to the destination.
-- The `OPTIONS` capabilities response (§8.9 / Annex H) does not yet advertise SEND-RS support.
+
+### 5.3.2.6 Change Feed (private extension)
+
+**Not a DICOM standard mechanism.** The change feed is a private extension of
+this implementation, offered under the DICOMWeb mount for convenience. No part
+of PS3.18 defines it, and no conformance to it may be claimed or expected.
+
+DICOMWeb defines no notification service. A user agent that needs to know
+whether new instances have arrived can otherwise only re-run a Search
+Transaction and compare the result, at a cost that grows with the number of
+polling clients rather than with the number of changes. Where an inbound webhook
+is possible, the FHIR Subscription frontend (§5.4) remains the better channel;
+the change feed is the *pull* complement for user agents that cannot accept one.
+
+#### 5.3.2.6.1 Availability
+
+Served only when the gateway runs the local archive backend
+(`backend.mode = "archive"`) and `[archive] changes` is enabled. Any other
+backend proxies to a remote node whose changes the gateway does not observe, so
+the route is not registered and requests are answered `404 Not Found`.
+
+The feed sits inside the same authentication layer as the Study Web Services: it
+exposes Patient IDs and Study Instance UIDs, and must never be reachable without
+the credential a Search Transaction requires.
+
+A user agent discovers the feed from the Retrieve Capabilities transaction
+(§8.9 / Annex H) rather than by probing for it. Where the feed is served, the
+capabilities document carries a `changes` resource alongside `studies`:
+
+```json
+"changes": {
+  "CHANGES-RS": {
+    "description": "Monotonic change log for the local archive (private extension)",
+    "mimeTypes": ["application/json"],
+    "queryParameters": ["since", "limit", "patient", "level"]
+  }
+}
+```
+
+The presence of the key is the feature flag, and `queryParameters` is
+self-describing: a user agent that needs a particular parameter checks for it
+rather than assuming it. The list may grow; a user agent must ignore what it
+does not recognise.
+
+#### 5.3.2.6.2 Origin Server
+
+```
+GET {mount}/changes?since={seq}&limit={n}&patient={PatientID}&level={instance|patient}
+```
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `since` | *absent* | Return changes with `seq` greater than this value. **Absent means "report the current head and no changes"** — how a user agent establishes a cursor without replaying history. |
+| `limit` | 100 | Maximum entries returned; capped at 1000. Not applicable at `level=patient`. |
+| `patient` | *absent* | Exact match on `PatientID`. Absent means all patients. |
+| `level` | `instance` | Granularity. |
+
+Responses are `application/json` (not `application/dicom+json`: the payload is
+not a DICOM dataset).
+
+At `level=instance`:
+
+```json
+{
+  "changes": [
+    { "seq": 4213,
+      "type": "NewInstance",
+      "patient_id": "P4711",
+      "study_instance_uid":  "1.2.826…",
+      "series_instance_uid": "1.2.826…",
+      "sop_instance_uid":    "1.2.826…",
+      "time": "2026-09-10T10:15:00Z" }
+  ],
+  "last": 4213,
+  "done": true,
+  "truncated": false
+}
+```
+
+At `level=patient` the log is collapsed to the set of patients touched, which is
+what a user agent maintaining a patient list needs; a bulk send of 3000
+instances yields one name rather than 3000 rows:
+
+```json
+{ "patients": ["P4711", "P0815"], "last": 4213, "done": true, "truncated": false }
+```
+
+An instance stored without a `PatientID` is reported under the empty string, so
+it stays visible rather than being silently dropped. This level is not
+paginated: the number of *distinct* patients touched since a cursor is small by
+nature. Above 1000 distinct patients the response is an empty list with
+`truncated: true`, which asks the user agent to refresh — the correct response
+to "everything changed" in any case.
+
+| Field | Meaning |
+|---|---|
+| `last` | The user agent's next `since`. The highest `seq` in this response, or the current head where the response is complete — so a `patient`-filtered user agent does not re-read other patients' entries on every poll. |
+| `done` | `false` when `limit` truncated the result and more entries are already available. The user agent should poll again immediately rather than waiting out its interval. |
+| `truncated` | `true` when changes in the requested range were lost — either pruned by retention, or dropped before they reached the log. The user agent must treat its view as stale and perform a full refresh. |
+
+`type` is `NewInstance` or `Deleted`. A deletion names the UIDs of the scope
+deleted and leaves those below it absent (a study-level deletion carries no
+Series or SOP Instance UID). The field is an open string and may gain values; a
+user agent must ignore types it does not recognise.
+
+| Status | Condition |
+|---|---|
+| 200 | Normal, including an empty result |
+| 400 | Unparseable `since` or `limit`, or unknown `level` |
+| 401 / 403 | From the authentication layer |
+| 404 | Archive backend not running, or the feed disabled by configuration |
+
+`seq` is issued by the local archive and is meaningful only against the gateway
+instance that issued it. A user agent holding a cursor from one gateway must not
+present it to another.
+
+#### 5.3.2.6.3 Limitations
+
+- Poll only. There is no push, long-poll, or WebSocket form; idle latency is the
+  user agent's polling interval. A polling interval of 10 s or more is
+  recommended.
+- Retention is by entry count, not age. A user agent offline longer than the
+  retained window is told `truncated` and must do a full refresh.
+- No "study complete" signal. A user agent that needs to know a send has
+  finished, rather than that instances are arriving, must infer it.
+- The feed reports changes, not content; a user agent retrieves through the
+  Search and Retrieve transactions as before.
+
+#### 5.3.2.6.4 User Agent
+
+Not implemented. The gateway does not consume change feeds from other origin
+servers.
 
 ## 5.3.3 – 5.3.8
 

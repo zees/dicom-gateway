@@ -1,6 +1,6 @@
 # Plan 16 — A `/changes` feed for the local archive
 
-Status: **planned**
+> **Status: implemented** (phases 1–6). See "Implementation notes" at the end.
 
 > *Expose a monotonic change log over HTTP while the archive backend is running,
 > so a client can learn that new instances arrived — for all patients, or for
@@ -434,3 +434,98 @@ The HTTP layer reuses the existing `src/dicomweb/server/tests.rs` harness.
 | Feed reveals patient IDs to any authenticated client | Same exposure QIDO already has behind the same auth layer; no new trust boundary |
 | Non-archive gateway looks broken | Clients discover the feed from the capabilities document (§3.1) and never request it; 404 is the fallback for clients that skip discovery |
 | Advertisement drifts from the registered routes | Both are derived from the same config predicate, and the phase-4 test asserts them together (§11) |
+
+
+---
+
+## Implementation notes
+
+All six phases landed. Where the code departs from the plan above, the plan is
+wrong and this section is right.
+
+**Where things live.** `src/archive/changes.rs` holds the table CRUD, the prune
+and the recorder task; `src/dicomweb/server/changes/handlers.rs` holds the HTTP
+handler. The `changes` table and its index are in `src/archive/schema.rs`,
+created on open by the same additive path as the rest of the schema, so an
+existing archive DB gains them with no migration step.
+
+**Read the head before the rows, and bind the query to it.** §4.1 defines `last`
+as "the highest `seq` in this response, or the current head when `changes` is
+empty", which leaves a race the plan does not mention: read the rows first and
+an entry arriving before the `MAX(seq)` read lands *above* the `last` handed to
+the client, and is skipped forever on its next poll. `read_feed` therefore reads
+the head first and every query carries `seq <= head`. This is the one ordering in
+the module that is not free to change.
+
+**`last` is the head only when the response is complete.** Combining §4.1's
+`done` rule with §11's "a filtered client's `last` still reflects the global
+head" needs both cases: when `limit` truncated the result, `last` is the final
+row returned (anything else skips the remainder); when the client has consumed
+everything up to the head, `last` is the head (anything else makes a
+`patient`-filtered client re-scan the other patients' entries on every poll
+forever). One extra row is fetched (`limit + 1`) to tell the two apart without a
+second `COUNT`.
+
+**`changes_head` falls back to `sqlite_sequence`.** §5 protects `seq` from reuse
+with `AUTOINCREMENT`, but `MAX(seq)` on an emptied table is NULL, and reporting a
+head of 0 would restart numbering below cursors clients already hold. The
+count-based prune always keeps the newest row so this should not arise, but the
+fallback costs one query on an otherwise impossible path and removes the failure
+mode entirely.
+
+**The prune refreshes the cached oldest `seq` itself.** §6 describes the cache as
+the recorder's to maintain. Making `prune_changes` do it means the cache cannot
+be left stale by a caller that forgets — which the tests, pruning directly,
+promptly would have.
+
+**`truncated` covers both ways of losing a change.** Retention loss is the
+cached-window comparison from §6; a `Lagged` marker in the client's range is a
+separate `EXISTS` query. Both reach the client as the same flag, because the
+client's correct response to either is identical.
+
+**`delete_scope` needed its target query widened**, not a second read:
+`query_delete_targets` now selects `patient_id` alongside the UID and path, so
+the `Deleted` entry carries the patient without another round trip. The entry is
+written on the same transaction that removes the index rows, so a rolled-back
+delete cannot leave a change claiming it happened
+(`a_rolled_back_delete_leaves_no_change_entry`). One entry per scope, as §8
+specifies, with the first non-NULL `patient_id` among the removed rows.
+
+**The store carries a `changes_enabled` flag.** `delete_scope` lives below the
+config layer and has no other way to know whether to record. `main.rs` sets it in
+`start_change_recorder`, alongside spawning the recorder — one place, so the
+delete path and the arrival path cannot end up disagreeing.
+
+**`CAPABILITIES` became `build_capabilities(changes_enabled)`**, called once from
+`AppState::with_changes`, which sets the `changes_enabled` flag and rebuilds the
+document together. `build_router` registers the route from that same flag. That
+is what makes §11's "advertisement tracks reality" test able to assert both
+halves: there is only one predicate.
+
+**The OPTIONS handlers now take `State`.** Unavoidable once the document stopped
+being a `LazyLock` static. `options_response` clones the `Arc`'s contents, so the
+hot path still allocates only the response body.
+
+**The DCS had a stale line** claiming the capabilities response "does not yet
+advertise SEND-RS support", which it has for some time. Removed while adding
+§5.3.2.6 rather than left to contradict the new section two paragraphs below it.
+
+**Also updated:** `doc/openapi.yaml` (the `/changes` and `/capabilities` paths,
+the `Changes` tag, the four response schemas), `doc/manual/03_configuration_
+reference.md`, `config.toml`, and the config GUI, which gained a change-feed
+toggle and a retention field next to the existing `allow_delete` checkbox —
+it writes with `toml_edit` and preserved the new keys already, but would have
+been the only place the feature was invisible.
+
+**Not implemented, as planned:** `StableStudy`, long-poll, and the
+cross-instance sequence note in §9.
+
+**Verified end to end** against a scratch instance on a real archive: STOW of
+four instances across two patients produced four `NewInstance` entries with the
+right patients; `level=patient` collapsed them to two names; `limit=2` reported
+`done: false` with `last` at the second row; the `patient` filter returned one
+row with the global head; a study DELETE appended one `Deleted` entry with the
+study UID and NULL series/SOP. A restart left the cursor valid and continued
+`seq` above the pre-restart head. With `changes = false` the key was absent from
+the capabilities document, `GET /changes` returned 404, and the recorder did not
+start.

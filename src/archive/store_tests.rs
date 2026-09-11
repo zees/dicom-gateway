@@ -997,3 +997,204 @@ fn bench_reconcile_200_files() {
         assert_eq!(stats.added, 200);
     }
 }
+
+// ── Change log (plan 16) ──────────────────────────────────────────────────
+
+/// Append `n` `NewInstance` entries for `patient`, returning their seqs.
+fn record_arrivals(store: &ArchiveStore, patient: Option<&str>, n: usize) {
+    let entries: Vec<NewChange> = (0..n)
+        .map(|i| NewChange {
+            change_type: CHANGE_NEW_INSTANCE,
+            patient_id: patient.map(str::to_string),
+            study_instance_uid: Some("study.1".into()),
+            series_instance_uid: Some("series.1".into()),
+            sop_instance_uid: Some(format!("sop.{i}")),
+        })
+        .collect();
+    store.record_changes(&entries).unwrap();
+}
+
+fn all_seqs(store: &ArchiveStore) -> Vec<i64> {
+    let head = store.changes_head().unwrap();
+    store.query_changes(0, head, None, 10_000).unwrap().iter().map(|r| r.seq).collect()
+}
+
+#[test]
+fn change_seq_never_reused_after_pruning() {
+    // The AUTOINCREMENT regression test: without the keyword SQLite reuses
+    // rowids freed by the prune, and the post-prune inserts would land back
+    // inside a range clients have already consumed.
+    let (store, _dir) = open_temp();
+    record_arrivals(&store, Some("P1"), 200);
+    let pruned_max = *all_seqs(&store).last().unwrap();
+
+    store.prune_changes(50).unwrap();
+    assert_eq!(all_seqs(&store).len(), 50);
+
+    record_arrivals(&store, Some("P1"), 10);
+    let seqs = all_seqs(&store);
+    assert!(seqs.windows(2).all(|w| w[0] < w[1]), "seq must increase strictly: {seqs:?}");
+    assert!(
+        seqs.iter().rev().take(10).all(|&s| s > pruned_max),
+        "post-prune seqs must exceed every pruned one"
+    );
+}
+
+#[test]
+fn change_cursor_pages_cover_every_entry_exactly_once() {
+    let (store, _dir) = open_temp();
+    record_arrivals(&store, Some("P1"), 40);
+
+    let mut seen: Vec<i64> = Vec::new();
+    let mut cursor = 0i64;
+    loop {
+        let head = store.changes_head().unwrap();
+        let mut page = store.query_changes(cursor, head, None, 8).unwrap();
+        let done = page.len() <= 7;
+        page.truncate(7);
+        if page.is_empty() {
+            break;
+        }
+        cursor = page.last().unwrap().seq;
+        seen.extend(page.iter().map(|r| r.seq));
+        if done {
+            break;
+        }
+    }
+
+    assert_eq!(seen, all_seqs(&store), "paging must yield every entry, in order, once");
+}
+
+#[test]
+fn changes_oldest_tracks_the_prune() {
+    let (store, _dir) = open_temp();
+    record_arrivals(&store, Some("P1"), 100);
+    store.prune_changes(10).unwrap();
+
+    let oldest = store.changes_oldest_cached();
+    assert_eq!(oldest, store.changes_oldest().unwrap().unwrap());
+    assert_eq!(oldest, 91, "the newest 10 of 100 entries survive");
+    assert_eq!(store.changes_head().unwrap(), 100);
+    assert_eq!(all_seqs(&store).len(), 10);
+}
+
+#[test]
+fn empty_change_log_reports_a_head_above_every_issued_seq() {
+    // A log emptied outright (not by the count-based prune, which always keeps
+    // the newest entry) must not restart numbering at 0 — a client holding an
+    // old cursor would then never see anything again.
+    let (store, _dir) = open_temp();
+    record_arrivals(&store, Some("P1"), 5);
+    store.db.get().unwrap().execute_batch("DELETE FROM changes").unwrap();
+
+    assert_eq!(store.changes_head().unwrap(), 5);
+    store.refresh_changes_oldest();
+    assert_eq!(store.changes_oldest_cached(), 6, "nothing retained: oldest is head + 1");
+}
+
+#[test]
+fn change_patient_filter_returns_only_that_patient() {
+    let (store, _dir) = open_temp();
+    for _ in 0..5 {
+        record_arrivals(&store, Some("P1"), 1);
+        record_arrivals(&store, Some("P2"), 1);
+    }
+    let head = store.changes_head().unwrap();
+    let rows = store.query_changes(0, head, Some("P1"), 100).unwrap();
+    assert_eq!(rows.len(), 5);
+    assert!(rows.iter().all(|r| r.patient_id.as_deref() == Some("P1")));
+    // The head is global, so a filtered client's cursor still skips past the
+    // other patient's entries instead of re-reading them on every poll.
+    assert_eq!(head, 10);
+}
+
+#[test]
+fn change_level_patient_collapses_a_burst() {
+    let (store, _dir) = open_temp();
+    record_arrivals(&store, Some("P1"), 250);
+    record_arrivals(&store, Some("P2"), 250);
+
+    let head = store.changes_head().unwrap();
+    let mut patients = store.query_changed_patients(0, head, None, 1000).unwrap();
+    patients.sort();
+    assert_eq!(patients, vec!["P1".to_string(), "P2".to_string()]);
+}
+
+#[test]
+fn change_without_patient_collapses_to_the_empty_string() {
+    // An instance stored without a PatientID must stay visible rather than be
+    // silently dropped from the grouped result.
+    let (store, _dir) = open_temp();
+    record_arrivals(&store, None, 3);
+    let head = store.changes_head().unwrap();
+    assert_eq!(store.query_changed_patients(0, head, None, 100).unwrap(), vec![String::new()]);
+}
+
+#[test]
+fn lagged_marker_is_visible_in_the_range_it_covers() {
+    let (store, _dir) = open_temp();
+    record_arrivals(&store, Some("P1"), 2);
+    store
+        .record_changes(&[NewChange { change_type: CHANGE_LAGGED, ..Default::default() }])
+        .unwrap();
+    let head = store.changes_head().unwrap();
+
+    assert!(store.changes_lagged_in_range(0, head).unwrap());
+    // A client whose cursor is already past the gap has lost nothing.
+    assert!(!store.changes_lagged_in_range(head, head).unwrap());
+}
+
+#[test]
+fn delete_scope_records_one_change_per_scope() {
+    let (store, _dir) = open_temp();
+    store.set_changes_enabled(true);
+    let mut meta = minimal_meta("sop.1", "1.2.3", "study.1", "series.1");
+    meta.patient_id = Some("P4711".into());
+    store.store_instance(&[0u8; 4], "1.2.840.10008.1.2", &meta).unwrap();
+
+    assert_eq!(store.delete_scope(&DeleteScope::Study { study_uid: "study.1" }).unwrap(), 1);
+
+    let head = store.changes_head().unwrap();
+    let rows = store.query_changes(0, head, None, 10).unwrap();
+    assert_eq!(rows.len(), 1, "one entry per delete scope");
+    assert_eq!(rows[0].change_type, CHANGE_DELETED);
+    assert_eq!(rows[0].patient_id.as_deref(), Some("P4711"));
+    assert_eq!(rows[0].study_instance_uid.as_deref(), Some("study.1"));
+    assert_eq!(rows[0].series_instance_uid, None, "a study scope names no series");
+    assert_eq!(rows[0].sop_instance_uid, None);
+}
+
+#[test]
+fn delete_scope_records_nothing_when_the_feed_is_disabled() {
+    let (store, _dir) = open_temp();
+    let meta = minimal_meta("sop.1", "1.2.3", "study.1", "series.1");
+    store.store_instance(&[0u8; 4], "1.2.840.10008.1.2", &meta).unwrap();
+
+    assert_eq!(store.delete_scope(&DeleteScope::Study { study_uid: "study.1" }).unwrap(), 1);
+    assert_eq!(store.changes_head().unwrap(), 0);
+}
+
+#[test]
+fn a_rolled_back_delete_leaves_no_change_entry() {
+    // The `Deleted` entry shares the transaction that removes the rows, so the
+    // log can never claim a deletion that did not commit.
+    let (store, _dir) = open_temp();
+    store.set_changes_enabled(true);
+    let meta = minimal_meta("sop.1", "1.2.3", "study.1", "series.1");
+    store.store_instance(&[0u8; 4], "1.2.840.10008.1.2", &meta).unwrap();
+
+    {
+        let conn = store.db.get().unwrap();
+        let tx = conn.unchecked_transaction().unwrap();
+        tx.execute("DELETE FROM instances WHERE sop_instance_uid = ?1", ["sop.1"]).unwrap();
+        ArchiveStore::record_change_on(
+            &tx,
+            &NewChange::deleted(None, Some("study.1".into()), None, None),
+        )
+        .unwrap();
+        // Dropped without commit — rolls back.
+    }
+
+    assert_eq!(store.get_instance("sop.1").unwrap().len(), 1, "the row must come back");
+    assert!(all_seqs(&store).is_empty(), "no change entry may survive the rollback");
+}

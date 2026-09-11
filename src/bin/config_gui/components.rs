@@ -27,6 +27,16 @@ pub(super) fn show_archive(ui: &mut egui::Ui, arc: &mut ArchiveEdit) {
         ui.label("Allow delete (DICOMWeb)");
         ui.checkbox(&mut arc.allow_delete, "");
         ui.end_row();
+        ui.label("Change feed (/changes)");
+        ui.checkbox(&mut arc.changes, "");
+        ui.end_row();
+        if arc.changes {
+            ui.label("Change entries kept");
+            ui.add(egui::TextEdit::singleline(&mut arc.changes_retain).desired_width(80.0))
+                .on_hover_text("0 keeps every entry. A client offline longer than this window \
+                                is told to do a full refresh.");
+            ui.end_row();
+        }
     });
 }
 

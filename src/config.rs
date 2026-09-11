@@ -453,6 +453,20 @@ pub struct ArchiveConfig {
     /// instance removal). Only honoured by the local archive backend.
     #[serde(default = "default_true")]
     pub allow_delete: bool,
+    /// Enable the non-standard `{mount}/changes` feed — a monotonic change log
+    /// a client polls with a cursor instead of re-running QIDO. Only honoured
+    /// by the local archive backend.
+    #[serde(default = "default_true")]
+    pub changes: bool,
+    /// How many change-log entries to keep. Older entries are pruned after each
+    /// recorder flush; `0` is unbounded. Retention is by count, not age, so the
+    /// disk cost is bounded by a number an operator can reason about.
+    #[serde(default = "default_changes_retain")]
+    pub changes_retain: u64,
+}
+
+fn default_changes_retain() -> u64 {
+    100_000
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1197,6 +1211,34 @@ acquire_timeout_secs = 45
             "#,
         );
         assert!(validate(&cfg).is_ok());
+    }
+
+    #[test]
+    fn archive_changes_defaults_to_on_with_a_bounded_window() {
+        let cfg = parse(
+            r#"
+            [archive]
+            dir = "/tmp/dicom"
+            "#,
+        );
+        let arc = cfg.archive.as_ref().unwrap();
+        assert!(arc.changes, "the feed is on by default where the archive runs");
+        assert_eq!(arc.changes_retain, 100_000, "retention is bounded by default");
+    }
+
+    #[test]
+    fn archive_changes_can_be_disabled_and_made_unbounded() {
+        let cfg = parse(
+            r#"
+            [archive]
+            dir = "/tmp/dicom"
+            changes = false
+            changes_retain = 0
+            "#,
+        );
+        let arc = cfg.archive.as_ref().unwrap();
+        assert!(!arc.changes);
+        assert_eq!(arc.changes_retain, 0);
     }
 
     #[test]

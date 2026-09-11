@@ -34,6 +34,11 @@ tags:
       Non-standard extension (not part of DICOM PS3.18): delete studies,
       series, or instances. Local archive backend only, gated by
       `[archive] allow_delete`.
+  - name: Changes
+    description: >
+      Non-standard extension (not part of DICOM PS3.18): a monotonic change
+      log a client polls with a cursor instead of re-running QIDO. Local
+      archive backend only, gated by `[archive] changes`.
   - name: Health
 
 security:
@@ -54,6 +59,82 @@ paths:
               schema:
                 type: string
                 example: "GET, OPTIONS"
+
+  /capabilities:
+    get:
+      summary: Service capabilities (convenience alias for OPTIONS /)
+      description: >
+        Returns the same document as `OPTIONS /`, for clients and proxies that
+        handle `OPTIONS` poorly. A convenience alias — the PS3.18 §8.9 Retrieve
+        Capabilities transaction is the `OPTIONS` form.
+      tags: [Capabilities]
+      responses:
+        "200":
+          $ref: "#/components/responses/CapabilitiesResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /changes:
+    get:
+      summary: Poll the archive change log (non-standard extension)
+      description: >
+        Returns changes recorded after `since`. Available only on the local
+        archive backend when `[archive] changes` is enabled; other backends
+        answer 404. Omitting `since` returns no changes and the current head,
+        which is how a client establishes a cursor without replaying history.
+        `last` is the client's next `since`. `truncated` means changes in the
+        requested range were lost — to retention or to a dropped event — and
+        the client must do a full refresh rather than trust its cursor.
+      tags: [Changes]
+      parameters:
+        - name: since
+          in: query
+          description: >
+            Return changes with a higher `seq`. Absent means "report the
+            current head and no changes".
+          schema:
+            type: integer
+            format: int64
+            minimum: 0
+          example: 4200
+        - name: limit
+          in: query
+          description: Maximum entries returned; capped server-side at 1000. Ignored at `level=patient`.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 1000
+            default: 100
+        - name: patient
+          in: query
+          description: Exact match on PatientID. Absent means all patients.
+          schema:
+            type: string
+        - name: level
+          in: query
+          description: >
+            `instance` returns the raw log; `patient` collapses it to the set
+            of patients touched, which is what a client maintaining a patient
+            list needs.
+          schema:
+            type: string
+            enum: [instance, patient]
+            default: instance
+      responses:
+        "200":
+          description: Changes since the cursor (possibly none)
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/InstanceChanges"
+                  - $ref: "#/components/schemas/PatientChanges"
+        "400":
+          description: Unparseable `since` or `limit`, or unknown `level`
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: Archive backend not running, or the feed disabled in config
 
   /health:
     get:
@@ -872,6 +953,88 @@ components:
               type: array
             BulkDataURI:
               type: string
+
+    ChangeEntry:
+      type: object
+      description: One entry of the archive change log (non-standard extension).
+      properties:
+        seq:
+          type: integer
+          format: int64
+          description: Monotonic sequence number, local to this archive. Never reused.
+          example: 4213
+        type:
+          type: string
+          description: >
+            `NewInstance` or `Deleted`. An open string that may gain values;
+            clients must ignore types they do not know.
+          example: NewInstance
+        patient_id:
+          type: string
+          nullable: true
+        study_instance_uid:
+          type: string
+          nullable: true
+        series_instance_uid:
+          type: string
+          nullable: true
+          description: Absent for a study-level deletion.
+        sop_instance_uid:
+          type: string
+          nullable: true
+          description: Absent for a study- or series-level deletion.
+        time:
+          type: string
+          format: date-time
+          example: "2026-09-10T10:15:00Z"
+
+    ChangeCursor:
+      type: object
+      description: Cursor fields common to both levels of the change feed.
+      properties:
+        last:
+          type: integer
+          format: int64
+          description: >
+            The client's next `since`: the highest `seq` in this response, or
+            the current head where the response is complete.
+          example: 4213
+        done:
+          type: boolean
+          description: >
+            `false` when `limit` truncated the result and more entries are
+            already waiting; the client should poll again immediately.
+        truncated:
+          type: boolean
+          description: >
+            `true` when changes in the requested range were lost. The client's
+            view is stale and must be refreshed in full.
+
+    InstanceChanges:
+      allOf:
+        - $ref: "#/components/schemas/ChangeCursor"
+        - type: object
+          properties:
+            changes:
+              type: array
+              items:
+                $ref: "#/components/schemas/ChangeEntry"
+
+    PatientChanges:
+      allOf:
+        - $ref: "#/components/schemas/ChangeCursor"
+        - type: object
+          properties:
+            patients:
+              type: array
+              description: >
+                Distinct PatientIDs touched since the cursor. An instance
+                stored without one is reported as the empty string. Not
+                paginated; above 1000 distinct patients the list is empty and
+                `truncated` is true.
+              items:
+                type: string
+              example: ["P4711", "P0815"]
 
     DeleteResult:
       type: object

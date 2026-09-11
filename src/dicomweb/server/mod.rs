@@ -13,6 +13,7 @@
 //! DICOMWeb server (HTTP frontend): axum router and run loop.
 
 pub mod auth;
+pub mod changes;
 pub mod delete;
 pub mod http;
 pub mod qido;
@@ -214,8 +215,20 @@ pub fn build_router(
             post(send::handlers::send_instances_in_series)
             .get(send::handlers::check_send_instances_in_series)
             .options(http::handlers::options_send_requests))
+        // ── Capabilities alias (convenience, not PS3.18 conformance) ─────────
+        .route("/capabilities", get(http::handlers::get_capabilities))
         // ── Health ────────────────────────────────────────────────────────────
         .route("/health", get(http::handlers::get_health));
+
+    // Non-standard change feed, registered only where it can actually answer:
+    // any other backend proxies to a remote node whose changes the gateway does
+    // not observe. Same predicate that puts `changes` in the capabilities
+    // document, so a client is never told about a route that is not there.
+    let dicomweb_routes = if state.changes_enabled {
+        dicomweb_routes.route("/changes", get(changes::handlers::get_changes))
+    } else {
+        dicomweb_routes
+    };
 
     let dicomweb_routes = dicomweb_routes
         .layer(middleware::from_fn_with_state(Arc::clone(&state), auth::require_auth));

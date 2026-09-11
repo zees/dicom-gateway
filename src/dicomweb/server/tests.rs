@@ -642,9 +642,27 @@ async fn wado_streams_first_part_before_backend_completes() {
 async fn start_archive_test_server(
     allow_delete: bool,
 ) -> (String, tokio::task::JoinHandle<()>, tempfile::TempDir) {
+    let (base, handle, dir, _) = start_archive_server(allow_delete, false).await;
+    (base, handle, dir)
+}
+
+/// As above, with `changes` deciding whether the change feed is enabled — the
+/// store flag, the recorder task, the route and the advertisement all come from
+/// this one switch, exactly as `main.rs` wires them. Returns the store as well,
+/// so a test can prune the log behind the server's back.
+async fn start_archive_server(
+    allow_delete: bool,
+    changes: bool,
+) -> (
+    String,
+    tokio::task::JoinHandle<()>,
+    tempfile::TempDir,
+    Arc<crate::archive::ArchiveStore>,
+) {
     let dir = tempfile::TempDir::new().unwrap();
-    let store = crate::archive::ArchiveStore::open(dir.path().to_path_buf()).unwrap();
-    let backend = Backend::LocalArchive(Arc::new(store));
+    let store = Arc::new(crate::archive::ArchiveStore::open(dir.path().to_path_buf()).unwrap());
+    store.set_changes_enabled(changes);
+    let backend = Backend::LocalArchive(Arc::clone(&store));
     let gateway = GatewayState::new(GatewayConfig {
         config_name: "test".to_string(),
         dimse_scp: None,
@@ -660,7 +678,16 @@ async fn start_archive_test_server(
         fhir_frontend_path: None,
         fhir_remote_endpoint: None,
     });
-    let state = Arc::new(AppState::new(backend, gateway, None, 3600).with_allow_delete(allow_delete));
+    if changes {
+        let (tx, rx) = tokio::sync::broadcast::channel(256);
+        gateway.subscription_tx.set(tx).ok();
+        crate::archive::start_change_recorder_task(Arc::clone(&store), rx, 0);
+    }
+    let state = Arc::new(
+        AppState::new(backend, gateway, None, 3600)
+            .with_allow_delete(allow_delete)
+            .with_changes(changes),
+    );
     let router = build_router(state, "/dicomweb", None, None);
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -676,29 +703,48 @@ async fn start_archive_test_server(
         .unwrap();
     });
 
-    (base_url, handle, dir)
+    (base_url, handle, dir, store)
 }
 
 /// STOW one CT instance (study 1.2.3 / series 1.2.3.4 / sop 1.2.3.4.5) and
 /// assert it was accepted.
 async fn stow_test_instance(base: &str) {
+    stow_instance(base, "1.2.3", "1.2.3.4", "1.2.3.4.5", None).await;
+}
+
+/// STOW one CT instance with caller-chosen coordinates, so a test can produce
+/// several patients and studies.
+async fn stow_instance(
+    base: &str,
+    study_uid: &str,
+    series_uid: &str,
+    sop_uid: &str,
+    patient_id: Option<&str>,
+) {
     use dicom_core::{DataElement, PrimitiveValue, Tag, VR};
     use dicom_object::meta::FileMetaTableBuilder;
 
     let mut obj = InMemDicomObject::new_empty();
     for (tag, val) in [
         (Tag(0x0008, 0x0016), CT_STORAGE),
-        (Tag(0x0008, 0x0018), "1.2.3.4.5"),
-        (Tag(0x0020, 0x000D), "1.2.3"),
-        (Tag(0x0020, 0x000E), "1.2.3.4"),
+        (Tag(0x0008, 0x0018), sop_uid),
+        (Tag(0x0020, 0x000D), study_uid),
+        (Tag(0x0020, 0x000E), series_uid),
     ] {
         obj.put(DataElement::new(tag, VR::UI, PrimitiveValue::Str(val.to_string())));
+    }
+    if let Some(pid) = patient_id {
+        obj.put(DataElement::new(
+            Tag(0x0010, 0x0020),
+            VR::LO,
+            PrimitiveValue::Str(pid.to_string()),
+        ));
     }
     let file_obj = obj
         .with_meta(
             FileMetaTableBuilder::new()
                 .media_storage_sop_class_uid(CT_STORAGE)
-                .media_storage_sop_instance_uid("1.2.3.4.5")
+                .media_storage_sop_instance_uid(sop_uid)
                 .transfer_syntax(IMPLICIT_VR_LE),
         )
         .unwrap();
@@ -1170,5 +1216,258 @@ async fn requests_below_the_cap_are_untouched() {
         let resp = client().get(format!("{base}/health")).send().await.unwrap();
         assert_eq!(resp.status().as_u16(), 200);
     }
+    handle.abort();
+}
+
+// ── /changes feed (non-standard extension, plan 16) ──────────────────────────
+
+async fn get_json(url: String) -> (u16, serde_json::Value) {
+    let resp = client().get(url).send().await.unwrap();
+    let status = resp.status().as_u16();
+    let body = resp.json().await.unwrap_or(serde_json::Value::Null);
+    (status, body)
+}
+
+/// Poll `{base}/dicomweb/changes?<query>` until it reports `expected` entries.
+///
+/// The recorder batches for 200 ms before it commits, so a test that read once
+/// would race it. Polling to a deadline keeps the assertion about *what* lands
+/// in the log, not about how fast.
+async fn changes_when_settled(base: &str, query: &str, expected: usize) -> serde_json::Value {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let key = if query.contains("level=patient") { "patients" } else { "changes" };
+    loop {
+        let (status, body) = get_json(format!("{base}/dicomweb/changes?{query}")).await;
+        assert_eq!(status, 200, "change feed must answer 200: {body}");
+        if body[key].as_array().map(|a| a.len()) == Some(expected) {
+            return body;
+        }
+        assert!(std::time::Instant::now() < deadline, "feed never settled at {expected}: {body}");
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn changes_records_stored_instances_with_their_patient() {
+    let (base, handle, _dir, _store) = start_archive_server(true, true).await;
+    stow_instance(&base, "1.2.3", "1.2.3.4", "1.2.3.4.5", Some("P4711")).await;
+    stow_instance(&base, "1.2.9", "1.2.9.4", "1.2.9.4.5", Some("P0815")).await;
+
+    let body = changes_when_settled(&base, "since=0", 2).await;
+    let entries = body["changes"].as_array().unwrap();
+    assert!(entries[0]["seq"].as_i64() < entries[1]["seq"].as_i64(), "seq must increase");
+    assert_eq!(entries[0]["type"], "NewInstance");
+    assert_eq!(entries[0]["patient_id"], "P4711");
+    assert_eq!(entries[0]["study_instance_uid"], "1.2.3");
+    assert_eq!(entries[0]["sop_instance_uid"], "1.2.3.4.5");
+    assert!(entries[0]["time"].as_str().unwrap().ends_with('Z'), "time must be RFC 3339 UTC");
+    assert_eq!(entries[1]["patient_id"], "P0815");
+    assert_eq!(body["last"], entries[1]["seq"]);
+    assert_eq!(body["done"], true);
+    assert_eq!(body["truncated"], false);
+    handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn changes_without_since_establishes_a_cursor_without_replaying_history() {
+    let (base, handle, _dir, _store) = start_archive_server(true, true).await;
+    stow_instance(&base, "1.2.3", "1.2.3.4", "1.2.3.4.5", Some("P1")).await;
+    changes_when_settled(&base, "since=0", 1).await;
+
+    let (status, body) = get_json(format!("{base}/dicomweb/changes")).await;
+    assert_eq!(status, 200);
+    assert!(body["changes"].as_array().unwrap().is_empty(), "no history is replayed");
+    assert_eq!(body["last"], 1, "but the cursor is the current head");
+    assert_eq!(body["done"], true);
+
+    // Polling with that cursor sees the next arrival and nothing before it.
+    stow_instance(&base, "1.2.9", "1.2.9.4", "1.2.9.4.5", Some("P2")).await;
+    let body = changes_when_settled(&base, "since=1", 1).await;
+    assert_eq!(body["changes"][0]["patient_id"], "P2");
+    handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn changes_limit_truncates_and_reports_not_done() {
+    let (base, handle, _dir, _store) = start_archive_server(true, true).await;
+    for i in 0..3 {
+        stow_instance(&base, "1.2.3", "1.2.3.4", &format!("1.2.3.4.{i}"), Some("P1")).await;
+    }
+    changes_when_settled(&base, "since=0", 3).await;
+
+    let body = changes_when_settled(&base, "since=0&limit=2", 2).await;
+    assert_eq!(body["done"], false, "more entries are already waiting");
+    assert_eq!(body["last"], 2, "last is the final row returned, not the head");
+
+    // Following `last` picks up exactly the remainder.
+    let body = changes_when_settled(&base, "since=2&limit=2", 1).await;
+    assert_eq!(body["done"], true);
+    assert_eq!(body["last"], 3);
+    handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn changes_patient_filter_returns_only_that_patient_but_the_global_head() {
+    let (base, handle, _dir, _store) = start_archive_server(true, true).await;
+    stow_instance(&base, "1.2.3", "1.2.3.4", "1.2.3.4.5", Some("P1")).await;
+    stow_instance(&base, "1.2.9", "1.2.9.4", "1.2.9.4.5", Some("P2")).await;
+    changes_when_settled(&base, "since=0", 2).await;
+
+    let body = changes_when_settled(&base, "since=0&patient=P1", 1).await;
+    assert_eq!(body["changes"][0]["patient_id"], "P1");
+    // The head is global: a filtered client must not re-read P2's entry on
+    // every poll for the rest of the session.
+    assert_eq!(body["last"], 2);
+    assert_eq!(body["done"], true);
+    handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn changes_level_patient_collapses_a_study_into_one_name() {
+    let (base, handle, _dir, _store) = start_archive_server(true, true).await;
+    for i in 0..5 {
+        stow_instance(&base, "1.2.3", "1.2.3.4", &format!("1.2.3.4.{i}"), Some("P1")).await;
+    }
+    stow_instance(&base, "1.2.9", "1.2.9.4", "1.2.9.4.5", Some("P2")).await;
+
+    let body = changes_when_settled(&base, "since=0&level=patient", 2).await;
+    let mut patients: Vec<&str> =
+        body["patients"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+    patients.sort();
+    assert_eq!(patients, vec!["P1", "P2"], "six instances collapse to two patients");
+    assert_eq!(body["last"], 6);
+    assert_eq!(body["done"], true);
+    handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn changes_reports_a_delete() {
+    let (base, handle, _dir, _store) = start_archive_server(true, true).await;
+    stow_instance(&base, "1.2.3", "1.2.3.4", "1.2.3.4.5", Some("P4711")).await;
+    changes_when_settled(&base, "since=0", 1).await;
+
+    let resp = client().delete(format!("{base}/dicomweb/studies/1.2.3")).send().await.unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+
+    let body = changes_when_settled(&base, "since=1", 1).await;
+    let entry = &body["changes"][0];
+    assert_eq!(entry["type"], "Deleted");
+    assert_eq!(entry["patient_id"], "P4711");
+    assert_eq!(entry["study_instance_uid"], "1.2.3");
+    assert!(entry["series_instance_uid"].is_null(), "a study scope names no series");
+    handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn changes_rejects_unparseable_parameters() {
+    let (base, handle, _dir, _store) = start_archive_server(true, true).await;
+    for query in ["since=abc", "since=-1", "limit=0", "limit=x", "level=series"] {
+        let resp = client()
+            .get(format!("{base}/dicomweb/changes?{query}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 400, "'{query}' must be rejected");
+    }
+    handle.abort();
+}
+
+// ── Advertisement tracks reality ─────────────────────────────────────────────
+
+async fn capabilities(base: &str) -> serde_json::Value {
+    let resp = client()
+        .request(reqwest::Method::OPTIONS, format!("{base}/dicomweb"))
+        .header("Accept", "application/dicom+json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    resp.json().await.unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn changes_is_advertised_exactly_when_it_is_served() {
+    // Advertising a route that is not registered — or registering one that is
+    // not advertised — is the failure a refactor reintroduces, so both halves
+    // are asserted together.
+    let (base, handle, _dir, _store) = start_archive_server(true, true).await;
+    let caps = capabilities(&base).await;
+    let params = caps["changes"]["CHANGES-RS"]["queryParameters"].as_array().unwrap();
+    assert!(params.iter().any(|p| p == "level"), "queryParameters must be self-describing");
+    let (status, _) = get_json(format!("{base}/dicomweb/changes")).await;
+    assert_eq!(status, 200, "an advertised feed must answer");
+    handle.abort();
+
+    let (base, handle, _dir, _store) = start_archive_server(true, false).await;
+    let caps = capabilities(&base).await;
+    assert!(caps.get("changes").is_none(), "a disabled feed must not be advertised");
+    assert!(caps.get("studies").is_some(), "the rest of the document is unchanged");
+    let (status, _) = get_json(format!("{base}/dicomweb/changes")).await;
+    assert_eq!(status, 404, "an unadvertised feed must 404");
+    handle.abort();
+}
+
+#[tokio::test]
+async fn changes_is_absent_and_404s_on_a_non_archive_backend() {
+    let (base, handle, _) = start_test_server(true, vec![], vec![]).await;
+    let caps = capabilities(&base).await;
+    assert!(caps.get("changes").is_none(), "a proxy backend observes no changes");
+    let (status, _) = get_json(format!("{base}/dicomweb/changes")).await;
+    assert_eq!(status, 404);
+    handle.abort();
+}
+
+#[tokio::test]
+async fn capabilities_alias_returns_the_same_document_as_options() {
+    let (base, handle, _) = start_test_server(true, vec![], vec![]).await;
+    let (status, body) = get_json(format!("{base}/dicomweb/capabilities")).await;
+    assert_eq!(status, 200);
+    assert_eq!(body, capabilities(&base).await);
+    handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn changes_reports_truncated_when_retention_passed_the_cursor() {
+    let (base, handle, _dir, store) = start_archive_server(true, true).await;
+    for i in 0..3 {
+        stow_instance(&base, "1.2.3", "1.2.3.4", &format!("1.2.3.4.{i}"), Some("P1")).await;
+    }
+    changes_when_settled(&base, "since=0", 3).await;
+
+    // Keep only the newest entry: seqs 1 and 2 are gone.
+    tokio::task::block_in_place(|| store.prune_changes(1).unwrap());
+
+    let (status, body) = get_json(format!("{base}/dicomweb/changes?since=1")).await;
+    assert_eq!(status, 200);
+    assert_eq!(body["truncated"], true, "a cursor below the retained window has lost changes");
+
+    // A cursor that lost nothing must not be told to refresh.
+    let (_, body) = get_json(format!("{base}/dicomweb/changes?since=2")).await;
+    assert_eq!(body["truncated"], false);
+    handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn changes_reports_truncated_when_the_recorder_dropped_events() {
+    // A lagging recorder loses changes just as retention does, and must reach
+    // the client as the same signal — otherwise the gap is invisible.
+    let (base, handle, _dir, store) = start_archive_server(true, true).await;
+    stow_instance(&base, "1.2.3", "1.2.3.4", "1.2.3.4.5", Some("P1")).await;
+    changes_when_settled(&base, "since=0", 1).await;
+
+    tokio::task::block_in_place(|| {
+        store
+            .record_changes(&[crate::archive::NewChange {
+                change_type: crate::archive::CHANGE_LAGGED,
+                ..Default::default()
+            }])
+            .unwrap()
+    });
+
+    let (_, body) = get_json(format!("{base}/dicomweb/changes?since=0")).await;
+    assert_eq!(body["truncated"], true);
+    // The marker is past a cursor already beyond it.
+    let (_, body) = get_json(format!("{base}/dicomweb/changes?since=2")).await;
+    assert_eq!(body["truncated"], false);
     handle.abort();
 }

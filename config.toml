@@ -28,6 +28,13 @@ base_url = "http://localhost:58301/dicomweb/v1"
 [archive]
 dir = "./dicom-archive"
 accept_any_aet = false
+# Non-standard {mount}/changes feed: a monotonic change log a client polls with
+# a cursor ("what arrived since seq N?") instead of re-running QIDO. Only served
+# by the local archive backend, and inside the same auth layer as QIDO.
+#changes = true
+# Change-log entries to keep; 0 is unbounded. A client offline longer than this
+# window is told to do a full refresh rather than trust its cursor.
+#changes_retain = 100000
 
 [[archive.allowed_callers]]
 #aet = "MODALITY1"
