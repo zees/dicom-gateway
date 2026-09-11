@@ -227,8 +227,10 @@ Notes:
   natively. On GNOME it needs the AppIndicator extension; without a tray the
   application falls back to an ordinary window rather than starting invisibly.
 * Closing the window hides it; click the tray icon to bring it back, and use
-  the tray's *Quit* to exit. On Linux the window is genuinely a separate
-  process from the tray, because Wayland offers no way to hide a window and
-  show it again — closing therefore ends that process while the tray lives on.
+  the tray's *Quit* to exit. On Windows that is a left click — the menu is on
+  the right click; on macOS either button opens the menu, with *Show window* in
+  it. On Linux the window is genuinely a separate process from the tray,
+  because Wayland offers no way to hide a window and show it again — closing
+  therefore ends that process while the tray lives on.
 * `DICOM_GATEWAY_TERMINAL` overrides the terminal used by "Observe"; `{cmd}` is
   replaced by the attach command line.

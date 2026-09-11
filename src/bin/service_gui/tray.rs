@@ -26,7 +26,9 @@ use super::icon::{self, IconState};
 ///
 /// The tray runs on its own thread (a D-Bus task on Linux, the window message
 /// pump elsewhere), so everything crosses a channel rather than touching egui
-/// state directly.
+/// state directly.  Sending is only half of it on Windows and macOS: the
+/// receiving end is drained from a frame, and a hidden window schedules none —
+/// so a command there is followed by an explicit repaint request.
 #[derive(Debug, Clone)]
 pub enum TrayCommand {
     ShowWindow,
@@ -252,8 +254,9 @@ mod imp {
 #[cfg(not(target_os = "linux"))]
 mod imp {
     use super::*;
+    use eframe::egui;
     use std::collections::HashMap;
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, OnceLock};
     use tray_icon::{
         menu::{Menu, MenuEvent, MenuItem as TIMenuItem, PredefinedMenuItem, Submenu},
         TrayIcon, TrayIconBuilder,
@@ -262,16 +265,55 @@ mod imp {
     /// Maps menu item ids back to commands; the event callback only gets an id.
     type Routes = Arc<Mutex<HashMap<String, TrayCommand>>>;
 
+    /// What the event handlers need to turn a click into a command.
+    ///
+    /// `set_event_handler` installs a `'static` callback, so this is shared with
+    /// the handlers rather than owned by the handle.
+    struct Dispatch {
+        routes: Routes,
+        /// `Sender` is `Send` but not `Sync`, and the handlers must be both.
+        tx: Mutex<Sender<TrayCommand>>,
+        /// Set once eframe has built it — the tray is created before the window.
+        ctx: OnceLock<egui::Context>,
+    }
+
+    impl Dispatch {
+        /// Hand a command to the UI thread *and* wake it up to take it.
+        ///
+        /// The wake is the whole point.  Clicks arrive on the window message
+        /// pump, which is not the same thing as an egui frame: while the window
+        /// is hidden nothing schedules one, so without this the command would
+        /// sit in the channel until the next idle poll round — a full
+        /// `poll::IDLE_INTERVAL`, 30 seconds, at worst.
+        fn send(&self, cmd: TrayCommand) {
+            let _ = self
+                .tx
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .send(cmd);
+            if let Some(ctx) = self.ctx.get() {
+                ctx.request_repaint();
+            }
+        }
+
+        fn route(&self, id: &str) -> Option<TrayCommand> {
+            self.routes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(id)
+                .cloned()
+        }
+    }
+
     pub struct TrayHandle {
         icon: TrayIcon,
-        routes: Routes,
-        tx: Sender<TrayCommand>,
+        dispatch: Arc<Dispatch>,
     }
 
     impl TrayHandle {
         pub fn update(&self, model: TrayModel) {
             let (menu, routes) = build_menu(&model);
-            *self.routes.lock().unwrap_or_else(|e| e.into_inner()) = routes;
+            *self.dispatch.routes.lock().unwrap_or_else(|e| e.into_inner()) = routes;
             self.icon.set_menu(Some(Box::new(menu)));
             let _ = self.icon.set_tooltip(Some(model.tooltip()));
             if let Ok(image) = tray_image(&model) {
@@ -279,15 +321,12 @@ mod imp {
             }
         }
 
-        /// Drain tray menu events. Called from the egui update loop, which is
-        /// also the thread owning the window message pump.
-        pub fn pump(&self) {
-            while let Ok(event) = MenuEvent::receiver().try_recv() {
-                let routes = self.routes.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(cmd) = routes.get(event.id.as_ref()) {
-                    let _ = self.tx.send(cmd.clone());
-                }
-            }
+        /// Give the tray the egui context, once eframe has created one.
+        ///
+        /// Until this lands, clicks still queue up correctly but only get looked
+        /// at on the next frame somebody else asks for.
+        pub fn attach_ctx(&self, ctx: egui::Context) {
+            let _ = self.dispatch.ctx.set(ctx);
         }
     }
 
@@ -346,20 +385,67 @@ mod imp {
     pub fn spawn(model: TrayModel, tx: Sender<TrayCommand>) -> Result<TrayHandle, String> {
         let (menu, routes) = build_menu(&model);
 
+        let dispatch = Arc::new(Dispatch {
+            routes: Arc::new(Mutex::new(routes)),
+            tx: Mutex::new(tx),
+            ctx: OnceLock::new(),
+        });
+
+        // Handlers rather than the crates' global channels: a channel would
+        // still have to be drained from somewhere, and the only "somewhere"
+        // here is a frame — the very thing that is not happening while the
+        // window is hidden.  These run on the thread that pumps the window
+        // messages, so they can ask for a frame directly.
+        {
+            let dispatch = Arc::clone(&dispatch);
+            MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+                if let Some(cmd) = dispatch.route(event.id.as_ref()) {
+                    dispatch.send(cmd);
+                }
+            }));
+        }
+
+        // Left-clicking the icon opens the window, as `activate()` does on
+        // Linux.  Windows only: on macOS a status item is expected to drop its
+        // menu on a left click, which is what the default does.
+        #[cfg(target_os = "windows")]
+        {
+            use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
+
+            let dispatch = Arc::clone(&dispatch);
+            TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
+                // On the release, so a click that started elsewhere and a
+                // press-and-drag do not both count.
+                if matches!(
+                    event,
+                    TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    }
+                ) {
+                    dispatch.send(TrayCommand::ShowWindow);
+                }
+            }));
+        }
+
         // Without an icon the tray entry is invisible on Windows and macOS —
         // there is no icon theme to fall back on.
-        let icon = TrayIconBuilder::new()
+        let builder = TrayIconBuilder::new()
             .with_icon(tray_image(&model)?)
             .with_tooltip(model.tooltip())
-            .with_menu(Box::new(menu))
+            .with_menu(Box::new(menu));
+
+        // Left click is the window, right click is the menu — otherwise the
+        // menu would open on top of the window we just asked for.
+        #[cfg(target_os = "windows")]
+        let builder = builder.with_menu_on_left_click(false);
+
+        let icon = builder
             .build()
             .map_err(|e| format!("no system tray available: {e}"))?;
 
-        Ok(TrayHandle {
-            icon,
-            routes: Arc::new(Mutex::new(routes)),
-            tx,
-        })
+        Ok(TrayHandle { icon, dispatch })
     }
 }
 
