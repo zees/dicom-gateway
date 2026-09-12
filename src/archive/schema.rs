@@ -11,8 +11,9 @@
  * for more details (https://www.gnu.org/licenses/).
  */
 //! SQLite schema DDL for the local archive: the `instances` table (one row per
-//! stored SOP Instance), the `fhir_subscriptions` table, and the additive
-//! column migrations applied to pre-existing databases.
+//! stored SOP Instance), the `fhir_subscriptions` table, the `changes` table
+//! backing the `/changes` feed, and the additive column migrations applied to
+//! pre-existing databases.
 
 pub(super) const CREATE_SCHEMA_SQL: &str = "
 CREATE TABLE IF NOT EXISTS instances (
@@ -76,6 +77,19 @@ CREATE TABLE IF NOT EXISTS fhir_subscriptions (
     created_at    INTEGER NOT NULL,
     error_message TEXT
 );
+";
+
+pub(super) const CREATE_CHANGES_SQL: &str = "
+CREATE TABLE IF NOT EXISTS changes (
+    seq                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    change_type         TEXT    NOT NULL,
+    patient_id          TEXT,
+    study_instance_uid  TEXT,
+    series_instance_uid TEXT,
+    sop_instance_uid    TEXT,
+    recorded_at         INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_changes_patient ON changes(patient_id, seq);
 ";
 
 /// Run for existing databases to add new columns. Each statement is executed

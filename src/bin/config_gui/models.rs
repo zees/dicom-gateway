@@ -94,6 +94,9 @@ pub struct ArchiveEdit {
     pub accept_any_aet: bool,
     pub allowed_callers: Vec<AllowedCallerEdit>,
     pub allow_delete: bool,
+    pub changes: bool,
+    /// Entry count; empty or unparseable falls back to the default on save.
+    pub changes_retain: String,
 }
 
 #[derive(Default, Clone)]

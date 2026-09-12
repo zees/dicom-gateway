@@ -102,6 +102,14 @@ impl TrayApp {
         let poller = Poller::spawn(tx, move || repaint_ctx.request_repaint(), start_visible);
         let tray_available = tray.is_some();
 
+        // The tray's click handlers run on the window message pump, not inside
+        // a frame; the context is how they ask for one.  Linux keeps the tray
+        // in a separate process, so there is never a handle here to give it to.
+        #[cfg(not(target_os = "linux"))]
+        if let Some(tray) = &tray {
+            tray.attach_ctx(ctx.clone());
+        }
+
         let (actions_tx, actions) = std::sync::mpsc::channel();
 
         let app = Self {
@@ -396,11 +404,6 @@ impl TrayApp {
 impl eframe::App for TrayApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-
-        #[cfg(not(target_os = "linux"))]
-        if let Some(tray) = &self.tray {
-            tray.pump();
-        }
 
         self.drain_updates();
         self.drain_actions();

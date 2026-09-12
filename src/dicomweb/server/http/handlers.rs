@@ -12,7 +12,7 @@
  */
 //! Axum route handlers for OPTIONS and health endpoints.
 
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use axum::{
     extract::State,
@@ -24,10 +24,17 @@ use tracing::{info, warn};
 
 use crate::{backend::BackendTrait, AppState};
 
-// PS3.18 Annex H — Capabilities Representation, returned for OPTIONS requests
-// when the client sends `Accept: application/dicom+json`.
-static CAPABILITIES: LazyLock<serde_json::Value> = LazyLock::new(|| {
-    serde_json::json!({
+/// PS3.18 Annex H — Capabilities Representation, returned for OPTIONS requests
+/// when the client sends `Accept: application/dicom+json`.
+///
+/// Built once at startup rather than held as a static, because the `changes`
+/// resource is advertised only where the feed is actually served. The key's
+/// presence *is* the feature flag: a client that does not find it never asks
+/// for the feed and never has to read a 404 as "not supported". Built from the
+/// same `changes_enabled` predicate that registers the route, so the two cannot
+/// disagree.
+pub fn build_capabilities(changes_enabled: bool) -> serde_json::Value {
+    let mut doc = serde_json::json!({
         "studies": {
             "QIDO-RS": {
                 "description": "Search for Studies, Series, and Instances",
@@ -53,10 +60,30 @@ static CAPABILITIES: LazyLock<serde_json::Value> = LazyLock::new(|| {
                 "mimeTypes": ["application/dicom+json"]
             }
         }
-    })
-});
+    });
 
-fn options_response(allow: &'static str, headers: &HeaderMap) -> Response {
+    if changes_enabled {
+        // `queryParameters` is self-describing, so a client can check for the
+        // parameter it needs (`level`, say) instead of assuming it. Growing the
+        // list is how this contract evolves without a version number.
+        doc["changes"] = serde_json::json!({
+            "CHANGES-RS": {
+                "description": "Monotonic change log for the local archive (private extension)",
+                "mimeTypes": ["application/json"],
+                "queryParameters": ["since", "limit", "patient", "level"],
+                // `queryParameters` says the parameter exists; it cannot say
+                // which values work. A client that needs a particular collapse
+                // level has to be able to check for it, so the accepted values
+                // are advertised too — adding one here is how a new level ships
+                // without a version number.
+                "levels": ["instance", "patient", "series"]
+            }
+        });
+    }
+    doc
+}
+
+fn options_response(state: &AppState, allow: &'static str, headers: &HeaderMap) -> Response {
     let wants_json = headers
         .get(header::ACCEPT)
         .and_then(|v| v.to_str().ok())
@@ -69,7 +96,7 @@ fn options_response(allow: &'static str, headers: &HeaderMap) -> Response {
                 (header::ALLOW, allow),
                 (header::CONTENT_TYPE, "application/dicom+json"),
             ],
-            Json(CAPABILITIES.clone()),
+            Json(state.capabilities.as_ref().clone()),
         )
             .into_response()
     } else {
@@ -77,46 +104,58 @@ fn options_response(allow: &'static str, headers: &HeaderMap) -> Response {
     }
 }
 
+/// `GET /dicomweb/capabilities` — the same document as `OPTIONS /dicomweb`, for
+/// clients and proxies that handle OPTIONS poorly. A convenience alias, **not**
+/// the PS3.18 Retrieve Capabilities transaction, which is the OPTIONS form.
+pub async fn get_capabilities(State(state): State<Arc<AppState>>) -> Response {
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/dicom+json")],
+        Json(state.capabilities.as_ref().clone()),
+    )
+        .into_response()
+}
+
 /// `OPTIONS /dicomweb` — service root (PS3.18 §8.9)
-pub async fn options_service_root(headers: HeaderMap) -> Response {
-    options_response("GET, OPTIONS", &headers)
+pub async fn options_service_root(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    options_response(&state, "GET, OPTIONS", &headers)
 }
 
 /// `OPTIONS /dicomweb/studies`
-pub async fn options_studies(headers: HeaderMap) -> Response {
-    options_response("GET, POST, OPTIONS", &headers)
+pub async fn options_studies(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    options_response(&state, "GET, POST, OPTIONS", &headers)
 }
 
 /// `OPTIONS /dicomweb/studies/{study_uid}`
-pub async fn options_study(headers: HeaderMap) -> Response {
-    options_response("GET, OPTIONS", &headers)
+pub async fn options_study(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    options_response(&state, "GET, OPTIONS", &headers)
 }
 
 /// `OPTIONS /dicomweb/studies/{study_uid}/series`
-pub async fn options_series(headers: HeaderMap) -> Response {
-    options_response("GET, OPTIONS", &headers)
+pub async fn options_series(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    options_response(&state, "GET, OPTIONS", &headers)
 }
 
 /// `OPTIONS /dicomweb/studies/{study_uid}/series/{series_uid}`
-pub async fn options_series_uid(headers: HeaderMap) -> Response {
-    options_response("GET, OPTIONS", &headers)
+pub async fn options_series_uid(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    options_response(&state, "GET, OPTIONS", &headers)
 }
 
 /// `OPTIONS /dicomweb/studies/{study_uid}/series/{series_uid}/instances`
-pub async fn options_instances(headers: HeaderMap) -> Response {
-    options_response("GET, OPTIONS", &headers)
+pub async fn options_instances(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    options_response(&state, "GET, OPTIONS", &headers)
 }
 
 /// `OPTIONS /dicomweb/studies/{study_uid}/series/{series_uid}/instances/{sop_uid}`
-pub async fn options_instance_uid(headers: HeaderMap) -> Response {
-    options_response("GET, OPTIONS", &headers)
+pub async fn options_instance_uid(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    options_response(&state, "GET, OPTIONS", &headers)
 }
 
 /// `OPTIONS /dicomweb/studies/send-requests/{tx_uid}`
 /// `OPTIONS /dicomweb/studies/{study_uid}/series/send-requests/{tx_uid}`
 /// `OPTIONS /dicomweb/studies/{study_uid}/series/{series_uid}/instances/send-requests/{tx_uid}`
-pub async fn options_send_requests(headers: HeaderMap) -> Response {
-    options_response("GET, POST, OPTIONS", &headers)
+pub async fn options_send_requests(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    options_response(&state, "GET, POST, OPTIONS", &headers)
 }
 
 /// `GET /health`

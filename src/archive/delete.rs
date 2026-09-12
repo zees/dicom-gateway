@@ -23,6 +23,7 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use tracing::warn;
 
+use super::changes::NewChange;
 use super::ArchiveStore;
 
 /// Scope of a delete request. Unlike retrieve (which matches the leaf UID
@@ -33,6 +34,30 @@ pub enum DeleteScope<'a> {
     Study { study_uid: &'a str },
     Series { study_uid: &'a str, series_uid: &'a str },
     Instance { study_uid: &'a str, series_uid: &'a str, sop_uid: &'a str },
+}
+
+impl DeleteScope<'_> {
+    /// The change-log entry for this scope: the UIDs the scope names, and NULL
+    /// below them. A client reading the feed re-queries the named scope and
+    /// finds what is actually left, so naming the removed instances one by one
+    /// would cost rows without telling it anything more.
+    fn to_change(&self, patient_id: Option<String>) -> NewChange {
+        let (study, series, sop) = match self {
+            DeleteScope::Study { study_uid } => (Some(*study_uid), None, None),
+            DeleteScope::Series { study_uid, series_uid } => {
+                (Some(*study_uid), Some(*series_uid), None)
+            }
+            DeleteScope::Instance { study_uid, series_uid, sop_uid } => {
+                (Some(*study_uid), Some(*series_uid), Some(*sop_uid))
+            }
+        };
+        NewChange::deleted(
+            patient_id,
+            study.map(str::to_string),
+            series.map(str::to_string),
+            sop.map(str::to_string),
+        )
+    }
 }
 
 impl ArchiveStore {
@@ -54,19 +79,29 @@ impl ArchiveStore {
         // Unlink files. A file already gone is a stale row (reconcile would
         // prune it anyway), so treat NotFound as success.
         let mut removed: Vec<(String, PathBuf)> = Vec::with_capacity(targets.len());
+        let mut patient_id: Option<String> = None;
         let mut failed = 0usize;
-        for (sop_uid, path) in targets {
-            match std::fs::remove_file(&path) {
-                Ok(()) => removed.push((sop_uid, path)),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => removed.push((sop_uid, path)),
+        for (sop_uid, path, patient) in targets {
+            let unlinked = match std::fs::remove_file(&path) {
+                Ok(()) => true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
                 Err(e) => {
                     warn!(path = %path.display(), error = %e, "Could not remove instance file");
                     failed += 1;
+                    false
                 }
+            };
+            if unlinked {
+                // First non-NULL wins: one `Deleted` entry covers the scope, and
+                // every instance under one study carries the same PatientID.
+                patient_id = patient_id.or(patient);
+                removed.push((sop_uid, path));
             }
         }
 
-        // Remove the index rows for the unlinked files in one transaction.
+        // Remove the index rows for the unlinked files in one transaction, and
+        // record the deletion inside it: a change the log claims must be a
+        // change that actually committed.
         let conn = self.db.get()?;
         let tx = conn
             .unchecked_transaction()
@@ -76,6 +111,9 @@ impl ArchiveStore {
                 "DELETE FROM instances WHERE sop_instance_uid = ?1",
                 rusqlite::params![sop_uid],
             )?;
+        }
+        if self.changes_enabled() {
+            Self::record_change_on(&tx, &scope.to_change(patient_id))?;
         }
         tx.commit().context("Failed to commit archive DB transaction")?;
 
@@ -102,10 +140,13 @@ impl ArchiveStore {
         Ok(removed.len())
     }
 
-    /// SOP Instance UID + file path of every row matching the scope, with all
-    /// path UIDs enforced (see [`DeleteScope`]).
-    fn query_delete_targets(&self, scope: &DeleteScope) -> Result<Vec<(String, PathBuf)>> {
-        const SELECT: &str = "SELECT sop_instance_uid, file_path FROM instances WHERE ";
+    /// SOP Instance UID, file path and `PatientID` of every row matching the
+    /// scope, with all path UIDs enforced (see [`DeleteScope`]).
+    fn query_delete_targets(
+        &self,
+        scope: &DeleteScope,
+    ) -> Result<Vec<(String, PathBuf, Option<String>)>> {
+        const SELECT: &str = "SELECT sop_instance_uid, file_path, patient_id FROM instances WHERE ";
         let (sql, params) = match scope {
             DeleteScope::Study { study_uid } => (
                 format!("{SELECT}study_instance_uid = ?1"),
@@ -126,7 +167,11 @@ impl ArchiveStore {
         let conn = self.db.get()?;
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(params), |row| {
-            Ok((row.get::<_, String>(0)?, PathBuf::from(row.get::<_, String>(1)?)))
+            Ok((
+                row.get::<_, String>(0)?,
+                PathBuf::from(row.get::<_, String>(1)?),
+                row.get::<_, Option<String>>(2)?,
+            ))
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }

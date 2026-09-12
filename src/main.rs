@@ -330,16 +330,26 @@ pub async fn run_frontend(
                 .filter(|f| f.mode == config::FhirMode::Local)
                 .map(|f| f.path.clone());
             let (sub_tx, sub_rx) = tokio::sync::broadcast::channel::<tui::state::SubscriptionEvent>(256);
+            let changes_rx = sub_tx.subscribe();
             gateway.subscription_tx.set(sub_tx).ok();
             let is_archive = config.backend.mode == BackendMode::Archive;
             let allow_delete = is_archive
                 && config.archive.as_ref().is_some_and(|a| a.allow_delete);
+            let changes_enabled = is_archive
+                && config.archive.as_ref().is_some_and(|a| a.changes);
             let state = Arc::new(
                 AppState::new(backend, Arc::clone(&gateway), config.auth.clone(), ttl)
                     .with_fhir_endpoint(fhir_dicomweb_endpoint)
                     .with_allow_delete(allow_delete)
+                    .with_changes(changes_enabled)
                     .with_enforce_auth(is_archive),
             );
+            // Independent of [fhir]: the change feed is the pull complement for
+            // clients that cannot accept a webhook, and must run whether or not
+            // FHIR Subscriptions are configured.
+            if changes_enabled {
+                start_change_recorder(&config, &gateway, changes_rx);
+            }
             if let Some(fhir_cfg) = &config.fhir {
                 match fhir_cfg.mode {
                     config::FhirMode::Remote =>
@@ -372,6 +382,7 @@ pub async fn run_frontend(
                 .filter(|f| f.mode == config::FhirMode::Local)
                 .map(|f| f.path.clone());
             let (sub_tx, sub_rx) = tokio::sync::broadcast::channel::<tui::state::SubscriptionEvent>(256);
+            let changes_rx = sub_tx.subscribe();
             gateway.subscription_tx.set(sub_tx).ok();
             let http_state = Arc::new(
                 AppState::new(
@@ -382,8 +393,12 @@ pub async fn run_frontend(
                 )
                 .with_fhir_endpoint(fhir_dicomweb_endpoint)
                 .with_allow_delete(arc_cfg.allow_delete)
+                .with_changes(arc_cfg.changes)
                 .with_enforce_auth(true),
             );
+            if arc_cfg.changes {
+                start_change_recorder(&config, &gateway, changes_rx);
+            }
             if let Some(fhir_cfg) = &config.fhir {
                 match fhir_cfg.mode {
                     config::FhirMode::Remote =>
@@ -485,6 +500,25 @@ fn spawn_archive_reconcile(store: &Arc<archive::ArchiveStore>) {
             Err(e)     => warn!(error = %e, "Archive reconcile task panicked"),
         }
     });
+}
+
+/// Turn on the change log and start the recorder draining `SubscriptionEvent`s
+/// into it.
+///
+/// The store flag is what makes `delete_scope` record removals, so it must be
+/// set even though the recorder itself only sees arrivals.
+fn start_change_recorder(
+    config: &config::Config,
+    gateway: &Arc<GatewayState>,
+    rx: tokio::sync::broadcast::Receiver<tui::state::SubscriptionEvent>,
+) {
+    let Some(store) = gateway.archive_store.get() else {
+        warn!("Change feed enabled but no archive store is open; feed not started");
+        return;
+    };
+    let retain = config.archive.as_ref().map_or(0, |a| a.changes_retain);
+    store.set_changes_enabled(true);
+    archive::start_change_recorder_task(Arc::clone(store), rx, retain);
 }
 
 /// Build the backend for the DIMSE SCP frontend from config.

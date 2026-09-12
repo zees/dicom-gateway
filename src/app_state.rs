@@ -49,6 +49,14 @@ pub struct AppState {
     /// Whether the non-standard DICOMWeb DELETE extension is enabled. Only set
     /// for the archive backend (`[archive] allow_delete`); `false` → 405.
     pub allow_delete: bool,
+    /// Whether the non-standard `{mount}/changes` feed is served. Only set for
+    /// the archive backend (`[archive] changes`); `false` → the route is never
+    /// registered, so the feed 404s.
+    pub changes_enabled: bool,
+    /// PS3.18 Annex H capabilities document, built once at startup because its
+    /// content depends on the running configuration (see `changes_enabled`).
+    /// Handlers clone the `Arc`, not the JSON.
+    pub capabilities: Arc<serde_json::Value>,
 }
 
 impl AppState {
@@ -67,6 +75,8 @@ impl AppState {
             send_request_ttl_secs,
             fhir_dicomweb_endpoint: None,
             allow_delete: false,
+            changes_enabled: false,
+            capabilities: Arc::new(crate::dicomweb::server::http::handlers::build_capabilities(false)),
         }
     }
 
@@ -82,6 +92,16 @@ impl AppState {
 
     pub fn with_allow_delete(mut self, allow: bool) -> Self {
         self.allow_delete = allow;
+        self
+    }
+
+    /// Enable the `/changes` feed and advertise it in the capabilities
+    /// document. Both are derived from this one call, so the route and the
+    /// advertisement cannot drift apart.
+    pub fn with_changes(mut self, enabled: bool) -> Self {
+        self.changes_enabled = enabled;
+        self.capabilities =
+            Arc::new(crate::dicomweb::server::http::handlers::build_capabilities(enabled));
         self
     }
 
