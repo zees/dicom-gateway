@@ -1,0 +1,1177 @@
+/*
+ * DICOM Gateway: A DICOM gateway translating DIMSE <-> DICOMWeb
+ * Copyright (C) 2026 IHE-RO Tooling Group
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published by
+ * the Free Software Foundation, version 3.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY. See the GNU Affero General Public License
+ * for more details (https://www.gnu.org/licenses/).
+ */
+//! A configuration being edited: every field as text, plus the round-trip
+//! between that text and the file on disk.
+//!
+//! An editor cannot hold a [`Config`]. A port being typed passes through "80"
+//! and "808" on its way to "8080", and a half-typed path is not a `PathBuf`;
+//! rejecting those states would mean rejecting typing. So the draft is strings
+//! and indices throughout, parsed only on the way out.
+//!
+//! Writing goes through `toml_edit` onto the document already on disk, so an
+//! operator's comments, ordering and unrelated keys survive a save made from
+//! either editor.
+//!
+//! [`Config`]: crate::config::Config
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use toml_edit::{value, Array, DocumentMut, Item, Table};
+
+use crate::config::{
+    self, BackendMode, Config, FhirMode, FrontendClientAuthMode, FrontendMode,
+    FrontendTlsVersionMode, RetrieveMethod,
+};
+
+use super::{
+    compose_dicomweb_base_url, normalize_endpoint, set_optional_int, set_optional_str,
+    split_dicomweb_base_url,
+};
+
+// ── Editable mirror structs (all Strings for text inputs) ─────────────────────
+
+#[derive(Default)]
+pub struct ScpEdit {
+    pub ae_title: String,
+    pub host: String,
+    pub port: String,
+    pub max_pdu: String,
+    pub max_assoc: String,
+    /// Empty string = key absent, i.e. derive a quarter of `max_assoc`; `0` disables the cap.
+    pub max_assoc_per_peer: String,
+    pub idle_timeout_secs: String,
+}
+
+#[derive(Default)]
+pub struct FrontendEdit {
+    pub mode: usize, // 0=dimse 1=dicomweb 2=both
+    pub bind_addr: String,
+    pub path: String,
+    pub max_concurrent_requests: String,
+    /// Empty string = key absent, i.e. derive a quarter of `max_concurrent_requests`;
+    /// `0` disables the per-client cap.
+    pub max_concurrent_requests_per_client: String,
+    pub tls_version_mode: usize, // 0=tls13 1=tls13_fallback_tls12 2=tls12
+    pub tls_dimse_enabled: bool,
+    pub tls_dicomweb_enabled: bool,
+    pub tls_cert: String,
+    pub tls_key: String,
+    pub tls_client_ca: String,
+    pub tls_client_auth_dimse: usize, // index into FRONTEND_CLIENT_AUTH_MODES
+    pub tls_client_auth_dicomweb: usize,
+}
+
+#[derive(Default)]
+pub struct FhirEdit {
+    pub enabled: bool,
+    pub mode: usize, // 0=local 1=remote
+    // local mode
+    pub path: String,
+    /// Host (or host:port) entered by the user for the DICOMweb endpoint URL
+    /// embedded in ImagingStudy.endpoint.  Scheme, port and path are derived.
+    pub dicomweb_host: String,
+    // remote mode
+    pub endpoint: String,
+    pub tls_ca_cert: String,
+    pub tls_client_cert: String,
+    pub tls_client_key: String,
+    pub oauth_enabled: bool,
+    pub token_endpoint: String,
+    pub oauth_tls_ca_cert: String,
+    pub client_id: String,
+    pub client_secret: String,
+}
+
+#[derive(Default)]
+pub struct BackendEdit {
+    pub mode: usize, // 0=archive 1=dicomweb 2=dimse
+}
+
+#[derive(Default)]
+pub struct DicomWebBackendEdit {
+    pub endpoint: String,
+    pub path: String,
+    pub use_tls: bool,
+    pub tls_server_name: String,
+    pub tls_ca_cert: String,
+    pub tls_client_cert: String,
+    pub tls_client_key: String,
+    /// Fallback token for clients that cannot authenticate themselves. Empty = none.
+    pub auth_token: String,
+    /// Empty string = disabled; a number enables parallel retrieval above that threshold.
+    pub parallel_retrieve_threshold: String,
+    pub max_parallel_connections: String,
+    pub acquire_timeout_secs: String,
+}
+
+#[derive(Default)]
+pub struct ArchiveEdit {
+    pub dir: String,
+    pub accept_any_aet: bool,
+    pub allowed_callers: Vec<AllowedCallerEdit>,
+    pub allow_delete: bool,
+    pub changes: bool,
+    /// Entry count; empty or unparseable falls back to the default on save.
+    pub changes_retain: String,
+}
+
+#[derive(Default, Clone)]
+pub struct AllowedCallerEdit {
+    pub ip: String,
+    pub aet: String,
+}
+
+#[derive(Default)]
+pub struct DimseClientEdit {
+    pub host: String,
+    pub port: String,
+    pub calling_aet: String,
+    pub called_aet: String,
+    pub max_connections: String,
+    pub acquire_timeout_secs: String,
+    pub retrieve_method: usize, // 0=c_get 1=c_move
+    pub move_aet: String,
+    pub move_port: String,
+    pub use_tls: bool,
+    pub tls_server_name: String,
+    pub tls_ca_cert: String,
+    pub tls_client_cert: String,
+    pub tls_client_key: String,
+    /// Fallback token for clients that cannot authenticate themselves. Empty = none.
+    pub auth_token: String,
+}
+
+#[derive(Default, Clone)]
+pub struct MoveDestEdit {
+    pub ae_title: String,
+    pub host: String,
+    pub port: String,
+    pub tls_server_name: String,
+    pub tls_ca_cert: String,
+    pub tls_client_cert: String,
+    pub tls_client_key: String,
+}
+
+/// The browser administration UI.
+///
+/// Accounts are deliberately absent: a password belongs in
+/// `dicom-gateway admin passwd`, which hashes it, rather than in a text field
+/// that would invite putting a plaintext one in the file.
+#[derive(Default)]
+pub struct AdminEdit {
+    pub enabled: bool,
+    pub bind_addr: String,
+    pub tls_cert: String,
+    pub tls_key: String,
+    /// How many `[[admin.users]]` the file carries. Read-only: never written
+    /// back, but whether there are any decides whether the listener starts, so
+    /// an editor needs it to warn accurately.
+    pub accounts: usize,
+}
+
+#[derive(Default)]
+pub struct LogEdit {
+    pub level: usize, // 0=trace 1=debug 2=info 3=warn 4=error
+    pub file: bool,
+}
+
+#[derive(Default, Clone)]
+pub struct ClientAuthEdit {
+    pub ae_title: String,
+    pub description: String,
+    pub token_hash: String,
+}
+
+#[derive(Default)]
+pub struct AuthEdit {
+    pub enabled: bool,
+    pub mode: usize, // 0=local 1=remote (remote not yet implemented)
+    pub secret_key: String,
+    pub clients: Vec<ClientAuthEdit>,
+}
+
+pub const FHIR_MODES: &[&str] = &["local", "remote"];
+pub const AUTH_MODES: &[&str] = &["local", "remote"];
+pub const FRONTEND_MODES: &[&str] = &["dimse", "dicom_web", "both"];
+pub const FRONTEND_TLS_VERSION_MODE_LABELS: &[&str] = &[
+    "TLS 1.3",
+    "TLS 1.3 with fallback 1.2",
+    "TLS 1.2",
+];
+pub const FRONTEND_CLIENT_AUTH_MODES: &[&str] = &["off", "optional", "required"];
+pub const BACKEND_MODES: &[&str] = &["archive", "dicom_web", "dimse"];
+pub const RETRIEVE_METHODS: &[&str] = &["c_get", "c_move"];
+pub const LOG_LEVELS: &[&str] = &["trace", "debug", "info", "warn", "error"];
+
+
+
+/// Set a key's value while keeping the decoration around it.
+///
+/// `table["k"] = value(v)` replaces the whole item, and the item owns the
+/// spacing and any trailing `# comment` on that line. An editor that rewrites
+/// every key on every save would therefore strip an operator's annotations the
+/// first time they pressed Save — which is the opposite of why writes go
+/// through `toml_edit` at all.
+fn set_value(table: &mut Table, key: &str, v: impl Into<toml_edit::Value>) {
+    let decor = table
+        .get(key)
+        .and_then(Item::as_value)
+        .map(|existing| existing.decor().clone());
+
+    table[key] = value(v);
+
+    if let Some(decor) = decor
+        && let Some(written) = table.get_mut(key).and_then(Item::as_value_mut)
+    {
+        *written.decor_mut() = decor;
+    }
+}
+
+
+/// Everything an editor holds about one configuration file.
+#[derive(Default)]
+pub struct ConfigDraft {
+    pub scp: ScpEdit,
+    pub frontend: FrontendEdit,
+    pub fhir: FhirEdit,
+    pub backend: BackendEdit,
+    pub dw_backend: DicomWebBackendEdit,
+    pub archive: ArchiveEdit,
+    pub dimse_client: DimseClientEdit,
+    pub move_destinations: Vec<MoveDestEdit>,
+    pub log: LogEdit,
+    pub auth: AuthEdit,
+    pub admin: AdminEdit,
+}
+
+impl ConfigDraft {
+    /// A draft carrying the defaults an editor should start from.
+    ///
+    /// Not `Default`: the useful starting point is not every field empty but
+    /// the values the gateway would itself assume.
+    pub fn new() -> Self {
+        Self {
+            fhir: FhirEdit {
+                path: "/fhir".into(),
+                dicomweb_host: "localhost".into(),
+                ..Default::default()
+            },
+            archive: ArchiveEdit {
+                accept_any_aet: true,
+                allow_delete: true,
+                changes: true,
+                changes_retain: "100000".to_string(),
+                ..Default::default()
+            },
+            dimse_client: DimseClientEdit {
+                max_connections: "10".into(),
+                acquire_timeout_secs: "300".into(),
+                ..Default::default()
+            },
+            log: LogEdit { level: 2, ..Default::default() },
+            admin: AdminEdit {
+                bind_addr: "127.0.0.1:8443".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    /// Read a configuration file into a draft.
+    pub fn read(path: &Path) -> Result<Self> {
+        let cfg = config::load(path)?;
+        let mut draft = Self::new();
+        draft.from_config(&cfg);
+        Ok(draft)
+    }
+
+    /// Fill this draft from a loaded configuration.
+    pub fn from_config(&mut self, cfg: &Config) {
+        // SCP (nested under frontend)
+        self.scp.ae_title = cfg.frontend.scp.ae_title.clone();
+        self.scp.host = cfg.frontend.scp.host.clone();
+        self.scp.port = cfg.frontend.scp.port.to_string();
+        self.scp.max_pdu = cfg.frontend.scp.max_pdu_length.to_string();
+        self.scp.max_assoc = cfg.frontend.scp.max_associations.to_string();
+        self.scp.max_assoc_per_peer = cfg.frontend.scp.max_associations_per_peer
+            .map(|n| n.to_string()).unwrap_or_default();
+        self.scp.idle_timeout_secs = cfg.frontend.scp.idle_timeout_secs.to_string();
+
+        // Frontend
+        self.frontend.mode = match cfg.frontend.mode {
+            FrontendMode::Dimse => 0,
+            FrontendMode::DicomWeb => 1,
+            FrontendMode::Both => 2,
+        };
+        self.frontend.bind_addr = cfg.frontend.dicomweb
+            .as_ref().map(|c| c.bind_addr.clone()).unwrap_or_default();
+        self.frontend.path = cfg.frontend.dicomweb
+            .as_ref().map(|c| c.path.clone()).unwrap_or_else(|| "/dicomweb".to_string());
+        self.frontend.max_concurrent_requests = cfg.frontend.dicomweb
+            .as_ref().map(|c| c.max_concurrent_requests.to_string())
+            .unwrap_or_else(|| "100".to_string());
+        self.frontend.max_concurrent_requests_per_client = cfg.frontend.dicomweb
+            .as_ref().and_then(|c| c.max_concurrent_requests_per_client.map(|n| n.to_string()))
+            .unwrap_or_default();
+        self.frontend.tls_version_mode = match cfg.frontend.tls_version_mode {
+            FrontendTlsVersionMode::Tls13 => 0,
+            FrontendTlsVersionMode::Tls13WithFallback12 => 1,
+            FrontendTlsVersionMode::Tls12 => 2,
+        };
+        self.frontend.tls_dimse_enabled = cfg.frontend.dimse_tls_enabled();
+        self.frontend.tls_dicomweb_enabled = cfg.frontend.dicomweb_tls_enabled();
+        self.frontend.tls_cert = cfg.frontend.tls_cert
+            .as_ref().map(|p| p.display().to_string()).unwrap_or_default();
+        self.frontend.tls_key = cfg.frontend.tls_key
+            .as_ref().map(|p| p.display().to_string()).unwrap_or_default();
+        self.frontend.tls_client_ca = cfg.frontend.tls_client_ca
+            .as_ref().map(|p| p.display().to_string()).unwrap_or_default();
+        let client_auth_index = |m: FrontendClientAuthMode| match m {
+            FrontendClientAuthMode::Off => 0,
+            FrontendClientAuthMode::Optional => 1,
+            FrontendClientAuthMode::Required => 2,
+        };
+        self.frontend.tls_client_auth_dimse =
+            client_auth_index(cfg.frontend.tls_client_auth_dimse);
+        self.frontend.tls_client_auth_dicomweb =
+            client_auth_index(cfg.frontend.tls_client_auth_dicomweb);
+
+        // FHIR (unified)
+        if let Some(fhir) = &cfg.fhir {
+            self.fhir.enabled = true;
+            self.fhir.mode = match fhir.mode {
+                FhirMode::Local => 0,
+                FhirMode::Remote => 1,
+            };
+            self.fhir.path = fhir.path.clone();
+            self.fhir.dicomweb_host = fhir.dicomweb_endpoint_url
+                .as_deref()
+                .map(|url| {
+            url.trim_start_matches("https://")
+                .trim_start_matches("http://")
+                .split('/').next().unwrap_or("")
+                .split(':').next().unwrap_or("localhost")
+                .to_string()
+                })
+                .unwrap_or_else(|| "localhost".into());
+            self.fhir.endpoint = fhir.endpoint.clone().unwrap_or_default();
+            self.fhir.tls_ca_cert = fhir.tls_ca_cert.as_ref()
+                .map(|p| p.display().to_string()).unwrap_or_default();
+            self.fhir.tls_client_cert = fhir.tls_client_cert.as_ref()
+                .map(|p| p.display().to_string()).unwrap_or_default();
+            self.fhir.tls_client_key = fhir.tls_client_key.as_ref()
+                .map(|p| p.display().to_string()).unwrap_or_default();
+            if let Some(oauth) = &fhir.oauth {
+                self.fhir.oauth_enabled = true;
+                self.fhir.token_endpoint = oauth.token_endpoint.clone();
+                self.fhir.oauth_tls_ca_cert = oauth.tls_ca_cert.as_ref()
+            .map(|p| p.display().to_string()).unwrap_or_default();
+                self.fhir.client_id = oauth.client_id.clone();
+                self.fhir.client_secret = oauth.client_secret.clone();
+            } else {
+                self.fhir.oauth_enabled = false;
+                self.fhir.token_endpoint.clear();
+                self.fhir.oauth_tls_ca_cert.clear();
+                self.fhir.client_id.clear();
+                self.fhir.client_secret.clear();
+            }
+        } else {
+            self.fhir = FhirEdit {
+                path: "/fhir".into(),
+                dicomweb_host: "localhost".into(),
+                ..Default::default()
+            };
+        }
+
+        // Backend
+        self.backend.mode = match cfg.backend.mode {
+            BackendMode::Archive => 0,
+            BackendMode::DicomWeb => 1,
+            BackendMode::Dimse => 2,
+        };
+
+        // DICOMWeb backend
+        let (dw_endpoint, dw_path) = cfg
+            .dicomweb
+            .as_ref()
+            .map(|c| split_dicomweb_base_url(&c.base_url))
+            .unwrap_or_else(|| (String::new(), String::new()));
+        self.dw_backend.endpoint = dw_endpoint;
+        self.dw_backend.path = dw_path;
+        self.dw_backend.use_tls = cfg
+            .dicomweb
+            .as_ref()
+            .map(|c| c.use_tls_enabled())
+            .unwrap_or(false);
+        self.dw_backend.tls_server_name = cfg
+            .dicomweb
+            .as_ref()
+            .and_then(|c| c.tls_server_name.clone())
+            .unwrap_or_default();
+        self.dw_backend.tls_ca_cert = cfg
+            .dicomweb
+            .as_ref()
+            .and_then(|c| c.tls_ca_cert.as_ref().map(|p| p.display().to_string()))
+            .unwrap_or_default();
+        self.dw_backend.tls_client_cert = cfg
+            .dicomweb
+            .as_ref()
+            .and_then(|c| c.tls_client_cert.as_ref().map(|p| p.display().to_string()))
+            .unwrap_or_default();
+        self.dw_backend.tls_client_key = cfg
+            .dicomweb
+            .as_ref()
+            .and_then(|c| c.tls_client_key.as_ref().map(|p| p.display().to_string()))
+            .unwrap_or_default();
+        self.dw_backend.auth_token = cfg
+            .dicomweb
+            .as_ref()
+            .and_then(|c| c.auth_token.clone())
+            .unwrap_or_default();
+        self.dw_backend.parallel_retrieve_threshold = cfg
+            .dicomweb
+            .as_ref()
+            .and_then(|c| c.parallel_retrieve_threshold.map(|n| n.to_string()))
+            .unwrap_or_default();
+        self.dw_backend.max_parallel_connections = cfg
+            .dicomweb
+            .as_ref()
+            .map(|c| c.max_parallel_connections.to_string())
+            .unwrap_or_else(|| "20".to_string());
+        self.dw_backend.acquire_timeout_secs = cfg
+            .dicomweb
+            .as_ref()
+            .map(|c| c.acquire_timeout_secs.to_string())
+            .unwrap_or_else(|| "300".to_string());
+
+        // Archive backend
+        if let Some(arc) = &cfg.archive {
+            self.archive.dir = arc.dir.display().to_string();
+            self.archive.accept_any_aet = arc.accept_any_aet;
+            self.archive.allow_delete = arc.allow_delete;
+            self.archive.changes = arc.changes;
+            self.archive.changes_retain = arc.changes_retain.to_string();
+            self.archive.allowed_callers = arc.allowed_callers.iter().map(|c| AllowedCallerEdit {
+                ip: c.ip.clone().unwrap_or_default(),
+                aet: c.aet.clone().unwrap_or_default(),
+            }).collect();
+        }
+
+        // DIMSE client backend
+        if let Some(dc) = &cfg.dimse_client {
+            self.dimse_client.host = dc.host.clone();
+            self.dimse_client.port = dc.port.to_string();
+            self.dimse_client.calling_aet = dc.calling_ae_title.clone();
+            self.dimse_client.called_aet = dc.called_ae_title.clone();
+            self.dimse_client.max_connections = dc.max_connections.to_string();
+            self.dimse_client.acquire_timeout_secs = dc.acquire_timeout_secs.to_string();
+            self.dimse_client.retrieve_method = match dc.retrieve_method {
+                RetrieveMethod::CGet => 0,
+                RetrieveMethod::CMove => 1,
+            };
+            self.dimse_client.move_aet = dc.move_aet.clone().unwrap_or_default();
+            self.dimse_client.move_port = dc.move_port.map(|p| p.to_string()).unwrap_or_default();
+            self.dimse_client.use_tls = dc.use_tls_enabled();
+            self.dimse_client.tls_server_name = dc.tls_server_name.clone().unwrap_or_default();
+            self.dimse_client.tls_ca_cert = dc.tls_ca_cert.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
+            self.dimse_client.tls_client_cert = dc.tls_client_cert.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
+            self.dimse_client.tls_client_key = dc.tls_client_key.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
+            self.dimse_client.auth_token = dc.auth_token.clone().unwrap_or_default();
+        }
+
+        // Move destinations
+        self.move_destinations = cfg.move_destinations.iter().map(|m| MoveDestEdit {
+            ae_title: m.ae_title.clone(),
+            host: m.host.clone().unwrap_or_default(),
+            port: m.port.map(|p| p.to_string()).unwrap_or_default(),
+            tls_server_name: m.tls_server_name.clone().unwrap_or_default(),
+            tls_ca_cert: m.tls_ca_cert.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
+            tls_client_cert: m.tls_client_cert.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
+            tls_client_key: m.tls_client_key.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
+        }).collect();
+
+        // Log
+        self.log.level = LOG_LEVELS.iter().position(|&l| l == cfg.log.level.as_str()).unwrap_or(2);
+        self.log.file = cfg.log.file;
+
+        // Admin UI
+        self.admin.enabled = cfg.admin.enabled;
+        self.admin.bind_addr = cfg.admin.bind_addr.clone();
+        self.admin.tls_cert = cfg.admin.tls_cert
+            .as_ref().map(|p| p.display().to_string()).unwrap_or_default();
+        self.admin.tls_key = cfg.admin.tls_key
+            .as_ref().map(|p| p.display().to_string()).unwrap_or_default();
+        self.admin.accounts = cfg.admin.users
+            .iter().filter(|u| !u.password_hash.trim().is_empty()).count();
+
+        // Auth
+        if let Some(auth_cfg) = &cfg.auth {
+            self.auth.enabled = true;
+            self.auth.secret_key = auth_cfg.secret_key.clone();
+            self.auth.clients = auth_cfg.clients.iter().map(|c| ClientAuthEdit {
+                ae_title: c.ae_title.clone(),
+                description: c.description.clone(),
+                token_hash: c.token_hash.clone(),
+            }).collect();
+        } else {
+            self.auth = AuthEdit::default();
+        }
+    }
+
+
+    /// Apply this draft onto a parsed document, preserving everything in it
+    /// that the draft does not own.
+    ///
+    /// Takes `&mut self` because enabling authentication without a signing key
+    /// mints one, and the draft has to keep it — the editor must show the
+    /// operator the key it just wrote to their file.
+    pub fn apply(&mut self, doc: &mut DocumentMut) {
+        // Remove legacy top-level [scp] if present
+        doc.remove("scp");
+
+        // [frontend]
+        {
+            let fe = doc["frontend"].or_insert(Item::Table(Table::new()));
+            let t = fe.as_table_mut().unwrap();
+            set_value(t, "mode", FRONTEND_MODES[self.frontend.mode]);
+
+            // [frontend.scp]
+            {
+                let scp = t["scp"].or_insert(Item::Table(Table::new()));
+                let st = scp.as_table_mut().unwrap();
+                set_value(st, "ae_title", self.scp.ae_title.trim());
+                set_value(st, "host", self.scp.host.trim());
+                if let Ok(p) = self.scp.port.trim().parse::<i64>() { st["port"] = value(p); }
+                if let Ok(p) = self.scp.max_pdu.trim().parse::<i64>() { st["max_pdu_length"] = value(p); }
+                if let Ok(p) = self.scp.max_assoc.trim().parse::<i64>() { st["max_associations"] = value(p); }
+                // Blank means "let the gateway derive it" — write no key at all,
+                // so the file keeps tracking `max_associations` instead of
+                // pinning whatever the derived value happened to be today.
+                set_optional_int(st, "max_associations_per_peer", &self.scp.max_assoc_per_peer);
+                if let Ok(p) = self.scp.idle_timeout_secs.trim().parse::<i64>() {
+                    set_value(st, "idle_timeout_secs", p);
+                }
+            }
+
+            let has_dw = self.frontend.mode == 1 || self.frontend.mode == 2;
+            if has_dw {
+                let dw = t["dicomweb"].or_insert(Item::Table(Table::new()));
+                let dt = dw.as_table_mut().unwrap();
+                set_value(dt, "bind_addr", self.frontend.bind_addr.trim());
+                let dicomweb_path = {
+                    let trimmed = self.frontend.path.trim();
+                    if trimmed.is_empty() { "/dicomweb" } else { trimmed }
+                };
+                set_value(dt, "path", dicomweb_path);
+                if let Ok(n) = self.frontend.max_concurrent_requests.trim().parse::<i64>() {
+                    set_value(dt, "max_concurrent_requests", n);
+                }
+                set_optional_int(
+                    dt,
+                    "max_concurrent_requests_per_client",
+                    &self.frontend.max_concurrent_requests_per_client,
+                );
+            } else {
+                t.remove("dicomweb");
+            }
+            set_optional_str(t, "tls_cert", &self.frontend.tls_cert);
+            set_optional_str(t, "tls_key", &self.frontend.tls_key);
+            t["tls_version_mode"] = value(match self.frontend.tls_version_mode {
+                0 => FrontendTlsVersionMode::Tls13.as_str(),
+                1 => FrontendTlsVersionMode::Tls13WithFallback12.as_str(),
+                2 => FrontendTlsVersionMode::Tls12.as_str(),
+                _ => FrontendTlsVersionMode::Tls13.as_str(),
+            });
+            set_value(t, "tls_dimse_enabled", self.frontend.tls_dimse_enabled);
+            set_value(t, "tls_dicomweb_enabled", self.frontend.tls_dicomweb_enabled);
+            set_optional_str(t, "tls_client_ca", &self.frontend.tls_client_ca);
+            // Omit the client-auth keys at "off" so existing configs stay untouched.
+            for (key, mode) in [
+                ("tls_client_auth_dimse", self.frontend.tls_client_auth_dimse),
+                ("tls_client_auth_dicomweb", self.frontend.tls_client_auth_dicomweb),
+            ] {
+                if mode == 0 {
+                    t.remove(key);
+                } else {
+                    t[key] = value(FRONTEND_CLIENT_AUTH_MODES[mode.min(2)]);
+                }
+            }
+        }
+
+        // [backend]
+        {
+            let be = doc["backend"].or_insert(Item::Table(Table::new()));
+            let t = be.as_table_mut().unwrap();
+            set_value(t, "mode", BACKEND_MODES[self.backend.mode]);
+        }
+
+        // [dicomweb] (backend)
+        match self.backend.mode {
+            1 => {
+                let dw = doc["dicomweb"].or_insert(Item::Table(Table::new()));
+                let t = dw.as_table_mut().unwrap();
+                let normalized_endpoint = match normalize_endpoint(&self.dw_backend.endpoint, self.dw_backend.use_tls) {
+                    Ok(v) => v,
+                    Err(_) => self.dw_backend.endpoint.trim().to_string(),
+                };
+                let base_url = compose_dicomweb_base_url(&normalized_endpoint, &self.dw_backend.path);
+                set_value(t, "base_url", base_url);
+                set_value(t, "use_tls", self.dw_backend.use_tls);
+                if self.dw_backend.use_tls {
+                    set_optional_str(t, "tls_server_name", &self.dw_backend.tls_server_name);
+                    set_optional_str(t, "tls_ca_cert", &self.dw_backend.tls_ca_cert);
+                    set_optional_str(t, "tls_client_cert", &self.dw_backend.tls_client_cert);
+                    set_optional_str(t, "tls_client_key", &self.dw_backend.tls_client_key);
+                } else {
+                    t.remove("tls_server_name");
+                    t.remove("tls_ca_cert");
+                    t.remove("tls_client_cert");
+                    t.remove("tls_client_key");
+                }
+                set_optional_str(t, "auth_token", &self.dw_backend.auth_token);
+                if let Ok(n) = self.dw_backend.parallel_retrieve_threshold.trim().parse::<i64>() {
+                    set_value(t, "parallel_retrieve_threshold", n);
+                    if let Ok(m) = self.dw_backend.max_parallel_connections.trim().parse::<i64>() {
+                        set_value(t, "max_parallel_connections", m);
+                    } else {
+                        t.remove("max_parallel_connections");
+                    }
+                    if let Ok(s) = self.dw_backend.acquire_timeout_secs.trim().parse::<i64>() {
+                        set_value(t, "acquire_timeout_secs", s);
+                    } else {
+                        t.remove("acquire_timeout_secs");
+                    }
+                } else {
+                    t.remove("parallel_retrieve_threshold");
+                    t.remove("max_parallel_connections");
+                    t.remove("acquire_timeout_secs");
+                }
+            }
+            _ => { doc.remove("dicomweb"); }
+        }
+
+        // [archive]
+        match self.backend.mode {
+            0 => {
+                let arc = doc["archive"].or_insert(Item::Table(Table::new()));
+                let t = arc.as_table_mut().unwrap();
+                set_value(t, "dir", self.archive.dir.trim());
+                set_value(t, "accept_any_aet", self.archive.accept_any_aet);
+                set_value(t, "allow_delete", self.archive.allow_delete);
+                set_value(t, "changes", self.archive.changes);
+                t["changes_retain"] =
+                    value(self.archive.changes_retain.trim().parse::<i64>().unwrap_or(100_000));
+                // allowed_callers
+                if self.archive.allowed_callers.is_empty() {
+                    t.remove("allowed_callers");
+                } else {
+                    let mut arr = Array::new();
+                    for c in &self.archive.allowed_callers {
+                        let mut inner = toml_edit::InlineTable::new();
+                        if !c.ip.trim().is_empty() {
+                            inner.insert("ip", c.ip.trim().into());
+                        }
+                        if !c.aet.trim().is_empty() {
+                            inner.insert("aet", c.aet.trim().into());
+                        }
+                        arr.push(toml_edit::Value::InlineTable(inner));
+                    }
+                    t["allowed_callers"] = Item::Value(toml_edit::Value::Array(arr));
+                }
+            }
+            _ => {
+                // Only remove if backend is NOT archive AND not "both" frontend (which always needs archive)
+                if self.frontend.mode != 2 {
+                    doc.remove("archive");
+                }
+            }
+        }
+
+        // [dimse_client]
+        match self.backend.mode {
+            2 => {
+                let dc = doc["dimse_client"].or_insert(Item::Table(Table::new()));
+                let t = dc.as_table_mut().unwrap();
+                set_value(t, "host", self.dimse_client.host.trim());
+                if let Ok(p) = self.dimse_client.port.trim().parse::<i64>() { t["port"] = value(p); }
+                set_value(t, "calling_ae_title", self.dimse_client.calling_aet.trim());
+                set_value(t, "called_ae_title", self.dimse_client.called_aet.trim());
+                if let Ok(p) = self.dimse_client.max_connections.trim().parse::<i64>() { t["max_connections"] = value(p); }
+                if let Ok(s) = self.dimse_client.acquire_timeout_secs.trim().parse::<i64>() {
+                    set_value(t, "acquire_timeout_secs", s);
+                }
+                set_value(t, "retrieve_method", RETRIEVE_METHODS[self.dimse_client.retrieve_method]);
+                set_value(t, "use_tls", self.dimse_client.use_tls);
+                set_optional_str(t, "move_aet", &self.dimse_client.move_aet);
+                if let Ok(p) = self.dimse_client.move_port.trim().parse::<i64>() {
+                    set_value(t, "move_port", p);
+                } else {
+                    t.remove("move_port");
+                }
+                if self.dimse_client.use_tls {
+                    let tls_server_name = if self.dimse_client.tls_server_name.trim().is_empty() {
+                        self.dimse_client.host.trim()
+                    } else {
+                        self.dimse_client.tls_server_name.trim()
+                    };
+                    set_optional_str(t, "tls_server_name", tls_server_name);
+                    set_optional_str(t, "tls_ca_cert", &self.dimse_client.tls_ca_cert);
+                    set_optional_str(t, "tls_client_cert", &self.dimse_client.tls_client_cert);
+                    set_optional_str(t, "tls_client_key", &self.dimse_client.tls_client_key);
+                } else {
+                    t.remove("tls_server_name");
+                    t.remove("tls_ca_cert");
+                    t.remove("tls_client_cert");
+                    t.remove("tls_client_key");
+                }
+                set_optional_str(t, "auth_token", &self.dimse_client.auth_token);
+            }
+            _ => { doc.remove("dimse_client"); }
+        }
+
+        // [[move_destinations]]
+        if self.move_destinations.is_empty() {
+            doc.remove("move_destinations");
+        } else {
+            let mut arr = toml_edit::ArrayOfTables::new();
+            for dest in &self.move_destinations {
+                let mut t = Table::new();
+                set_value(&mut t, "ae_title", dest.ae_title.trim());
+                set_value(&mut t, "host", dest.host.trim());
+                if let Ok(p) = dest.port.trim().parse::<i64>() { t["port"] = value(p); }
+                set_optional_str(&mut t, "tls_server_name", &dest.tls_server_name);
+                set_optional_str(&mut t, "tls_ca_cert", &dest.tls_ca_cert);
+                set_optional_str(&mut t, "tls_client_cert", &dest.tls_client_cert);
+                set_optional_str(&mut t, "tls_client_key", &dest.tls_client_key);
+                arr.push(t);
+            }
+            doc["move_destinations"] = Item::ArrayOfTables(arr);
+        }
+
+        // [log]
+        {
+            let log = doc["log"].or_insert(Item::Table(Table::new()));
+            let t = log.as_table_mut().unwrap();
+            set_value(t, "level", LOG_LEVELS[self.log.level]);
+            set_value(t, "file", self.log.file);
+        }
+
+        // [admin]
+        //
+        // Only touched when it is switched on or the file already carries the
+        // table. Writing it unconditionally would sprinkle an `[admin]` section
+        // into every configuration that has never wanted one — while a file
+        // that *does* have the table must still be able to record
+        // `enabled = false`, so the presence check cannot be on the flag alone.
+        if self.admin.enabled || doc.get("admin").is_some() {
+            let admin = doc["admin"].or_insert(Item::Table(Table::new()));
+            let t = admin.as_table_mut().unwrap();
+            set_value(t, "enabled", self.admin.enabled);
+            set_value(t, "bind_addr", self.admin.bind_addr.trim());
+            set_optional_str(t, "tls_cert", &self.admin.tls_cert);
+            set_optional_str(t, "tls_key", &self.admin.tls_key);
+        }
+
+        // [auth] + [[auth.clients]]
+        if self.auth.enabled {
+            if self.auth.secret_key.trim().is_empty() {
+                self.auth.secret_key = crate::auth::generate_secret_key();
+            }
+            let auth = doc["auth"].or_insert(Item::Table(Table::new()));
+            let t = auth.as_table_mut().unwrap();
+            set_value(t, "secret_key", self.auth.secret_key.trim());
+            // Write clients as an array of inline tables
+            if self.auth.clients.is_empty() {
+                t.remove("clients");
+            } else {
+                let mut arr = Array::new();
+                for c in &self.auth.clients {
+                    let mut inner = toml_edit::InlineTable::new();
+                    inner.insert("ae_title", c.ae_title.trim().into());
+                    if !c.description.trim().is_empty() {
+                        inner.insert("description", c.description.trim().into());
+                    }
+                    inner.insert("token_hash", c.token_hash.trim().into());
+                    arr.push(toml_edit::Value::InlineTable(inner));
+                }
+                t["clients"] = Item::Value(toml_edit::Value::Array(arr));
+            }
+        } else {
+            doc.remove("auth");
+        }
+
+        // [fhir] — only when archive backend
+        if self.backend.mode == 0 && self.fhir.enabled {
+            let fhir_table = doc["fhir"].or_insert(Item::Table(Table::new()));
+            let t = fhir_table.as_table_mut().unwrap();
+            set_value(t, "mode", FHIR_MODES[self.fhir.mode]);
+            match self.fhir.mode {
+                0 => {
+                    // local
+                    let fhir_path = self.fhir.path.trim();
+                    set_value(t, "path", if fhir_path.is_empty() { "/fhir" } else { fhir_path });
+                    let scheme = if self.frontend.tls_dicomweb_enabled { "https" } else { "http" };
+                    let port = self.frontend.bind_addr.trim().rsplit(':').next().unwrap_or("8080");
+                    let dw_path = { let p = self.frontend.path.trim(); if p.is_empty() { "/dicomweb" } else { p } };
+                    let host = { let h = self.fhir.dicomweb_host.trim(); if h.is_empty() { "localhost" } else { h } };
+                    set_value(t, "dicomweb_endpoint_url", format!("{scheme}://{host}:{port}{dw_path}"));
+                    t.remove("endpoint");
+                    t.remove("oauth");
+                }
+                _ => {
+                    // remote
+                    set_value(t, "endpoint", self.fhir.endpoint.trim());
+                    t.remove("path");
+                    t.remove("dicomweb_endpoint_url");
+                    set_optional_str(t, "tls_ca_cert", &self.fhir.tls_ca_cert);
+                    set_optional_str(t, "tls_client_cert", &self.fhir.tls_client_cert);
+                    set_optional_str(t, "tls_client_key", &self.fhir.tls_client_key);
+                    if self.fhir.oauth_enabled {
+                        let oauth = t["oauth"].or_insert(Item::Table(Table::new()));
+                        let ot = oauth.as_table_mut().unwrap();
+                        set_value(ot, "token_endpoint", self.fhir.token_endpoint.trim());
+                        set_value(ot, "client_id", self.fhir.client_id.trim());
+                        set_value(ot, "client_secret", self.fhir.client_secret.trim());
+                        set_optional_str(ot, "tls_ca_cert", &self.fhir.oauth_tls_ca_cert);
+                    } else {
+                        t.remove("oauth");
+                    }
+                }
+            }
+        } else {
+            doc.remove("fhir");
+        }
+
+    }
+
+    /// This draft applied to the file at `path`, as TOML text.
+    ///
+    /// Does not write anything: a caller that is about to restart a service
+    /// around the result wants to check it first.
+    pub fn rendered(&mut self, path: &Path) -> Result<String> {
+        let original = std::fs::read_to_string(path)
+            .with_context(|| format!("Cannot read {}", path.display()))?;
+        let mut doc: DocumentMut = original
+            .parse()
+            .with_context(|| format!("Cannot parse {}", path.display()))?;
+        self.apply(&mut doc);
+        Ok(doc.to_string())
+    }
+
+    /// Check that what this draft would write is a configuration the gateway
+    /// will actually start with.
+    ///
+    /// The browser editor restarts the instance around the file it just wrote,
+    /// and an instance that cannot start serves no page to fix itself from —
+    /// so the check happens before the write, not after.
+    pub fn check(&mut self, path: &Path) -> Result<()> {
+        let text = self.rendered(path)?;
+        let mut cfg: Config = toml::from_str(&text).context("The result is not a valid configuration")?;
+        config::resolve_paths(&mut cfg, path);
+        config::validate(&cfg)
+    }
+
+    /// [`Self::check`], then [`Self::write`].
+    pub fn write_checked(&mut self, path: &Path) -> Result<()> {
+        self.check(path)?;
+        self.write(path)
+    }
+
+    /// Write this draft back to `path`, preserving the file's comments.
+    ///
+    /// The previous contents are copied to `<path>.bak` first. A save that
+    /// produces an unstartable instance is the one case where the operator
+    /// most needs the old file, and the browser editor cannot offer them an
+    /// "undo" once the service has restarted around it.
+    ///
+    /// The new file is written beside the target and renamed over it, so a
+    /// crash mid-write cannot leave a half-written configuration behind.
+    pub fn write(&mut self, path: &Path) -> Result<()> {
+        let original = std::fs::read_to_string(path)
+            .with_context(|| format!("Cannot read {}", path.display()))?;
+        let mut doc: DocumentMut = original
+            .parse()
+            .with_context(|| format!("Cannot parse {}", path.display()))?;
+
+        self.apply(&mut doc);
+
+        let backup = backup_path(path);
+        std::fs::write(&backup, &original)
+            .with_context(|| format!("Cannot write backup {}", backup.display()))?;
+
+        let temp = path.with_extension("toml.new");
+        std::fs::write(&temp, doc.to_string())
+            .with_context(|| format!("Cannot write {}", temp.display()))?;
+        std::fs::rename(&temp, path)
+            .with_context(|| format!("Cannot replace {}", path.display()))?;
+
+        Ok(())
+    }
+}
+
+/// Where [`ConfigDraft::write`] keeps the previous contents.
+pub fn backup_path(path: &Path) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".bak");
+    path.with_file_name(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A configuration with comments, an unrelated key and a deliberate layout
+    /// — everything a round-trip is supposed to leave alone.
+    const SAMPLE: &str = r#"# Gateway for the radiology department.
+# Contact: imaging-ops@example.org
+
+[frontend]
+mode = "both"
+
+[frontend.scp]
+ae_title = "DEPT-GW"       # advertised to modalities
+host = "0.0.0.0"
+port = 11112
+max_associations = 200
+
+[frontend.dicomweb]
+bind_addr = "0.0.0.0:8080"
+path = "/dicomweb"
+
+[backend]
+mode = "archive"
+
+[archive]
+dir = "./dicom-archive"
+accept_any_aet = true
+
+[log]
+level = "info"
+
+# Somebody else's table; not ours to touch.
+[custom]
+note = "keep me"
+"#;
+
+    fn written(draft: &mut ConfigDraft, original: &str) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, original).unwrap();
+        draft.write(&path).unwrap();
+        std::fs::read_to_string(&path).unwrap()
+    }
+
+    fn draft_of(text: &str) -> ConfigDraft {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, text).unwrap();
+        ConfigDraft::read(&path).expect("sample parses")
+    }
+
+    #[test]
+    fn reading_a_config_fills_the_draft() {
+        let draft = draft_of(SAMPLE);
+        assert_eq!(draft.scp.ae_title, "DEPT-GW");
+        assert_eq!(draft.scp.port, "11112");
+        assert_eq!(draft.scp.max_assoc, "200");
+        assert_eq!(draft.frontend.mode, 2, "both");
+        assert_eq!(draft.frontend.bind_addr, "0.0.0.0:8080");
+        assert_eq!(draft.backend.mode, 0, "archive");
+        assert!(draft.archive.accept_any_aet);
+        assert_eq!(draft.log.level, 2, "info");
+    }
+
+    #[test]
+    fn a_config_without_an_admin_section_does_not_grow_one() {
+        // Most deployments never want the browser UI. Saving from either editor
+        // must not start writing `[admin]` into their files.
+        let mut draft = draft_of(SAMPLE);
+        assert!(!draft.admin.enabled);
+        let out = written(&mut draft, SAMPLE);
+        assert!(!out.contains("[admin]"), "unexpected section:\n{out}");
+    }
+
+    #[test]
+    fn switching_the_admin_ui_on_writes_a_section_the_gateway_accepts() {
+        let mut draft = draft_of(SAMPLE);
+        draft.admin.enabled = true;
+        draft.admin.bind_addr = "127.0.0.1:9443".into();
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, SAMPLE).unwrap();
+        // `write_checked` parses and validates the rendered result, so this
+        // covers the whole chain the editors use: draft to file to `Config`.
+        draft.write_checked(&path).expect("the result must be loadable");
+
+        let out = std::fs::read_to_string(&path).unwrap();
+        assert!(out.contains("[admin]"));
+        assert!(out.contains("enabled = true"));
+        assert!(out.contains(r#"bind_addr = "127.0.0.1:9443""#));
+
+        // And the gateway reads back exactly what was asked for.
+        let reloaded = config::load(&path).expect("loads");
+        assert!(reloaded.admin.enabled);
+        assert_eq!(reloaded.admin.bind_addr, "127.0.0.1:9443");
+        assert_eq!(
+            reloaded.admin.browse_url().as_deref(),
+            Some("http://127.0.0.1:9443/")
+        );
+    }
+
+    #[test]
+    fn switching_the_admin_ui_off_is_recorded_rather_than_dropped() {
+        // The presence check cannot be on the flag alone: a file that already
+        // has the table must be able to record `enabled = false`, or unticking
+        // the box would silently leave the UI on.
+        let original = format!("{SAMPLE}\n[admin]\nenabled = true\nbind_addr = \"127.0.0.1:8443\"\n");
+        let mut draft = draft_of(&original);
+        assert!(draft.admin.enabled);
+
+        draft.admin.enabled = false;
+        let out = written(&mut draft, &original);
+        assert!(out.contains("enabled = false"), "got:\n{out}");
+    }
+
+    #[test]
+    fn admin_accounts_survive_an_edit_that_does_not_touch_them() {
+        // The editor deliberately has no field for a password hash; saving must
+        // therefore leave the accounts exactly where they are.
+        let original = format!(
+            "{SAMPLE}\n[admin]\nenabled = true\n\n[[admin.users]]\n\
+             name = \"ops\"\npassword_hash = \"$argon2id$v=19$m=1,t=1,p=1$c2FsdA$h\"\n"
+        );
+        let mut draft = draft_of(&original);
+        draft.admin.bind_addr = "127.0.0.1:9999".into();
+
+        let out = written(&mut draft, &original);
+        assert!(out.contains("[[admin.users]]"));
+        assert!(out.contains(r#"name = "ops""#));
+        assert!(out.contains("$argon2id$v=19$m=1,t=1,p=1$c2FsdA$h"));
+    }
+
+    /// The whole reason writes go through `toml_edit`: an operator's comments
+    /// are often the only record of why a value is what it is.
+    #[test]
+    fn a_save_preserves_comments_and_foreign_tables() {
+        let mut draft = draft_of(SAMPLE);
+        let out = written(&mut draft, SAMPLE);
+
+        assert!(out.contains("# Gateway for the radiology department."));
+        assert!(out.contains("# Contact: imaging-ops@example.org"));
+        assert!(out.contains("# advertised to modalities"));
+        assert!(out.contains("# Somebody else's table; not ours to touch."));
+        assert!(out.contains("[custom]"));
+        assert!(out.contains("note = \"keep me\""));
+    }
+
+    #[test]
+    fn an_edited_field_lands_in_the_file_and_nothing_else_moves() {
+        let mut draft = draft_of(SAMPLE);
+        draft.scp.ae_title = "NEW-AET".to_string();
+        let out = written(&mut draft, SAMPLE);
+
+        assert!(out.contains("NEW-AET"), "{out}");
+        assert!(!out.contains("DEPT-GW"), "{out}");
+        assert!(out.contains("port = 11112"), "untouched values stay: {out}");
+        assert!(out.contains("# advertised to modalities"), "{out}");
+    }
+
+    /// Reading back what was written must produce the same draft, or an editor
+    /// would show something different from what it just saved.
+    #[test]
+    fn a_draft_survives_a_write_and_read_round_trip() {
+        let mut draft = draft_of(SAMPLE);
+        draft.scp.ae_title = "ROUNDTRIP".to_string();
+        draft.frontend.path = "/wado".to_string();
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, SAMPLE).unwrap();
+        draft.write(&path).unwrap();
+
+        let reread = ConfigDraft::read(&path).expect("the file we just wrote parses");
+        assert_eq!(reread.scp.ae_title, "ROUNDTRIP");
+        assert_eq!(reread.frontend.path, "/wado");
+        assert_eq!(reread.scp.port, draft.scp.port);
+        assert_eq!(reread.frontend.mode, draft.frontend.mode);
+        assert_eq!(reread.archive.dir, draft.archive.dir);
+    }
+
+    #[test]
+    fn the_previous_contents_are_kept_beside_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, SAMPLE).unwrap();
+
+        let mut draft = ConfigDraft::read(&path).unwrap();
+        draft.scp.ae_title = "CHANGED".to_string();
+        draft.write(&path).unwrap();
+
+        let backup = std::fs::read_to_string(backup_path(&path)).expect("a backup exists");
+        assert_eq!(backup, SAMPLE, "the backup is the file as it was");
+        assert!(std::fs::read_to_string(&path).unwrap().contains("CHANGED"));
+    }
+
+    #[test]
+    fn no_temporary_file_is_left_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, SAMPLE).unwrap();
+
+        let mut draft = ConfigDraft::read(&path).unwrap();
+        draft.write(&path).unwrap();
+
+        assert!(!dir.path().join("config.toml.new").exists());
+    }
+
+    /// A blank optional field removes its key so the gateway keeps deriving the
+    /// value, rather than freezing today's derived number into the file.
+    #[test]
+    fn a_blank_derived_cap_is_written_as_an_absent_key() {
+        let mut draft = draft_of(SAMPLE);
+        draft.scp.max_assoc_per_peer = String::new();
+        let out = written(&mut draft, SAMPLE);
+        assert!(!out.contains("max_associations_per_peer"), "{out}");
+
+        draft.scp.max_assoc_per_peer = "4".to_string();
+        let out = written(&mut draft, SAMPLE);
+        assert!(out.contains("max_associations_per_peer = 4"), "{out}");
+    }
+
+    /// Enabling authentication without a key mints one — and the draft has to
+    /// keep it, because the editor must show the operator what it wrote.
+    #[test]
+    fn enabling_auth_mints_a_signing_key_the_draft_keeps() {
+        let mut draft = draft_of(SAMPLE);
+        draft.auth.enabled = true;
+        assert!(draft.auth.secret_key.is_empty());
+
+        let out = written(&mut draft, SAMPLE);
+        assert_eq!(draft.auth.secret_key.len(), 64, "32 bytes of hex");
+        assert!(out.contains(&draft.auth.secret_key), "{out}");
+    }
+
+    #[test]
+    fn a_legacy_top_level_scp_table_is_removed() {
+        // It parses as valid TOML but the gateway ignores it, so leaving it in
+        // place would show an AE title that nothing reads.
+        let legacy = format!("[scp]\nae_title = \"OLD\"\n\n{SAMPLE}");
+        let mut draft = draft_of(&legacy);
+        let out = written(&mut draft, &legacy);
+        assert!(!out.contains("\"OLD\""), "{out}");
+        assert!(out.contains("[frontend.scp]"), "{out}");
+    }
+}
+

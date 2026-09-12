@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sign in — DICOM Gateway</title>
+<link rel="stylesheet" href="/assets/style.css">
+<link rel="icon" href="data:,">
+</head>
+<body class="centered">
+
+<main class="login">
+  <h1>DICOM Gateway</h1>
+  <p class="sub">Administration</p>
+
+  <!--banner-->
+
+  <form method="post" action="/login">
+    <label for="username">User name</label>
+    <input type="text" id="username" name="username" autocomplete="username" autofocus required>
+
+    <label for="password">Password</label>
+    <input type="password" id="password" name="password" autocomplete="current-password" required>
+
+    <button type="submit">Sign in</button>
+  </form>
+</main>
+
+</body>
+</html>

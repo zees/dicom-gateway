@@ -95,3 +95,33 @@ allow_control = false
 #            LocalSystem while the tray and `attach` never elevate.
 #group = "dicom-operators"
 #group = 'DOMAIN\operator'      # windows
+
+[admin]
+# Serve this instance's live state as a web page: the same associations,
+# counters, transfers and log ring the terminal UI shows, fed by the same
+# snapshot.  Each instance serves its own page on its own port, so several
+# gateways in one folder stay independently observable.
+enabled = false
+# Loopback by default.  The page carries the same transfer metadata the observe
+# endpoint restricts to the owning user, so a non-loopback address is refused
+# unless admin.tls_cert/tls_key and an [[admin.users]] account are configured.
+bind_addr = "127.0.0.1:8443"
+# Certificate for the admin listener.  Setting both of these is what makes the
+# listener HTTPS; with neither it serves plain HTTP.  The [frontend] certificate
+# is deliberately NOT inherited — otherwise enabling the UI on a TLS-configured
+# instance would silently change the scheme, and a browser sent to http:// on a
+# TLS port is answered with an unreadable TLS alert.  The startup log prints the
+# URL to open, scheme included.
+#tls_cert = "certs/admin.pem"
+#tls_key  = "certs/admin-key.pem"
+# Demand a client certificate too, verified against frontend.tls_client_ca.
+#require_client_cert = false
+#session_ttl_minutes = 60
+# Administrator accounts.  These are NOT the [auth] JWT clients: those are
+# AE-title-scoped credentials for moving data, these are people who administer
+# the gateway.  Configuring any account makes the UI require a login, loopback
+# included; with none, access is decided by who can reach the loopback socket.
+# Mint a hash with:  dicom-gateway admin passwd operator
+#[[admin.users]]
+#name = "operator"
+#password_hash = "$argon2id$v=19$m=19456,t=2,p=1$..."

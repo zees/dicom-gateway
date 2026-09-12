@@ -12,6 +12,7 @@
  */
 pub mod auth;
 pub mod config;
+pub mod config_edit;
 /// Paths, identifiers and service state derived from a config file.
 /// Shared between the gateway and the tray application.
 pub mod instance;
@@ -19,6 +20,8 @@ pub mod instance;
 pub mod log_file;
 /// Client side of a running instance's observe endpoint.
 pub mod observe_client;
+pub mod pki;
+pub mod probe;
 /// Wire types for the observe endpoint.
 pub mod snapshot;
 /// Outbound TLS helpers (pinning verifier, reqwest builder).

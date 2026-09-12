@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DICOM Gateway</title>
+<link rel="stylesheet" href="/assets/style.css">
+<link rel="icon" href="data:,">
+<meta name="csrf-token" content="{{csrf}}">
+<meta name="admin-user" content="{{user}}">
+</head>
+<body>
+
+<header class="topbar">
+  <div class="identity">
+    <h1 id="instance">DICOM Gateway</h1>
+    <span class="meta" id="identity-meta">connecting…</span>
+  </div>
+  <div class="status">
+    <span class="dot" id="conn-dot"></span>
+    <span id="conn-text">connecting</span>
+    <a href="/config" class="link">Configuration →</a>
+    <button type="button" id="logout" hidden></button>
+  </div>
+</header>
+
+<noscript>
+  <p class="notice">This page streams live state and needs JavaScript. Without it,
+  <code>/api/snapshot</code> returns the same data as JSON.</p>
+</noscript>
+
+<main>
+
+  <nav class="tabs" role="tablist" id="tabs">
+    <button type="button" class="tab current" role="tab" data-tab="Overview" aria-selected="true">Overview</button>
+    <button type="button" class="tab" role="tab" data-tab="Transfers" aria-selected="false">Transfers</button>
+    <button type="button" class="tab" role="tab" data-tab="Associations" aria-selected="false">Associations</button>
+    <button type="button" class="tab" role="tab" data-tab="Log" aria-selected="false">Log</button>
+    <button type="button" class="tab" role="tab" data-tab="TLS" aria-selected="false"
+            data-reason="Only when the frontend has a certificate configured">TLS</button>
+    <button type="button" class="tab" role="tab" data-tab="Subscriptions" aria-selected="false"
+            data-reason="Only with the archive backend">Subscriptions</button>
+  </nav>
+
+  <!-- ── Overview ─────────────────────────────────────────────────────── -->
+  <section class="panel" role="tabpanel" data-panel="Overview">
+    <h2>Overview</h2>
+    <div class="topology" id="topology">
+      <svg class="topology-links" id="topology-links" aria-hidden="true"></svg>
+      <div class="topology-col left" id="frontend-cards"></div>
+      <div class="topology-col right" id="backend-cards"></div>
+    </div>
+  </section>
+
+  <!-- ── Transfers ────────────────────────────────────────────────────── -->
+  <section class="panel" role="tabpanel" data-panel="Transfers" hidden>
+    <h2>
+      Transfers <span class="count" id="transfer-count">0</span>
+      <span class="controls">
+        <label for="transfer-filter">show</label>
+        <select id="transfer-filter">
+          <option value="all" selected>both directions</option>
+          <option value="in">incoming</option>
+          <option value="out">outgoing</option>
+        </select>
+      </span>
+    </h2>
+    <table class="grid transfers" id="transfer-table">
+      <thead><tr><th>Time</th><th>Dir</th><th>SOP instance</th><th>Peer</th></tr></thead>
+      <tbody><tr class="empty"><td colspan="4">no transfers yet</td></tr></tbody>
+    </table>
+  </section>
+
+  <!-- ── Associations ─────────────────────────────────────────────────── -->
+  <section class="panel" role="tabpanel" data-panel="Associations" hidden>
+    <h2>Open associations <span class="count" id="assoc-count">0</span></h2>
+    <table class="grid" id="assoc-table">
+      <thead>
+        <tr><th>Peer AE</th><th>Address</th><th>Operation</th><th class="num">Age</th></tr>
+      </thead>
+      <tbody><tr class="empty"><td colspan="4">no open associations</td></tr></tbody>
+    </table>
+  </section>
+
+  <!-- ── Log ──────────────────────────────────────────────────────────── -->
+  <section class="panel" role="tabpanel" data-panel="Log" hidden>
+    <h2>
+      Log
+      <span class="controls">
+        <label for="log-level">level</label>
+        <select id="log-level">
+          <option value="trace">trace</option>
+          <option value="debug">debug</option>
+          <option value="info" selected>info</option>
+          <option value="warn">warn</option>
+          <option value="error">error</option>
+        </select>
+        <label class="check"><input type="checkbox" id="log-follow" checked> follow</label>
+      </span>
+    </h2>
+    <div class="log" id="log"></div>
+  </section>
+
+  <!-- ── TLS ──────────────────────────────────────────────────────────── -->
+  <section class="panel" role="tabpanel" data-panel="TLS" hidden>
+    <h2>Frontend TLS certificate</h2>
+    <dl class="fields" id="tls-fields"></dl>
+  </section>
+
+  <!-- ── Subscriptions ────────────────────────────────────────────────── -->
+  <section class="panel" role="tabpanel" data-panel="Subscriptions" hidden>
+    <h2>FHIR subscriptions <span class="count" id="subs-count">0</span>
+      <span class="controls"><button type="button" id="subs-reload">reload</button></span>
+    </h2>
+    <table class="grid" id="subs-table">
+      <thead>
+        <tr><th>Status</th><th>Criteria</th><th>Endpoint</th><th>Reason</th><th></th></tr>
+      </thead>
+      <tbody><tr class="empty"><td colspan="5">none</td></tr></tbody>
+    </table>
+  </section>
+
+</main>
+
+<div class="modal" id="detail" hidden>
+  <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="detail-title">
+    <h3 id="detail-title">Transfer</h3>
+    <dl class="fields" id="detail-fields"></dl>
+    <button type="button" id="detail-close">Close</button>
+  </div>
+</div>
+
+<script src="/assets/app.js"></script>
+</body>
+</html>

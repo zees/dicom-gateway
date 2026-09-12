@@ -1,0 +1,890 @@
+/*
+ * DICOM Gateway admin UI.
+ *
+ * No framework and no web fonts: this page has to render correctly on an
+ * isolated network where nothing outside the gateway is reachable.
+ */
+
+:root {
+  color-scheme: light dark;
+  --bg:        #f4f5f7;
+  --surface:   #ffffff;
+  --border:    #d8dbe0;
+  --text:      #1b1e23;
+  --muted:     #5f6773;
+  --accent:    #1f6feb;
+  --ok:        #1a7f45;
+  --warn:      #9a6700;
+  --error:     #c0362c;
+  --debug:     #6b46c1;
+  --mono: ui-monospace, "SF Mono", "Cascadia Mono", "DejaVu Sans Mono", Menlo, Consolas, monospace;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg:      #14171c;
+    --surface: #1c2027;
+    --border:  #2d333d;
+    --text:    #e4e7ec;
+    --muted:   #98a1b0;
+    --accent:  #5ba0ff;
+    --ok:      #52c47c;
+    --warn:    #e0b341;
+    --error:   #ff7b6b;
+    --debug:   #b19bf0;
+  }
+}
+
+* { box-sizing: border-box; }
+
+/* The relevance rules hide with the `hidden` attribute, and several of the
+   things they hide carry a `display` of their own — which would otherwise win
+   against the browser's default rule for [hidden]. */
+[hidden] { display: none !important; }
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: 14px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+
+/* ── Top bar ─────────────────────────────────────────────────────────────── */
+
+.topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+  padding: 12px 20px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  position: sticky;
+  top: 0;
+  z-index: 5;
+}
+
+.topbar h1 {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.identity .meta {
+  color: var(--muted);
+  font-size: 12px;
+  font-family: var(--mono);
+}
+
+.status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--muted);
+}
+.dot.live      { background: var(--ok); }
+.dot.offline   { background: var(--error); }
+
+/* ── Layout ──────────────────────────────────────────────────────────────── */
+
+main {
+  max-width: 1400px;
+  margin: 0 auto;
+  padding: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.split {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 20px;
+}
+
+@media (max-width: 900px) {
+  .split { grid-template-columns: 1fr; }
+}
+
+.panel, .panel-group {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 14px 16px;
+  min-width: 0;
+}
+
+h2 {
+  margin: 0 0 12px;
+  font-size: 12px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.count {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 0 7px;
+  text-transform: none;
+  letter-spacing: 0;
+}
+
+h2 .controls {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  text-transform: none;
+  letter-spacing: 0;
+  font-weight: 400;
+}
+
+select, button {
+  font: inherit;
+  font-size: 12px;
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 3px 8px;
+}
+
+button { cursor: pointer; }
+button:hover { border-color: var(--accent); }
+
+.check { display: flex; align-items: center; gap: 4px; }
+
+/* ── Configuration cards ─────────────────────────────────────────────────── */
+
+.cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  gap: 12px;
+}
+
+.card {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.card .card-title {
+  font-size: 12px;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.card .card-line {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.card .card-active {
+  font-family: var(--mono);
+  font-size: 12px;
+}
+
+.card.inactive { opacity: 0.5; }
+
+.tag {
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  border-radius: 3px;
+  padding: 1px 5px;
+  border: 1px solid currentColor;
+}
+.tag.tls  { color: var(--ok); }
+.tag.jwt  { color: var(--accent); }
+
+/* ── Tables ──────────────────────────────────────────────────────────────── */
+
+.grid {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+.grid th {
+  text-align: left;
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+  padding: 0 8px 6px;
+  border-bottom: 1px solid var(--border);
+}
+
+.grid th.num, .grid td.num { text-align: right; }
+
+.grid td {
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--border);
+  font-family: var(--mono);
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 0;
+}
+
+.grid tbody tr:last-child td { border-bottom: none; }
+
+.grid td.empty, .grid tr.empty td {
+  color: var(--muted);
+  font-family: inherit;
+  text-align: center;
+  padding: 14px;
+}
+
+.transfers tbody tr { cursor: pointer; }
+.transfers tbody tr:hover:not(.empty) { background: var(--bg); }
+
+.grid .col-time { width: 96px; }
+.grid .col-peer { width: 30%; }
+
+/* ── Log ─────────────────────────────────────────────────────────────────── */
+
+.log {
+  height: 320px;
+  overflow-y: auto;
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.55;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 8px 10px;
+  background: var(--bg);
+}
+
+.log-line {
+  display: flex;
+  gap: 10px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.log-line .ts    { color: var(--muted); flex: none; }
+.log-line .lvl   { flex: none; width: 44px; font-weight: 600; }
+.log-line.trace .lvl { color: var(--muted); }
+.log-line.debug .lvl { color: var(--debug); }
+.log-line.info  .lvl { color: var(--accent); }
+.log-line.warn  .lvl { color: var(--warn); }
+.log-line.error .lvl { color: var(--error); }
+
+.log-gap {
+  color: var(--warn);
+  font-style: italic;
+  padding: 3px 0;
+}
+
+/* ── Field lists ─────────────────────────────────────────────────────────── */
+
+.fields {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 4px 16px;
+  margin: 0;
+  font-size: 13px;
+}
+
+.fields dt {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.fields dd {
+  margin: 0;
+  font-family: var(--mono);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+/* ── Modal ───────────────────────────────────────────────────────────────── */
+
+.modal {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.45);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  z-index: 10;
+}
+
+.modal[hidden] { display: none; }
+
+.modal-box {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 18px 20px;
+  max-width: 620px;
+  width: 100%;
+  max-height: 80vh;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.modal-box h3 { margin: 0; font-size: 14px; }
+.modal-box button { align-self: flex-end; }
+
+/* ── Misc ────────────────────────────────────────────────────────────────── */
+
+.notice {
+  margin: 20px;
+  padding: 12px 16px;
+  border: 1px solid var(--warn);
+  border-radius: 6px;
+  color: var(--warn);
+}
+
+.banner {
+  margin: 0 20px;
+  padding: 10px 14px;
+  border-radius: 6px;
+  border: 1px solid var(--error);
+  color: var(--error);
+  font-size: 13px;
+}
+
+/* ── Login ───────────────────────────────────────────────────────────────── */
+
+body.centered {
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+
+.login {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 28px 30px;
+  width: 100%;
+  max-width: 360px;
+}
+
+.login h1 {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 600;
+}
+
+.login .sub {
+  margin: 2px 0 22px;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.login form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.login label {
+  font-size: 12px;
+  color: var(--muted);
+  margin-top: 8px;
+}
+
+.login input {
+  font: inherit;
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 7px 9px;
+}
+
+.login input:focus {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+
+.login button {
+  margin-top: 18px;
+  padding: 8px;
+  font-weight: 600;
+  color: #fff;
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+.login .banner {
+  margin: 0 0 16px;
+}
+
+/* ── Configuration form ──────────────────────────────────────────────────── */
+
+.link {
+  color: var(--accent);
+  text-decoration: none;
+  font-size: 12px;
+}
+.link:hover { text-decoration: underline; }
+
+.note {
+  margin: -4px 0 12px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.fields-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 12px 20px;
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.field label {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.field input[type="text"],
+.field input[type="password"],
+.field select {
+  font: inherit;
+  font-size: 13px;
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 5px 8px;
+  width: 100%;
+  min-width: 0;
+}
+
+.field input[type="checkbox"] {
+  align-self: flex-start;
+  width: 16px;
+  height: 16px;
+  margin: 4px 0;
+}
+
+.field input:disabled, .field select:disabled { opacity: 0.6; }
+
+.field .hint {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.with-button {
+  display: flex;
+  gap: 6px;
+  min-width: 0;
+}
+
+.probe {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
+.probe-result { font-family: var(--mono); font-size: 12px; }
+.probe-result.ok   { color: var(--ok); }
+.probe-result.bad  { color: var(--error); }
+.probe-result.busy { color: var(--muted); }
+
+.save-bar {
+  position: sticky;
+  bottom: 0;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 12px 16px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.save-bar .note { margin: 0; }
+
+button.primary {
+  font-weight: 600;
+  color: #fff;
+  background: var(--accent);
+  border-color: var(--accent);
+  padding: 6px 18px;
+}
+
+.banner.ok    { border-color: var(--ok);    color: var(--ok); }
+.banner.error { border-color: var(--error); color: var(--error); }
+
+.warnings ul { margin: 0; padding-left: 20px; }
+.warnings li { color: var(--warn); font-size: 13px; }
+
+.picker-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 50vh;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.picker-list li { border-bottom: 1px solid var(--border); }
+.picker-list li:last-child { border-bottom: none; }
+
+.picker-list button {
+  width: 100%;
+  text-align: left;
+  border: none;
+  border-radius: 0;
+  background: none;
+  padding: 6px 10px;
+  font-family: var(--mono);
+  font-size: 12px;
+}
+
+.picker-list button:hover { background: var(--bg); }
+.picker-list button.dir { font-weight: 600; }
+
+/* ── Tabs ────────────────────────────────────────────────────────────────── */
+
+.tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px;
+  border-bottom: 1px solid var(--border);
+  margin-bottom: -8px;
+}
+
+.tab {
+  font: inherit;
+  font-size: 13px;
+  color: var(--muted);
+  background: none;
+  border: 1px solid transparent;
+  border-bottom: none;
+  border-radius: 6px 6px 0 0;
+  padding: 7px 14px;
+  margin-bottom: -1px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.tab:hover:not(:disabled) {
+  color: var(--text);
+  background: var(--surface);
+}
+
+.tab.current {
+  color: var(--text);
+  font-weight: 600;
+  background: var(--surface);
+  border-color: var(--border);
+  border-bottom: 1px solid var(--surface);
+}
+
+/* Unavailable, not absent: the tooltip says which mode would bring it back. */
+.tab:disabled {
+  color: var(--muted);
+  opacity: 0.45;
+  cursor: not-allowed;
+  text-decoration: line-through;
+  text-decoration-thickness: 1px;
+}
+
+/* Only the top level is a tab strip. It sits on the card below it, the open
+   tab merging into it, so there is one bar rather than two competing ones. */
+.top-tabs {
+  gap: 4px;
+  margin-bottom: 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.top-tabs .tab {
+  font-size: 14px;
+  padding: 9px 18px;
+}
+
+.top-tabs .tab.current {
+  font-weight: 700;
+}
+
+/* The group's own area: its sections listed down one side, the open one beside
+   them. Exactly one sub-nav is ever unhidden, so this stays a two-column row. */
+.group-body {
+  display: flex;
+  align-items: stretch;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  /* Square where the open tab meets it; rounded everywhere else. */
+  border-radius: 0 8px 8px 8px;
+  overflow: hidden;
+}
+
+.sub-tabs {
+  flex: 0 0 auto;
+  width: 190px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 10px 8px;
+  border-right: 1px solid var(--border);
+  background: var(--bg);
+}
+
+/* Vertical list items, not tabs: square off the tab shape the base rule gives
+   them and let the label read left-aligned like the navigation it now is. */
+.sub-tabs .tab {
+  font-size: 13px;
+  text-align: left;
+  padding: 7px 10px;
+  margin-bottom: 0;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  white-space: normal;
+}
+
+.sub-tabs .tab.current {
+  background: var(--surface);
+  border-color: var(--border);
+  color: var(--text);
+  font-weight: 600;
+}
+
+/* Every section is stacked in the one grid cell, so the area is always as tall
+   as the tallest of them and the Save button below it stays put instead of
+   jumping as sections with different numbers of fields are opened.
+
+   Closed sections are invisible rather than absent: `visibility` still takes
+   them out of the tab order and the accessibility tree, but keeps them in the
+   layout, which is what reserves the height. The `hidden` attribute would not —
+   and their fields must go on being submitted either way. */
+.panels {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: grid;
+}
+
+.panels > .panel {
+  grid-area: 1 / 1;
+}
+
+.panels > .panel:not(.open) {
+  visibility: hidden;
+}
+
+/* The card is the frame now, so the panel inside it drops its own. */
+.group-body .panel {
+  background: none;
+  border: none;
+  border-radius: 0;
+  padding: 16px 18px;
+}
+
+/* Narrow: the sidebar becomes a scrollable strip above the fields rather than
+   eating half the width. */
+@media (max-width: 760px) {
+  .group-body {
+    display: block;
+    border-radius: 0 0 8px 8px;
+  }
+
+  .sub-tabs {
+    width: auto;
+    flex-direction: row;
+    overflow-x: auto;
+    border-right: none;
+    border-bottom: 1px solid var(--border);
+    padding: 8px;
+  }
+
+  .sub-tabs .tab {
+    white-space: nowrap;
+  }
+}
+
+/* ── JWT clients ─────────────────────────────────────────────────────────── */
+
+.clients {
+  margin-top: 18px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+}
+
+.clients h3 {
+  margin: 0 0 4px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.clients-table td { max-width: none; }
+
+.clients-table input[type="text"] {
+  font: inherit;
+  font-size: 12px;
+  font-family: var(--mono);
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 4px 6px;
+  width: 100%;
+}
+
+.clients-table .fingerprint {
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.clients-table .row-actions {
+  display: flex;
+  gap: 6px;
+  justify-content: flex-end;
+  white-space: nowrap;
+}
+
+.clients .add { margin-top: 10px; }
+
+/* A token is shown once; make it unmistakable and easy to select. */
+.banner.token {
+  border: 1px solid var(--ok);
+  border-radius: 6px;
+  padding: 12px 14px;
+  margin: 0 0 4px;
+}
+
+.banner.token p {
+  margin: 0 0 8px;
+  color: var(--ok);
+  font-size: 13px;
+}
+
+.secret {
+  display: block;
+  font-family: var(--mono);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+  user-select: all;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 8px 10px;
+}
+
+/* ── Topology ────────────────────────────────────────────────────────────── */
+
+.topology {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) clamp(60px, 12%, 160px) minmax(0, 1fr);
+  align-items: center;
+  gap: 14px 0;
+  padding: 4px 0;
+}
+
+.topology-col {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+  position: relative;
+  z-index: 1;
+}
+
+.topology-col.left  { grid-column: 1; }
+.topology-col.right { grid-column: 3; }
+
+/* Behind the boxes, spanning the whole grid so the lines can run between. */
+.topology-links {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 0;
+  overflow: visible;
+}
+
+.topology-links .link {
+  fill: none;
+  stroke: var(--border);
+  stroke-width: 2;
+  stroke-linecap: round;
+}
+
+.topology-links .link-fhir {
+  stroke-dasharray: 5 4;
+}
+
+.topology-links .link-junction {
+  fill: var(--border);
+}
+
+/* Opaque, so a connector passing behind a box does not show through it. */
+.topology .card {
+  background: var(--surface);
+}
+
+@media (max-width: 760px) {
+  /* No room for two columns and a gutter: stack them and drop the lines,
+     which would otherwise loop back on themselves. */
+  .topology { grid-template-columns: minmax(0, 1fr); }
+  .topology-col.left, .topology-col.right { grid-column: 1; }
+  .topology-links { display: none; }
+}
+
+/* ── Transfer directions ─────────────────────────────────────────────────── */
+
+.grid .col-dir { width: 62px; white-space: nowrap; }
+.col-dir.incoming { color: var(--ok); }
+.col-dir.outgoing { color: var(--accent); }
+
+/* Drawn, but plainly not in use: dashed and dimmed, and nothing connects to it. */
+.topology .card.inactive {
+  opacity: 1;
+  border-style: dashed;
+  color: var(--muted);
+  background: transparent;
+}
+
+.topology .card.inactive .card-title { font-weight: 500; }
+.topology .card.inactive .card-line  { font-style: italic; }

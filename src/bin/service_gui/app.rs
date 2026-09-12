@@ -275,6 +275,7 @@ impl TrayApp {
                 TrayCommand::Stop(name) => self.act(&name, Verb::Stop),
                 TrayCommand::OpenLog(name) => self.open_log(&name),
                 TrayCommand::Observe(name) => self.observe(&name),
+                TrayCommand::OpenWebUi(name) => self.open_web_ui(&name),
                 TrayCommand::Quit => {
                     self.quitting = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -312,6 +313,13 @@ impl TrayApp {
                     running: i.is_running(),
                     installed: i.is_installed(),
                     reachable: i.is_reachable(),
+                    // A UI that will refuse to start offers no menu entry: the
+                    // window has room to explain why, a tray menu does not.
+                    web_url: i
+                        .admin
+                        .as_ref()
+                        .filter(|link| link.refusal.is_none())
+                        .map(|link| link.url.clone()),
                 })
                 .collect(),
         };
@@ -395,6 +403,23 @@ impl TrayApp {
             && let Some(inst) = self.instances.iter_mut().find(|i| i.name == name)
         {
             inst.message = Some(Message::err(e));
+        }
+    }
+
+    fn open_web_ui(&mut self, name: &str) {
+        let Some(url) = self
+            .instances
+            .iter()
+            .find(|i| i.name == name)
+            .and_then(|i| i.admin.as_ref())
+            .map(|link| link.url.clone())
+        else {
+            return;
+        };
+        if let Err(e) = opener::open_browser(&url)
+            && let Some(inst) = self.instances.iter_mut().find(|i| i.name == name)
+        {
+            inst.message = Some(Message::err(format!("cannot open {url}: {e}")));
         }
     }
 }
@@ -493,6 +518,10 @@ impl TrayApp {
 
     pub fn on_observe(&mut self, name: &str) {
         self.observe(name);
+    }
+
+    pub fn on_open_web_ui(&mut self, name: &str) {
+        self.open_web_ui(name);
     }
 
     pub fn set_scope(&mut self, name: &str, scope: Scope) {

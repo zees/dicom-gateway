@@ -10,14 +10,74 @@
  * but WITHOUT ANY WARRANTY. See the GNU Affero General Public License
  * for more details (https://www.gnu.org/licenses/).
  */
+//! Connectivity probes for a configuration being edited.
+//!
+//! "Does this actually reach the peer, with these credentials and this
+//! certificate?" — asked from an editor, before the configuration is saved and
+//! a service restarted around it.
+//!
+//! Every probe takes the fields **as typed**, because that is what an editor
+//! has: a form mid-edit is routinely not yet a valid [`Config`]. The probes
+//! validate as they go and return the message an operator should read.
+//!
+//! They are deliberately synchronous. Each builds its own single-threaded
+//! runtime where one is needed, so a caller on a UI thread or in a blocking
+//! task needs no runtime of its own.
+//!
+//! [`Config`]: crate::config::Config
+
+pub mod cert;
+
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
-use dicom_gateway::backend::tls;
-use super::models::{DimseClientEdit, DicomWebBackendEdit};
-use super::utils::{normalize_dicomweb_endpoint, compose_dicomweb_base_url};
 
-pub(super) fn dimse_echo_from_edit(dc: &DimseClientEdit) -> std::result::Result<(), String> {
+use crate::backend::tls;
+use crate::config_edit::{compose_dicomweb_base_url, normalize_endpoint};
+
+/// A DIMSE peer to probe, as its fields are typed into an editor.
+#[derive(Debug, Default, Clone)]
+pub struct DimseTarget {
+    pub host: String,
+    /// Text, so an editor can hand over a half-typed port and get a message
+    /// rather than have to pre-validate it.
+    pub port: String,
+    pub calling_aet: String,
+    pub called_aet: String,
+    /// Presented if set, so the probe verifies the token as well as the route.
+    pub auth_token: String,
+    pub use_tls: bool,
+    pub tls_server_name: String,
+    pub tls_ca_cert: String,
+    pub tls_client_cert: String,
+    pub tls_client_key: String,
+}
+
+/// A DICOMWeb backend to probe, as its fields are typed into an editor.
+#[derive(Debug, Default, Clone)]
+pub struct DicomWebTarget {
+    pub endpoint: String,
+    pub path: String,
+    pub auth_token: String,
+    pub use_tls: bool,
+    pub tls_server_name: String,
+    pub tls_ca_cert: String,
+    pub tls_client_cert: String,
+    pub tls_client_key: String,
+}
+
+/// What answered, and how — an editor shows this next to the green tick.
+#[derive(Debug, Clone)]
+pub struct DicomWebEchoOutcome {
+    /// URL that produced the successful answer.
+    pub url: String,
+    /// HTTP status, as text.
+    pub status: String,
+    /// Which probe succeeded: `OPTIONS`, `GET /health` or `HEAD`.
+    pub method: &'static str,
+}
+
+pub fn dimse_echo(dc: &DimseTarget) -> Result<(), String> {
     let host = dc.host.trim();
     if host.is_empty() {
         return Err("DIMSE host is required".to_string());
@@ -48,7 +108,7 @@ pub(super) fn dimse_echo_from_edit(dc: &DimseClientEdit) -> std::result::Result<
     }
 
     if dc.use_tls {
-        let tls = build_gui_dimse_tls(dc)?;
+        let tls = build_dimse_tls(dc)?;
         let server_name = if dc.tls_server_name.trim().is_empty() {
             host
         } else {
@@ -77,7 +137,7 @@ pub(super) fn dimse_echo_from_edit(dc: &DimseClientEdit) -> std::result::Result<
     Ok(())
 }
 
-fn execute_dimse_cecho<S>(assoc: &mut dicom_ul::ClientAssociation<S>) -> std::result::Result<(), String>
+fn execute_dimse_cecho<S>(assoc: &mut dicom_ul::ClientAssociation<S>) -> Result<(), String>
 where
     S: std::io::Read + std::io::Write + dicom_ul::association::CloseSocket,
 {
@@ -137,7 +197,7 @@ fn build_cecho_rq_command(msg_id: u16) -> Vec<u8> {
     buf
 }
 
-fn parse_dimse_status(data: &[u8]) -> std::result::Result<u16, String> {
+fn parse_dimse_status(data: &[u8]) -> Result<u16, String> {
     let mut pos = 0usize;
     while pos + 8 <= data.len() {
         let group = u16::from_le_bytes([data[pos], data[pos + 1]]);
@@ -186,7 +246,7 @@ fn encode_ui_elem(group: u16, element: u16, value: &str) -> Vec<u8> {
     buf
 }
 
-fn build_gui_dimse_tls(dc: &DimseClientEdit) -> std::result::Result<Arc<rustls::ClientConfig>, String> {
+fn build_dimse_tls(dc: &DimseTarget) -> Result<Arc<rustls::ClientConfig>, String> {
     // Match the runtime DIMSE-TLS path: pinning verifier, TLS 1.3 only.
     let ca = dc.tls_ca_cert.trim();
     let client_cert = dc.tls_client_cert.trim();
@@ -213,16 +273,14 @@ fn build_gui_dimse_tls(dc: &DimseClientEdit) -> std::result::Result<Arc<rustls::
     Ok(Arc::new(config))
 }
 
-pub(super) fn dicomweb_echo_from_edit(
-    dw: &DicomWebBackendEdit,
-) -> std::result::Result<(String, String, &'static str), String> {
-    let endpoint = normalize_dicomweb_endpoint(dw)?;
+pub fn dicomweb_echo(dw: &DicomWebTarget) -> Result<DicomWebEchoOutcome, String> {
+    let endpoint = normalize_endpoint(&dw.endpoint, dw.use_tls)?;
     if endpoint.is_empty() {
         return Err("DICOMWeb endpoint is required".to_string());
     }
     let base = compose_dicomweb_base_url(&endpoint, &dw.path);
 
-    let client = build_gui_dicomweb_client(dw)?;
+    let client = build_dicomweb_client(dw)?;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -251,7 +309,11 @@ pub(super) fn dicomweb_echo_from_edit(
             .await
         {
             Ok(resp) if resp.status().is_success() => {
-                return Ok((base.clone(), resp.status().to_string(), "OPTIONS"));
+                return Ok(DicomWebEchoOutcome {
+                    url: base.clone(),
+                    status: resp.status().to_string(),
+                    method: "OPTIONS",
+                });
             }
             Ok(resp) => resp.status().to_string(),
             Err(e) => format!("request failed ({e})"),
@@ -264,7 +326,11 @@ pub(super) fn dicomweb_echo_from_edit(
             .map_err(|e| format!("DICOMWeb /health request failed: {e}"))?;
 
         if health_resp.status().is_success() {
-            return Ok((health_url, health_resp.status().to_string(), "GET /health"));
+            return Ok(DicomWebEchoOutcome {
+                url: health_url,
+                status: health_resp.status().to_string(),
+                method: "GET /health",
+            });
         }
 
         let head_resp = bearer(client.head(&base))
@@ -281,11 +347,15 @@ pub(super) fn dicomweb_echo_from_edit(
             ));
         }
 
-        Ok((base.to_string(), head_resp.status().to_string(), "HEAD"))
+        Ok(DicomWebEchoOutcome {
+            url: base.to_string(),
+            status: head_resp.status().to_string(),
+            method: "HEAD",
+        })
     })
 }
 
-fn build_gui_dicomweb_client(dw: &DicomWebBackendEdit) -> std::result::Result<reqwest::Client, String> {
+fn build_dicomweb_client(dw: &DicomWebTarget) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::ClientBuilder::new()
         .timeout(Duration::from_secs(15));
 
@@ -325,16 +395,16 @@ fn build_gui_dicomweb_client(dw: &DicomWebBackendEdit) -> std::result::Result<re
         .map_err(|e| format!("Failed to build DICOMWeb client: {e}"))
 }
 
-pub(super) fn fhir_echo_from_url(
+pub fn fhir_echo(
     base_url: &str,
     ca_cert: &str,
-) -> std::result::Result<(), String> {
+) -> Result<(), String> {
     let base_url = base_url.trim().trim_end_matches('/');
     if base_url.is_empty() {
         return Err("FHIR endpoint is required".to_string());
     }
 
-    let client = build_gui_fhir_client(ca_cert)?;
+    let client = build_fhir_client(ca_cert)?;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -361,16 +431,16 @@ pub(super) fn fhir_echo_from_url(
     })
 }
 
-pub(super) fn fhir_oauth_echo_from_url(
+pub fn fhir_oauth_echo(
     token_endpoint: &str,
     ca_cert: &str,
-) -> std::result::Result<(), String> {
+) -> Result<(), String> {
     let url = token_endpoint.trim();
     if url.is_empty() {
         return Err("OAuth token endpoint is required".to_string());
     }
 
-    let client = build_gui_fhir_client(ca_cert)?;
+    let client = build_fhir_client(ca_cert)?;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -394,7 +464,7 @@ pub(super) fn fhir_oauth_echo_from_url(
     })
 }
 
-fn build_gui_fhir_client(ca_cert: &str) -> std::result::Result<reqwest::Client, String> {
+fn build_fhir_client(ca_cert: &str) -> Result<reqwest::Client, String> {
     let ca = ca_cert.trim();
     let buf: [&Path; 1];
     let ca_certs: &[&Path] = if ca.is_empty() {

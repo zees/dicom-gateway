@@ -36,6 +36,7 @@ pub enum TrayCommand {
     Stop(String),
     OpenLog(String),
     Observe(String),
+    OpenWebUi(String),
     Quit,
 }
 
@@ -49,6 +50,12 @@ pub struct TrayInstance {
     /// Its observe endpoint answers — true for a hand-started instance too.
     /// Gates Observe, and is what the icon and tooltip count.
     pub reachable: bool,
+    /// URL of its browser UI, when it has one that will actually start.
+    ///
+    /// `None` also covers a UI whose configuration will be refused: a tray menu
+    /// has nowhere to explain itself, so it offers nothing rather than an entry
+    /// that opens a browser onto a port nobody is listening on.
+    pub web_url: Option<String>,
 }
 
 /// Snapshot the tray renders from — deliberately tiny, so updating it is cheap.
@@ -158,8 +165,14 @@ mod imp {
             // glance at its log — never needs the window.
             for inst in &self.model.instances {
                 let name = inst.name.clone();
-                let (start, stop, log, observe) =
-                    (name.clone(), name.clone(), name.clone(), name.clone());
+                let (start, stop, log, observe, web) = (
+                    name.clone(),
+                    name.clone(),
+                    name.clone(),
+                    name.clone(),
+                    name.clone(),
+                );
+                let has_web = inst.web_url.is_some();
 
                 items.push(
                     SubMenu {
@@ -201,6 +214,15 @@ mod imp {
                                 enabled: inst.reachable,
                                 activate: Box::new(move |t: &mut Self| {
                                     let _ = t.tx.send(TrayCommand::Observe(observe.clone()));
+                                }),
+                                ..Default::default()
+                            }
+                            .into(),
+                            StandardItem {
+                                label: "Open web UI".into(),
+                                enabled: has_web && inst.reachable,
+                                activate: Box::new(move |t: &mut Self| {
+                                    let _ = t.tx.send(TrayCommand::OpenWebUi(web.clone()));
                                 }),
                                 ..Default::default()
                             }
@@ -360,12 +382,22 @@ mod imp {
                 observe.id().0.clone(),
                 TrayCommand::Observe(inst.name.clone()),
             );
+            let web = TIMenuItem::new(
+                "Open web UI",
+                inst.web_url.is_some() && inst.reachable,
+                None,
+            );
+            routes.insert(
+                web.id().0.clone(),
+                TrayCommand::OpenWebUi(inst.name.clone()),
+            );
 
             let _ = submenu.append(&start);
             let _ = submenu.append(&stop);
             let _ = submenu.append(&PredefinedMenuItem::separator());
             let _ = submenu.append(&log);
             let _ = submenu.append(&observe);
+            let _ = submenu.append(&web);
             let _ = menu.append(&submenu);
         }
 

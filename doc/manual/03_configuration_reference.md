@@ -175,6 +175,89 @@ This allows a client to pull images to itself using an AE title like `RET104` wi
 
 ---
 
+## `[admin]` — Browser UI
+
+Each instance can serve its own live dashboard over HTTP. Several gateways in one deployment folder each get their own port, so they stay independently observable.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `enabled` | bool | `false` | Serve the UI at all. Off by default: an instance nobody administers from a browser opens no extra port |
+| `bind_addr` | string | `"127.0.0.1:8443"` | Address to serve on. Anything but loopback carries the requirements below |
+| `tls_cert` | string | — | Certificate for the admin listener. Setting **both** this and `tls_key` is what makes the listener HTTPS; with neither, it serves plain HTTP. A relative path resolves against the config file's directory |
+| `tls_key` | string | — | Private key matching `tls_cert` |
+| `tls_version_mode` | string | `"tls_1_3"` | As `frontend.tls_version_mode` |
+| `require_client_cert` | bool | `false` | Demand a client certificate, verified against `frontend.tls_client_ca` |
+| `session_ttl_minutes` | integer | `60` | How long a login stays valid |
+| `allow_config_write` | bool | `true` | Permit the UI to write the configuration file. `false` serves the form read-only |
+| `allow_restart` | bool | `true` | Permit the UI to ask the service to restart itself |
+
+### `[[admin.users]]`
+
+| Key | Type | Description |
+|---|---|---|
+| `name` | string | Account name |
+| `password_hash` | string | argon2id PHC string. Never a plaintext password; an account with an empty hash can never authenticate |
+
+Mint a hash with:
+
+```bash
+dicom-gateway admin passwd operator
+```
+
+It prompts twice without echoing, then prints a ready-to-paste `[[admin.users]]` block. Accounts are read at startup, so restart the instance afterwards. The command also accepts the password on stdin (`printf 'pw\npw\n' | dicom-gateway admin passwd operator`) for scripted deployment.
+
+**Configuring any account switches the UI to requiring a login** — including on loopback. With no accounts, the UI is served without one, and access is decided by who can open a socket on the machine, exactly as for the observe endpoint; the gateway says so at startup with a `WARN`.
+
+Sessions live in memory: a restart signs everyone out. A session that lapses also closes the live feed it opened, so a tab left open overnight stops receiving data rather than quietly outliving its session.
+
+These accounts are **not** the `[auth]` JWT clients. Those are AE-title-scoped credentials for moving data; these are people who administer the gateway. Keeping them apart is what stops a vendor's transfer token from reconfiguring the instance.
+
+### What the UI does
+
+Two pages. The dashboard shows live state; the configuration form edits `config.toml`.
+
+The form writes through the same library code as `dicom-gateway-config`, so both editors normalise, warn and round-trip identically. A save is checked against the real configuration parser first and writes nothing if the result would not start, keeps the previous contents in `config.toml.bak`, and renames the new file into place rather than writing over the old one.
+
+Because the gateway watches its configuration file, a save restarts the instance — which ends every session.
+
+`[admin]` itself is not editable from the browser, and neither is `[observe]`: both are left exactly as they are by a save. Locking yourself out of the UI from inside the UI would be a poor way to find out it works.
+
+`dicom-gateway-config` does edit `[admin]`, under **Browser admin UI**: whether to serve it, the bind address, and the certificate and key. That is the right place for it, because choosing a port means choosing one no *other* instance is using — see [Assigning the ports](06_operations.md#assigning-the-ports). Accounts stay out of both editors; `dicom-gateway admin passwd` writes the hash.
+
+A configuration that has never carried an `[admin]` table does not grow one by being saved.
+
+### What the UI shows
+
+The same live state as the terminal UI, from the same snapshot: open DIMSE associations, activity counters, the last 200 incoming and outgoing transfers with per-instance detail, the log ring with level filtering, the frontend TLS certificate, and the FHIR subscriptions. Deleting a subscription requires `observe.allow_control`, exactly as in the attached TUI.
+
+```toml
+[admin]
+enabled   = true
+bind_addr = "127.0.0.1:8443"
+```
+
+### http or https
+
+The admin listener is HTTPS when — and only when — `admin.tls_cert` *and* `admin.tls_key` are both set. It never borrows the `[frontend]` certificate: if it did, merely enabling the UI on a TLS-configured instance would silently produce an HTTPS port, and a browser pointed at `http://` on a TLS listener is answered with a TLS alert that renders as a couple of unreadable characters rather than as any kind of error message.
+
+The startup log therefore prints the URL, scheme included:
+
+```
+INFO Admin UI listening (no TLS — loopback only) url=http://127.0.0.1:8443/
+```
+
+Copy that URL rather than assembling one from the port.
+
+### Reaching it across the network
+
+The page carries the same transfer metadata the observe socket restricts to the owning user — study, series and SOP instance UIDs, peer AE titles. A non-loopback `bind_addr` is therefore refused unless `admin.tls_cert` and `admin.tls_key` are set and at least one `[[admin.users]]` entry carries a password hash.
+
+A refusal disables *the listener only*. The gateway logs the reason at `ERROR` and keeps serving DICOM: a mistake in a UI setting must never take clinical traffic off the air. The same applies to a malformed `bind_addr`.
+
+The admin listener is always separate from the DICOMWeb frontend — its own port, its own router. Never put it behind the reverse proxy that fronts `[frontend.dicomweb]`.
+
+---
+
 ## Config GUI
 
 The `dicom-gateway-config` graphical application provides a point-and-click editor for `config.toml`. It also handles JWT token generation (plaintext shown once, hash stored). Build with:

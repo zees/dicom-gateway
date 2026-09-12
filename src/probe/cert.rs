@@ -10,14 +10,65 @@
  * but WITHOUT ANY WARRANTY. See the GNU Affero General Public License
  * for more details (https://www.gnu.org/licenses/).
  */
+//! Fetch a peer's certificate so an operator can look at it and decide whether
+//! to trust it.
+//!
+//! Trust on first use, with the decision left to a person: the handshake here
+//! verifies nothing, and what comes back is shown for inspection rather than
+//! acted on. Nothing is written until [`persist_trusted_ca`] is called, which
+//! only the operator's answer should reach.
+
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+
 use x509_parser::extensions::GeneralName;
 use x509_parser::prelude::parse_x509_certificate;
-use super::models::{BackendTlsTarget, DicomWebBackendEdit, DimseClientEdit, RetrievedServerCert};
-use super::utils::normalize_dicomweb_endpoint;
+
+use crate::config_edit::normalize_endpoint;
+
+use super::{DicomWebTarget, DimseTarget};
+
+/// Which backend connection a trusted CA file belongs to.
+///
+/// Decides the file name, so the four kinds never overwrite one another and an
+/// operator can tell from a directory listing what each file is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackendTlsTarget {
+    Dimse,
+    DicomWeb,
+    FhirEndpoint,
+    FhirOAuth,
+}
+
+impl BackendTlsTarget {
+    /// File name this target's trusted CA bundle is written under.
+    pub fn ca_file_name(self) -> &'static str {
+        match self {
+            BackendTlsTarget::Dimse => "dimse-backend-trusted-ca.pem",
+            BackendTlsTarget::DicomWeb => "dicomweb-backend-trusted-ca.pem",
+            BackendTlsTarget::FhirEndpoint => "fhir-endpoint-trusted-ca.pem",
+            BackendTlsTarget::FhirOAuth => "fhir-oauth-trusted-ca.pem",
+        }
+    }
+}
+
+/// A certificate chain fetched from a peer, described for a human to judge.
+#[derive(Debug, Clone)]
+pub struct RetrievedServerCert {
+    pub host: String,
+    pub port: u16,
+    pub server_name_hint: String,
+    pub subject: String,
+    pub issuer: String,
+    pub serial: String,
+    pub not_before: String,
+    pub not_after: String,
+    pub sans: Vec<String>,
+    pub chain_der: Vec<Vec<u8>>,
+}
+
 
 #[derive(Debug)]
 struct NoCertificateVerification;
@@ -62,7 +113,7 @@ impl rustls::client::danger::ServerCertVerifier for NoCertificateVerification {
     }
 }
 
-pub(super) fn retrieve_dimse_server_cert(dc: &DimseClientEdit) -> Result<RetrievedServerCert, String> {
+pub fn retrieve_dimse(dc: &DimseTarget) -> Result<RetrievedServerCert, String> {
     let host = dc.host.trim();
     if host.is_empty() {
         return Err("DIMSE host is required".to_string());
@@ -81,18 +132,13 @@ pub(super) fn retrieve_dimse_server_cert(dc: &DimseClientEdit) -> Result<Retriev
     build_retrieved_server_cert(host, port, &server_name)
 }
 
-pub(super) fn retrieve_fhir_server_cert(endpoint: &str) -> Result<RetrievedServerCert, String> {
+pub fn retrieve_https(endpoint: &str) -> Result<RetrievedServerCert, String> {
     let (host, port) = extract_https_host_port(endpoint.trim())?;
     build_retrieved_server_cert(&host, port, &host)
 }
 
-pub(super) fn retrieve_fhir_oauth_cert(token_endpoint: &str) -> Result<RetrievedServerCert, String> {
-    let (host, port) = extract_https_host_port(token_endpoint.trim())?;
-    build_retrieved_server_cert(&host, port, &host)
-}
-
-pub(super) fn retrieve_dicomweb_server_cert(dw: &DicomWebBackendEdit) -> Result<RetrievedServerCert, String> {
-    let endpoint = normalize_dicomweb_endpoint(dw)?;
+pub fn retrieve_dicomweb(dw: &DicomWebTarget) -> Result<RetrievedServerCert, String> {
+    let endpoint = normalize_endpoint(&dw.endpoint, dw.use_tls)?;
     let (host, port) = extract_https_host_port(&endpoint)?;
     let server_name = if dw.tls_server_name.trim().is_empty() {
         host.clone()
@@ -228,7 +274,7 @@ fn fetch_server_cert_chain(host: &str, port: u16, server_name: &str) -> Result<V
     Ok(certs.iter().map(|c| c.as_ref().to_vec()).collect())
 }
 
-pub(super) fn persist_backend_trusted_ca(
+pub fn persist_trusted_ca(
     base_dir: &Path,
     target: BackendTlsTarget,
     chain_der: &[Vec<u8>],
@@ -237,13 +283,7 @@ pub(super) fn persist_backend_trusted_ca(
         return Err("No certificates to persist".to_string());
     }
 
-    let file_name = match target {
-        BackendTlsTarget::Dimse => "dimse-backend-trusted-ca.pem",
-        BackendTlsTarget::DicomWeb => "dicomweb-backend-trusted-ca.pem",
-        BackendTlsTarget::FhirEndpoint => "fhir-endpoint-trusted-ca.pem",
-        BackendTlsTarget::FhirOAuth => "fhir-oauth-trusted-ca.pem",
-    };
-    let path = base_dir.join(file_name);
+    let path = base_dir.join(target.ca_file_name());
 
     let mut pem = String::new();
     for der in chain_der {

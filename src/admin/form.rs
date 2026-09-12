@@ -1,0 +1,1040 @@
+/*
+ * DICOM Gateway: A DICOM gateway translating DIMSE <-> DICOMWeb
+ * Copyright (C) 2026 IHE-RO Tooling Group
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published by
+ * the Free Software Foundation, version 3.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY. See the GNU Affero General Public License
+ * for more details (https://www.gnu.org/licenses/).
+ */
+//! The configuration form: a description of the fields, and the two directions
+//! between that description and a [`ConfigDraft`].
+//!
+//! Both directions live in this one file on purpose. A field named in `fields()`
+//! but missing from `apply()` would render as an input that silently discards
+//! what the operator typed, and the two lists only stay in step by sitting next
+//! to each other.
+//!
+//! The draft itself is the library's, shared with the desktop editor — this
+//! module is only the web presentation of it.
+
+use std::collections::HashMap;
+
+use dicom_gateway::config_edit::draft::{
+    ClientAuthEdit, ConfigDraft, AUTH_MODES, BACKEND_MODES, FHIR_MODES, FRONTEND_CLIENT_AUTH_MODES, FRONTEND_MODES,
+    FRONTEND_TLS_VERSION_MODE_LABELS, LOG_LEVELS, RETRIEVE_METHODS,
+};
+
+/// One condition on another control's value.
+///
+/// A rule is a slice of these, and every clause has to hold. Deliberately tiny:
+/// the same rules are evaluated twice — here, to decide what the page arrives
+/// with, and in the browser, to keep up as the operator changes a mode — and
+/// anything more expressive would be two evaluators to keep in step.
+#[derive(Clone, Copy)]
+pub enum Clause {
+    /// The named select currently holds one of these indices.
+    SelectIn(&'static str, &'static [usize]),
+    /// The named checkbox is ticked.
+    Checked(&'static str),
+}
+
+/// When a section or field is relevant. Empty means always.
+pub type When = &'static [Clause];
+
+/// Encode a rule for the browser: `select:name=0,2;checked:name`.
+pub fn encode(when: When) -> String {
+    when.iter()
+        .map(|clause| match clause {
+            Clause::SelectIn(name, values) => format!(
+                "select:{name}={}",
+                values.iter().map(usize::to_string).collect::<Vec<_>>().join(",")
+            ),
+            Clause::Checked(name) => format!("checked:{name}"),
+        })
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+/// Whether a rule holds for the values currently in the draft.
+pub fn holds(when: When, values: &HashMap<String, String>) -> bool {
+    when.iter().all(|clause| match clause {
+        Clause::SelectIn(name, wanted) => values
+            .get(*name)
+            .and_then(|v| v.parse::<usize>().ok())
+            .is_some_and(|index| wanted.contains(&index)),
+        Clause::Checked(name) => values.get(*name).map(String::as_str) == Some("true"),
+    })
+}
+
+/// Every field's current value, keyed by name — what [`holds`] reads.
+pub fn values(d: &ConfigDraft) -> HashMap<String, String> {
+    sections(d)
+        .into_iter()
+        .flat_map(|section| section.fields)
+        .map(|field| (field.name.to_string(), field.value))
+        .collect()
+}
+
+/// How one field is presented and parsed.
+pub enum Kind {
+    Text,
+    /// Text plus a "browse" affordance rooted at the instance's own directories.
+    Path,
+    Number,
+    Secret,
+    Bool,
+    /// Index into the given labels.
+    Select(&'static [&'static str]),
+}
+
+pub struct Field {
+    pub name: &'static str,
+    pub label: &'static str,
+    pub kind: Kind,
+    pub value: String,
+    /// Shown under the input; empty for none.
+    pub hint: &'static str,
+    /// When this field applies.
+    pub when: When,
+}
+
+impl Field {
+    /// Show this field only while `when` holds.
+    fn when(mut self, when: When) -> Self {
+        self.when = when;
+        self
+    }
+}
+
+/// The top-level tab a section lives under.
+///
+/// Two levels, because eleven flat tabs asked an operator to hold the whole
+/// configuration in their head to find one field. The split follows the two
+/// halves a gateway actually has — what it accepts and where it sends — with
+/// logging left over as its own thing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Group {
+    Frontend,
+    Backend,
+    Logging,
+}
+
+impl Group {
+    /// In tab-bar order.
+    pub const ALL: [Group; 3] = [Group::Frontend, Group::Backend, Group::Logging];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Group::Frontend => "Frontend",
+            Group::Backend => "Backend",
+            Group::Logging => "Logging",
+        }
+    }
+
+    /// Stable identifier, used in markup and round-tripped through the form.
+    pub fn key(self) -> &'static str {
+        match self {
+            Group::Frontend => "frontend",
+            Group::Backend => "backend",
+            Group::Logging => "logging",
+        }
+    }
+}
+
+pub struct Section {
+    /// Stable identifier for markup and the round-tripped `tab` field.
+    ///
+    /// Separate from [`Self::title`] because titles are no longer unique — both
+    /// Frontend and Backend have a sub-tab called "Mode" — and because a
+    /// renamed tab must not silently stop matching the probe it dispatches.
+    pub key: &'static str,
+    pub group: Group,
+    /// Label on the sub-tab, read inside its group rather than on its own.
+    pub title: &'static str,
+    /// Shown under the heading; empty for none.
+    pub note: &'static str,
+    /// When this section applies.
+    pub when: When,
+    /// Why its tab is greyed out when it does not — shown as the tooltip.
+    ///
+    /// Written out rather than derived from [`When`], because "the backend mode
+    /// is archive" is a sentence about this gateway and the clause is a pair of
+    /// indices. A section with no rule needs no reason.
+    pub reason: &'static str,
+    pub fields: Vec<Field>,
+}
+
+fn text(name: &'static str, label: &'static str, value: &str, hint: &'static str) -> Field {
+    Field { name, label, kind: Kind::Text, value: value.to_string(), hint, when: &[] }
+}
+
+fn path(name: &'static str, label: &'static str, value: &str, hint: &'static str) -> Field {
+    Field { name, label, kind: Kind::Path, value: value.to_string(), hint, when: &[] }
+}
+
+fn number(name: &'static str, label: &'static str, value: &str, hint: &'static str) -> Field {
+    Field { name, label, kind: Kind::Number, value: value.to_string(), hint, when: &[] }
+}
+
+fn secret(name: &'static str, label: &'static str, value: &str, hint: &'static str) -> Field {
+    Field { name, label, kind: Kind::Secret, value: value.to_string(), hint, when: &[] }
+}
+
+fn boolean(name: &'static str, label: &'static str, value: bool, hint: &'static str) -> Field {
+    Field { name, label, kind: Kind::Bool, value: value.to_string(), hint, when: &[] }
+}
+
+fn select(
+    name: &'static str,
+    label: &'static str,
+    labels: &'static [&'static str],
+    index: usize,
+    hint: &'static str,
+) -> Field {
+    Field { name, label, kind: Kind::Select(labels), value: index.to_string(), hint, when: &[] }
+}
+
+
+// ── When each part of the form applies ───────────────────────────────────────
+//
+// The mode selectors decide most of it: an archive gateway has no DICOMWeb
+// backend to configure, and a DICOMWeb-only frontend has no SCP. Hidden fields
+// are still submitted, so switching a mode back and forth never loses what was
+// typed for the other one.
+
+/// `frontend.mode` values that run a DIMSE listener: "dimse" and "both".
+const DIMSE_FRONTEND: When = &[Clause::SelectIn("frontend.mode", &[0, 2])];
+/// `frontend.mode` values that run an HTTP listener: "dicom_web" and "both".
+const DICOMWEB_FRONTEND: When = &[Clause::SelectIn("frontend.mode", &[1, 2])];
+
+const ARCHIVE_BACKEND: When = &[Clause::SelectIn("backend.mode", &[0])];
+const DICOMWEB_BACKEND: When = &[Clause::SelectIn("backend.mode", &[1])];
+const DIMSE_BACKEND: When = &[Clause::SelectIn("backend.mode", &[2])];
+
+/// TLS to the DICOMWeb backend, so its certificate fields are worth showing.
+const DICOMWEB_BACKEND_TLS: When = &[
+    Clause::SelectIn("backend.mode", &[1]),
+    Clause::Checked("dw_backend.use_tls"),
+];
+const DIMSE_BACKEND_TLS: When = &[
+    Clause::SelectIn("backend.mode", &[2]),
+    Clause::Checked("dimse_client.use_tls"),
+];
+
+/// FHIR needs the archive backend, and the rest of the section needs FHIR on.
+const FHIR_ON: When = &[
+    Clause::SelectIn("backend.mode", &[0]),
+    Clause::Checked("fhir.enabled"),
+];
+const FHIR_LOCAL: When = &[
+    Clause::SelectIn("backend.mode", &[0]),
+    Clause::Checked("fhir.enabled"),
+    Clause::SelectIn("fhir.mode", &[0]),
+];
+const FHIR_REMOTE: When = &[
+    Clause::SelectIn("backend.mode", &[0]),
+    Clause::Checked("fhir.enabled"),
+    Clause::SelectIn("fhir.mode", &[1]),
+];
+const FHIR_OAUTH: When = &[
+    Clause::SelectIn("backend.mode", &[0]),
+    Clause::Checked("fhir.enabled"),
+    Clause::SelectIn("fhir.mode", &[1]),
+    Clause::Checked("fhir.oauth_enabled"),
+];
+
+const AUTH_ON: When = &[Clause::Checked("auth.enabled")];
+
+/// Every editable field, grouped as the page lays them out.
+pub fn sections(d: &ConfigDraft) -> Vec<Section> {
+    vec![
+        Section {
+            key: "frontend.mode",
+            group: Group::Frontend,
+            title: "Mode",
+            reason: "",
+            when: &[],
+            note: "What this gateway accepts.",
+            fields: vec![
+                select("frontend.mode", "Mode", FRONTEND_MODES, d.frontend.mode,
+                    "\"both\" requires the archive backend"),
+            ],
+        },
+        Section {
+            key: "frontend.dimse",
+            group: Group::Frontend,
+            title: "DIMSE Frontend",
+            reason: "Only when the Frontend Mode is “dimse” or “both”",
+            when: DIMSE_FRONTEND,
+            note: "",
+            fields: vec![
+                text("scp.ae_title", "AE title", &d.scp.ae_title, ""),
+                text("scp.host", "Host", &d.scp.host, "0.0.0.0 listens on every interface"),
+                number("scp.port", "Port", &d.scp.port, ""),
+                number("scp.max_pdu", "Max PDU length", &d.scp.max_pdu, "bytes"),
+                number("scp.max_assoc", "Max associations", &d.scp.max_assoc, ""),
+                number("scp.max_assoc_per_peer", "Max per peer", &d.scp.max_assoc_per_peer,
+                    "blank shares the pool between peers; 0 disables the cap"),
+                number("scp.idle_timeout_secs", "Idle timeout", &d.scp.idle_timeout_secs, "seconds"),
+            ],
+        },
+        Section {
+            key: "frontend.dicomweb",
+            group: Group::Frontend,
+            title: "DICOMWeb Frontend",
+            reason: "Only when the Frontend Mode is “dicom_web” or “both”",
+            when: DICOMWEB_FRONTEND,
+            note: "",
+            fields: vec![
+                text("frontend.bind_addr", "Bind address", &d.frontend.bind_addr, ""),
+                text("frontend.path", "Mount path", &d.frontend.path, ""),
+                number("frontend.max_concurrent_requests", "Max concurrent requests",
+                    &d.frontend.max_concurrent_requests, "0 disables the cap"),
+                number("frontend.max_concurrent_requests_per_client", "Max per client",
+                    &d.frontend.max_concurrent_requests_per_client,
+                    "blank shares the cap between clients; 0 disables it"),
+            ],
+        },
+        Section {
+            key: "frontend.fhir",
+            group: Group::Frontend,
+            title: "FHIR",
+            reason: "Only when the Backend Mode is “archive”",
+            when: ARCHIVE_BACKEND,
+            note: "Requires the Archive Backend.",
+            fields: vec![
+                boolean("fhir.enabled", "Enabled", d.fhir.enabled, ""),
+                select("fhir.mode", "Mode", FHIR_MODES, d.fhir.mode, "").when(FHIR_ON),
+                text("fhir.path", "Mount path", &d.fhir.path, "").when(FHIR_LOCAL),
+                text("fhir.dicomweb_host", "DICOMWeb host", &d.fhir.dicomweb_host,
+                    "host embedded in ImagingStudy.endpoint").when(FHIR_LOCAL),
+                text("fhir.endpoint", "Remote endpoint", &d.fhir.endpoint, "").when(FHIR_REMOTE),
+                path("fhir.tls_ca_cert", "CA certificate", &d.fhir.tls_ca_cert, "").when(FHIR_REMOTE),
+                path("fhir.tls_client_cert", "Client certificate", &d.fhir.tls_client_cert, "").when(FHIR_REMOTE),
+                path("fhir.tls_client_key", "Client key", &d.fhir.tls_client_key, "").when(FHIR_REMOTE),
+                boolean("fhir.oauth_enabled", "OAuth 2.0", d.fhir.oauth_enabled, "").when(FHIR_REMOTE),
+                text("fhir.token_endpoint", "Token endpoint", &d.fhir.token_endpoint, "").when(FHIR_OAUTH),
+                path("fhir.oauth_tls_ca_cert", "OAuth CA certificate", &d.fhir.oauth_tls_ca_cert, "").when(FHIR_OAUTH),
+                text("fhir.client_id", "Client ID", &d.fhir.client_id, "").when(FHIR_OAUTH),
+                secret("fhir.client_secret", "Client secret", &d.fhir.client_secret, "").when(FHIR_OAUTH),
+            ],
+        },
+        Section {
+            key: "frontend.auth",
+            group: Group::Frontend,
+            title: "Authentication",
+            reason: "",
+            when: &[],
+            note: "JWT clients for the DICOMWeb Frontend — not the accounts that sign in here.",
+            fields: vec![
+                boolean("auth.enabled", "Enabled", d.auth.enabled, ""),
+                select("auth.mode", "Mode", AUTH_MODES, d.auth.mode, "").when(AUTH_ON),
+                secret("auth.secret_key", "Signing key", &d.auth.secret_key,
+                    "32 bytes of hex; generated on save when blank").when(AUTH_ON),
+            ],
+        },
+        Section {
+            key: "frontend.tls",
+            group: Group::Frontend,
+            title: "TLS",
+            reason: "",
+            when: &[],
+            note: "Shared by both listeners.",
+            fields: vec![
+                path("frontend.tls_cert", "Certificate", &d.frontend.tls_cert, ""),
+                path("frontend.tls_key", "Private key", &d.frontend.tls_key, ""),
+                select("frontend.tls_version_mode", "Protocol versions",
+                    FRONTEND_TLS_VERSION_MODE_LABELS, d.frontend.tls_version_mode, ""),
+                boolean("frontend.tls_dimse_enabled", "TLS for DIMSE", d.frontend.tls_dimse_enabled, ""),
+                boolean("frontend.tls_dicomweb_enabled", "TLS for DICOMWeb", d.frontend.tls_dicomweb_enabled, ""),
+                path("frontend.tls_client_ca", "Client CA bundle", &d.frontend.tls_client_ca,
+                    "required when either client-certificate mode is not \"off\""),
+                select("frontend.tls_client_auth_dimse", "Client certs (DIMSE)",
+                    FRONTEND_CLIENT_AUTH_MODES, d.frontend.tls_client_auth_dimse, ""),
+                select("frontend.tls_client_auth_dicomweb", "Client certs (DICOMWeb)",
+                    FRONTEND_CLIENT_AUTH_MODES, d.frontend.tls_client_auth_dicomweb, ""),
+            ],
+        },
+        Section {
+            key: "backend.mode",
+            group: Group::Backend,
+            title: "Mode",
+            reason: "",
+            when: &[],
+            note: "Where this gateway sends what it accepts.",
+            fields: vec![
+                select("backend.mode", "Mode", BACKEND_MODES, d.backend.mode, ""),
+            ],
+        },
+        Section {
+            key: "backend.dimse",
+            group: Group::Backend,
+            title: "DIMSE Backend",
+            reason: "Only when the Backend Mode is “dimse”",
+            when: DIMSE_BACKEND,
+            note: "Used when the Backend Mode is \"dimse\".",
+            fields: vec![
+                text("dimse_client.host", "Host", &d.dimse_client.host, ""),
+                number("dimse_client.port", "Port", &d.dimse_client.port, ""),
+                text("dimse_client.calling_aet", "Calling AE title", &d.dimse_client.calling_aet, ""),
+                text("dimse_client.called_aet", "Called AE title", &d.dimse_client.called_aet, ""),
+                number("dimse_client.max_connections", "Max connections", &d.dimse_client.max_connections, ""),
+                number("dimse_client.acquire_timeout_secs", "Acquire timeout",
+                    &d.dimse_client.acquire_timeout_secs, "seconds"),
+                select("dimse_client.retrieve_method", "Retrieve method", RETRIEVE_METHODS,
+                    d.dimse_client.retrieve_method, ""),
+                text("dimse_client.move_aet", "C-MOVE destination AE", &d.dimse_client.move_aet, "")
+                    .when(&[Clause::SelectIn("backend.mode", &[2]), Clause::SelectIn("dimse_client.retrieve_method", &[1])]),
+                number("dimse_client.move_port", "C-MOVE listen port", &d.dimse_client.move_port, "")
+                    .when(&[Clause::SelectIn("backend.mode", &[2]), Clause::SelectIn("dimse_client.retrieve_method", &[1])]),
+                secret("dimse_client.auth_token", "Bearer token", &d.dimse_client.auth_token, ""),
+                boolean("dimse_client.use_tls", "Use TLS", d.dimse_client.use_tls, ""),
+                text("dimse_client.tls_server_name", "Server name", &d.dimse_client.tls_server_name, "").when(DIMSE_BACKEND_TLS),
+                path("dimse_client.tls_ca_cert", "CA certificate", &d.dimse_client.tls_ca_cert, "").when(DIMSE_BACKEND_TLS),
+                path("dimse_client.tls_client_cert", "Client certificate", &d.dimse_client.tls_client_cert, "").when(DIMSE_BACKEND_TLS),
+                path("dimse_client.tls_client_key", "Client key", &d.dimse_client.tls_client_key, "").when(DIMSE_BACKEND_TLS),
+            ],
+        },
+        Section {
+            key: "backend.dicomweb",
+            group: Group::Backend,
+            title: "DICOMWeb Backend",
+            reason: "Only when the Backend Mode is “dicom_web”",
+            when: DICOMWEB_BACKEND,
+            note: "Used when the Backend Mode is \"dicom_web\".",
+            fields: vec![
+                text("dw_backend.endpoint", "Endpoint", &d.dw_backend.endpoint, ""),
+                text("dw_backend.path", "Path", &d.dw_backend.path, ""),
+                secret("dw_backend.auth_token", "Bearer token", &d.dw_backend.auth_token,
+                    "presented when a client cannot authenticate itself"),
+                boolean("dw_backend.use_tls", "Use TLS", d.dw_backend.use_tls, ""),
+                text("dw_backend.tls_server_name", "Server name", &d.dw_backend.tls_server_name, "").when(DICOMWEB_BACKEND_TLS),
+                path("dw_backend.tls_ca_cert", "CA certificate", &d.dw_backend.tls_ca_cert, "").when(DICOMWEB_BACKEND_TLS),
+                path("dw_backend.tls_client_cert", "Client certificate", &d.dw_backend.tls_client_cert, "").when(DICOMWEB_BACKEND_TLS),
+                path("dw_backend.tls_client_key", "Client key", &d.dw_backend.tls_client_key, "").when(DICOMWEB_BACKEND_TLS),
+                number("dw_backend.parallel_retrieve_threshold", "Parallel retrieve threshold",
+                    &d.dw_backend.parallel_retrieve_threshold, "blank disables parallel retrieval"),
+                number("dw_backend.max_parallel_connections", "Max parallel connections",
+                    &d.dw_backend.max_parallel_connections, ""),
+                number("dw_backend.acquire_timeout_secs", "Acquire timeout",
+                    &d.dw_backend.acquire_timeout_secs, "seconds"),
+            ],
+        },
+        Section {
+            key: "backend.archive",
+            group: Group::Backend,
+            title: "Archive",
+            reason: "Only when the Backend Mode is “archive”",
+            when: ARCHIVE_BACKEND,
+            note: "Used when the Backend Mode is \"archive\".",
+            fields: vec![
+                path("archive.dir", "Directory", &d.archive.dir, ""),
+                boolean("archive.accept_any_aet", "Accept any AE title", d.archive.accept_any_aet,
+                    "off restricts storage to the callers listed in the file"),
+                boolean("archive.allow_delete", "Allow delete", d.archive.allow_delete, ""),
+                boolean("archive.changes", "Change feed", d.archive.changes, ""),
+                number("archive.changes_retain", "Change entries kept", &d.archive.changes_retain,
+                    "0 keeps them all"),
+            ],
+        },
+        Section {
+            key: "logging",
+            group: Group::Logging,
+            title: "Logging",
+            reason: "",
+            when: &[],
+            note: "",
+            fields: vec![
+                select("log.level", "Level", LOG_LEVELS, d.log.level, ""),
+                boolean("log.file", "Write log files", d.log.file, ""),
+            ],
+        },
+    ]
+}
+
+/// Copy submitted values into the draft.
+///
+/// Unchecked checkboxes are not submitted at all, so every boolean is read as
+/// "present means true" rather than looked up for a value.
+pub fn apply(d: &mut ConfigDraft, form: &HashMap<String, String>) {
+    let s = |key: &str| form.get(key).cloned();
+    let b = |key: &str| form.contains_key(key);
+    let i = |key: &str| form.get(key).and_then(|v| v.parse::<usize>().ok());
+
+    macro_rules! text_field {
+        ($key:literal => $($field:tt)+) => {
+            if let Some(v) = s($key) { d.$($field)+ = v; }
+        };
+    }
+    macro_rules! index_field {
+        ($key:literal, $labels:expr => $($field:tt)+) => {
+            if let Some(v) = i($key) && v < $labels.len() { d.$($field)+ = v; }
+        };
+    }
+
+    index_field!("frontend.mode", FRONTEND_MODES => frontend.mode);
+    text_field!("scp.ae_title" => scp.ae_title);
+    text_field!("scp.host" => scp.host);
+    text_field!("scp.port" => scp.port);
+    text_field!("scp.max_pdu" => scp.max_pdu);
+    text_field!("scp.max_assoc" => scp.max_assoc);
+    text_field!("scp.max_assoc_per_peer" => scp.max_assoc_per_peer);
+    text_field!("scp.idle_timeout_secs" => scp.idle_timeout_secs);
+
+    text_field!("frontend.bind_addr" => frontend.bind_addr);
+    text_field!("frontend.path" => frontend.path);
+    text_field!("frontend.max_concurrent_requests" => frontend.max_concurrent_requests);
+    text_field!("frontend.max_concurrent_requests_per_client" => frontend.max_concurrent_requests_per_client);
+
+    text_field!("frontend.tls_cert" => frontend.tls_cert);
+    text_field!("frontend.tls_key" => frontend.tls_key);
+    text_field!("frontend.tls_client_ca" => frontend.tls_client_ca);
+    index_field!("frontend.tls_version_mode", FRONTEND_TLS_VERSION_MODE_LABELS => frontend.tls_version_mode);
+    index_field!("frontend.tls_client_auth_dimse", FRONTEND_CLIENT_AUTH_MODES => frontend.tls_client_auth_dimse);
+    index_field!("frontend.tls_client_auth_dicomweb", FRONTEND_CLIENT_AUTH_MODES => frontend.tls_client_auth_dicomweb);
+    d.frontend.tls_dimse_enabled = b("frontend.tls_dimse_enabled");
+    d.frontend.tls_dicomweb_enabled = b("frontend.tls_dicomweb_enabled");
+
+    index_field!("backend.mode", BACKEND_MODES => backend.mode);
+
+    text_field!("archive.dir" => archive.dir);
+    text_field!("archive.changes_retain" => archive.changes_retain);
+    d.archive.accept_any_aet = b("archive.accept_any_aet");
+    d.archive.allow_delete = b("archive.allow_delete");
+    d.archive.changes = b("archive.changes");
+
+    text_field!("dw_backend.endpoint" => dw_backend.endpoint);
+    text_field!("dw_backend.path" => dw_backend.path);
+    text_field!("dw_backend.auth_token" => dw_backend.auth_token);
+    text_field!("dw_backend.tls_server_name" => dw_backend.tls_server_name);
+    text_field!("dw_backend.tls_ca_cert" => dw_backend.tls_ca_cert);
+    text_field!("dw_backend.tls_client_cert" => dw_backend.tls_client_cert);
+    text_field!("dw_backend.tls_client_key" => dw_backend.tls_client_key);
+    text_field!("dw_backend.parallel_retrieve_threshold" => dw_backend.parallel_retrieve_threshold);
+    text_field!("dw_backend.max_parallel_connections" => dw_backend.max_parallel_connections);
+    text_field!("dw_backend.acquire_timeout_secs" => dw_backend.acquire_timeout_secs);
+    d.dw_backend.use_tls = b("dw_backend.use_tls");
+
+    text_field!("dimse_client.host" => dimse_client.host);
+    text_field!("dimse_client.port" => dimse_client.port);
+    text_field!("dimse_client.calling_aet" => dimse_client.calling_aet);
+    text_field!("dimse_client.called_aet" => dimse_client.called_aet);
+    text_field!("dimse_client.max_connections" => dimse_client.max_connections);
+    text_field!("dimse_client.acquire_timeout_secs" => dimse_client.acquire_timeout_secs);
+    text_field!("dimse_client.move_aet" => dimse_client.move_aet);
+    text_field!("dimse_client.move_port" => dimse_client.move_port);
+    text_field!("dimse_client.auth_token" => dimse_client.auth_token);
+    text_field!("dimse_client.tls_server_name" => dimse_client.tls_server_name);
+    text_field!("dimse_client.tls_ca_cert" => dimse_client.tls_ca_cert);
+    text_field!("dimse_client.tls_client_cert" => dimse_client.tls_client_cert);
+    text_field!("dimse_client.tls_client_key" => dimse_client.tls_client_key);
+    index_field!("dimse_client.retrieve_method", RETRIEVE_METHODS => dimse_client.retrieve_method);
+    d.dimse_client.use_tls = b("dimse_client.use_tls");
+
+    text_field!("fhir.path" => fhir.path);
+    text_field!("fhir.dicomweb_host" => fhir.dicomweb_host);
+    text_field!("fhir.endpoint" => fhir.endpoint);
+    text_field!("fhir.tls_ca_cert" => fhir.tls_ca_cert);
+    text_field!("fhir.tls_client_cert" => fhir.tls_client_cert);
+    text_field!("fhir.tls_client_key" => fhir.tls_client_key);
+    text_field!("fhir.token_endpoint" => fhir.token_endpoint);
+    text_field!("fhir.oauth_tls_ca_cert" => fhir.oauth_tls_ca_cert);
+    text_field!("fhir.client_id" => fhir.client_id);
+    text_field!("fhir.client_secret" => fhir.client_secret);
+    index_field!("fhir.mode", FHIR_MODES => fhir.mode);
+    d.fhir.enabled = b("fhir.enabled");
+    d.fhir.oauth_enabled = b("fhir.oauth_enabled");
+
+    text_field!("auth.secret_key" => auth.secret_key);
+    index_field!("auth.mode", AUTH_MODES => auth.mode);
+    d.auth.enabled = b("auth.enabled");
+
+    index_field!("log.level", LOG_LEVELS => log.level);
+    d.log.file = b("log.file");
+
+    apply_clients(d, form);
+}
+
+/// Prefix of the repeating JWT client fields: `auth.client.<row>.<field>`.
+pub const CLIENT_PREFIX: &str = "auth.client";
+
+/// Rebuild the JWT client list from the submitted rows.
+///
+/// The rows are read by position until one is missing, so the list the operator
+/// sees is the list that is saved — including the removal of a row, which
+/// simply stops being submitted.
+fn apply_clients(d: &mut ConfigDraft, form: &HashMap<String, String>) {
+    // A form that carries no client rows at all is one that was not rendered
+    // with them (a probe post, say), and must not be read as "delete them".
+    if !form.keys().any(|k| k.starts_with(CLIENT_PREFIX)) {
+        return;
+    }
+
+    let mut clients = Vec::new();
+    for row in 0.. {
+        let field = |name: &str| form.get(&format!("{CLIENT_PREFIX}.{row}.{name}"));
+        let (ae_title, description, token_hash) = (
+            field("ae_title"),
+            field("description"),
+            field("token_hash"),
+        );
+        if ae_title.is_none() && description.is_none() && token_hash.is_none() {
+            break;
+        }
+        clients.push(ClientAuthEdit {
+            ae_title: ae_title.cloned().unwrap_or_default(),
+            description: description.cloned().unwrap_or_default(),
+            token_hash: token_hash.cloned().unwrap_or_default(),
+        });
+    }
+
+    d.auth.clients = clients;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A field that is rendered but not applied would silently discard what the
+    /// operator typed, which is worse than not offering it at all.
+    #[test]
+    fn every_rendered_field_is_also_applied() {
+        let mut before = ConfigDraft::new();
+        // Distinct, non-default values so an unapplied field cannot pass by
+        // coincidentally already holding what we set.
+        let mut form = HashMap::new();
+        for section in sections(&before) {
+            for field in section.fields {
+                let submitted = match field.kind {
+                    Kind::Bool => "on".to_string(),
+                    Kind::Select(labels) => (labels.len() - 1).to_string(),
+                    Kind::Number => "7".to_string(),
+                    _ => format!("value-for-{}", field.name),
+                };
+                form.insert(field.name.to_string(), submitted);
+            }
+        }
+
+        apply(&mut before, &form);
+
+        for section in sections(&before) {
+            for field in section.fields {
+                let expected = form.get(field.name).expect("every field was submitted");
+                match field.kind {
+                    Kind::Bool => assert_eq!(field.value, "true", "{} was not applied", field.name),
+                    _ => assert_eq!(&field.value, expected, "{} was not applied", field.name),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_absent_checkbox_reads_as_off() {
+        let mut draft = ConfigDraft::new();
+        draft.archive.accept_any_aet = true;
+        draft.log.file = true;
+
+        apply(&mut draft, &HashMap::new());
+
+        assert!(!draft.archive.accept_any_aet, "an unchecked box is simply not submitted");
+        assert!(!draft.log.file);
+    }
+
+    /// A select index past the end of its label table would panic in `apply`
+    /// on the library side, which is a denial of service from a form post.
+    #[test]
+    fn an_out_of_range_select_is_ignored() {
+        let mut draft = ConfigDraft::new();
+        let original = draft.frontend.mode;
+
+        let mut form = HashMap::new();
+        form.insert("frontend.mode".to_string(), "99".to_string());
+        form.insert("log.level".to_string(), "not-a-number".to_string());
+        apply(&mut draft, &form);
+
+        assert_eq!(draft.frontend.mode, original);
+        assert_eq!(draft.log.level, 2);
+    }
+
+    #[test]
+    fn an_absent_text_field_leaves_the_draft_alone() {
+        // A partial post must not blank out fields it did not carry.
+        let mut draft = ConfigDraft::new();
+        draft.scp.ae_title = "KEEP-ME".to_string();
+        apply(&mut draft, &HashMap::new());
+        assert_eq!(draft.scp.ae_title, "KEEP-ME");
+    }
+}
+
+#[cfg(test)]
+mod relevance_tests {
+    use super::*;
+
+    /// `(keys of the selectable tabs, names of the fields visible inside them)`.
+    ///
+    /// Keys, not titles: an assertion spelled as a prose title goes quietly
+    /// vacuous the moment the tab is reworded, which is how the probe buttons
+    /// managed to stop rendering without a single test noticing.
+    fn visible(d: &ConfigDraft) -> (Vec<&'static str>, Vec<&'static str>) {
+        let values = values(d);
+        let mut enabled_tabs = Vec::new();
+        let mut shown_fields = Vec::new();
+        for section in sections(d) {
+            if !holds(section.when, &values) {
+                continue;
+            }
+            enabled_tabs.push(section.key);
+            for field in section.fields {
+                if holds(field.when, &values) {
+                    shown_fields.push(field.name);
+                }
+            }
+        }
+        (enabled_tabs, shown_fields)
+    }
+
+    /// A greyed-out tab has to say why, or it is just a dead control.
+    #[test]
+    fn every_conditional_section_explains_itself() {
+        for section in sections(&ConfigDraft::new()) {
+            if section.when.is_empty() {
+                continue;
+            }
+            assert!(
+                !section.reason.is_empty(),
+                "{} can be unavailable but offers no reason",
+                section.title
+            );
+        }
+    }
+
+    /// The tab bar must never end up with nothing selectable.
+    #[test]
+    fn some_tab_is_always_available() {
+        for frontend in 0..3 {
+            for backend in 0..3 {
+                let mut d = ConfigDraft::new();
+                d.frontend.mode = frontend;
+                d.backend.mode = backend;
+                let (tabs, _) = visible(&d);
+                assert!(
+                    !tabs.is_empty(),
+                    "frontend {frontend} / backend {backend} left no tab open"
+                );
+            }
+        }
+    }
+
+    /// Keys address panels and round-trip through the form, so a duplicate
+    /// would open two panels at once — and titles are no longer unique, since
+    /// both Frontend and Backend have a "Mode".
+    #[test]
+    fn every_section_key_is_unique() {
+        let sections = sections(&ConfigDraft::new());
+        let mut keys: Vec<&str> = sections.iter().map(|s| s.key).collect();
+        keys.sort_unstable();
+        let count = keys.len();
+        keys.dedup();
+        assert_eq!(keys.len(), count, "duplicate section key");
+    }
+
+    /// Each group has to hold something openable whatever the modes are, or its
+    /// top-level tab would be a dead control.
+    #[test]
+    fn every_group_always_has_an_available_section() {
+        for frontend in 0..3 {
+            for backend in 0..3 {
+                let mut d = ConfigDraft::new();
+                d.frontend.mode = frontend;
+                d.backend.mode = backend;
+                let values = values(&d);
+                for group in Group::ALL {
+                    assert!(
+                        sections(&d)
+                            .iter()
+                            .any(|s| s.group == group && holds(s.when, &values)),
+                        "{} is empty at frontend {frontend} / backend {backend}",
+                        group.title()
+                    );
+                }
+            }
+        }
+    }
+
+    /// The sub-tabs, in the order the operator reads them.
+    #[test]
+    fn sections_are_grouped_in_reading_order() {
+        let sections = sections(&ConfigDraft::new());
+        let of = |group: Group| -> Vec<&str> {
+            sections.iter().filter(|s| s.group == group).map(|s| s.title).collect()
+        };
+
+        assert_eq!(
+            of(Group::Frontend),
+            ["Mode", "DIMSE Frontend", "DICOMWeb Frontend", "FHIR", "Authentication", "TLS"]
+        );
+        assert_eq!(
+            of(Group::Backend),
+            ["Mode", "DIMSE Backend", "DICOMWeb Backend", "Archive"]
+        );
+        assert_eq!(of(Group::Logging), ["Logging"]);
+
+        // Grouped, not interleaved: the renderer emits one sub-nav per group by
+        // filtering this list, so a stray section would land in the wrong bar.
+        let order: Vec<&str> = sections.iter().map(|s| s.group.key()).collect();
+        let mut seen: Vec<&str> = Vec::new();
+        for key in order {
+            if seen.last() != Some(&key) {
+                assert!(!seen.contains(&key), "{key} sections are split apart");
+                seen.push(key);
+            }
+        }
+    }
+
+    #[test]
+    fn an_archive_gateway_shows_no_backend_it_does_not_use() {
+        let mut d = ConfigDraft::new();
+        d.backend.mode = 0; // archive
+        let (shown, _) = visible(&d);
+        assert!(shown.contains(&"backend.archive"));
+        assert!(!shown.contains(&"backend.dicomweb"));
+        assert!(!shown.contains(&"backend.dimse"));
+    }
+
+    #[test]
+    fn each_backend_mode_shows_exactly_its_own_section() {
+        for (mode, expected) in [
+            (0, "backend.archive"),
+            (1, "backend.dicomweb"),
+            (2, "backend.dimse"),
+        ] {
+            let mut d = ConfigDraft::new();
+            d.backend.mode = mode;
+            let (shown, _) = visible(&d);
+            for candidate in ["backend.archive", "backend.dicomweb", "backend.dimse"] {
+                assert_eq!(
+                    shown.contains(&candidate),
+                    candidate == expected,
+                    "mode {mode} should show only {expected}, but {candidate} was {:?}",
+                    shown
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_frontend_mode_decides_which_listeners_are_shown() {
+        let mut d = ConfigDraft::new();
+
+        d.frontend.mode = 0; // dimse
+        let (shown, _) = visible(&d);
+        assert!(shown.contains(&"frontend.dimse"));
+        assert!(!shown.contains(&"frontend.dicomweb"));
+
+        d.frontend.mode = 1; // dicom_web
+        let (shown, _) = visible(&d);
+        assert!(!shown.contains(&"frontend.dimse"));
+        assert!(shown.contains(&"frontend.dicomweb"));
+
+        d.frontend.mode = 2; // both
+        let (shown, _) = visible(&d);
+        assert!(shown.contains(&"frontend.dimse"));
+        assert!(shown.contains(&"frontend.dicomweb"));
+    }
+
+    #[test]
+    fn fhir_needs_the_archive_backend_and_its_own_switch() {
+        let mut d = ConfigDraft::new();
+        d.backend.mode = 1; // dicom_web
+        d.fhir.enabled = true;
+        let (shown, _) = visible(&d);
+        assert!(!shown.contains(&"frontend.fhir"), "FHIR requires the archive backend");
+
+        d.backend.mode = 0;
+        d.fhir.enabled = false;
+        let (shown, fields) = visible(&d);
+        assert!(shown.contains(&"frontend.fhir"), "the switch itself stays reachable");
+        assert!(fields.contains(&"fhir.enabled"));
+        assert!(!fields.contains(&"fhir.mode"), "nothing else until it is on");
+        assert!(!fields.contains(&"fhir.endpoint"));
+    }
+
+    #[test]
+    fn local_and_remote_fhir_show_different_fields() {
+        let mut d = ConfigDraft::new();
+        d.backend.mode = 0;
+        d.fhir.enabled = true;
+
+        d.fhir.mode = 0; // local
+        let (_, fields) = visible(&d);
+        assert!(fields.contains(&"fhir.path"));
+        assert!(!fields.contains(&"fhir.endpoint"));
+
+        d.fhir.mode = 1; // remote
+        let (_, fields) = visible(&d);
+        assert!(!fields.contains(&"fhir.path"));
+        assert!(fields.contains(&"fhir.endpoint"));
+        assert!(!fields.contains(&"fhir.client_id"), "OAuth is off");
+
+        d.fhir.oauth_enabled = true;
+        let (_, fields) = visible(&d);
+        assert!(fields.contains(&"fhir.client_id"));
+        assert!(fields.contains(&"fhir.token_endpoint"));
+    }
+
+    #[test]
+    fn backend_certificate_fields_wait_for_tls() {
+        let mut d = ConfigDraft::new();
+        d.backend.mode = 1;
+        d.dw_backend.use_tls = false;
+        let (_, fields) = visible(&d);
+        assert!(fields.contains(&"dw_backend.endpoint"));
+        assert!(!fields.contains(&"dw_backend.tls_ca_cert"));
+
+        d.dw_backend.use_tls = true;
+        let (_, fields) = visible(&d);
+        assert!(fields.contains(&"dw_backend.tls_ca_cert"));
+    }
+
+    #[test]
+    fn c_move_fields_only_appear_for_c_move() {
+        let mut d = ConfigDraft::new();
+        d.backend.mode = 2;
+
+        d.dimse_client.retrieve_method = 0; // c_get
+        let (_, fields) = visible(&d);
+        assert!(!fields.contains(&"dimse_client.move_aet"));
+
+        d.dimse_client.retrieve_method = 1; // c_move
+        let (_, fields) = visible(&d);
+        assert!(fields.contains(&"dimse_client.move_aet"));
+        assert!(fields.contains(&"dimse_client.move_port"));
+    }
+
+    #[test]
+    fn the_signing_key_is_shown_only_when_auth_is_on() {
+        let mut d = ConfigDraft::new();
+        d.auth.enabled = false;
+        let (_, fields) = visible(&d);
+        assert!(fields.contains(&"auth.enabled"));
+        assert!(!fields.contains(&"auth.secret_key"));
+
+        d.auth.enabled = true;
+        let (_, fields) = visible(&d);
+        assert!(fields.contains(&"auth.secret_key"));
+    }
+
+    /// A hidden field is still submitted, so `apply` must keep accepting every
+    /// field regardless of what is on screen — otherwise switching modes would
+    /// quietly discard the settings of the mode being left.
+    #[test]
+    fn hidden_fields_still_round_trip() {
+        let mut d = ConfigDraft::new();
+        d.backend.mode = 1;
+        d.dw_backend.endpoint = "https://pacs.example.org".into();
+
+        // The operator switches to the archive backend and saves. The DICOMWeb
+        // fields are hidden but still posted.
+        let mut form: HashMap<String, String> = values(&d);
+        form.retain(|_, v| !v.is_empty());
+        form.insert("backend.mode".to_string(), "0".to_string());
+
+        let mut after = ConfigDraft::new();
+        apply(&mut after, &form);
+        assert_eq!(after.backend.mode, 0);
+        assert_eq!(
+            after.dw_backend.endpoint, "https://pacs.example.org",
+            "the hidden section's settings survive"
+        );
+    }
+
+    /// The rule strings the browser parses have to match what it expects.
+    #[test]
+    fn rules_encode_the_way_the_script_reads_them() {
+        assert_eq!(encode(&[]), "");
+        assert_eq!(encode(DIMSE_FRONTEND), "select:frontend.mode=0,2");
+        assert_eq!(encode(AUTH_ON), "checked:auth.enabled");
+        assert_eq!(
+            encode(FHIR_OAUTH),
+            "select:backend.mode=0;checked:fhir.enabled;select:fhir.mode=1;checked:fhir.oauth_enabled"
+        );
+    }
+}
+
+#[cfg(test)]
+mod client_tests {
+    use super::*;
+
+    fn row(i: usize, field: &str) -> String {
+        format!("{CLIENT_PREFIX}.{i}.{field}")
+    }
+
+    fn form_with(clients: &[(&str, &str, &str)]) -> HashMap<String, String> {
+        let mut form = HashMap::new();
+        for (i, (aet, desc, hash)) in clients.iter().enumerate() {
+            form.insert(row(i, "ae_title"), aet.to_string());
+            form.insert(row(i, "description"), desc.to_string());
+            form.insert(row(i, "token_hash"), hash.to_string());
+        }
+        form
+    }
+
+    #[test]
+    fn client_rows_round_trip() {
+        let mut d = ConfigDraft::new();
+        apply(
+            &mut d,
+            &form_with(&[("MODALITY1", "CT scanner", "aa"), ("VIEWER", "", "bb")]),
+        );
+
+        assert_eq!(d.auth.clients.len(), 2);
+        assert_eq!(d.auth.clients[0].ae_title, "MODALITY1");
+        assert_eq!(d.auth.clients[0].description, "CT scanner");
+        assert_eq!(d.auth.clients[0].token_hash, "aa");
+        assert_eq!(d.auth.clients[1].ae_title, "VIEWER");
+        assert_eq!(d.auth.clients[1].token_hash, "bb");
+    }
+
+    /// Removing a row means it stops being submitted, so the list shrinks.
+    #[test]
+    fn a_row_that_is_not_submitted_is_gone() {
+        let mut d = ConfigDraft::new();
+        apply(&mut d, &form_with(&[("A", "", ""), ("B", "", "")]));
+        assert_eq!(d.auth.clients.len(), 2);
+
+        apply(&mut d, &form_with(&[("B", "", "")]));
+        assert_eq!(d.auth.clients.len(), 1);
+        assert_eq!(d.auth.clients[0].ae_title, "B");
+    }
+
+    /// A post that carries no client rows at all — a probe, say — must not be
+    /// read as an instruction to delete every client.
+    #[test]
+    fn a_form_without_client_rows_leaves_the_list_alone() {
+        let mut d = ConfigDraft::new();
+        apply(&mut d, &form_with(&[("KEEP", "", "hash")]));
+
+        let mut probe_form = HashMap::new();
+        probe_form.insert("dimse_client.host".to_string(), "pacs".to_string());
+        apply(&mut d, &probe_form);
+
+        assert_eq!(d.auth.clients.len(), 1, "the probe post must not clear the list");
+        assert_eq!(d.auth.clients[0].ae_title, "KEEP");
+    }
+
+    #[test]
+    fn rows_stop_at_the_first_gap() {
+        let mut d = ConfigDraft::new();
+        let mut form = form_with(&[("A", "", ""), ("B", "", "")]);
+        // Row 5 with nothing between it and row 1 is not a third client.
+        form.insert(row(5, "ae_title"), "STRAY".to_string());
+        apply(&mut d, &form);
+
+        assert_eq!(d.auth.clients.len(), 2);
+        assert!(d.auth.clients.iter().all(|c| c.ae_title != "STRAY"));
+    }
+}

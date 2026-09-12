@@ -83,6 +83,77 @@ impl eframe::App for ConfigApp {
             });
         });
 
+        // ── Admin UI: full-width strip, collapsed until wanted ────────────────
+        //
+        // Its port is the one setting that has to be decided against the *other*
+        // instances in the folder, which is why the tray reports collisions and
+        // why this is worth editing here rather than only by hand.
+        egui::Panel::bottom("admin_panel").show(ui, |ui| {
+            egui::CollapsingHeader::new("Browser admin UI").show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut self.draft.admin.enabled, "Serve it");
+                    ui.separator();
+                    ui.label("Bind");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.draft.admin.bind_addr)
+                            .desired_width(160.0)
+                            .hint_text("127.0.0.1:8443"),
+                    )
+                    .on_hover_text(
+                        "Each instance needs its own port. Loopback keeps it on this \
+                         machine; any other address puts it on the network and then \
+                         needs TLS and an account.",
+                    );
+                    ui.separator();
+                    ui.label("Cert");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.draft.admin.tls_cert)
+                            .desired_width(140.0),
+                    );
+                    if ui.small_button("…").clicked()
+                        && let Some(p) = rfd::FileDialog::new().pick_file()
+                    {
+                        self.draft.admin.tls_cert = p.display().to_string();
+                    }
+                    ui.label("Key");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.draft.admin.tls_key)
+                            .desired_width(140.0),
+                    );
+                    if ui.small_button("…").clicked()
+                        && let Some(p) = rfd::FileDialog::new().pick_file()
+                    {
+                        self.draft.admin.tls_key = p.display().to_string();
+                    }
+                });
+
+                ui.horizontal(|ui| {
+                    // Accounts are not editable here on purpose: a password has
+                    // to be hashed, and a text field would invite putting a
+                    // plaintext one in the file.
+                    ui.label(
+                        egui::RichText::new(match self.draft.admin.accounts {
+                            0 => "No accounts".to_string(),
+                            1 => "1 account".to_string(),
+                            n => format!("{n} accounts"),
+                        })
+                        .weak(),
+                    );
+                    ui.label(
+                        egui::RichText::new("· add one with: dicom-gateway admin passwd <name>")
+                            .weak(),
+                    );
+                });
+
+                for warning in validate::admin_warnings(
+                    &self.draft.admin,
+                    self.draft.admin.accounts,
+                ) {
+                    ui.colored_label(egui::Color32::from_rgb(200, 120, 60), warning);
+                }
+            });
+        });
+
         // ── Log panel: full-width strip above the save bar ────────────────────
         egui::Panel::bottom("log_panel").show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -90,14 +161,14 @@ impl eframe::App for ConfigApp {
                 ui.separator();
                 ui.label("Level");
                 egui::ComboBox::from_id_salt("log_level")
-                    .selected_text(LOG_LEVELS[self.log.level])
+                    .selected_text(LOG_LEVELS[self.draft.log.level])
                     .show_ui(ui, |ui| {
                         for (i, &l) in LOG_LEVELS.iter().enumerate() {
-                            ui.selectable_value(&mut self.log.level, i, l);
+                            ui.selectable_value(&mut self.draft.log.level, i, l);
                         }
                     });
                 ui.separator();
-                ui.checkbox(&mut self.log.file, "Write log file (logs/<date>_<time>_<config>.log)");
+                ui.checkbox(&mut self.draft.log.file, "Write log file (logs/<date>_<time>_<config>.log)");
             });
         });
 
@@ -112,57 +183,57 @@ impl eframe::App for ConfigApp {
                     egui::Grid::new("fe_mode_grid").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
                         ui.label("Mode");
                         egui::ComboBox::from_id_salt("fe_mode")
-                            .selected_text(FRONTEND_MODES[self.frontend.mode])
+                            .selected_text(FRONTEND_MODES[self.draft.frontend.mode])
                             .show_ui(ui, |ui| {
                                 for (i, &m) in FRONTEND_MODES.iter().enumerate() {
-                                    ui.selectable_value(&mut self.frontend.mode, i, m);
+                                    ui.selectable_value(&mut self.draft.frontend.mode, i, m);
                                 }
                             });
                         ui.end_row();
                     });
 
                     // DIMSE SCP — shown when mode is dimse or both
-                    if self.frontend.mode == 0 || self.frontend.mode == 2 {
+                    if self.draft.frontend.mode == 0 || self.draft.frontend.mode == 2 {
                         ui.add_space(8.0);
                         ui.label(egui::RichText::new("DIMSE SCP listener").strong());
                         ui.separator();
                         ui.horizontal(|ui| {
-                            ui.checkbox(&mut self.frontend.tls_dimse_enabled, "Enable TLS for DIMSE frontend");
-                            ui.add_enabled_ui(self.frontend.tls_dimse_enabled, |ui| {
+                            ui.checkbox(&mut self.draft.frontend.tls_dimse_enabled, "Enable TLS for DIMSE frontend");
+                            ui.add_enabled_ui(self.draft.frontend.tls_dimse_enabled, |ui| {
                                 ui.label("Client cert auth");
                                 egui::ComboBox::from_id_salt("fe_client_auth_dimse")
-                                    .selected_text(FRONTEND_CLIENT_AUTH_MODES[self.frontend.tls_client_auth_dimse.min(2)])
+                                    .selected_text(FRONTEND_CLIENT_AUTH_MODES[self.draft.frontend.tls_client_auth_dimse.min(2)])
                                     .show_ui(ui, |ui| {
                                         for (i, &m) in FRONTEND_CLIENT_AUTH_MODES.iter().enumerate() {
-                                            ui.selectable_value(&mut self.frontend.tls_client_auth_dimse, i, m);
+                                            ui.selectable_value(&mut self.draft.frontend.tls_client_auth_dimse, i, m);
                                         }
                                     });
                             });
                         });
                         egui::Grid::new("scp_grid").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
                             ui.label("AE Title");
-                            ui.text_edit_singleline(&mut self.scp.ae_title);
+                            ui.text_edit_singleline(&mut self.draft.scp.ae_title);
                             ui.end_row();
                             ui.label("Host");
-                            ui.text_edit_singleline(&mut self.scp.host);
+                            ui.text_edit_singleline(&mut self.draft.scp.host);
                             ui.end_row();
                             ui.label("Port");
-                            ui.text_edit_singleline(&mut self.scp.port);
+                            ui.text_edit_singleline(&mut self.draft.scp.port);
                             ui.end_row();
                             ui.label("Max PDU length");
-                            ui.text_edit_singleline(&mut self.scp.max_pdu);
+                            ui.text_edit_singleline(&mut self.draft.scp.max_pdu);
                             ui.end_row();
                             ui.label("Max associations");
                             ui.horizontal(|ui| {
                                 ui.add(
-                                    egui::TextEdit::singleline(&mut self.scp.max_assoc)
+                                    egui::TextEdit::singleline(&mut self.draft.scp.max_assoc)
                                         .desired_width(50.0),
                                 );
                                 ui.label("total   Per peer");
                                 ui.add(
-                                    egui::TextEdit::singleline(&mut self.scp.max_assoc_per_peer)
+                                    egui::TextEdit::singleline(&mut self.draft.scp.max_assoc_per_peer)
                                         .desired_width(50.0)
-                                        .hint_text(elastic_hint(&self.scp.max_assoc)),
+                                        .hint_text(elastic_hint(&self.draft.scp.max_assoc)),
                                 )
                                 .on_hover_text(
                                     "Concurrent associations allowed from one source IP, so a busy                                      caller cannot take every slot. Blank = shared: the total                                      divided by the peers connected, so a lone caller gets all of                                      it. A number sets a fixed ceiling; 0 = no per-peer cap.",
@@ -172,7 +243,7 @@ impl eframe::App for ConfigApp {
                             ui.label("Idle timeout");
                             ui.horizontal(|ui| {
                                 ui.add(
-                                    egui::TextEdit::singleline(&mut self.scp.idle_timeout_secs)
+                                    egui::TextEdit::singleline(&mut self.draft.scp.idle_timeout_secs)
                                         .desired_width(50.0)
                                         .hint_text("300"),
                                 )
@@ -184,30 +255,30 @@ impl eframe::App for ConfigApp {
                             ui.end_row();
                         });
                         // Allowed callers live in [archive] in the TOML but are an SCP access-control concern
-                        if self.backend.mode == 0 {
+                        if self.draft.backend.mode == 0 {
                             ui.add_space(4.0);
-                            show_allowed_callers(ui, &mut self.archive);
+                            show_allowed_callers(ui, &mut self.draft.archive);
                         }
                     }
 
                     // DICOMWeb HTTP — shown when mode is dicomweb or both
-                    if self.frontend.mode == 1 || self.frontend.mode == 2 {
+                    if self.draft.frontend.mode == 1 || self.draft.frontend.mode == 2 {
                         ui.add_space(8.0);
                         ui.label(egui::RichText::new("DICOMWeb HTTP listener").strong());
                         ui.separator();
                         egui::Grid::new("fe_dw_grid").num_columns(2).spacing([8.0, 8.0]).show(ui, |ui| {
                             ui.label("Bind + path");
                             ui.horizontal(|ui| {
-                                ui.text_edit_singleline(&mut self.frontend.bind_addr);
+                                ui.text_edit_singleline(&mut self.draft.frontend.bind_addr);
                                 ui.label("Path");
-                                ui.text_edit_singleline(&mut self.frontend.path);
+                                ui.text_edit_singleline(&mut self.draft.frontend.path);
                             });
                             ui.end_row();
                             ui.label("Max concurrent requests");
                             ui.horizontal(|ui| {
                                 ui.add(
                                     egui::TextEdit::singleline(
-                                        &mut self.frontend.max_concurrent_requests,
+                                        &mut self.draft.frontend.max_concurrent_requests,
                                     )
                                     .desired_width(50.0)
                                     .hint_text("100"),
@@ -218,11 +289,11 @@ impl eframe::App for ConfigApp {
                                 ui.label("total   Per client");
                                 ui.add(
                                     egui::TextEdit::singleline(
-                                        &mut self.frontend.max_concurrent_requests_per_client,
+                                        &mut self.draft.frontend.max_concurrent_requests_per_client,
                                     )
                                     .desired_width(50.0)
                                     .hint_text(elastic_hint(
-                                        &self.frontend.max_concurrent_requests,
+                                        &self.draft.frontend.max_concurrent_requests,
                                     )),
                                 )
                                 .on_hover_text(
@@ -235,17 +306,17 @@ impl eframe::App for ConfigApp {
 
 
                     // TLS enable for HTTP frontends (DICOMWeb + FHIR share one listener)
-                    if self.frontend.mode == 1 || self.frontend.mode == 2 {
+                    if self.draft.frontend.mode == 1 || self.draft.frontend.mode == 2 {
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
-                            ui.checkbox(&mut self.frontend.tls_dicomweb_enabled, "Enable TLS for http frontends (DICOMweb + local FHIR)");
-                            ui.add_enabled_ui(self.frontend.tls_dicomweb_enabled, |ui| {
+                            ui.checkbox(&mut self.draft.frontend.tls_dicomweb_enabled, "Enable TLS for http frontends (DICOMweb + local FHIR)");
+                            ui.add_enabled_ui(self.draft.frontend.tls_dicomweb_enabled, |ui| {
                                 ui.label("Client cert auth");
                                 egui::ComboBox::from_id_salt("fe_client_auth_dicomweb")
-                                    .selected_text(FRONTEND_CLIENT_AUTH_MODES[self.frontend.tls_client_auth_dicomweb.min(2)])
+                                    .selected_text(FRONTEND_CLIENT_AUTH_MODES[self.draft.frontend.tls_client_auth_dicomweb.min(2)])
                                     .show_ui(ui, |ui| {
                                         for (i, &m) in FRONTEND_CLIENT_AUTH_MODES.iter().enumerate() {
-                                            ui.selectable_value(&mut self.frontend.tls_client_auth_dicomweb, i, m);
+                                            ui.selectable_value(&mut self.draft.frontend.tls_client_auth_dicomweb, i, m);
                                         }
                                     });
                             });
@@ -261,41 +332,41 @@ impl eframe::App for ConfigApp {
                         egui::ComboBox::from_id_salt("fe_tls_version_mode")
                             .selected_text(
                                 FRONTEND_TLS_VERSION_MODE_LABELS
-                                    .get(self.frontend.tls_version_mode)
+                                    .get(self.draft.frontend.tls_version_mode)
                                     .copied()
                                     .unwrap_or(FRONTEND_TLS_VERSION_MODE_LABELS[0]),
                             )
                             .show_ui(ui, |ui| {
                                 for (i, &m) in FRONTEND_TLS_VERSION_MODE_LABELS.iter().enumerate() {
-                                    ui.selectable_value(&mut self.frontend.tls_version_mode, i, m);
+                                    ui.selectable_value(&mut self.draft.frontend.tls_version_mode, i, m);
                                 }
                             });
                         ui.end_row();
                         ui.label("Cert");
                         ui.horizontal(|ui| {
-                            ui.text_edit_singleline(&mut self.frontend.tls_cert);
+                            ui.text_edit_singleline(&mut self.draft.frontend.tls_cert);
                             if ui.small_button("…").clicked()
                                 && let Some(p) = rfd::FileDialog::new().pick_file() {
-                                    self.frontend.tls_cert = p.display().to_string();
+                                    self.draft.frontend.tls_cert = p.display().to_string();
                                 }
                         });
                         ui.end_row();
                         ui.label("Key");
                         ui.horizontal(|ui| {
-                            ui.text_edit_singleline(&mut self.frontend.tls_key);
+                            ui.text_edit_singleline(&mut self.draft.frontend.tls_key);
                             if ui.small_button("…").clicked()
                                 && let Some(p) = rfd::FileDialog::new().pick_file() {
-                                    self.frontend.tls_key = p.display().to_string();
+                                    self.draft.frontend.tls_key = p.display().to_string();
                                 }
                         });
                         ui.end_row();
                         ui.label("Client CA (mTLS)");
                         ui.horizontal(|ui| {
-                            ui.add(egui::TextEdit::singleline(&mut self.frontend.tls_client_ca)
+                            ui.add(egui::TextEdit::singleline(&mut self.draft.frontend.tls_client_ca)
                                 .hint_text("(CA bundle for client cert auth)"));
                             if ui.small_button("…").clicked()
                                 && let Some(p) = rfd::FileDialog::new().pick_file() {
-                                    self.frontend.tls_client_ca = p.display().to_string();
+                                    self.draft.frontend.tls_client_ca = p.display().to_string();
                                 }
                         });
                         ui.end_row();
@@ -305,12 +376,12 @@ impl eframe::App for ConfigApp {
                     }
 
                     // Move destinations — only relevant for DIMSE frontend
-                    if self.frontend.mode == 0 || self.frontend.mode == 2 {
+                    if self.draft.frontend.mode == 0 || self.draft.frontend.mode == 2 {
                         ui.add_space(8.0);
                         ui.label(egui::RichText::new("Move destinations").strong());
                         ui.separator();
                         let mut to_remove: Option<usize> = None;
-                        for (i, dest) in self.move_destinations.iter_mut().enumerate() {
+                        for (i, dest) in self.draft.move_destinations.iter_mut().enumerate() {
                             ui.push_id(i, |ui| {
                                 egui::Frame::group(ui.style()).show(ui, |ui| {
                                     ui.horizontal(|ui| {
@@ -365,10 +436,10 @@ impl eframe::App for ConfigApp {
                             ui.add_space(4.0);
                         }
                         if let Some(i) = to_remove {
-                            self.move_destinations.remove(i);
+                            self.draft.move_destinations.remove(i);
                         }
                         if ui.button("+ Add destination").clicked() {
-                            self.move_destinations.push(MoveDestEdit::default());
+                            self.draft.move_destinations.push(MoveDestEdit::default());
                         }
                     }
                 });
@@ -382,26 +453,26 @@ impl eframe::App for ConfigApp {
                 egui::Grid::new("be_mode_grid").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
                     ui.label("Mode");
                     egui::ComboBox::from_id_salt("be_mode")
-                        .selected_text(BACKEND_MODES[self.backend.mode])
+                        .selected_text(BACKEND_MODES[self.draft.backend.mode])
                         .show_ui(ui, |ui| {
                             for (i, &m) in BACKEND_MODES.iter().enumerate() {
-                                ui.selectable_value(&mut self.backend.mode, i, m);
+                                ui.selectable_value(&mut self.draft.backend.mode, i, m);
                             }
                         });
                     ui.end_row();
                 });
 
                 ui.add_space(8.0);
-                match self.backend.mode {
+                match self.draft.backend.mode {
                     0 => {
                         ui.label(egui::RichText::new("Archive").strong());
                         ui.separator();
-                        show_archive(ui, &mut self.archive);
+                        show_archive(ui, &mut self.draft.archive);
                     }
                     1 => {
                         ui.label(egui::RichText::new("DICOMWeb").strong());
                         ui.separator();
-                        if show_dw_backend(ui, &mut self.dw_backend) {
+                        if show_dw_backend(ui, &mut self.draft.dw_backend) {
                             self.run_dicomweb_echo();
                         }
                         if !self.dicomweb_echo_status.is_empty() {
@@ -423,7 +494,7 @@ impl eframe::App for ConfigApp {
                     2 => {
                         ui.label(egui::RichText::new("DIMSE SCU").strong());
                         ui.separator();
-                        if show_dimse_client(ui, &mut self.dimse_client) {
+                        if show_dimse_client(ui, &mut self.draft.dimse_client) {
                             self.run_dimse_echo();
                         }
                         if !self.dimse_echo_status.is_empty() {
@@ -446,20 +517,20 @@ impl eframe::App for ConfigApp {
                 }
 
                 // FHIR — only when archive backend
-                if self.backend.mode == 0 {
+                if self.draft.backend.mode == 0 {
                     ui.add_space(8.0);
                     ui.label(egui::RichText::new("FHIR R4").strong());
                     ui.separator();
-                    ui.checkbox(&mut self.fhir.enabled, "Enable FHIR R4 integration");
-                    if self.fhir.enabled {
+                    ui.checkbox(&mut self.draft.fhir.enabled, "Enable FHIR R4 integration");
+                    if self.draft.fhir.enabled {
                         ui.horizontal(|ui| {
                             ui.label("Mode");
                             for (i, &label) in FHIR_MODES.iter().enumerate() {
-                                ui.selectable_value(&mut self.fhir.mode, i, label);
+                                ui.selectable_value(&mut self.draft.fhir.mode, i, label);
                             }
                         });
                         ui.add_space(4.0);
-                        match self.fhir.mode {
+                        match self.draft.fhir.mode {
                             0 => {
                                 // local
                                 egui::Grid::new("fhir_local_grid")
@@ -467,16 +538,16 @@ impl eframe::App for ConfigApp {
                                     .spacing([12.0, 4.0])
                                     .show(ui, |ui| {
                                         ui.label("Path");
-                                        ui.text_edit_singleline(&mut self.fhir.path);
+                                        ui.text_edit_singleline(&mut self.draft.fhir.path);
                                         ui.end_row();
                                         ui.label("DICOMweb endpoint URL");
                                         ui.horizontal(|ui| {
-                                            let scheme = if self.frontend.tls_dicomweb_enabled { "https://" } else { "http://" };
-                                            let port = self.frontend.bind_addr.trim()
+                                            let scheme = if self.draft.frontend.tls_dicomweb_enabled { "https://" } else { "http://" };
+                                            let port = self.draft.frontend.bind_addr.trim()
                                                 .rsplit(':').next().unwrap_or("8080");
-                                            let dw_path = if self.frontend.path.trim().is_empty() { "/dicomweb" } else { self.frontend.path.trim() };
+                                            let dw_path = if self.draft.frontend.path.trim().is_empty() { "/dicomweb" } else { self.draft.frontend.path.trim() };
                                             ui.label(egui::RichText::new(scheme).code());
-                                            ui.add(egui::TextEdit::singleline(&mut self.fhir.dicomweb_host)
+                                            ui.add(egui::TextEdit::singleline(&mut self.draft.fhir.dicomweb_host)
                                                 .hint_text("hostname"));
                                             ui.label(egui::RichText::new(format!(":{port}{dw_path}")).code());
                                         });
@@ -493,7 +564,7 @@ impl eframe::App for ConfigApp {
                                     .show(ui, |ui| {
                                         ui.label("FHIR endpoint");
                                         ui.horizontal(|ui| {
-                                            ui.add(egui::TextEdit::singleline(&mut self.fhir.endpoint)
+                                            ui.add(egui::TextEdit::singleline(&mut self.draft.fhir.endpoint)
                                                 .hint_text("https://fhir.example.com/fhir"));
                                             if ui.button("Test connection").clicked() {
                                                 run_fhir_echo = true;
@@ -502,31 +573,31 @@ impl eframe::App for ConfigApp {
                                         ui.end_row();
                                         ui.label("TLS CA cert");
                                         ui.horizontal(|ui| {
-                                            ui.add(egui::TextEdit::singleline(&mut self.fhir.tls_ca_cert)
+                                            ui.add(egui::TextEdit::singleline(&mut self.draft.fhir.tls_ca_cert)
                                                 .hint_text("(optional, auto-filled on trust)"));
                                             if ui.small_button("…").clicked()
                                                 && let Some(p) = rfd::FileDialog::new().pick_file() {
-                                                    self.fhir.tls_ca_cert = p.display().to_string();
+                                                    self.draft.fhir.tls_ca_cert = p.display().to_string();
                                                 }
                                         });
                                         ui.end_row();
                                         ui.label("TLS client cert");
                                         ui.horizontal(|ui| {
-                                            ui.add(egui::TextEdit::singleline(&mut self.fhir.tls_client_cert)
+                                            ui.add(egui::TextEdit::singleline(&mut self.draft.fhir.tls_client_cert)
                                                 .hint_text("(optional, for mTLS)"));
                                             if ui.small_button("…").clicked()
                                                 && let Some(p) = rfd::FileDialog::new().pick_file() {
-                                                    self.fhir.tls_client_cert = p.display().to_string();
+                                                    self.draft.fhir.tls_client_cert = p.display().to_string();
                                                 }
                                         });
                                         ui.end_row();
                                         ui.label("TLS client key");
                                         ui.horizontal(|ui| {
-                                            ui.add(egui::TextEdit::singleline(&mut self.fhir.tls_client_key)
+                                            ui.add(egui::TextEdit::singleline(&mut self.draft.fhir.tls_client_key)
                                                 .hint_text("(optional, for mTLS)"));
                                             if ui.small_button("…").clicked()
                                                 && let Some(p) = rfd::FileDialog::new().pick_file() {
-                                                    self.fhir.tls_client_key = p.display().to_string();
+                                                    self.draft.fhir.tls_client_key = p.display().to_string();
                                                 }
                                         });
                                         ui.end_row();
@@ -539,15 +610,15 @@ impl eframe::App for ConfigApp {
                                     };
                                     ui.colored_label(color, &self.fhir_echo_status);
                                 }
-                                ui.checkbox(&mut self.fhir.oauth_enabled, "OAuth 2.0 (client credentials)");
-                                if self.fhir.oauth_enabled {
+                                ui.checkbox(&mut self.draft.fhir.oauth_enabled, "OAuth 2.0 (client credentials)");
+                                if self.draft.fhir.oauth_enabled {
                                     egui::Grid::new("fhir_remote_oauth_grid")
                                         .num_columns(2)
                                         .spacing([12.0, 4.0])
                                         .show(ui, |ui| {
                                             ui.label("Token endpoint");
                                             ui.horizontal(|ui| {
-                                                ui.add(egui::TextEdit::singleline(&mut self.fhir.token_endpoint)
+                                                ui.add(egui::TextEdit::singleline(&mut self.draft.fhir.token_endpoint)
                                                     .hint_text("https://auth.example.com/oauth/token"));
                                                 if ui.button("Test connection").clicked() {
                                                     run_fhir_oauth_echo = true;
@@ -556,19 +627,19 @@ impl eframe::App for ConfigApp {
                                             ui.end_row();
                                             ui.label("TLS CA cert");
                                             ui.horizontal(|ui| {
-                                                ui.add(egui::TextEdit::singleline(&mut self.fhir.oauth_tls_ca_cert)
+                                                ui.add(egui::TextEdit::singleline(&mut self.draft.fhir.oauth_tls_ca_cert)
                                                     .hint_text("(optional, if OAuth server uses different CA)"));
                                                 if ui.small_button("…").clicked()
                                                     && let Some(p) = rfd::FileDialog::new().pick_file() {
-                                                        self.fhir.oauth_tls_ca_cert = p.display().to_string();
+                                                        self.draft.fhir.oauth_tls_ca_cert = p.display().to_string();
                                                     }
                                             });
                                             ui.end_row();
                                             ui.label("Client ID");
-                                            ui.text_edit_singleline(&mut self.fhir.client_id);
+                                            ui.text_edit_singleline(&mut self.draft.fhir.client_id);
                                             ui.end_row();
                                             ui.label("Client secret");
-                                            ui.add(egui::TextEdit::singleline(&mut self.fhir.client_secret)
+                                            ui.add(egui::TextEdit::singleline(&mut self.draft.fhir.client_secret)
                                                 .password(true));
                                             ui.end_row();
                                         });
@@ -591,15 +662,15 @@ impl eframe::App for ConfigApp {
                 // Archive backend only (mode 0): in gateway mode the frontend relays
                 // credentials to the backend instead of checking them, so there is no
                 // client list to configure. Any existing [auth] block stays untouched.
-                if self.backend.mode == 0 {
+                if self.draft.backend.mode == 0 {
                     ui.add_space(8.0);
                     ui.separator();
                     ui.heading("Authentication");
                     ui.separator();
-                    if let Some((idx, token)) = show_auth_panel(ui, &mut self.auth) {
+                    if let Some((idx, token)) = show_auth_panel(ui, &mut self.draft.auth) {
                         let hash = dicom_gateway::auth::hash_token(&token);
-                        let ae = self.auth.clients[idx].ae_title.clone();
-                        self.auth.clients[idx].token_hash = hash;
+                        let ae = self.draft.auth.clients[idx].ae_title.clone();
+                        self.draft.auth.clients[idx].token_hash = hash;
                         self.token_dialog = Some(TokenDialogState { ae_title: ae, token });
                     }
                 }

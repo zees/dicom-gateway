@@ -293,6 +293,9 @@ pub struct Config {
     pub log: LogConfig,
     #[serde(default)]
     pub observe: ObserveConfig,
+    /// Browser administration and observation UI.
+    #[serde(default)]
+    pub admin: AdminConfig,
     pub auth: Option<AuthConfig>,
     /// FHIR R4 integration — local server or push to external server.
     /// Only active when `backend.mode = "archive"`.
@@ -740,6 +743,171 @@ impl Default for ObserveConfig {
     }
 }
 
+// ── Admin UI ──────────────────────────────────────────────────────────────────
+
+/// One operator account for the browser administration UI.
+///
+/// Separate from `[auth]`: those are AE-title-scoped JWT clients that read and
+/// write *data*, these are people who administer the gateway. Conflating them
+/// would let a vendor's transfer credential reconfigure the instance.
+#[derive(Debug, Clone, Deserialize)]
+pub struct AdminUserConfig {
+    pub name: String,
+    /// argon2id PHC string, written by the password tooling — never a plaintext
+    /// password. An account whose hash is empty can never authenticate.
+    #[serde(default)]
+    pub password_hash: String,
+}
+
+/// Browser administration and observation UI, served by the instance itself.
+///
+/// Each instance serves its own UI on its own port, so several gateways sharing
+/// a deployment folder stay independently observable.
+#[derive(Debug, Clone, Deserialize)]
+pub struct AdminConfig {
+    /// Serve the UI at all. Off by default: an instance nobody asked to
+    /// administer from a browser opens no extra port.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Address to serve on. Loopback by default — reaching the UI across the
+    /// network is an explicit decision, and one that carries requirements (see
+    /// [`AdminConfig::listen_refusal`]).
+    #[serde(default = "default_admin_bind_addr")]
+    pub bind_addr: String,
+    /// TLS certificate for the admin listener. Deliberately independent of the
+    /// `[frontend]` material — see [`AdminConfig::tls_material`].
+    pub tls_cert: Option<PathBuf>,
+    /// Private key matching `tls_cert`.
+    pub tls_key: Option<PathBuf>,
+    /// TLS protocol versions for the admin listener. Defaults to TLS 1.3 only.
+    #[serde(default)]
+    pub tls_version_mode: FrontendTlsVersionMode,
+    /// Demand a client certificate on top of the session login, verified
+    /// against `[frontend] tls_client_ca`.
+    #[serde(default)]
+    pub require_client_cert: bool,
+    /// How long a login stays valid.
+    #[serde(default = "default_session_ttl_minutes")]
+    pub session_ttl_minutes: u64,
+    /// Permit the UI to write the configuration file.
+    #[serde(default = "default_true")]
+    pub allow_config_write: bool,
+    /// Permit the UI to ask the service to restart itself.
+    #[serde(default = "default_true")]
+    pub allow_restart: bool,
+    #[serde(default)]
+    pub users: Vec<AdminUserConfig>,
+}
+
+impl Default for AdminConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bind_addr: default_admin_bind_addr(),
+            tls_cert: None,
+            tls_key: None,
+            tls_version_mode: FrontendTlsVersionMode::default(),
+            require_client_cert: false,
+            session_ttl_minutes: default_session_ttl_minutes(),
+            allow_config_write: true,
+            allow_restart: true,
+            users: Vec::new(),
+        }
+    }
+}
+
+impl AdminConfig {
+    /// Parsed listen address, or the parse error.
+    pub fn socket_addr(&self) -> Result<std::net::SocketAddr> {
+        self.bind_addr
+            .parse()
+            .map_err(|e| anyhow!("Invalid [admin] bind_addr {:?}: {e}", self.bind_addr))
+    }
+
+    /// Certificate and key for the admin listener, or `None` for plain HTTP.
+    ///
+    /// Deliberately does **not** fall back to the `[frontend]` certificate.
+    /// Inheriting it would mean that merely enabling the UI on a TLS-configured
+    /// instance silently produced an HTTPS listener, leaving the operator to
+    /// guess the scheme — and guessing wrong answers a browser with a TLS alert
+    /// rendered as line noise. The scheme is now a direct consequence of
+    /// whether these two keys are set.
+    pub fn tls_material(&self) -> Option<(&Path, &Path)> {
+        match (&self.tls_cert, &self.tls_key) {
+            (Some(cert), Some(key)) => Some((cert.as_path(), key.as_path())),
+            _ => None,
+        }
+    }
+
+    /// URL scheme this listener answers on.
+    pub fn scheme(&self) -> &'static str {
+        if self.tls_material().is_some() { "https" } else { "http" }
+    }
+
+    /// URL to point a browser at, or `None` when the UI is switched off.
+    ///
+    /// A wildcard bind is an address to *listen* on, not one to *connect* to:
+    /// `http://0.0.0.0:8443` is refused outright by some browsers and resolved
+    /// unpredictably by others. Loopback is the one address a wildcard listener
+    /// is always reachable on from the machine running it, which is where the
+    /// tray offering this link also runs.
+    pub fn browse_url(&self) -> Option<String> {
+        if !self.enabled {
+            return None;
+        }
+        let addr = self.socket_addr().ok()?;
+        let host = match addr.ip() {
+            std::net::IpAddr::V4(ip) if ip.is_unspecified() => "127.0.0.1".to_string(),
+            std::net::IpAddr::V6(ip) if ip.is_unspecified() => "[::1]".to_string(),
+            std::net::IpAddr::V4(ip) => ip.to_string(),
+            // A literal IPv6 host in a URL has to be bracketed.
+            std::net::IpAddr::V6(ip) => format!("[{ip}]"),
+        };
+        Some(format!("{}://{host}:{}/", self.scheme(), addr.port()))
+    }
+
+    /// Why this listener must not be started, or `None` when it may be.
+    ///
+    /// Everything admin-related refuses the *listener*, never the gateway: a
+    /// typo in a UI setting must not take DICOM service off the air. The caller
+    /// logs the reason at ERROR and carries on serving.
+    ///
+    /// The payload behind this port is the same transfer metadata the observe
+    /// endpoint restricts to the owning user — study, series and SOP instance
+    /// UIDs, peer AE titles — so exposing it beyond loopback is gated on TLS
+    /// and on there being an account to authenticate against.
+    pub fn listen_refusal(&self) -> Option<String> {
+        if !self.enabled {
+            return None;
+        }
+
+        let addr = match self.socket_addr() {
+            Ok(addr) => addr,
+            Err(e) => return Some(e.to_string()),
+        };
+
+        if addr.ip().is_loopback() {
+            return None;
+        }
+
+        if self.tls_material().is_none() {
+            return Some(format!(
+                "[admin] bind_addr {addr} is not loopback, which requires TLS: set \
+                 admin.tls_cert and admin.tls_key"
+            ));
+        }
+
+        if self.users.iter().all(|u| u.password_hash.trim().is_empty()) {
+            return Some(format!(
+                "[admin] bind_addr {addr} is not loopback, which requires at least one \
+                 [[admin.users]] entry carrying a password_hash"
+            ));
+        }
+
+        None
+    }
+}
+
 // ── Defaults ──────────────────────────────────────────────────────────────────
 
 fn default_ae_title() -> String { "DICOM-GATEWAY".to_string() }
@@ -758,6 +926,8 @@ fn default_max_files() -> usize { 100 }
 fn default_true() -> bool { true }
 fn default_bind_addr() -> String { "0.0.0.0:8080".to_string() }
 fn default_dicomweb_path() -> String { "/dicomweb".to_string() }
+fn default_admin_bind_addr() -> String { "127.0.0.1:8443".to_string() }
+fn default_session_ttl_minutes() -> u64 { 60 }
 
 // ── Load & validate ───────────────────────────────────────────────────────────
 
@@ -809,6 +979,15 @@ pub fn resolve_paths(config: &mut Config, config_path: &Path) {
 
     if let Some(archive) = config.archive.as_mut() {
         archive.dir = resolve_against(&base, &archive.dir.clone());
+    }
+
+    // The admin certificate is instance-owned like the log directory, so it is
+    // anchored at the config rather than at the working directory.
+    if let Some(cert) = config.admin.tls_cert.clone() {
+        config.admin.tls_cert = Some(resolve_against(&base, &cert));
+    }
+    if let Some(key) = config.admin.tls_key.clone() {
+        config.admin.tls_key = Some(resolve_against(&base, &key));
     }
 }
 
@@ -948,6 +1127,250 @@ mod tests {
 
     fn parse(toml: &str) -> Config {
         toml::from_str(toml).expect("TOML parse failed")
+    }
+
+    // ── Admin UI ──────────────────────────────────────────────────────────────
+
+    #[test]
+    fn admin_ui_is_off_and_loopback_by_default() {
+        let cfg = parse("");
+        assert!(!cfg.admin.enabled);
+        assert_eq!(cfg.admin.bind_addr, "127.0.0.1:8443");
+        assert!(cfg.admin.socket_addr().unwrap().ip().is_loopback());
+        // A disabled UI refuses nothing; there is nothing to refuse.
+        assert!(cfg.admin.listen_refusal().is_none());
+    }
+
+    #[test]
+    fn a_disabled_admin_ui_offers_no_link() {
+        assert_eq!(parse("").admin.browse_url(), None);
+    }
+
+    #[test]
+    fn a_wildcard_bind_is_offered_as_a_loopback_link() {
+        // The regression this guards: offering `http://0.0.0.0:8443` to the
+        // desktop, which browsers either refuse or resolve unpredictably.
+        let v4 = parse(
+            r#"
+            [admin]
+            enabled = true
+            bind_addr = "0.0.0.0:8443"
+            "#,
+        );
+        assert_eq!(v4.admin.browse_url().as_deref(), Some("http://127.0.0.1:8443/"));
+
+        let v6 = parse(
+            r#"
+            [admin]
+            enabled = true
+            bind_addr = "[::]:8443"
+            "#,
+        );
+        assert_eq!(v6.admin.browse_url().as_deref(), Some("http://[::1]:8443/"));
+    }
+
+    #[test]
+    fn a_concrete_bind_is_offered_verbatim_and_follows_the_scheme() {
+        let plain = parse(
+            r#"
+            [admin]
+            enabled = true
+            bind_addr = "127.0.0.1:9000"
+            "#,
+        );
+        assert_eq!(plain.admin.browse_url().as_deref(), Some("http://127.0.0.1:9000/"));
+
+        // With TLS material the link must say https, or the operator meets the
+        // raw TLS alert bytes in the browser instead of a login page.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cert = dir.path().join("admin.pem");
+        let key = dir.path().join("admin.key");
+        std::fs::write(&cert, "x").expect("cert");
+        std::fs::write(&key, "x").expect("key");
+        let secure = parse(&format!(
+            r#"
+            [admin]
+            enabled = true
+            bind_addr = "10.0.0.5:8443"
+            tls_cert = "{}"
+            tls_key = "{}"
+            [[admin.users]]
+            name = "ops"
+            password_hash = "$argon2id$v=19$m=1,t=1,p=1$c2FsdA$hash"
+            "#,
+            cert.display(),
+            key.display()
+        ));
+        assert_eq!(secure.admin.browse_url().as_deref(), Some("https://10.0.0.5:8443/"));
+    }
+
+    #[test]
+    fn a_malformed_bind_addr_offers_no_link_rather_than_a_broken_one() {
+        let cfg = parse(
+            r#"
+            [admin]
+            enabled = true
+            bind_addr = "not-an-address"
+            "#,
+        );
+        assert_eq!(cfg.admin.browse_url(), None);
+    }
+
+    #[test]
+    fn admin_ui_on_loopback_needs_no_tls_or_accounts() {
+        let cfg = parse(
+            r#"
+            [admin]
+            enabled = true
+            bind_addr = "127.0.0.1:9000"
+            "#,
+        );
+        assert!(cfg.admin.listen_refusal().is_none());
+    }
+
+    #[test]
+    fn admin_ui_off_loopback_is_refused_without_tls() {
+        let cfg = parse(
+            r#"
+            # Frontend TLS is present and must not count: the admin listener
+            # needs material of its own before it may leave loopback.
+            [frontend]
+            tls_cert = "frontend.pem"
+            tls_key  = "frontend-key.pem"
+
+            [admin]
+            enabled = true
+            bind_addr = "0.0.0.0:9000"
+            "#,
+        );
+        let reason = cfg.admin.listen_refusal().expect("must refuse");
+        assert!(reason.contains("requires TLS"), "{reason}");
+    }
+
+    #[test]
+    fn admin_ui_off_loopback_is_refused_without_an_account() {
+        let cfg = parse(
+            r#"
+            [admin]
+            enabled = true
+            bind_addr = "192.168.1.10:9000"
+            tls_cert = "admin.pem"
+            tls_key  = "admin-key.pem"
+            "#,
+        );
+        let reason = cfg.admin.listen_refusal().expect("must refuse");
+        assert!(reason.contains("[[admin.users]]"), "{reason}");
+    }
+
+    /// With TLS and an account, a network-reachable admin port is allowed:
+    /// both gates the payload needs are in place.
+    #[test]
+    fn admin_ui_off_loopback_is_allowed_with_tls_and_an_account() {
+        let cfg = parse(
+            r#"
+            [admin]
+            enabled = true
+            bind_addr = "192.168.1.10:9000"
+            tls_cert = "admin.pem"
+            tls_key  = "admin-key.pem"
+
+            [[admin.users]]
+            name = "operator"
+            password_hash = "$argon2id$v=19$m=19456,t=2,p=1$c2FsdA$aGFzaA"
+            "#,
+        );
+        assert!(cfg.admin.listen_refusal().is_none());
+    }
+
+    /// Enabling the UI on an instance that already has frontend TLS must not
+    /// turn the admin port into HTTPS behind the operator's back: a browser
+    /// sent to `http://` on a TLS listener gets a TLS alert, which renders as
+    /// line noise rather than as any kind of diagnosis.
+    #[test]
+    fn admin_ui_does_not_inherit_the_frontend_certificate() {
+        let cfg = parse(
+            r#"
+            [frontend]
+            tls_cert = "frontend.pem"
+            tls_key  = "frontend-key.pem"
+
+            [admin]
+            enabled = true
+            "#,
+        );
+        assert!(cfg.admin.tls_material().is_none());
+        assert_eq!(cfg.admin.scheme(), "http");
+
+        let own = parse(
+            r#"
+            [frontend]
+            tls_cert = "frontend.pem"
+            tls_key  = "frontend-key.pem"
+
+            [admin]
+            enabled = true
+            tls_cert = "admin.pem"
+            tls_key  = "admin-key.pem"
+            "#,
+        );
+        let (cert, key) = own.admin.tls_material().expect("its own pair");
+        assert_eq!(cert, Path::new("admin.pem"));
+        assert_eq!(key, Path::new("admin-key.pem"));
+        assert_eq!(own.admin.scheme(), "https");
+    }
+
+    /// A half-configured pair is not TLS: one path without the other must not
+    /// silently produce a plaintext listener the operator believes is secured.
+    #[test]
+    fn admin_tls_needs_both_halves() {
+        let cfg = parse(
+            r#"
+            [admin]
+            enabled = true
+            tls_cert = "admin.pem"
+            "#,
+        );
+        assert!(cfg.admin.tls_material().is_none());
+        assert_eq!(cfg.admin.scheme(), "http");
+    }
+
+    #[test]
+    fn admin_certificate_is_anchored_at_the_config_file() {
+        let mut cfg = parse(
+            r#"
+            [admin]
+            enabled = true
+            tls_cert = "certs/admin.pem"
+            tls_key  = "certs/admin-key.pem"
+            "#,
+        );
+        resolve_paths(&mut cfg, Path::new("/srv/gateways/archive.toml"));
+        assert_eq!(
+            cfg.admin.tls_cert.as_deref(),
+            Some(Path::new("/srv/gateways/certs/admin.pem"))
+        );
+        assert_eq!(
+            cfg.admin.tls_key.as_deref(),
+            Some(Path::new("/srv/gateways/certs/admin-key.pem"))
+        );
+    }
+
+    #[test]
+    fn a_malformed_admin_bind_addr_refuses_the_listener_not_the_gateway() {
+        let cfg = parse(
+            r#"
+            [admin]
+            enabled = true
+            bind_addr = "not-an-address"
+            "#,
+        );
+        // `validate` says nothing about it: DICOM service must not depend on
+        // the UI being configured correctly.
+        let complaint = validate(&cfg).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(!complaint.contains("admin"), "{complaint}");
+        assert!(!complaint.contains("bind_addr"), "{complaint}");
+        let reason = cfg.admin.listen_refusal().expect("must refuse");
+        assert!(reason.contains("bind_addr"), "{reason}");
     }
 
     // ── Log rotation limits ───────────────────────────────────────────────────
