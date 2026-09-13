@@ -206,6 +206,9 @@ pub enum AssocOutcome {
     IdleTimeout,
     /// Established, then aborted because the caller is not in `allowed_callers`.
     Refused,
+    /// Turned away with A-ASSOCIATE-RJ (transient, local limit exceeded)
+    /// because `max_associations` or the per-peer cap was reached.
+    LimitReached,
     /// A-ASSOCIATE never completed (rejected, TLS failure, garbage).
     NegotiationFailed,
 }
@@ -218,6 +221,7 @@ impl AssocOutcome {
             AssocOutcome::Aborted => "aborted",
             AssocOutcome::IdleTimeout => "idle_timeout",
             AssocOutcome::Refused => "refused",
+            AssocOutcome::LimitReached => "limit_reached",
             AssocOutcome::NegotiationFailed => "negotiation_failed",
         }
     }
@@ -1033,7 +1037,7 @@ impl AssocStats {
             AssocOutcome::Released => self.released += 1,
             AssocOutcome::IdleTimeout => self.idle_timeout += 1,
             AssocOutcome::PeerAborted | AssocOutcome::Aborted => self.aborted += 1,
-            AssocOutcome::Refused | AssocOutcome::NegotiationFailed => {
+            AssocOutcome::Refused | AssocOutcome::LimitReached | AssocOutcome::NegotiationFailed => {
                 self.failed += 1;
                 return;
             }

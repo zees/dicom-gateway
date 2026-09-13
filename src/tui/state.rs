@@ -268,6 +268,12 @@ impl GatewayState {
 
     /// Register a new inbound DIMSE association. The returned guard removes the
     /// entry from the list when dropped.
+    /// An id from the association sequence for a connection turned away before
+    /// it became an association — recorded, but never listed as active.
+    pub fn refused_scp_assoc_id(&self) -> u64 {
+        self.next_id.fetch_add(1, Ordering::Relaxed)
+    }
+
     pub fn register_scp_assoc(self: &Arc<Self>, peer_addr: String) -> ScpAssocGuard {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         self.scp_assocs

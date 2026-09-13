@@ -73,6 +73,24 @@ pub const COMMON_STORAGE_SOP_CLASSES: &[&str] = &[
 
 // ─── Association establishment ────────────────────────────────────────────────
 
+// dicom-ul opens the socket itself, so Nagle is switched off once the
+// association is up; negotiation is a single PDU each way and cannot stall.
+// See `crate::dimse::disable_nagle`.
+
+fn without_nagle(
+    mut assoc: dicom_ul::ClientAssociation<TcpStream>,
+) -> dicom_ul::ClientAssociation<TcpStream> {
+    crate::dimse::disable_nagle(assoc.inner_stream());
+    assoc
+}
+
+fn without_nagle_tls(
+    mut assoc: dicom_ul::ClientAssociation<TlsStream>,
+) -> dicom_ul::ClientAssociation<TlsStream> {
+    crate::dimse::disable_nagle(&assoc.inner_stream().sock);
+    assoc
+}
+
 /// Open a new DIMSE association to the configured PACS and negotiate the
 /// presentation contexts needed for C-FIND operations.
 ///
@@ -98,6 +116,7 @@ pub fn establish_association(
         .with_presentation_context(STUDY_ROOT_FIND, vec![IMPLICIT_VR_LE, EXPLICIT_VR_LE]);
     if let Some(tok) = token { opts = opts.jwt(tok); }
     opts.establish(addr)
+        .map(without_nagle)
         .map_err(|e| GatewayError::Dimse(e.to_string()))
 }
 
@@ -135,6 +154,7 @@ pub fn establish_association_cget(
     if let Some(tok) = token { options = options.jwt(tok); }
     options
         .establish(addr)
+        .map(without_nagle)
         .map_err(|e| GatewayError::Dimse(e.to_string()))
 }
 
@@ -166,6 +186,7 @@ pub fn establish_association_tls(
         .server_name(server_name);
     if let Some(tok) = token { opts = opts.jwt(tok); }
     opts.establish_tls(addr)
+        .map(without_nagle_tls)
         .map_err(|e| GatewayError::Dimse(e.to_string()))
 }
 
@@ -194,6 +215,7 @@ pub fn establish_association_cmove(
         );
     if let Some(tok) = token { opts = opts.jwt(tok); }
     opts.establish(addr)
+        .map(without_nagle)
         .map_err(|e| GatewayError::Dimse(e.to_string()))
 }
 
@@ -227,6 +249,7 @@ pub fn establish_association_cmove_tls(
         .server_name(server_name);
     if let Some(tok) = token { opts = opts.jwt(tok); }
     opts.establish_tls(addr)
+        .map(without_nagle_tls)
         .map_err(|e| GatewayError::Dimse(e.to_string()))
 }
 
@@ -264,6 +287,7 @@ pub fn establish_association_cget_tls(
     if let Some(tok) = token { options = options.jwt(tok); }
     options
         .establish_tls(addr)
+        .map(without_nagle_tls)
         .map_err(|e| GatewayError::Dimse(e.to_string()))
 }
 
@@ -302,6 +326,7 @@ pub fn establish_association_cstore_tls(
     if let Some(tok) = token { options = options.jwt(tok); }
     options
         .establish_tls(addr)
+        .map(without_nagle_tls)
         .map_err(|e| GatewayError::Dimse(e.to_string()))
 }
 
@@ -336,6 +361,7 @@ pub fn establish_association_echo(
         .with_presentation_context(VERIFICATION_SOP_CLASS, vec![IMPLICIT_VR_LE, EXPLICIT_VR_LE]);
     if let Some(tok) = token { opts = opts.jwt(tok); }
     opts.establish(addr)
+        .map(without_nagle)
         .map_err(|e| GatewayError::Dimse(e.to_string()))
 }
 
@@ -365,6 +391,7 @@ pub fn establish_association_echo_tls(
         .server_name(server_name);
     if let Some(tok) = token { opts = opts.jwt(tok); }
     opts.establish_tls(addr)
+        .map(without_nagle_tls)
         .map_err(|e| GatewayError::Dimse(e.to_string()))
 }
 
@@ -402,5 +429,6 @@ pub fn establish_association_cstore(
     if let Some(tok) = token { options = options.jwt(tok); }
     options
         .establish(addr)
+        .map(without_nagle)
         .map_err(|e| GatewayError::Dimse(e.to_string()))
 }

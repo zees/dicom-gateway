@@ -699,6 +699,7 @@ const OUTCOME_LABELS = {
   peer_aborted: 'aborted by peer',
   idle_timeout: 'idle timeout',
   refused: 'refused',
+  limit_reached: 'refused: association limit',
   negotiation_failed: 'negotiation failed',
 };
 

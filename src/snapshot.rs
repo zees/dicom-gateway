@@ -332,8 +332,8 @@ pub struct AssocRecordDto {
     pub ops: u32,
     pub instances: u64,
     pub bytes: u64,
-    /// `released`, `peer_aborted`, `aborted`, `idle_timeout`, `refused` or
-    /// `negotiation_failed`.
+    /// `released`, `peer_aborted`, `aborted`, `idle_timeout`, `refused`,
+    /// `limit_reached` or `negotiation_failed`.
     pub outcome: String,
 }
 

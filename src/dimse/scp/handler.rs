@@ -29,12 +29,14 @@ use dicom_ul::{
         UserVariableItem,
     },
 };
+use tokio::sync::OwnedSemaphorePermit;
 use tracing::{debug, error, info, warn};
 
 use crate::{
     backend::Backend,
     config::{BackendMode, Config},
     dimse::auth::GatewayAccessControl,
+    limits::PeerSlot,
     perf::{AssocMeter, AssocOutcome, OpKind, OpMeter},
     tui::{ScpAssocGuard, ScpOp},
     tui::state::{SubscriptionEvent, TransferEntry, TransferProtocol},
@@ -59,12 +61,37 @@ use super::pdu::{AssocMessage, extract_transfer_uids, receive_message, send_comm
 
 // ── Entry point ───────────────────────────────────────────────────────────────
 
+/// The slots a connection was admitted with: a permit from the global
+/// `max_associations` pool and its peer's share.
+///
+/// Given back the moment the peer asks to release — before the A-RELEASE-RP
+/// goes out — so a client that opens its next association as soon as the
+/// release is confirmed never finds the old one still holding a slot. On
+/// every other way out they are given back when the handler returns.
+#[derive(Default)]
+pub struct Admission {
+    permit: Option<OwnedSemaphorePermit>,
+    peer_slot: Option<PeerSlot>,
+}
+
+impl Admission {
+    pub(crate) fn new(permit: OwnedSemaphorePermit, peer_slot: PeerSlot) -> Self {
+        Self { permit: Some(permit), peer_slot: Some(peer_slot) }
+    }
+
+    fn release(&mut self) {
+        self.permit = None;
+        self.peer_slot = None;
+    }
+}
+
 pub async fn handle_connection(
     socket: TcpStream,
     config: &Config,
     backend: &Backend,
     tls_config: Option<Arc<rustls::ServerConfig>>,
     guard: ScpAssocGuard,
+    admission: Admission,
 ) -> Result<()> {
     let peer = socket
         .peer_addr()
@@ -121,7 +148,7 @@ pub async fn handle_connection(
                 .map_err(|e| anyhow!("TLS association negotiation failed: {}", e))
         })?;
         let token = extract_jwt_from_assoc(&assoc);
-        return run_association(assoc, peer, peer_ip, config, backend, guard, token, &mut assoc_meter).await;
+        return run_association(assoc, peer, peer_ip, config, backend, guard, admission, token, &mut assoc_meter).await;
     }
 
     let assoc = tokio::task::block_in_place(|| {
@@ -129,7 +156,7 @@ pub async fn handle_connection(
             .map_err(|e| anyhow!("Association negotiation failed: {}", e))
     })?;
     let token = extract_jwt_from_assoc(&assoc);
-    run_association(assoc, peer, peer_ip, config, backend, guard, token, &mut assoc_meter).await
+    run_association(assoc, peer, peer_ip, config, backend, guard, admission, token, &mut assoc_meter).await
 }
 
 /// Role negotiation handler for the C-GET SCP association.
@@ -190,6 +217,7 @@ async fn run_association<S>(
     config: &Config,
     backend: &Backend,
     guard: ScpAssocGuard,
+    mut admission: Admission,
     token: Option<String>,
     assoc_meter: &mut AssocMeter,
 ) -> Result<()>
@@ -410,6 +438,7 @@ where
             AssocMessage::Release => {
                 info!(peer = %peer, "Association released");
                 assoc_meter.set_outcome(AssocOutcome::Released);
+                admission.release();
                 if let Err(e) = tokio::task::block_in_place(|| {
                     assoc.send(&Pdu::ReleaseRP).map_err(|e| anyhow!("Release response failed: {}", e))
                 }) {
@@ -451,7 +480,11 @@ fn is_idle_timeout(err: &anyhow::Error) -> bool {
     })
 }
 
-pub fn reject_connection(mut socket: TcpStream) {
+/// Turn a connection away at the association limit. The meter is recorded
+/// once the A-ASSOCIATE-RJ is out, so these show up in the Performance tab
+/// rather than only in the log.
+pub fn reject_connection(mut socket: TcpStream, mut assoc_meter: AssocMeter) {
+    assoc_meter.set_outcome(AssocOutcome::LimitReached);
     let peer = socket.peer_addr().map(|a| a.to_string()).unwrap_or_else(|_| "unknown".to_string());
     let rj = AssociationRJ {
         result: AssociationRJResult::Transient,
@@ -468,6 +501,8 @@ pub fn reject_connection(mut socket: TcpStream) {
 
 #[cfg(test)]
 mod tests {
+    use super::{reject_connection, Admission};
+    use crate::perf::AssocMeter;
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
 
@@ -580,8 +615,67 @@ mod tests {
         let (backend, _) = test_backend(true, vec![], false, vec![]);
         let gateway = test_gateway();
         let guard = gateway.register_scp_assoc("127.0.0.1:0".to_string());
-        handle_connection(stream, &test_config(), &backend, None, guard).await.unwrap();
+        handle_connection(stream, &test_config(), &backend, None, guard, Admission::default()).await.unwrap();
         scu.join().unwrap();
+    }
+
+    // ── Admission ────────────────────────────────────────────────────────────────
+
+    #[tokio::test(flavor = "multi_thread")]
+    // Only that the slots come back after a release. That they are back before
+    // the A-RELEASE-RP goes out is a sub-millisecond ordering this test cannot
+    // tell apart — the handler finishes too quickly either way.
+    async fn association_slots_are_given_back_when_the_association_is_released() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ip: std::net::IpAddr = [127, 0, 0, 1].into();
+        let pool = Arc::new(tokio::sync::Semaphore::new(1));
+        let peers = crate::limits::PeerLimiter::new(crate::config::PeerCap::Fixed(1));
+        let admission = Admission::new(
+            Arc::clone(&pool).try_acquire_owned().unwrap(),
+            peers.try_admit(ip).unwrap(),
+        );
+
+        let (client_pool, client_peers) = (Arc::clone(&pool), Arc::clone(&peers));
+        let scu = std::thread::spawn(move || {
+            let mut assoc = establish_association_echo(&scu_cfg(addr.port()), None).unwrap();
+            execute_cecho(&mut assoc, 1).unwrap();
+            assoc.release().unwrap();
+            (client_pool.available_permits(), client_peers.try_admit(ip).is_some())
+        });
+
+        let stream = tokio::task::spawn_blocking(move || listener.accept().unwrap().0)
+            .await.unwrap();
+        let (backend, _) = test_backend(true, vec![], false, vec![]);
+        let gateway = test_gateway();
+        let guard = gateway.register_scp_assoc("127.0.0.1:0".to_string());
+        handle_connection(stream, &test_config(), &backend, None, guard, admission).await.unwrap();
+        scu.join().unwrap();
+        assert_eq!(pool.available_permits(), 1, "global permit returned");
+        assert!(peers.try_admit(ip).is_some(), "peer slot returned");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_connection_turned_away_at_the_limit_is_recorded() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let scu = std::thread::spawn(move || {
+            establish_association_echo(&scu_cfg(addr.port()), None).is_err()
+        });
+
+        let stream = tokio::task::spawn_blocking(move || listener.accept().unwrap().0)
+            .await.unwrap();
+        let gateway = test_gateway();
+        let meter = AssocMeter::start(Arc::clone(&gateway.perf), 42, "127.0.0.1:1".into(), "archive");
+        tokio::task::spawn_blocking(move || reject_connection(stream, meter)).await.unwrap();
+        assert!(scu.join().unwrap(), "the client is rejected");
+
+        let report = gateway.perf.report(0, 0, 0);
+        assert_eq!(report.assocs.len(), 1);
+        let assoc = &report.assocs[0];
+        assert_eq!((assoc.assoc_id, assoc.outcome.as_str(), assoc.ops), (42, "limit_reached", 0));
+        assert!(assoc.setup_us.is_none());
+        assert_eq!(report.assoc_summary.total.failed, 1);
     }
 
     // ── C-FIND ───────────────────────────────────────────────────────────────────
@@ -609,7 +703,7 @@ mod tests {
         );
         let gateway = test_gateway();
         let guard = gateway.register_scp_assoc("127.0.0.1:0".to_string());
-        handle_connection(stream, &test_config(), &backend, None, guard).await.unwrap();
+        handle_connection(stream, &test_config(), &backend, None, guard, Admission::default()).await.unwrap();
         scu.join().unwrap();
     }
 
@@ -668,7 +762,7 @@ mod tests {
         let (backend, _) = test_backend(true, vec![], true, vec![]); // find_fail = true
         let gateway = test_gateway();
         let guard = gateway.register_scp_assoc("127.0.0.1:0".to_string());
-        handle_connection(stream, &test_config(), &backend, None, guard).await.unwrap();
+        handle_connection(stream, &test_config(), &backend, None, guard, Admission::default()).await.unwrap();
         scu.join().unwrap();
     }
 
@@ -698,7 +792,7 @@ mod tests {
         let (backend, store_calls) = test_backend(true, vec![], false, vec![]);
         let gateway = test_gateway();
         let guard = gateway.register_scp_assoc("127.0.0.1:0".to_string());
-        handle_connection(stream, &test_config(), &backend, None, guard).await.unwrap();
+        handle_connection(stream, &test_config(), &backend, None, guard, Admission::default()).await.unwrap();
         scu.join().unwrap();
 
         let calls = store_calls.lock().unwrap();
@@ -730,7 +824,7 @@ mod tests {
         let (backend, _) = test_backend(true, vec![], false, vec![]);
         let gateway = test_gateway();
         let guard = gateway.register_scp_assoc("127.0.0.1:0".to_string());
-        handle_connection(stream, &test_config(), &backend, None, guard).await.unwrap();
+        handle_connection(stream, &test_config(), &backend, None, guard, Admission::default()).await.unwrap();
         scu.join().unwrap();
 
         let report = gateway.perf.report(0, 0, 0);
@@ -890,7 +984,7 @@ mod tests {
         let (backend, _) = test_backend(true, vec![], false, vec![]);
         let gateway = test_gateway();
         let guard = gateway.register_scp_assoc("127.0.0.1:0".to_string());
-        handle_connection(stream, &test_config(), &backend, None, guard).await.unwrap();
+        handle_connection(stream, &test_config(), &backend, None, guard, Admission::default()).await.unwrap();
         scu.join().unwrap();
     }
 
@@ -910,7 +1004,7 @@ mod tests {
         let guard = gateway.register_scp_assoc("127.0.0.1:0".to_string());
         // Dest exists in config but retrieve is empty — gateway never connects to it.
         let cfg = config_with_dest("DEST-SCP", "127.0.0.1", 19999);
-        handle_connection(stream, &cfg, &backend, None, guard).await.unwrap();
+        handle_connection(stream, &cfg, &backend, None, guard, Admission::default()).await.unwrap();
         scu.join().unwrap();
     }
 
@@ -935,7 +1029,7 @@ mod tests {
         let gateway = test_gateway();
         let guard = gateway.register_scp_assoc("127.0.0.1:0".to_string());
         let cfg = config_with_dest("DEST-SCP", "127.0.0.1", dest_port);
-        handle_connection(stream, &cfg, &backend, None, guard).await.unwrap();
+        handle_connection(stream, &cfg, &backend, None, guard, Admission::default()).await.unwrap();
 
         scu.join().unwrap();
         dest_handle.join().unwrap();
@@ -962,7 +1056,7 @@ mod tests {
         let (backend, _) = test_backend(true, vec![], false, instances);
         let gateway = test_gateway();
         let guard = gateway.register_scp_assoc("127.0.0.1:0".to_string());
-        handle_connection(stream, &test_config(), &backend, None, guard).await.unwrap();
+        handle_connection(stream, &test_config(), &backend, None, guard, Admission::default()).await.unwrap();
 
         scu.join().unwrap();
         dest_handle.join().unwrap();
@@ -997,7 +1091,7 @@ mod tests {
             tls_client_cert: None,
             tls_client_key: None,
         }];
-        handle_connection(stream, &cfg, &backend, None, guard).await.unwrap();
+        handle_connection(stream, &cfg, &backend, None, guard, Admission::default()).await.unwrap();
         scu.join().unwrap();
     }
 
@@ -1040,7 +1134,7 @@ mod tests {
         let (backend, _) = test_backend(true, vec![], false, instances);
         let gateway = test_gateway();
         let guard = gateway.register_scp_assoc("127.0.0.1:0".to_string());
-        handle_connection(stream, &test_config(), &backend, None, guard).await.unwrap();
+        handle_connection(stream, &test_config(), &backend, None, guard, Admission::default()).await.unwrap();
         scu.join().unwrap();
     }
 
@@ -1080,7 +1174,7 @@ mod tests {
         let (backend, _) = test_backend(true, vec![], false, vec![]);
         let gateway = test_gateway();
         let guard = gateway.register_scp_assoc("127.0.0.1:0".to_string());
-        handle_connection(stream, &test_config(), &backend, None, guard).await.unwrap();
+        handle_connection(stream, &test_config(), &backend, None, guard, Admission::default()).await.unwrap();
 
         let scp_confirmed = scu.join().unwrap();
         assert!(
