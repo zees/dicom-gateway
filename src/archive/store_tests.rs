@@ -878,6 +878,43 @@ fn store_instance_writes_part10_and_reads_back_bare() {
 }
 
 #[test]
+fn open_instance_payload_leaves_large_files_on_disk_and_reads_small_ones() {
+    use crate::backend::Payload;
+    use dicom_transfer_syntax_registry::entries::EXPLICIT_VR_LITTLE_ENDIAN;
+
+    let (store, _dir) = open_temp();
+    let small_obj = minimal_dataset("sop.small", "1.2.3", "study.1", "series.1");
+    let mut small = Vec::new();
+    small_obj.write_dataset_with_ts(&mut small, &EXPLICIT_VR_LITTLE_ENDIAN.erased()).unwrap();
+    store.store_instance(&small, "1.2.840.10008.1.2.1", &minimal_meta("sop.small", "1.2.3", "study.1", "series.1")).unwrap();
+    let large: Vec<u8> = (0..(5 << 20)).map(|i| (i % 251) as u8).collect();
+    store.store_instance(&large, "1.2.840.10008.1.2", &minimal_meta("sop.large", "1.2.3", "study.1", "series.1")).unwrap();
+
+    let small_path = store.get_instance("sop.small").unwrap()[0].file_path.clone();
+    let payload = open_instance_payload(&small_path).unwrap();
+    assert!(matches!(payload, Payload::Memory(_)), "a small file is read whole");
+    assert_eq!(payload.bytes().unwrap(), small);
+
+    let large_path = store.get_instance("sop.large").unwrap()[0].file_path.clone();
+    let payload = open_instance_payload(&large_path).unwrap();
+    assert!(matches!(payload, Payload::File(_)), "a large file stays on disk");
+    assert_eq!(payload.len(), large.len() as u64, "only the dataset, not the Part-10 header");
+    assert_eq!(payload.bytes().unwrap(), large);
+}
+
+#[test]
+fn open_instance_payload_streams_a_large_legacy_bare_file_from_its_start() {
+    use crate::backend::Payload;
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("bare.dcm");
+    let data = vec![7u8; STREAM_FROM_FILE_MIN as usize + 10];
+    std::fs::write(&path, &data).unwrap();
+    let payload = open_instance_payload(&path).unwrap();
+    assert!(matches!(payload, Payload::File(_)));
+    assert_eq!(payload.len(), data.len() as u64);
+}
+
+#[test]
 fn reconcile_reads_transfer_syntax_from_part10_meta() {
     // A Part-10 file written by store_instance, then the DB is wiped: reconcile
     // must re-index it, reading the TS from the File Meta group (no inference).

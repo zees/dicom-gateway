@@ -33,7 +33,7 @@ use super::mapping::{cget_uids, query_level};
 use super::pdu::{
     decode_dataset, encode_dataset, extract_transfer_uids,
     find_presentation_context, receive_cstore_rsp,
-    send_command, send_data_chunked,
+    send_command,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -93,15 +93,24 @@ where
             Ok(i) => i,
             Err(e) => { error!(error = %e, "C-GET retrieve error"); failed += 1; continue; }
         };
-        let InstanceData { sop_class_uid, sop_instance_uid, transfer_syntax, bytes } = instance;
-        let (study_uid, series_uid) = extract_transfer_uids(&bytes, &transfer_syntax);
-        let size = bytes.len() as u64;
+        let InstanceData { sop_class_uid, sop_instance_uid, transfer_syntax, payload } = instance;
+        let (study_uid, series_uid) = match &payload {
+            crate::backend::Payload::Memory(bytes) => extract_transfer_uids(bytes, &transfer_syntax),
+            // Peeking at a file-backed dataset reads from disk.
+            crate::backend::Payload::File(_) => tokio::task::block_in_place(|| {
+                payload
+                    .head(super::pdu::TRANSFER_UID_PROBE)
+                    .map(|head| extract_transfer_uids(&head, &transfer_syntax))
+                    .unwrap_or_default()
+            }),
+        };
+        let size = payload.len();
         match tokio::task::block_in_place(|| {
             do_cstore_subop_raw(
                 assoc,
                 &sop_class_uid,
                 &sop_instance_uid,
-                bytes,
+                payload,
                 &transfer_syntax,
                 &mut next_msg_id,
                 meter,
@@ -154,14 +163,15 @@ where
     Ok(final_status)
 }
 
-/// Send one C-STORE sub-op using raw bytes, transcoding only if the stored
-/// transfer syntax differs from the negotiated one.
+/// Send one C-STORE sub-op, transcoding only if the stored transfer syntax
+/// differs from the negotiated one. A file-backed payload that needs no
+/// transcoding is read from its file as its PDVs are sent.
 /// Must be called inside block_in_place.
 fn do_cstore_subop_raw<S>(
     assoc: &mut ServerAssociation<S>,
     sop_class_uid: &str,
     sop_instance_uid: &str,
-    raw: bytes::Bytes,
+    raw: crate::backend::Payload,
     stored_ts: &str,
     next_msg_id: &mut u16,
     meter: &OpMeter,
@@ -173,11 +183,11 @@ where
     let (store_ctx_id, negotiated_ts) = find_presentation_context(assoc, sop_class_uid)
         .ok_or_else(|| anyhow!("No presentation context for SOP class {}", sop_class_uid))?;
 
-    let dataset_bytes = if stored_ts == negotiated_ts {
+    let dataset = if stored_ts == negotiated_ts {
         raw
     } else {
-        let object = decode_dataset(&raw, stored_ts)?;
-        encode_dataset(&object, &negotiated_ts)?.into()
+        let object = decode_dataset(&raw.bytes()?, stored_ts)?;
+        crate::backend::Payload::from(encode_dataset(&object, &negotiated_ts)?)
     };
 
     let msg_id = *next_msg_id;
@@ -187,13 +197,14 @@ where
     let send_max_pdu = assoc.requestor_max_pdu_length();
 
     debug!(sop_instance = %sop_instance_uid, ctx_id = store_ctx_id,
-           ts = %negotiated_ts, bytes = dataset_bytes.len(), "Sending C-STORE-RQ");
+           ts = %negotiated_ts, bytes = dataset.len(), "Sending C-STORE-RQ");
 
     // Transcoding above is the gateway's own work; only the exchange with the
-    // requester counts as delivery.
+    // requester counts as delivery — including reads of a file-backed dataset,
+    // which happen as it is sent.
     let status = meter.delivery(|| -> Result<u16> {
         send_command(assoc, store_ctx_id, store_cmd)?;
-        send_data_chunked(assoc, store_ctx_id, dataset_bytes, send_max_pdu as usize)?;
+        super::pdu::send_payload_chunked(assoc, store_ctx_id, &dataset, send_max_pdu as usize)?;
         receive_cstore_rsp(assoc)
     })?;
     debug!(status, "C-STORE-RSP received");

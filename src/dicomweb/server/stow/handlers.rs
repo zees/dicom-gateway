@@ -82,7 +82,10 @@ async fn parse_instances(
         let data = parse_part(part)
             .map_err(|e| GatewayError::DicomParse(format!("Not a valid DICOM file: {e}")))?;
         let (study_instance_uid, series_instance_uid) =
-            extract_transfer_uids(&data.bytes, &data.transfer_syntax);
+            extract_transfer_uids(
+                &data.payload.head(crate::dimse::scp::pdu::TRANSFER_UID_PROBE).unwrap_or_default(),
+                &data.transfer_syntax,
+            );
 
         instances.push(StowInstance { data, study_instance_uid, series_instance_uid });
     }
@@ -153,7 +156,7 @@ pub async fn store_instances(
             Ok(()) => {
                 info!(sop_instance = %data.sop_instance_uid, "STOW-RS: stored instance");
                 meter.instance(&data.sop_class_uid, &data.sop_instance_uid);
-                meter.bytes(data.bytes.len() as u64);
+                meter.bytes(data.payload.len());
                 state.gateway.emit_subscription_event(SubscriptionEvent {
                     study_uid:  study_instance_uid.clone(),
                     series_uid: series_instance_uid.clone(),

@@ -27,6 +27,7 @@ use std::io::Cursor;
 use std::path::Path;
 
 use super::metadata::extract_instance_metadata;
+use crate::backend::{FileSlice, Payload};
 
 /// Reduce a UID to a filesystem-safe directory/file name component.
 pub(super) fn sanitize_uid(uid: &str) -> String {
@@ -50,15 +51,55 @@ fn parse_part10_header(bytes: &[u8]) -> Option<(String, usize)> {
 /// Read a stored archive file and return just the bare dataset bytes (the
 /// in-message representation the retrieval paths expect). Part-10 files are
 /// unwrapped via a zero-copy slice; legacy bare files are returned unchanged.
+#[cfg(test)]
 pub fn read_instance_bytes(path: &Path) -> Result<bytes::Bytes> {
     let bytes = bytes::Bytes::from(
         std::fs::read(path)
             .with_context(|| format!("Cannot read archive file: {}", path.display()))?,
     );
-    Ok(match parse_part10_header(&bytes) {
+    Ok(unwrap_part10(bytes))
+}
+
+fn unwrap_part10(bytes: bytes::Bytes) -> bytes::Bytes {
+    match parse_part10_header(&bytes) {
         Some((_, offset)) => bytes.slice(offset..),
         None => bytes,
-    })
+    }
+}
+
+/// Stored files at least this large are sent from the file as they are read,
+/// instead of being read into memory first.
+pub const STREAM_FROM_FILE_MIN: u64 = 4 << 20;
+
+/// Leading bytes read to find where the dataset starts. A File Meta group is
+/// a few hundred bytes; one larger than this falls back to a whole read.
+const HEADER_PROBE: usize = 64 << 10;
+
+/// Open a stored archive file as the payload of a retrieve.
+///
+/// A small file is read whole, as before: one read, and the memory is freed
+/// once it is sent. A large one stays in the file — only the header is read to
+/// find the dataset — and is read chunk by chunk while it is sent, so a
+/// retrieve of big RT Doses neither holds them in memory nor waits for the
+/// whole read before the first byte goes out.
+pub fn open_instance_payload(path: &Path) -> Result<Payload> {
+    let context = || format!("Cannot read archive file: {}", path.display());
+    let file = std::fs::File::open(path).with_context(context)?;
+    let size = file.metadata().with_context(context)?.len();
+    let whole = FileSlice::new(file, 0, size);
+    if size < STREAM_FROM_FILE_MIN {
+        return Ok(Payload::Memory(unwrap_part10(whole.read(0, size as usize).with_context(context)?)));
+    }
+    let head = whole.read(0, HEADER_PROBE).with_context(context)?;
+    let offset = match parse_part10_header(&head) {
+        Some((_, offset)) => offset as u64,
+        // Part-10, but its File Meta group does not fit in the probe.
+        None if head.len() >= 132 && &head[128..132] == b"DICM" => {
+            return Ok(Payload::Memory(unwrap_part10(whole.read(0, size as usize).with_context(context)?)));
+        }
+        None => 0, // legacy bare dataset
+    };
+    Ok(Payload::File(whole.tail(offset)))
 }
 
 /// Sparse read of the indexed attributes only (stops before PixelData,

@@ -54,7 +54,7 @@ pub(crate) fn parse_part(data: bytes::Bytes) -> Result<InstanceData> {
         sop_instance_uid: meta.media_storage_sop_instance_uid().to_string(),
         transfer_syntax: meta.transfer_syntax().to_string(),
         // Zero-copy view past the preamble + meta group.
-        bytes: data.slice(dataset_start..),
+        payload: data.slice(dataset_start..).into(),
     })
 }
 
@@ -129,7 +129,7 @@ mod tests {
         let instance = parse_part(part.into()).unwrap();
         assert_eq!(instance.sop_instance_uid, "1.2.3.4");
         assert!(!expected.is_empty());
-        assert_eq!(instance.bytes, expected);
+        assert_eq!(instance.payload.bytes().unwrap(), expected);
     }
 
     #[test]
@@ -154,16 +154,16 @@ mod tests {
             sop_class_uid: "1.2.840.10008.5.1.4.1.1.481.2".to_string(),
             sop_instance_uid: "9.8.7".to_string(),
             transfer_syntax: "1.2.840.10008.1.2".to_string(),
-            bytes: bytes::Bytes::from_static(b"raw_dataset_payload"),
+            payload: bytes::Bytes::from_static(b"raw_dataset_payload").into(),
         };
         let mut part = instance_part10_header(&instance).unwrap();
-        part.extend_from_slice(&instance.bytes);
+        part.extend_from_slice(&instance.payload.bytes().unwrap());
 
         let parsed = parse_part(part.into()).unwrap();
         assert_eq!(parsed.sop_class_uid, instance.sop_class_uid);
         assert_eq!(parsed.sop_instance_uid, instance.sop_instance_uid);
         assert_eq!(parsed.transfer_syntax, instance.transfer_syntax);
-        assert_eq!(parsed.bytes, instance.bytes);
+        assert_eq!(parsed.payload.bytes().unwrap(), instance.payload.bytes().unwrap());
     }
 
     pub(super) fn make_dicom_part(sop_class_uid: &str, sop_instance_uid: &str) -> Vec<u8> {

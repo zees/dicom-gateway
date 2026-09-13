@@ -206,6 +206,37 @@ async fn wado_retrieve_study_empty_returns_no_content() {
     handle.abort();
 }
 
+/// A file-backed payload (a large instance from the archive) is streamed into
+/// the response from its file, byte for byte.
+#[tokio::test]
+async fn wado_streams_a_file_backed_payload() {
+    use std::io::Write;
+
+    let dataset: Vec<u8> = (0..(3 << 20) + 7).map(|i| (i % 251) as u8).collect();
+    let mut tmp = tempfile::NamedTempFile::new().unwrap();
+    tmp.write_all(b"PART10-HEADER-STANDIN").unwrap();
+    tmp.write_all(&dataset).unwrap();
+    let file = std::fs::File::open(tmp.path()).unwrap();
+    let payload = crate::backend::Payload::File(crate::backend::FileSlice::new(file, 21, dataset.len() as u64));
+    let instances = vec![InstanceData {
+        sop_class_uid: CT_STORAGE.to_string(),
+        sop_instance_uid: "1.2.3.4.5".to_string(),
+        transfer_syntax: IMPLICIT_VR_LE.to_string(),
+        payload,
+    }];
+    let (base, handle, _) = start_test_server(true, vec![], instances).await;
+    let resp = client()
+        .get(format!("{base}/dicomweb/studies/1.2.3/series/1.2.3.4/instances/1.2.3.4.5"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    let body = resp.bytes().await.unwrap();
+    assert!(body.ends_with(b"--\r\n"), "response must be complete");
+    assert!(memchr::memmem::find(&body, &dataset).is_some(), "dataset must be in the body verbatim");
+    handle.abort();
+}
+
 #[tokio::test]
 async fn wado_retrieve_instance_returns_multipart_response() {
     let dataset: &[u8] = b"raw_dataset_bytes_marker";
@@ -213,7 +244,7 @@ async fn wado_retrieve_instance_returns_multipart_response() {
         sop_class_uid: CT_STORAGE.to_string(),
         sop_instance_uid: "1.2.3.4.5".to_string(),
         transfer_syntax: IMPLICIT_VR_LE.to_string(),
-        bytes: dataset.to_vec().into(),
+        payload: dataset.to_vec().into(),
     }];
     let (base, handle, _) = start_test_server(true, vec![], instances).await;
     let resp = client()
@@ -580,7 +611,7 @@ async fn stow_preserves_original_transfer_syntax_and_bytes() {
     let calls = store_calls.lock().unwrap();
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].transfer_syntax, IMPLICIT_VR_LE, "original TS must be preserved");
-    assert_eq!(calls[0].bytes, expected_dataset, "dataset must pass through verbatim");
+    assert_eq!(calls[0].payload.bytes().unwrap(), expected_dataset, "dataset must pass through verbatim");
     handle.abort();
 }
 
@@ -600,7 +631,7 @@ async fn wado_streams_first_part_before_backend_completes() {
         sop_class_uid: CT_STORAGE.to_string(),
         sop_instance_uid: uid.to_string(),
         transfer_syntax: IMPLICIT_VR_LE.to_string(),
-        bytes: bytes::Bytes::from_static(payload),
+        payload: bytes::Bytes::from_static(payload).into(),
     };
 
     tokio::spawn(async move {

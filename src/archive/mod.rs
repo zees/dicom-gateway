@@ -59,7 +59,9 @@ pub use cfind::{cfind_to_archive_filters, requested_tags};
 pub use changes::{start_change_recorder_task, ChangeRow};
 pub use metadata::extract_instance_metadata;
 pub(crate) use metadata::ARCHIVE_INDEXED_TAGS;
-pub use part10::read_instance_bytes;
+pub use part10::open_instance_payload;
+#[cfg(test)]
+pub use part10::{read_instance_bytes, STREAM_FROM_FILE_MIN};
 pub use delete::DeleteScope;
 pub use retrieve::ScopeColumn;
 pub use ingest::PendingRow;

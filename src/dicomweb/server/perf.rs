@@ -267,7 +267,7 @@ mod tests {
                 sop_class_uid: "1.2.840.10008.5.1.4.1.1.2".to_string(),
                 sop_instance_uid: "1.2.3.4.100".to_string(),
                 transfer_syntax: "1.2.840.10008.1.2".to_string(),
-                bytes: Default::default(),
+                payload: Default::default(),
             }])),
             store_calls: Arc::new(Mutex::new(Vec::new())),
             retrieve_stream: Arc::new(Mutex::new(None)),

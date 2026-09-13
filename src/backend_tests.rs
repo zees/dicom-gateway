@@ -65,7 +65,7 @@ fn minimal_instance() -> InstanceData {
         sop_class_uid: "1.2.840.10008.5.1.4.1.1.2".to_string(),
         sop_instance_uid: "1.2.3.4.5".to_string(),
         transfer_syntax: "1.2.840.10008.1.2".to_string(),
-        bytes: bytes.into(),
+        payload: bytes.into(),
     }
 }
 
@@ -115,7 +115,7 @@ async fn local_archive_store_then_retrieve_by_study_uid() {
     // exact bare dataset bytes and transfer syntax that were stored (the message
     // representation), i.e. the wrap-on-write / strip-on-read is lossless.
     assert_eq!(instance.transfer_syntax, original.transfer_syntax);
-    assert_eq!(instance.bytes, original.bytes);
+    assert_eq!(instance.payload.bytes().unwrap(), original.payload.bytes().unwrap());
     assert!(rx.recv().await.is_none());
 }
 
@@ -541,7 +541,7 @@ async fn dimse_backend_store_batch_uses_one_association() {
             sop_class_uid: CT_STORAGE.to_string(),
             sop_instance_uid: format!("1.2.3.4.{i}"),
             transfer_syntax: IMPLICIT_VR_LE.to_string(),
-            bytes: Default::default(),
+            payload: Default::default(),
         })
         .collect();
 
@@ -579,7 +579,7 @@ async fn archive_store_batch_partial_failure_keeps_good_rows() {
             sop_class_uid: "1.2.840.10008.5.1.4.1.1.2".to_string(),
             sop_instance_uid: sop_uid.to_string(),
             transfer_syntax: "1.2.840.10008.1.2".to_string(),
-            bytes: bytes.into(),
+            payload: bytes.into(),
         }
     }
 

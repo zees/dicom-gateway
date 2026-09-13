@@ -189,7 +189,7 @@ async fn push_stow(
                     info!(sop = %sop, "execute_push: delivered via STOW-RS");
                     result.completed += 1;
                     meter.instance(&data.sop_class_uid, &sop);
-                    meter.bytes(data.bytes.len() as u64);
+                    meter.bytes(data.payload.len());
                     meter.first();
                 }
                 Err(e) => {
@@ -407,7 +407,17 @@ fn push_dimse_one<S: Read + Write + CloseSocket>(
     let sop_class = data.sop_class_uid;
     let sop_inst  = data.sop_instance_uid.clone();
     let data_ts   = data.transfer_syntax;
-    let raw_bytes = data.bytes;
+    let raw_bytes = match data.payload.bytes() {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            warn!(error = %e, sop = %sop_inst, "execute_push: cannot read instance");
+            result.failed += 1;
+            result.failed_uids.push(sop_inst);
+            result.remaining = result.remaining.saturating_sub(1);
+            on_progress(result.clone());
+            return;
+        }
+    };
 
     // Extract study / series UIDs for TUI display (best-effort, early-stop read).
     let (study_uid, series_uid) = extract_transfer_uids(&raw_bytes, &data_ts);
@@ -575,7 +585,7 @@ mod tests {
             sop_class_uid: CT_STORAGE.to_string(),
             sop_instance_uid: sop_uid.to_string(),
             transfer_syntax: IMPLICIT_VR_LE.to_string(),
-            bytes: Default::default(),
+            payload: Default::default(),
         }
     }
 

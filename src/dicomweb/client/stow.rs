@@ -70,7 +70,7 @@ impl StowClient {
     /// Store a DICOM instance via STOW-RS.
     pub async fn store_instance(&self, instance: &InstanceData, token: Option<&str>) -> Result<()> {
         let url = format!("{}/studies", self.base_url);
-        info!(method = "POST", url = %url, bytes = instance.bytes.len(), "STOW-RS request");
+        info!(method = "POST", url = %url, bytes = instance.payload.len(), "STOW-RS request");
 
         // Prologue chunk: part headers + preamble + DICM magic + file meta.
         let mut prologue =
@@ -78,14 +78,13 @@ impl StowClient {
         prologue.extend_from_slice(&instance_part10_header(instance)?);
         let epilogue = format!("\r\n--{BOUNDARY}--\r\n").into_bytes();
 
-        // Stream the three chunks; the dataset Bytes chunk shares its buffer
-        // with the caller (no copy of the instance payload).
-        let chunks: Vec<Result<Bytes, std::convert::Infallible>> = vec![
-            Ok(prologue.into()),
-            Ok(instance.bytes.clone()),
-            Ok(epilogue.into()),
-        ];
-        let body = reqwest::Body::wrap_stream(futures_util::stream::iter(chunks));
+        // Stream the part: an in-memory dataset shares its buffer with the
+        // caller, a file-backed one is read as it is sent — no copy either way.
+        use futures_util::StreamExt as _;
+        let chunks = futures_util::stream::iter([Ok::<Bytes, std::io::Error>(prologue.into())])
+            .chain(instance.payload.stream())
+            .chain(futures_util::stream::iter([Ok(Bytes::from(epilogue))]));
+        let body = reqwest::Body::wrap_stream(chunks);
 
         let mut req = self
             .client
@@ -135,7 +134,7 @@ mod tests {
             sop_class_uid: "1.2.840.10008.5.1.4.1.1.2".to_string(),
             sop_instance_uid: "1.2.3.4.5".to_string(),
             transfer_syntax: "1.2.840.10008.1.2.1".to_string(),
-            bytes: Bytes::from_static(b"fake_dataset_bytes"),
+            payload: Bytes::from_static(b"fake_dataset_bytes").into(),
         }
     }
 

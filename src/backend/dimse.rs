@@ -47,7 +47,7 @@ impl From<CGetResult> for InstanceData {
             sop_class_uid: r.sop_class_uid,
             sop_instance_uid: r.sop_instance_uid,
             transfer_syntax: r.transfer_syntax_uid,
-            bytes: r.dataset_bytes.into(),
+            payload: r.dataset_bytes.into(),
         }
     }
 }
@@ -254,16 +254,19 @@ where S: Read + Write + CloseSocket, ClientAssociation<S>: SyncAssociation<S>
             .or_else(|| find_pc_for_abstract_syntax(&assoc, &instance.sop_class_uid));
         let outcome = match pc_id {
             None => Err(anyhow!("No presentation context for {}", instance.sop_class_uid)),
-            Some(pc_id) => execute_cstore(
-                &mut assoc,
-                pc_id,
-                &instance.sop_class_uid,
-                &instance.sop_instance_uid,
-                instance.bytes,
-                (idx as u16).wrapping_add(1),
-                None,
-            )
-            .map_err(anyhow::Error::from),
+            Some(pc_id) => match instance.payload.bytes() {
+                Err(e) => Err(anyhow!("Cannot read instance {}: {e}", instance.sop_instance_uid)),
+                Ok(bytes) => execute_cstore(
+                    &mut assoc,
+                    pc_id,
+                    &instance.sop_class_uid,
+                    &instance.sop_instance_uid,
+                    bytes,
+                    (idx as u16).wrapping_add(1),
+                    None,
+                )
+                .map_err(anyhow::Error::from),
+            },
         };
         outcomes.push(outcome);
     }
@@ -284,10 +287,11 @@ pub(super) async fn store(
         instance.sop_class_uid.clone(),
         instance.transfer_syntax.clone(),
     )];
-    let bytes = instance.bytes.clone();
+    let payload = instance.payload.clone();
     let sop_class = instance.sop_class_uid.clone();
     let sop_instance = instance.sop_instance_uid.clone();
     tokio::task::spawn_blocking(move || -> Result<()> {
+        let bytes = payload.bytes()?;
         if cfg.use_tls_enabled() {
             do_cstore_single(establish_association_cstore_tls(&cfg, &sop_classes, tok.as_deref())?, &sop_class, &sop_instance, bytes)
         } else {

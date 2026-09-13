@@ -97,6 +97,8 @@ pub(super) async fn retrieve(
     // Phase 2: Stream file reads over a bounded channel. The sender
     // pauses when the receiver is not consuming, bounding peak memory
     // to a small number of in-flight instances regardless of study size.
+    // Large files are only opened here; their bytes are read while they are
+    // sent, which the operation counts as delivery.
     let (tx, rx) = mpsc::channel(4);
     let timing = phases.clone();
     phases.spawn_detached(move || {
@@ -105,12 +107,12 @@ pub(super) async fn retrieve(
             // bytes the message paths expect (legacy bare files pass
             // through unchanged).
             let result = timing
-                .file(|| crate::archive::read_instance_bytes(&si.file_path))
-                .map(|bytes| InstanceData {
+                .file(|| crate::archive::open_instance_payload(&si.file_path))
+                .map(|payload| InstanceData {
                     sop_class_uid: si.sop_class_uid,
                     sop_instance_uid: si.sop_instance_uid,
                     transfer_syntax: si.transfer_syntax,
-                    bytes,
+                    payload,
                 });
             timing.handoff();
             if tx.blocking_send(result).is_err() {
@@ -191,8 +193,9 @@ pub(super) async fn store_batch(
         let prepared: Vec<Result<PendingRow>> = items
             .iter()
             .map(|instance| {
+                let bytes = instance.payload.bytes()?;
                 let obj = read_sparse_dataset(
-                    &instance.bytes,
+                    &bytes,
                     &instance.transfer_syntax,
                     ARCHIVE_INDEXED_TAGS,
                     TAG_TREATMENT_SITE,
@@ -200,7 +203,7 @@ pub(super) async fn store_batch(
                 .map_err(|e| anyhow!("Failed to decode dataset: {e}"))?;
                 let meta = extract_instance_metadata(&obj)?;
                 let file_path = timing.file(|| {
-                    store.write_instance_file(&instance.bytes, &instance.transfer_syntax, &meta)
+                    store.write_instance_file(&bytes, &instance.transfer_syntax, &meta)
                 })?;
                 Ok(PendingRow {
                     file_path,
@@ -238,12 +241,13 @@ pub(super) async fn store(
     use crate::dimse::scp::pdu::read_sparse_dataset;
 
     let store = Arc::clone(store);
-    let bytes = instance.bytes.clone();
+    let payload = instance.payload.clone();
     let ts = instance.transfer_syntax.clone();
     let phases = ArchivePhases::current();
     let timing = phases.clone();
     phases
         .spawn_blocking(move || -> Result<()> {
+            let bytes = payload.bytes()?;
             // Sparse read: only the indexed attributes are materialized; the
             // scan stops before PixelData, so indexing costs the header region
             // of the dataset, not the instance size.

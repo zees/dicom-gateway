@@ -253,6 +253,53 @@ where
     Ok(())
 }
 
+/// Leading bytes of a file-backed dataset read to find its Study and Series
+/// Instance UIDs; both sit near the start of a dataset.
+pub(crate) const TRANSFER_UID_PROBE: usize = 1 << 20;
+
+/// [`send_data_chunked`] for a payload that may still be in its file. The file
+/// is read a block at a time and cut into PDVs as they go out, so a
+/// file-backed instance never sits in memory whole.
+pub(super) fn send_payload_chunked<S>(
+    assoc: &mut ServerAssociation<S>,
+    ctx_id: u8,
+    payload: &crate::backend::Payload,
+    max_pdu_length: usize,
+) -> Result<()>
+where
+    S: Read + Write + CloseSocket,
+    ServerAssociation<S>: SyncAssociation<S>,
+{
+    let file = match payload {
+        crate::backend::Payload::Memory(bytes) => {
+            return send_data_chunked(assoc, ctx_id, bytes.clone(), max_pdu_length);
+        }
+        crate::backend::Payload::File(file) => file,
+    };
+    let chunk_size = max_pdu_length.saturating_sub(6).max(512);
+    let total = file.len();
+    if total == 0 {
+        return send_data(assoc, ctx_id, vec![]);
+    }
+    let mut pos = 0u64;
+    while pos < total {
+        let block = file
+            .read_vec(pos, crate::backend::FILE_CHUNK.max(chunk_size))
+            .map_err(|e| anyhow!("Failed to read instance file: {e}"))?;
+        pos += block.len() as u64;
+        let mut pdvs = block.chunks(chunk_size).peekable();
+        while let Some(pdv) = pdvs.next() {
+            let is_last = pos == total && pdvs.peek().is_none();
+            assoc.send(&Pdu::PData { data: vec![PDataValue {
+                presentation_context_id: ctx_id, value_type: PDataValueType::Data,
+                is_last, data: pdv.to_vec(),
+            }] }).map_err(|e| anyhow!("Failed to send data PDV chunk: {}", e))?;
+        }
+    }
+    debug!(ctx_id, total_bytes = total, "Sent chunked data PDVs from file");
+    Ok(())
+}
+
 // ── Dataset codec ─────────────────────────────────────────────────────────────
 
 pub(crate) fn decode_dataset(data: &[u8], ts_uid: &str) -> Result<InMemDicomObject> {

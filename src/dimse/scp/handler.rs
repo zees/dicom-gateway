@@ -1022,8 +1022,8 @@ mod tests {
 
         let stream = tokio::task::spawn_blocking(move || listener.accept().unwrap().0).await.unwrap();
         let instances = vec![
-            InstanceData { sop_class_uid: CT_STORAGE.to_string(), sop_instance_uid: "1.2.3.4.100".to_string(), transfer_syntax: IMPLICIT_VR_LE.to_string(), bytes: Default::default() },
-            InstanceData { sop_class_uid: CT_STORAGE.to_string(), sop_instance_uid: "1.2.3.4.101".to_string(), transfer_syntax: IMPLICIT_VR_LE.to_string(), bytes: Default::default() },
+            InstanceData { sop_class_uid: CT_STORAGE.to_string(), sop_instance_uid: "1.2.3.4.100".to_string(), transfer_syntax: IMPLICIT_VR_LE.to_string(), payload: Default::default() },
+            InstanceData { sop_class_uid: CT_STORAGE.to_string(), sop_instance_uid: "1.2.3.4.101".to_string(), transfer_syntax: IMPLICIT_VR_LE.to_string(), payload: Default::default() },
         ];
         let (backend, _) = test_backend(true, vec![], false, instances);
         let gateway = test_gateway();
@@ -1051,7 +1051,7 @@ mod tests {
 
         let stream = tokio::task::spawn_blocking(move || listener.accept().unwrap().0).await.unwrap();
         let instances = vec![
-            InstanceData { sop_class_uid: CT_STORAGE.to_string(), sop_instance_uid: "1.2.3.4.200".to_string(), transfer_syntax: IMPLICIT_VR_LE.to_string(), bytes: Default::default() },
+            InstanceData { sop_class_uid: CT_STORAGE.to_string(), sop_instance_uid: "1.2.3.4.200".to_string(), transfer_syntax: IMPLICIT_VR_LE.to_string(), payload: Default::default() },
         ];
         let (backend, _) = test_backend(true, vec![], false, instances);
         let gateway = test_gateway();
@@ -1075,7 +1075,7 @@ mod tests {
 
         let stream = tokio::task::spawn_blocking(move || listener.accept().unwrap().0).await.unwrap();
         let instances = vec![
-            InstanceData { sop_class_uid: CT_STORAGE.to_string(), sop_instance_uid: "1.2.3.4.300".to_string(), transfer_syntax: IMPLICIT_VR_LE.to_string(), bytes: Default::default() },
+            InstanceData { sop_class_uid: CT_STORAGE.to_string(), sop_instance_uid: "1.2.3.4.300".to_string(), transfer_syntax: IMPLICIT_VR_LE.to_string(), payload: Default::default() },
         ];
         let (backend, _) = test_backend(true, vec![], false, instances);
         let gateway = test_gateway();
@@ -1122,15 +1122,68 @@ mod tests {
                 sop_class_uid: CT_STORAGE.to_string(),
                 sop_instance_uid: "1.2.3.4.100".to_string(),
                 transfer_syntax: IMPLICIT_VR_LE.to_string(),
-                bytes: Default::default(), // empty dataset — handler passes raw bytes when TS matches
+                payload: Default::default(), // empty dataset — handler passes raw bytes when TS matches
             },
             InstanceData {
                 sop_class_uid: CT_STORAGE.to_string(),
                 sop_instance_uid: "1.2.3.4.101".to_string(),
                 transfer_syntax: IMPLICIT_VR_LE.to_string(),
-                bytes: Default::default(),
+                payload: Default::default(),
             },
         ];
+        let (backend, _) = test_backend(true, vec![], false, instances);
+        let gateway = test_gateway();
+        let guard = gateway.register_scp_assoc("127.0.0.1:0".to_string());
+        handle_connection(stream, &test_config(), &backend, None, guard, Admission::default()).await.unwrap();
+        scu.join().unwrap();
+    }
+
+    /// A file-backed payload (a large instance from the archive) reaches the
+    /// SCU byte for byte, across read-block and PDV boundaries.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cget_handler_streams_a_file_backed_payload() {
+        use dicom_core::{DataElement, PrimitiveValue, Tag, VR};
+        use dicom_transfer_syntax_registry::entries::EXPLICIT_VR_LITTLE_ENDIAN;
+        use std::io::Write;
+
+        let mut obj = InMemDicomObject::new_empty();
+        obj.put(DataElement::new(Tag(0x0008, 0x0018), VR::UI, PrimitiveValue::from("1.2.3.4.100")));
+        let pixels: Vec<u8> = (0..1_600_000u32).map(|i| (i % 251) as u8).collect();
+        obj.put(DataElement::new(Tag(0x7FE0, 0x0010), VR::OB, PrimitiveValue::from(pixels)));
+        let mut dataset = Vec::new();
+        obj.write_dataset_with_ts(&mut dataset, &EXPLICIT_VR_LITTLE_ENDIAN.erased()).unwrap();
+        assert!(dataset.len() > crate::backend::FILE_CHUNK, "must span more than one read block");
+
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        tmp.write_all(b"HEADER").unwrap();
+        tmp.write_all(&dataset).unwrap();
+        let file = std::fs::File::open(tmp.path()).unwrap();
+        let payload = crate::backend::Payload::File(crate::backend::FileSlice::new(file, 6, dataset.len() as u64));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let expected = dataset.clone();
+        let scu = std::thread::spawn(move || {
+            let mut assoc = establish_association_cget(&scu_cfg(addr.port()), None).unwrap();
+            let pc_id = find_study_root_get_pc(&assoc).unwrap();
+            let id = crate::dimse::scu::encode::encode_identifier_dataset(&[
+                (0x0008, 0x0052, crate::dimse::scu::encode::encode_str("STUDY")),
+                (0x0020, 0x000D, crate::dimse::scu::encode::encode_uid("1.2.3")),
+            ]);
+            let results = execute_cget(&mut assoc, pc_id, 1, id).unwrap();
+            assert_eq!(results.len(), 1);
+            assert!(results[0].dataset_bytes[..] == expected[..], "dataset must arrive byte for byte");
+            let _ = assoc.release();
+        });
+
+        let stream = tokio::task::spawn_blocking(move || listener.accept().unwrap().0)
+            .await.unwrap();
+        let instances = vec![InstanceData {
+            sop_class_uid: CT_STORAGE.to_string(),
+            sop_instance_uid: "1.2.3.4.100".to_string(),
+            transfer_syntax: "1.2.840.10008.1.2.1".to_string(),
+            payload,
+        }];
         let (backend, _) = test_backend(true, vec![], false, instances);
         let gateway = test_gateway();
         let guard = gateway.register_scp_assoc("127.0.0.1:0".to_string());

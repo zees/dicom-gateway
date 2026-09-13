@@ -25,6 +25,9 @@ pub mod tls;
 mod archive;
 mod dicomweb;
 mod dimse;
+mod payload;
+
+pub use payload::{FileSlice, Payload, FILE_CHUNK};
 
 use crate::{
     archive::ArchiveStore,
@@ -49,17 +52,18 @@ pub enum InstanceId {
     Instance { study_uid: String, series_uid: String, sop_uid: String },
 }
 
-/// A single DICOM instance as raw bytes with its key identifiers.
+/// A single DICOM instance with its key identifiers.
 ///
-/// `bytes` holds the bare dataset (no preamble / file meta group) encoded in
-/// `transfer_syntax`. It is a reference-counted [`bytes::Bytes`], so cloning
-/// an instance or handing its payload to another task never copies the data.
+/// `payload` holds the bare dataset (no preamble / file meta group) encoded in
+/// `transfer_syntax`: in memory, or — for a large instance from the archive —
+/// still in its file, read as it is sent. Cloning an instance or handing its
+/// payload to another task never copies the data.
 #[derive(Clone)]
 pub struct InstanceData {
     pub sop_class_uid: String,
     pub sop_instance_uid: String,
     pub transfer_syntax: String,
-    pub bytes: bytes::Bytes,
+    pub payload: Payload,
 }
 
 // ── SEND-RS types ──────────────────────────────────────────────────────────────
