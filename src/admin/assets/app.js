@@ -703,6 +703,110 @@ function setTabAvailable(name, available) {
   if (!available && tab.classList.contains('current')) selectTab('Overview');
 }
 
+// ── Resizable columns ───────────────────────────────────────────────────────
+//
+// A handle sits on the border between two headings, and dragging it moves that
+// border. One column is marked `data-flex` and takes whatever width is left;
+// dragging a border next to it resizes the fixed column on the other side, so
+// the flexible one never needs a width of its own. Widths are remembered per
+// browser — they are a matter of taste, not of this gateway's state.
+
+const MIN_COLUMN = 48;
+// Never squeeze the flexible column below this; it holds the UID.
+const MIN_FLEX_COLUMN = 140;
+
+function loadWidths(key) {
+  try {
+    return JSON.parse(localStorage.getItem(key) || '{}') || {};
+  } catch (_) {
+    return {};
+  }
+}
+
+function saveWidths(key, widths) {
+  try {
+    localStorage.setItem(key, JSON.stringify(widths));
+  } catch (_) {
+    // Storage blocked or full: the widths simply do not survive a reload.
+  }
+}
+
+function makeResizable(table, storageKey) {
+  const cols = Array.from(table.querySelectorAll('colgroup col'));
+  const heads = Array.from(table.tHead.rows[0].cells);
+  const flex = cols.findIndex((col) => 'flex' in col.dataset);
+
+  const saved = loadWidths(storageKey);
+  cols.forEach((col, i) => {
+    const width = saved[col.dataset.col];
+    if (i !== flex && Number.isFinite(width)) col.style.width = `${width}px`;
+  });
+
+  const remember = () => {
+    const widths = {};
+    cols.forEach((col, i) => {
+      if (i !== flex && col.style.width.endsWith('px')) {
+        widths[col.dataset.col] = parseInt(col.style.width, 10);
+      }
+    });
+    saveWidths(storageKey, widths);
+  };
+
+  // No handle after the last heading: its right edge is the table's.
+  heads.slice(0, -1).forEach((th, border) => {
+    const handle = el('span', 'col-resize');
+    handle.title = 'Drag to resize · double-click to reset';
+    th.appendChild(handle);
+
+    handle.addEventListener('pointerdown', (ev) => {
+      if (ev.button !== 0) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+
+      // The border between `border` and `border + 1`: move whichever side is
+      // not the flexible column. Growing the right-hand column means dragging
+      // left, hence the sign.
+      const target = border === flex ? border + 1 : border;
+      const sign = target === border ? 1 : -1;
+      const col = cols[target];
+
+      const startX = ev.clientX;
+      const startWidth = heads[target].getBoundingClientRect().width;
+      const flexWidth = flex >= 0 ? heads[flex].getBoundingClientRect().width : Infinity;
+      const maxWidth = startWidth + Math.max(0, flexWidth - MIN_FLEX_COLUMN);
+
+      handle.setPointerCapture(ev.pointerId);
+      handle.classList.add('active');
+      table.classList.add('resizing');
+
+      const move = (e) => {
+        const width = startWidth + sign * (e.clientX - startX);
+        col.style.width = `${Math.round(Math.min(maxWidth, Math.max(MIN_COLUMN, width)))}px`;
+      };
+      const end = () => {
+        handle.removeEventListener('pointermove', move);
+        handle.classList.remove('active');
+        table.classList.remove('resizing');
+        remember();
+      };
+      handle.addEventListener('pointermove', move);
+      handle.addEventListener('pointerup', end, { once: true });
+      handle.addEventListener('pointercancel', end, { once: true });
+    });
+
+    // Clearing the inline width hands the column back to the stylesheet's
+    // default, which is where the defaults live.
+    handle.addEventListener('dblclick', (ev) => {
+      ev.stopPropagation();
+      for (const col of cols) col.style.width = '';
+      saveWidths(storageKey, {});
+    });
+
+    // A click that ends a drag must not reach anything listening on the table.
+    handle.addEventListener('click', (ev) => ev.stopPropagation());
+  });
+}
+
 // ── Wiring ──────────────────────────────────────────────────────────────────
 
 function init() {
@@ -724,6 +828,8 @@ function init() {
       if (!tab.disabled) selectTab(tab.dataset.tab);
     });
   }
+
+  makeResizable(document.getElementById('transfer-table'), 'dicom-gateway.transfer-columns');
 
   document.getElementById('transfer-table').addEventListener('click', (ev) => {
     const row = ev.target.closest('tr[data-key]');

@@ -65,10 +65,23 @@
         </select>
       </span>
     </h2>
-    <table class="grid transfers" id="transfer-table">
+    <div class="table-scroll">
+    <table class="grid transfers resizable" id="transfer-table">
+      <!-- Widths live on the columns, not the cells: the table is laid out
+           from these alone, so a narrow column cannot be squeezed to an
+           ellipsis by a long UID, and a drag handle has one thing to change.
+           The defaults are in style.css — the page's CSP refuses inline style
+           attributes. The SOP instance column takes what is left. -->
+      <colgroup>
+        <col data-col="time">
+        <col data-col="dir">
+        <col data-col="uid" data-flex>
+        <col data-col="peer">
+      </colgroup>
       <thead><tr><th>Time</th><th>Dir</th><th>SOP instance</th><th>Peer</th></tr></thead>
       <tbody><tr class="empty"><td colspan="4">no transfers yet</td></tr></tbody>
     </table>
+    </div>
   </section>
 
   <!-- ── Associations ─────────────────────────────────────────────────── -->

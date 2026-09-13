@@ -268,8 +268,73 @@ button:hover { border-color: var(--accent); }
 .transfers tbody tr { cursor: pointer; }
 .transfers tbody tr:hover:not(.empty) { background: var(--bg); }
 
-.grid .col-time { width: 96px; }
-.grid .col-peer { width: 30%; }
+/* ── Resizable columns ──────────────────────────────────────────────────── */
+
+/* Laid out from the <colgroup> alone. Under automatic layout every cell's
+   `max-width: 0` let the browser shrink Time and Dir to ellipses to make room
+   for the UID; fixed layout makes the column widths the only authority. */
+.grid.resizable {
+  table-layout: fixed;
+}
+
+/* Default widths. Here rather than on the <col> elements because the CSP has
+   no 'unsafe-inline' for styles, so a style attribute in the markup would be
+   dropped without a word. A dragged width is set from script, which the CSP
+   does allow, and overrides these. */
+.transfers col[data-col="time"] { width: 124px; }
+.transfers col[data-col="dir"]  { width: 76px; }
+.transfers col[data-col="peer"] { width: 28%; }
+
+/* Wide enough for the longest value, so resizing a column never has to be the
+   way to read one — it is for when you want the room somewhere else. */
+.grid .col-time,
+.grid .col-dir {
+  text-overflow: clip;
+}
+
+/* A column dragged wider than the panel scrolls the table, not the page. */
+.table-scroll {
+  overflow-x: auto;
+}
+
+.grid.resizable th {
+  position: relative;
+}
+
+/* Straddles the border between two headings: easy to hit, and drawn as a thin
+   rule so it reads as the column edge rather than as a control of its own. */
+.col-resize {
+  position: absolute;
+  top: 0;
+  right: -5px;
+  bottom: 0;
+  width: 10px;
+  cursor: col-resize;
+  touch-action: none;
+  z-index: 1;
+}
+
+.col-resize::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  bottom: 6px;
+  left: 4px;
+  width: 2px;
+  border-radius: 1px;
+  background: var(--border);
+}
+
+.col-resize:hover::after,
+.grid.resizing .col-resize.active::after {
+  background: var(--accent);
+}
+
+.grid.resizing,
+.grid.resizing * {
+  cursor: col-resize;
+  user-select: none;
+}
 
 /* ── Log ─────────────────────────────────────────────────────────────────── */
 
@@ -874,7 +939,7 @@ button.primary {
 
 /* ── Transfer directions ─────────────────────────────────────────────────── */
 
-.grid .col-dir { width: 62px; white-space: nowrap; }
+.grid .col-dir { white-space: nowrap; }
 .col-dir.incoming { color: var(--ok); }
 .col-dir.outgoing { color: var(--accent); }
 

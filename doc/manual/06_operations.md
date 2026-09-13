@@ -34,7 +34,7 @@ The page is organised in tabs:
 | Tab | Shows |
 |---|---|
 | Overview | The instance's shape: frontends on the left, the backend on the right, connected by the routes between them. Live counters sit in each box. |
-| Transfers | The last 200 instances in each direction, merged into one list newest-first, filterable to one direction. Click a row for the UIDs and peer. |
+| Transfers | The last 200 instances in each direction, merged into one list newest-first, filterable to one direction. Click a row for the UIDs and peer. Drag a column edge in the heading to resize it; double-click the edge to reset. |
 | Associations | Open DIMSE associations with their current command and age. |
 | Log | The in-memory log ring, filterable by level. |
 | TLS | The frontend certificate — greyed out when none is configured. |
