@@ -26,8 +26,10 @@ mod archive;
 mod dicomweb;
 mod dimse;
 mod payload;
+mod readahead;
 
 pub use payload::{FileSlice, Payload, FILE_CHUNK};
+pub(crate) use readahead::ReadAheadBudget;
 
 use crate::{
     archive::ArchiveStore,

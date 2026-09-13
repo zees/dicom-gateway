@@ -309,11 +309,11 @@ fn handle_store_association(
                 let last_data_pdv_was_last = data.iter().rfind(|p| p.value_type == PDataValueType::Data)
                     .is_some_and(|p| p.is_last);
 
-                if !last_data_pdv_was_last {
-                    match collect_data_pdus(assoc) {
-                        Ok(more) => dataset_bytes.extend(more),
-                        Err(e) => { warn!("C-MOVE SCP: data collect error: {e}"); continue; }
-                    }
+                if !last_data_pdv_was_last
+                    && let Err(e) = collect_data_pdus(assoc, &mut dataset_bytes)
+                {
+                    warn!("C-MOVE SCP: data collect error: {e}");
+                    continue;
                 }
 
                 let ts_uid = assoc
@@ -355,9 +355,12 @@ fn handle_store_association(
     true
 }
 
-/// Collect remaining Data PDVs from a `ServerAssociation` until `is_last = true`.
-fn collect_data_pdus(assoc: &mut ServerAssociation<TcpStream>) -> std::io::Result<Vec<u8>> {
-    let mut buf = Vec::new();
+/// Append the remaining Data PDVs from a `ServerAssociation` to `buf` until
+/// `is_last = true`.
+///
+/// Appending to the caller's buffer, rather than returning a second one to be
+/// copied in, keeps a large instance in memory once while it arrives.
+fn collect_data_pdus(assoc: &mut ServerAssociation<TcpStream>, buf: &mut Vec<u8>) -> std::io::Result<()> {
     loop {
         match assoc.receive().map_err(|e| std::io::Error::other(e.to_string()))? {
             Pdu::PData { data } => {
@@ -365,7 +368,7 @@ fn collect_data_pdus(assoc: &mut ServerAssociation<TcpStream>) -> std::io::Resul
                     if pdv.value_type == PDataValueType::Data {
                         buf.extend_from_slice(&pdv.data);
                         if pdv.is_last {
-                            return Ok(buf);
+                            return Ok(());
                         }
                     }
                 }

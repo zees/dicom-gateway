@@ -129,6 +129,9 @@ impl WadoClient {
         // Channel depth of 4: the downloader can stay up to 4 instances ahead
         // of the C-STORE sender, hiding download latency behind DIMSE round-trips.
         let (tx, rx) = mpsc::channel(4);
+        // Caps the read-ahead in bytes as well as instances, so a series of
+        // large objects is not held four deep while the consumer sends.
+        let budget = crate::backend::ReadAheadBudget::new();
 
         tokio::spawn(async move {
             let mut stream = resp.bytes_stream();
@@ -149,6 +152,7 @@ impl WadoClient {
                             match parser.try_extract() {
                                 PartResult::Part(data) => {
                                     count += 1;
+                                    let data = budget.admit(data).await;
                                     if tx.send(parse_part(data)).await.is_err() {
                                         return; // C-GET handler dropped the receiver
                                     }

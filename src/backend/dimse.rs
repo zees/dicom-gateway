@@ -142,9 +142,22 @@ pub(super) async fn retrieve(
     // throttles the PACS via DIMSE flow control. Errors (association setup,
     // mid-transfer failures) are delivered as channel items.
     let (tx, rx) = mpsc::channel(4);
+    // The channel depth is in instances; the budget also caps it in bytes, so
+    // a series of large RT Doses is not held four deep.
+    let budget = super::ReadAheadBudget::new();
     tokio::task::spawn_blocking(move || {
         let _permit = permit; // connection cap held for the whole transfer
-        let mut forward = |r: CGetResult| tx.blocking_send(Ok(r.into())).is_ok();
+        let mut forward = |r: CGetResult| {
+            let CGetResult { sop_class_uid, sop_instance_uid, transfer_syntax_uid, dataset_bytes } = r;
+            let dataset = budget.admit_blocking(dataset_bytes.into());
+            tx.blocking_send(Ok(InstanceData {
+                sop_class_uid,
+                sop_instance_uid,
+                transfer_syntax: transfer_syntax_uid,
+                payload: dataset.into(),
+            }))
+            .is_ok()
+        };
         let outcome: Result<()> = (|| {
             match &cfg.retrieve_method {
                 RetrieveMethod::CGet => {
