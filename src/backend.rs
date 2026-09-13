@@ -168,6 +168,18 @@ impl Backend {
         }
     }
 
+    /// Whether this backend relays to another server, so that its failures are
+    /// that server's rather than the gateway's own
+    /// (see [`GatewayError::from_backend`](crate::error::GatewayError::from_backend)).
+    pub fn is_relay(&self) -> bool {
+        match self {
+            Backend::DicomWeb { .. } | Backend::Dimse { .. } => true,
+            Backend::LocalArchive(_) => false,
+            #[cfg(test)]
+            Backend::Test { .. } => true,
+        }
+    }
+
     /// Credential to present to the backend for this operation.
     ///
     /// A client that authenticated for itself keeps its own identity: its token

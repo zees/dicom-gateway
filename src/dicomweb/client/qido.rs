@@ -58,7 +58,7 @@ impl QidoClient {
         let matches = self
             .get_qido_results(&url, qido_filters(filters), include_fields, token)
             .await
-            .map_err(|e| anyhow!("QIDO-RS studies query failed: {}", e))?;
+            .map_err(|e| query_failed("studies", e))?;
         self.log_response(&url, matches.len());
         Ok(matches)
     }
@@ -103,7 +103,7 @@ impl QidoClient {
         let matches = self
             .get_qido_results(&url, request_filters, include_fields, token)
             .await
-            .map_err(|e| anyhow!("QIDO-RS series query failed: {}", e))?;
+            .map_err(|e| query_failed("series", e))?;
         self.log_response(&url, matches.len());
         Ok(matches)
     }
@@ -149,7 +149,7 @@ impl QidoClient {
         let matches = self
             .get_qido_results(&url, request_filters, include_fields, token)
             .await
-            .map_err(|e| anyhow!("QIDO-RS instances query failed: {}", e))?;
+            .map_err(|e| query_failed("instances", e))?;
         self.log_response(&url, matches.len());
         Ok(matches)
     }
@@ -174,11 +174,8 @@ impl QidoClient {
         }
         let resp = super::retry::send_retrying(req)
             .await
-            .map_err(|e| anyhow!("QIDO-RS request failed: {}", e))?;
-
-        if !resp.status().is_success() {
-            return Err(anyhow!("QIDO-RS returned status {}", resp.status()));
-        }
+            .map_err(|e| super::request_failed("QIDO-RS", e))?;
+        super::check_status("QIDO-RS", &resp)?;
 
         let payload = resp
             .json::<Vec<serde_json::Value>>()
@@ -217,6 +214,16 @@ impl QidoClient {
             "QIDO-RS response: {} match(es)",
             count
         );
+    }
+}
+
+/// Prefix a query failure with its level, unless it is already a classified
+/// backend error (busy, timed out) — rewrapping as text would lose that.
+fn query_failed(level: &str, e: anyhow::Error) -> anyhow::Error {
+    if e.is::<crate::error::GatewayError>() {
+        e
+    } else {
+        anyhow!("QIDO-RS {level} query failed: {e}")
     }
 }
 

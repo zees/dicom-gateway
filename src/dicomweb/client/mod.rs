@@ -16,8 +16,36 @@ mod retry;
 pub mod stow;
 pub mod wado;
 
+use anyhow::anyhow;
+use reqwest::StatusCode;
+
 use crate::backend::tls::{self, OutboundTlsPaths};
 use crate::config::DicomWebConfig;
+use crate::error::GatewayError;
+
+/// A request that got no response. A timeout is the server being slow (504 at
+/// the frontend); anything else is reported as the server failing.
+fn request_failed(what: &str, e: reqwest::Error) -> anyhow::Error {
+    if e.is_timeout() {
+        GatewayError::BackendTimeout(format!("{what} request: {e}")).into()
+    } else {
+        anyhow!("{what} request failed: {e}")
+    }
+}
+
+/// Fail on a non-success response. A server still busy once the retries in
+/// [`retry`] ran out is reported as busy, so the frontend can pass the back-off
+/// on to its own client.
+fn check_status(what: &str, resp: &reqwest::Response) -> anyhow::Result<()> {
+    let status = resp.status();
+    if status.is_success() {
+        return Ok(());
+    }
+    if status == StatusCode::SERVICE_UNAVAILABLE || status == StatusCode::TOO_MANY_REQUESTS {
+        return Err(GatewayError::BackendBusy(format!("{what} {} returned status {status}", resp.url())).into());
+    }
+    Err(anyhow!("{what} returned status {status}"))
+}
 
 /// Build the HTTP client for a DICOMweb backend.
 ///

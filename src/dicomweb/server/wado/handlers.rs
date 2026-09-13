@@ -77,7 +77,7 @@ async fn retrieve_response(
         Ok(rx) => rx,
         Err(e) => {
             error!(error = %e, "WADO-RS retrieve failed");
-            return GatewayError::Config(e.to_string()).into_response();
+            return GatewayError::from_backend(e, state.backend.is_relay()).into_response();
         }
     };
 
@@ -86,7 +86,7 @@ async fn retrieve_response(
         None => return StatusCode::NO_CONTENT.into_response(),
         Some(Err(e)) => {
             error!(error = %e, "WADO-RS retrieve failed");
-            return GatewayError::Config(e.to_string()).into_response();
+            return GatewayError::from_backend(e, state.backend.is_relay()).into_response();
         }
         Some(Ok(instance)) => instance,
     };

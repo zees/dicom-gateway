@@ -152,6 +152,25 @@ fn association_rejected_at_the_limit_is_retried_until_accepted() {
 }
 
 #[test]
+fn a_peer_that_hangs_up_is_not_reported_as_a_tls_mismatch() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let scp = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut rq = [0u8; 16384];
+        let _ = stream.read(&mut rq); // the A-ASSOCIATE-RQ, then close without answering
+    });
+
+    let err = match establish_association(&mock_cfg(addr.port()), None) {
+        Ok(_) => panic!("no association without an answer"),
+        Err(e) => e,
+    };
+    scp.join().expect("SCP panic");
+    assert!(!err.to_string().contains("TLS not enabled"), "{err}");
+}
+
+#[test]
 fn permanent_rejection_is_not_retried() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();

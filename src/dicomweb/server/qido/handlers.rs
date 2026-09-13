@@ -72,7 +72,7 @@ async fn run_cfind(
     let objects = meter
         .backend(state.backend.find(&query, token.as_deref()))
         .await
-        .map_err(|e| GatewayError::Config(e.to_string()))?;
+        .map_err(|e| GatewayError::from_backend(e, state.backend.is_relay()))?;
     meter.instances(objects.len() as u64);
     Ok(objects)
 }

@@ -23,6 +23,7 @@ use dicom_ul::ClientAssociation;
 use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 
 use crate::config::{aet_implied_port, DimseClientConfig, RetrieveMethod};
+use crate::error::GatewayError;
 use crate::dimse::scu::{
     cfind::{execute_cfind, find_study_root_pc},
     cget::{execute_cget_with, find_study_root_get_pc, CGetResult},
@@ -70,11 +71,11 @@ async fn acquire_permit(
     match config.acquire_timeout() {
         Some(limit) => tokio::time::timeout(limit, acquire)
             .await
-            .map_err(|_| anyhow!(
-                "timed out after {}s waiting for an outbound DIMSE association                  (all {} in use)",
+            .map_err(|_| anyhow::Error::new(GatewayError::BackendBusy(format!(
+                "no outbound DIMSE association free after {}s (all {} in use)",
                 limit.as_secs(),
                 config.max_connections,
-            ))?
+            ))))?
             .map_err(|e| anyhow!("connection semaphore closed: {e}")),
         None => acquire.await.map_err(|e| anyhow!("connection semaphore closed: {e}")),
     }

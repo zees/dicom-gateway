@@ -26,6 +26,28 @@ async fn start_test_server(
         store_calls: Arc::clone(&store_calls),
         retrieve_stream: Arc::new(Mutex::new(None)),
     };
+    let (base_url, handle) = start_server_with(backend).await;
+    (base_url, handle, store_calls)
+}
+
+/// A test backend whose find fails and whose first retrieve yields `first`.
+fn failing_backend(first: Option<anyhow::Result<InstanceData>>) -> Backend {
+    let stream = first.map(|item| {
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        tx.try_send(item).unwrap();
+        rx
+    });
+    Backend::Test {
+        echo_ok: true,
+        find_result: Arc::new(Mutex::new(vec![])),
+        find_fail: true,
+        retrieve_result: Arc::new(Mutex::new(vec![])),
+        store_calls: Arc::new(Mutex::new(vec![])),
+        retrieve_stream: Arc::new(Mutex::new(stream)),
+    }
+}
+
+async fn start_server_with(backend: Backend) -> (String, tokio::task::JoinHandle<()>) {
     let gateway = GatewayState::new(GatewayConfig {
         config_name: "test".to_string(),
         dimse_scp: None,
@@ -57,7 +79,7 @@ async fn start_test_server(
         .unwrap();
     });
 
-    (base_url, handle, store_calls)
+    (base_url, handle)
 }
 
 fn client() -> reqwest::Client {
@@ -100,6 +122,29 @@ async fn qido_studies_returns_json_array_with_results() {
     assert_eq!(resp.status().as_u16(), 200);
     let body: serde_json::Value = resp.json().await.unwrap();
     assert_eq!(body.as_array().unwrap().len(), 2);
+    handle.abort();
+}
+
+#[tokio::test]
+async fn qido_relay_backend_failure_is_a_bad_gateway() {
+    let (base, handle) = start_server_with(failing_backend(None)).await;
+    let resp = client().get(format!("{base}/dicomweb/studies")).send().await.unwrap();
+    assert_eq!(resp.status().as_u16(), 502);
+    assert!(!resp.text().await.unwrap().contains("Configuration error"));
+    handle.abort();
+}
+
+#[tokio::test]
+async fn wado_busy_backend_is_service_unavailable_with_retry_after() {
+    let busy = Err(crate::error::GatewayError::BackendBusy("all 10 in use".into()).into());
+    let (base, handle) = start_server_with(failing_backend(Some(busy))).await;
+    let resp = client()
+        .get(format!("{base}/dicomweb/studies/1.2.3/series/1.2.3.4/instances/1.2.3.4.5"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 503);
+    assert_eq!(resp.headers().get("retry-after").unwrap(), "1");
     handle.abort();
 }
 

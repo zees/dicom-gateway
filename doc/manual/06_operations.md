@@ -230,6 +230,21 @@ Returns `200 OK` with a JSON status object when the backend is reachable, or `50
 
 ---
 
+## Error responses
+
+When the backend cannot serve a DICOMweb request (QIDO-RS, WADO-RS), the status says why, and the body carries the underlying error message:
+
+| Status | Meaning |
+|---|---|
+| `502 Bad Gateway` | The server the gateway relays to failed or could not be reached: a PACS refusing the connection, a DIMSE failure, an unexpected status from a DICOMweb server. |
+| `503 Service Unavailable` | The backend is busy for now: the outbound connection pool stayed full for `acquire_timeout_secs`, the PACS kept refusing associations at its limit, or the DICOMweb server kept shedding requests after the gateway's own retries. Sent with `Retry-After: 1`, like the frontend's own load shedding. |
+| `504 Gateway Timeout` | The backend did not answer in time, for example a PACS that accepts the TCP connection but sends no A-ASSOCIATE response within 30 s. |
+| `500 Internal Server Error` | The local archive itself failed. |
+
+A DIMSE client sees a backend failure as a failed C-FIND, C-GET or C-MOVE (status `0xC000`).
+
+---
+
 ## Upgrading
 
 1. Stop the gateway service.

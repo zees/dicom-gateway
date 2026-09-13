@@ -21,6 +21,7 @@ use tokio::sync::mpsc;
 use tracing::warn;
 
 use crate::config::DicomWebConfig;
+use crate::error::GatewayError;
 use crate::limits::{FairPool, PoolError};
 use crate::dicomweb::client::{
     echo::echo_dicomweb, qido::QidoClient, stow::StowClient, wado::WadoClient,
@@ -225,9 +226,9 @@ fn retrieve_series_parallel(
                 // instance failure. A closed pool means shutdown, and the
                 // receiver is gone with it, so there is nobody to tell.
                 Err(PoolError::Timeout) => {
-                    let _ = tx.send(Err(anyhow!(
+                    let _ = tx.send(Err(GatewayError::BackendBusy(format!(
                         "timed out waiting for a WADO-RS connection for instance {sop_uid}"
-                    ))).await;
+                    )).into())).await;
                     return;
                 }
                 Err(PoolError::Closed) => return,

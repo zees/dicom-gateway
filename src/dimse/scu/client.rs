@@ -17,9 +17,10 @@
 //! `tokio::task::spawn_blocking`; tokio's blocking thread pool provides the
 //! parallelism — one blocking thread per concurrent QIDO request.
 
+use std::cell::Cell;
 use std::net::TcpStream;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use dicom_ul::{
     association::client::TlsStream, pdu::AssociationRJResult, ClientAssociation,
@@ -128,6 +129,7 @@ fn retry_rejected<T, E: std::fmt::Display>(
     pauses_ms: &[u64],
     mut attempt: impl FnMut() -> std::result::Result<T, E>,
     retryable: impl Fn(&E) -> bool,
+    fail: impl Fn(E) -> GatewayError,
     mut pause: impl FnMut(Duration),
 ) -> Result<T> {
     let mut pauses = pauses_ms.iter();
@@ -143,13 +145,15 @@ fn retry_rejected<T, E: std::fmt::Display>(
             Err(e) if retryable(&e) => {
                 let Some(&ms) = pauses.next() else {
                     warn!(retries, error = %e, "DIMSE association still rejected, giving up");
-                    return Err(GatewayError::Dimse(e.to_string()));
+                    return Err(GatewayError::BackendBusy(format!(
+                        "association still rejected after {retries} retries: {e}"
+                    )));
                 };
                 retries += 1;
                 debug!(retry = retries, pause_ms = ms, error = %e, "DIMSE association rejected, retrying");
                 pause(Duration::from_millis(ms));
             }
-            Err(e) => return Err(GatewayError::Dimse(e.to_string())),
+            Err(e) => return Err(fail(e)),
         }
     }
 }
@@ -165,14 +169,44 @@ fn is_transient_rejection(e: &dicom_ul::association::Error) -> bool {
     )
 }
 
+/// Turn a failed association establishment into the gateway's error.
+///
+/// dicom-ul 0.10 misreports a peer that sent no A-ASSOCIATE response at all —
+/// silent until the read timeout, or hanging up — as "TLS not enabled, but
+/// peer seems to be sending TLS data": the TLS sniffing it runs after a failed
+/// read accepts an empty buffer. How long the attempt took tells the cases apart.
+fn establish_failure(e: dicom_ul::association::Error, elapsed: Duration) -> GatewayError {
+    use dicom_ul::association::Error as UlError;
+    match e {
+        UlError::TlsNotSupported if elapsed + Duration::from_secs(1) >= READ_TIMEOUT => {
+            GatewayError::BackendTimeout(format!(
+                "no A-ASSOCIATE response within {} s",
+                READ_TIMEOUT.as_secs()
+            ))
+        }
+        UlError::TlsNotSupported => GatewayError::Dimse(format!(
+            "no A-ASSOCIATE response after {} ms: the peer closed the connection, or expects DICOM-TLS",
+            elapsed.as_millis()
+        )),
+        UlError::Timeout { .. } => GatewayError::BackendTimeout(e.to_string()),
+        other => GatewayError::Dimse(other.to_string()),
+    }
+}
+
 fn establish_retrying(
     opts: ClientAssociationOptions<'_>,
     addr: String,
 ) -> Result<ClientAssociation<TcpStream>> {
+    // Start of the latest attempt, for `establish_failure`.
+    let started = Cell::new(Instant::now());
     retry_rejected(
         REJECTED_RETRY_PAUSES_MS,
-        || opts.clone().establish(addr.as_str()),
+        || {
+            started.set(Instant::now());
+            opts.clone().establish(addr.as_str())
+        },
         is_transient_rejection,
+        |e| establish_failure(e, started.get().elapsed()),
         std::thread::sleep,
     )
     .map(without_nagle)
@@ -182,10 +216,15 @@ fn establish_tls_retrying(
     opts: ClientAssociationOptions<'_>,
     addr: String,
 ) -> Result<ClientAssociation<TlsStream>> {
+    let started = Cell::new(Instant::now());
     retry_rejected(
         REJECTED_RETRY_PAUSES_MS,
-        || opts.clone().establish_tls(addr.as_str()),
+        || {
+            started.set(Instant::now());
+            opts.clone().establish_tls(addr.as_str())
+        },
         is_transient_rejection,
+        |e| establish_failure(e, started.get().elapsed()),
         std::thread::sleep,
     )
     .map(without_nagle_tls)
@@ -446,9 +485,10 @@ pub fn establish_association_echo(
         .read_timeout(READ_TIMEOUT)
         .with_presentation_context(VERIFICATION_SOP_CLASS, vec![IMPLICIT_VR_LE, EXPLICIT_VR_LE]);
     if let Some(tok) = token { opts = opts.jwt(tok); }
+    let started = Instant::now();
     opts.establish(addr)
         .map(without_nagle)
-        .map_err(|e| GatewayError::Dimse(e.to_string()))
+        .map_err(|e| establish_failure(e, started.elapsed()))
 }
 
 /// Open a DIMSE-TLS association negotiating Verification SOP Class for C-ECHO.
@@ -476,9 +516,10 @@ pub fn establish_association_echo_tls(
         .tls_config(tls)
         .server_name(server_name);
     if let Some(tok) = token { opts = opts.jwt(tok); }
+    let started = Instant::now();
     opts.establish_tls(addr)
         .map(without_nagle_tls)
-        .map_err(|e| GatewayError::Dimse(e.to_string()))
+        .map_err(|e| establish_failure(e, started.elapsed()))
 }
 
 /// Open a DIMSE association negotiating the given `(abstract_syntax, transfer_syntax)`
@@ -529,6 +570,7 @@ mod tests {
             &[10, 50],
             || { attempts += 1; outcomes.next().expect("no attempt beyond the script") },
             |e| *e == "busy",
+            |e| GatewayError::Dimse(e.to_string()),
             |d| paused.push(d.as_millis() as u64),
         );
         (result, attempts, paused)
@@ -544,8 +586,20 @@ mod tests {
     #[test]
     fn gives_up_once_the_pauses_run_out() {
         let (result, attempts, paused) = run(vec![Err("busy"), Err("busy"), Err("busy")]);
-        assert!(result.unwrap_err().to_string().contains("busy"));
+        assert!(matches!(result, Err(GatewayError::BackendBusy(_))), "still refused means busy");
         assert_eq!((attempts, paused), (3, vec![10, 50]));
+    }
+
+    #[test]
+    fn a_silent_peer_is_a_timeout_not_a_tls_mismatch() {
+        let e = establish_failure(dicom_ul::association::Error::TlsNotSupported, READ_TIMEOUT);
+        assert!(matches!(e, GatewayError::BackendTimeout(_)), "{e}");
+    }
+
+    #[test]
+    fn a_peer_hanging_up_at_once_is_not_called_a_tls_mismatch() {
+        let e = establish_failure(dicom_ul::association::Error::TlsNotSupported, Duration::from_millis(3));
+        assert!(matches!(&e, GatewayError::Dimse(m) if m.contains("closed the connection")), "{e}");
     }
 
     #[test]

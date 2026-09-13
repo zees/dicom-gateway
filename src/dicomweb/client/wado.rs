@@ -109,11 +109,8 @@ impl WadoClient {
         }
         let resp = super::retry::send_retrying(req)
             .await
-            .map_err(|e| anyhow!("WADO-RS request failed: {}", e))?;
-
-        if !resp.status().is_success() {
-            return Err(anyhow!("WADO-RS returned status {}", resp.status()));
-        }
+            .map_err(|e| super::request_failed("WADO-RS", e))?;
+        super::check_status("WADO-RS", &resp)?;
 
         let content_type = resp
             .headers()
@@ -483,6 +480,23 @@ mod tests {
         let client = WadoClient::new(&test_cfg(server.uri()));
         let mut rx = client.retrieve_instance("S1", "SE1", "I1", None).await.unwrap();
         assert_eq!(rx.recv().await.unwrap().unwrap().sop_instance_uid, "1.2.3.9");
+    }
+
+    #[tokio::test]
+    async fn a_server_still_busy_after_retrying_is_reported_busy() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/studies/S1/series/SE1/instances/I1"))
+            .respond_with(ResponseTemplate::new(503).insert_header("Retry-After", "0"))
+            .mount(&server)
+            .await;
+
+        let client = WadoClient::new(&test_cfg(server.uri()));
+        let err = client.retrieve_instance("S1", "SE1", "I1", None).await.unwrap_err();
+        assert!(
+            matches!(err.downcast_ref(), Some(crate::error::GatewayError::BackendBusy(_))),
+            "{err:#}"
+        );
     }
 
     #[tokio::test]
