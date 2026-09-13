@@ -138,6 +138,8 @@ pub struct CfindFilters {
     pub study_id: Option<String>,
     pub study_instance_uid: Option<String>,
     pub modality: Option<String>,
+    /// Study level: the study holds an instance of any listed modality.
+    pub modalities_in_study: Option<String>,
     pub series_description: Option<String>,
     pub series_instance_uid: Option<String>,
     pub series_number: Option<String>,

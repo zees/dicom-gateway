@@ -21,30 +21,35 @@ use crate::dimse::scu::{
 };
 
 // ─── Query parameter structs ──────────────────────────────────────────────────
+//
+// PS3.18 §8.3.4 names a matching attribute either by keyword or by its tag as
+// eight hex digits, so every field answers to both. Without the tag alias the
+// parameter is silently ignored and the query matches everything — which is
+// exactly what this gateway's own QIDO-RS client, sending tags, ran into.
 
 /// `GET /studies?…`
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct StudyQueryParams {
-    #[serde(rename = "StudyDate")]
+    #[serde(rename = "StudyDate", alias = "00080020")]
     pub study_date: Option<String>,
-    #[serde(rename = "StudyTime")]
+    #[serde(rename = "StudyTime", alias = "00080030")]
     pub study_time: Option<String>,
-    #[serde(rename = "AccessionNumber")]
+    #[serde(rename = "AccessionNumber", alias = "00080050")]
     pub accession_number: Option<String>,
-    #[serde(rename = "ModalitiesInStudy")]
+    #[serde(rename = "ModalitiesInStudy", alias = "00080061")]
     pub modalities_in_study: Option<String>,
-    #[serde(rename = "ReferringPhysicianName")]
+    #[serde(rename = "ReferringPhysicianName", alias = "00080090")]
     pub referring_physician_name: Option<String>,
-    #[serde(rename = "PatientName")]
+    #[serde(rename = "PatientName", alias = "00100010")]
     pub patient_name: Option<String>,
-    #[serde(rename = "PatientID")]
+    #[serde(rename = "PatientID", alias = "00100020")]
     pub patient_id: Option<String>,
-    #[serde(rename = "StudyInstanceUID")]
+    #[serde(rename = "StudyInstanceUID", alias = "0020000D", alias = "0020000d")]
     pub study_instance_uid: Option<String>,
-    #[serde(rename = "StudyID")]
+    #[serde(rename = "StudyID", alias = "00200010")]
     pub study_id: Option<String>,
-    #[serde(rename = "StudyDescription")]
+    #[serde(rename = "StudyDescription", alias = "00081030")]
     pub study_description: Option<String>,
 }
 
@@ -52,19 +57,19 @@ pub struct StudyQueryParams {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct SeriesQueryParams {
-    #[serde(rename = "Modality")]
+    #[serde(rename = "Modality", alias = "00080060")]
     pub modality: Option<String>,
-    #[serde(rename = "SeriesInstanceUID")]
+    #[serde(rename = "SeriesInstanceUID", alias = "0020000E", alias = "0020000e")]
     pub series_instance_uid: Option<String>,
-    #[serde(rename = "SeriesNumber")]
+    #[serde(rename = "SeriesNumber", alias = "00200011")]
     pub series_number: Option<String>,
-    #[serde(rename = "SeriesDescription")]
+    #[serde(rename = "SeriesDescription", alias = "0008103E", alias = "0008103e")]
     pub series_description: Option<String>,
-    #[serde(rename = "SeriesDate")]
+    #[serde(rename = "SeriesDate", alias = "00080021")]
     pub series_date: Option<String>,
-    #[serde(rename = "SeriesTime")]
+    #[serde(rename = "SeriesTime", alias = "00080031")]
     pub series_time: Option<String>,
-    #[serde(rename = "PerformedProcedureStepStartDate")]
+    #[serde(rename = "PerformedProcedureStepStartDate", alias = "00400244")]
     pub performed_procedure_step_start_date: Option<String>,
 }
 
@@ -72,11 +77,11 @@ pub struct SeriesQueryParams {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct InstanceQueryParams {
-    #[serde(rename = "SOPClassUID")]
+    #[serde(rename = "SOPClassUID", alias = "00080016")]
     pub sop_class_uid: Option<String>,
-    #[serde(rename = "SOPInstanceUID")]
+    #[serde(rename = "SOPInstanceUID", alias = "00080018")]
     pub sop_instance_uid: Option<String>,
-    #[serde(rename = "InstanceNumber")]
+    #[serde(rename = "InstanceNumber", alias = "00200013")]
     pub instance_number: Option<String>,
 }
 
@@ -318,6 +323,51 @@ mod tests {
         let obj = decode(&bytes);
         assert_eq!(tag_str(&obj, Tag(0x0020, 0x000D)), "1.2.3");
         assert_eq!(tag_str(&obj, Tag(0x0020, 0x000E)), "1.2.3.4");
+    }
+
+    /// Parse a query string the way the axum `Query` extractor does.
+    fn parse<T: serde::de::DeserializeOwned>(query: &str) -> T {
+        let uri: axum::http::Uri = format!("/x?{query}").parse().unwrap();
+        axum::extract::Query::<T>::try_from_uri(&uri).unwrap().0
+    }
+
+    #[test]
+    fn study_params_accept_keywords() {
+        let p: StudyQueryParams = parse("StudyInstanceUID=1.2.3&PatientID=P1");
+        assert_eq!(p.study_instance_uid.as_deref(), Some("1.2.3"));
+        assert_eq!(p.patient_id.as_deref(), Some("P1"));
+    }
+
+    #[test]
+    fn study_params_accept_hex_tags() {
+        let p: StudyQueryParams =
+            parse("0020000D=1.2.3&00100020=P_1&00080061=RTDOSE&00080020=20240101-");
+        assert_eq!(p.study_instance_uid.as_deref(), Some("1.2.3"));
+        assert_eq!(p.patient_id.as_deref(), Some("P_1"));
+        assert_eq!(p.modalities_in_study.as_deref(), Some("RTDOSE"));
+        assert_eq!(p.study_date.as_deref(), Some("20240101-"));
+    }
+
+    #[test]
+    fn study_params_accept_lowercase_hex_tags() {
+        let p: StudyQueryParams = parse("0020000d=1.2.3");
+        assert_eq!(p.study_instance_uid.as_deref(), Some("1.2.3"));
+    }
+
+    #[test]
+    fn series_params_accept_hex_tags() {
+        let p: SeriesQueryParams = parse("00080060=CT&0020000E=1.2.3.4&0008103e=Plan");
+        assert_eq!(p.modality.as_deref(), Some("CT"));
+        assert_eq!(p.series_instance_uid.as_deref(), Some("1.2.3.4"));
+        assert_eq!(p.series_description.as_deref(), Some("Plan"));
+    }
+
+    #[test]
+    fn instance_params_accept_hex_tags() {
+        let p: InstanceQueryParams = parse("00080016=1.2.840.10008.5.1.4.1.1.2&00080018=9.9&00200013=7");
+        assert_eq!(p.sop_class_uid.as_deref(), Some("1.2.840.10008.5.1.4.1.1.2"));
+        assert_eq!(p.sop_instance_uid.as_deref(), Some("9.9"));
+        assert_eq!(p.instance_number.as_deref(), Some("7"));
     }
 
     #[test]

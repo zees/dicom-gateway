@@ -22,8 +22,8 @@ fn no_filters() -> CfindFilters {
         patient_name: None, patient_id: None, patient_birth_date: None,
         patient_sex: None, study_date: None, study_time: None,
         accession_number: None, study_description: None, study_id: None,
-        study_instance_uid: None, modality: None, series_description: None,
-        series_instance_uid: None, series_number: None,
+        study_instance_uid: None, modality: None, modalities_in_study: None,
+        series_description: None, series_instance_uid: None, series_number: None,
         series_date: None, series_time: None,
         sop_class_uid: None, sop_instance_uid: None, instance_number: None,
     }
@@ -178,6 +178,54 @@ fn find_studies_patient_id_exact_match() {
     let rows = store.find_studies(&CfindFilters { patient_id: Some("P001".into()), ..no_filters() }).unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].study_instance_uid, "study.1");
+}
+
+#[test]
+fn find_studies_exact_match_treats_underscore_literally() {
+    let (store, _dir) = open_temp();
+    let mut m1 = minimal_meta("sop.1", "1.2.3", "study.1", "series.1");
+    m1.patient_id = Some("2016_8_12".into());
+    let mut m2 = minimal_meta("sop.2", "1.2.3", "study.2", "series.2");
+    m2.patient_id = Some("2016x8x12".into());
+    store.store_instance(b"x", "1.2.840.10008.1.2.1", &m1).unwrap();
+    store.store_instance(b"x", "1.2.840.10008.1.2.1", &m2).unwrap();
+
+    let rows = store.find_studies(&CfindFilters { patient_id: Some("2016_8_12".into()), ..no_filters() }).unwrap();
+    assert_eq!(rows.len(), 1, "an exact value must match itself and nothing else");
+    assert_eq!(rows[0].study_instance_uid, "study.1");
+}
+
+#[test]
+fn find_studies_modalities_in_study_matches_any_listed_modality() {
+    let (store, _dir) = open_temp();
+    for (sop, study, series, modality) in [
+        ("sop.1", "study.1", "series.1", "CT"),
+        ("sop.2", "study.1", "series.2", "RTDOSE"),
+        ("sop.3", "study.2", "series.3", "MR"),
+    ] {
+        let mut m = minimal_meta(sop, "1.2.3", study, series);
+        m.modality = Some(modality.into());
+        store.store_instance(b"x", "1.2.840.10008.1.2.1", &m).unwrap();
+    }
+    let find = |value: &str| {
+        let mut rows = store
+            .find_studies(&CfindFilters { modalities_in_study: Some(value.into()), ..no_filters() })
+            .unwrap();
+        rows.sort_by(|a, b| a.study_instance_uid.cmp(&b.study_instance_uid));
+        rows
+    };
+
+    let rows = find("RTDOSE");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].study_instance_uid, "study.1");
+    // The filter selects the study; it must not trim what the study reports.
+    let mut modalities: Vec<_> = rows[0].modalities_in_study.as_deref().unwrap().split(',').collect();
+    modalities.sort();
+    assert_eq!(modalities, ["CT", "RTDOSE"]);
+
+    assert_eq!(find(r"MR\RTDOSE").len(), 2, "C-FIND multi-value");
+    assert_eq!(find("MR,PT").len(), 1, "QIDO-RS comma list");
+    assert_eq!(find("*").len(), 2);
 }
 
 #[test]
@@ -753,8 +801,16 @@ fn sql_like_no_wildcard_is_exact() {
 
 #[test]
 fn sql_like_percent_is_escaped() {
-    let (p, _) = dicom_to_sql_like("50%");
-    assert_eq!(p, r"50\%");
+    let (p, is_like) = dicom_to_sql_like("50%*");
+    assert_eq!(p, r"50\%%");
+    assert!(is_like);
+}
+
+#[test]
+fn sql_like_exact_value_keeps_underscore_and_percent() {
+    let (p, is_like) = dicom_to_sql_like("2016_8%");
+    assert_eq!(p, "2016_8%");
+    assert!(!is_like);
 }
 
 // ── sanitize_uid ──────────────────────────────────────────────────────────
