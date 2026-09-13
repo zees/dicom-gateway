@@ -31,7 +31,7 @@ use tracing::{debug, info, warn};
 use crate::backend::tls::{self, OutboundTlsPaths};
 use crate::config::DimseClientConfig;
 use crate::error::{GatewayError, Result};
-use crate::dimse::{RT_SOP_CLASSES, VERIFICATION_SOP_CLASS};
+use crate::dimse::{RT_SOP_CLASSES, STORAGE_SOP_CLASSES, VERIFICATION_SOP_CLASS};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
@@ -53,27 +53,6 @@ pub const STUDY_ROOT_GET: &str = "1.2.840.10008.5.1.4.1.2.2.3";
 /// Study Root Query/Retrieve — MOVE (used by C-MOVE SCU)
 pub const STUDY_ROOT_MOVE: &str = "1.2.840.10008.5.1.4.1.2.2.2";
 
-/// Common storage SOP classes offered when negotiating C-GET sub-operation
-/// receive contexts.  The PACS will only use the ones it actually needs.
-pub const COMMON_STORAGE_SOP_CLASSES: &[&str] = &[
-    "1.2.840.10008.5.1.4.1.1.2",    // CT Image Storage
-    "1.2.840.10008.5.1.4.1.1.2.1",  // Enhanced CT Image Storage
-    "1.2.840.10008.5.1.4.1.1.4",    // MR Image Storage
-    "1.2.840.10008.5.1.4.1.1.4.1",  // Enhanced MR Image Storage
-    "1.2.840.10008.5.1.4.1.1.1",    // CR Image Storage
-    "1.2.840.10008.5.1.4.1.1.1.1",  // Digital X-Ray For Presentation
-    "1.2.840.10008.5.1.4.1.1.6.1",  // Ultrasound Image Storage
-    "1.2.840.10008.5.1.4.1.1.3.1",  // Ultrasound Multi-frame Image Storage
-    "1.2.840.10008.5.1.4.1.1.20",   // Nuclear Medicine Image Storage
-    "1.2.840.10008.5.1.4.1.1.128",  // PET Image Storage
-    "1.2.840.10008.5.1.4.1.1.7",    // Secondary Capture Image Storage
-    "1.2.840.10008.5.1.4.1.1.12.1", // X-Ray Angiographic Image Storage
-    "1.2.840.10008.5.1.4.1.1.12.2", // X-Ray Radiofluoroscopy Image Storage
-    "1.2.840.10008.5.1.4.1.1.481.1", // RT Image Storage
-    "1.2.840.10008.5.1.4.1.1.481.2", // RT Dose Storage
-    "1.2.840.10008.5.1.4.1.1.481.3", // RT Structure Set Storage
-    "1.2.840.10008.5.1.4.1.1.481.5", // RT Plan Storage
-];
 
 /// Transfer syntaxes to offer for receiving `sop_class` as a C-GET sub-operation.
 ///
@@ -284,7 +263,9 @@ pub fn establish_association_cget(
         .read_timeout(READ_TIMEOUT)
         .with_presentation_context(STUDY_ROOT_GET, vec![IMPLICIT_VR_LE, EXPLICIT_VR_LE]);
 
-    for sop_class in COMMON_STORAGE_SOP_CLASSES {
+    // Every storage class the gateway itself accepts: a class left out here
+    // is an instance the PACS has no context to send back on.
+    for sop_class in STORAGE_SOP_CLASSES {
         options = options.with_presentation_context(
             *sop_class,
             cget_storage_transfer_syntaxes(sop_class),
@@ -409,7 +390,9 @@ pub fn establish_association_cget_tls(
         .with_presentation_context(STUDY_ROOT_GET, vec![IMPLICIT_VR_LE, EXPLICIT_VR_LE])
         .tls_config(tls)
         .server_name(server_name);
-    for sop_class in COMMON_STORAGE_SOP_CLASSES {
+    // Every storage class the gateway itself accepts: a class left out here
+    // is an instance the PACS has no context to send back on.
+    for sop_class in STORAGE_SOP_CLASSES {
         options = options.with_presentation_context(
             *sop_class,
             cget_storage_transfer_syntaxes(sop_class),

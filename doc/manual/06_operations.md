@@ -241,7 +241,7 @@ When the backend cannot serve a DICOMweb request (QIDO-RS, WADO-RS), the status 
 | `504 Gateway Timeout` | The backend did not answer in time, for example a PACS that accepts the TCP connection but sends no A-ASSOCIATE response within 30 s. |
 | `500 Internal Server Error` | The local archive itself failed. |
 
-A DIMSE client sees a backend failure as a failed C-FIND, C-GET or C-MOVE (status `0xC000`).
+A DIMSE client sees a backend failure as a failed C-FIND, C-GET or C-MOVE (status `0xC000`). When the PACS behind the gateway fails only some sub-operations of a retrieve, the count is passed on: a DIMSE client gets warning status `0xB000` with those instances counted as failed, and a WADO-RS response ends without its closing boundary.
 
 ---
 

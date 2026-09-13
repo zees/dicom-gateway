@@ -174,7 +174,7 @@ async fn push_stow(
                 Ok(d) => d,
                 Err(e) => {
                     warn!(error = %e, "execute_push: retrieve stream error");
-                    result.failed += 1;
+                    result.failed = result.failed.saturating_add(crate::error::GatewayError::failed_instances(&e));
                     on_progress(result.clone());
                     continue;
                 }
@@ -237,7 +237,7 @@ impl<'a> InstanceStream<'a> {
                     Some(Ok(data)) => return Some(data),
                     Some(Err(e)) => {
                         warn!(error = %e, "execute_push: retrieve stream error");
-                        *failed += 1;
+                        *failed = failed.saturating_add(crate::error::GatewayError::failed_instances(&e));
                     }
                     None => self.rx = None,
                 }

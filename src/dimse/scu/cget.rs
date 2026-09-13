@@ -34,7 +34,7 @@ use super::{
     client::STUDY_ROOT_GET,
     encode::{
         build_c_get_rq, build_c_store_rsp, parse_c_store_rq_command, parse_command_field,
-        parse_command_response,
+        parse_command_response, parse_failed_suboperations,
     },
 };
 use crate::error::{GatewayError, Result};
@@ -159,13 +159,16 @@ pub fn execute_cget<S: Read + Write + CloseSocket>(
 ///
 /// `identifier_bytes` must be a pre-encoded Implicit VR LE dataset containing
 /// QueryRetrieveLevel and the relevant UID(s).
+///
+/// Returns the number of sub-operations the PACS reports as failed when it
+/// finishes with a warning (0xB000) — instances that were never sent.
 pub fn execute_cget_with<S: Read + Write + CloseSocket>(
     assoc: &mut ClientAssociation<S>,
     pc_id: u8,
     message_id: u16,
     identifier_bytes: Vec<u8>,
     on_instance: &mut dyn FnMut(CGetResult) -> bool,
-) -> Result<()> {
+) -> Result<u16> {
     let cmd = build_c_get_rq(STUDY_ROOT_GET, message_id);
     debug!(pc_id, message_id, len = cmd.len(), "Sending C-GET-RQ command");
 
@@ -189,6 +192,7 @@ pub fn execute_cget_with<S: Read + Write + CloseSocket>(
     })?;
 
     let mut count = 0usize;
+    let mut failed: u16 = 0;
     let mut spillover: Vec<PDataValue> = Vec::new();
 
     loop {
@@ -248,7 +252,12 @@ pub fn execute_cget_with<S: Read + Write + CloseSocket>(
                 match status {
                     0xFF00 | 0xFF01 => continue,
                     0x0000 => break,
-                    0xB000 => { warn!("C-GET completed with warnings (0xB000)"); break; }
+                    0xB000 => {
+                        failed = parse_failed_suboperations(&cmd_bytes)
+                            .map_err(|e| GatewayError::DicomParse(e.to_string()))?;
+                        warn!(failed, "C-GET completed with warnings (0xB000)");
+                        break;
+                    }
                     _ => {
                         warn!(status = format!("0x{status:04X}"), "C-GET non-success status");
                         return Err(GatewayError::DimseStatus(status));
@@ -263,6 +272,6 @@ pub fn execute_cget_with<S: Read + Write + CloseSocket>(
         }
     }
 
-    debug!(count, "C-GET complete");
-    Ok(())
+    debug!(count, failed, "C-GET complete");
+    Ok(failed)
 }

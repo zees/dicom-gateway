@@ -67,6 +67,11 @@ pub enum GatewayError {
     /// The gateway's own backend, the local archive, failed.
     #[error("Internal error: {0}")]
     Internal(String),
+
+    /// The PACS completed a retrieve but failed this many of its
+    /// sub-operations: instances the requester will not receive.
+    #[error("the PACS failed {0} sub-operation(s) of the retrieve")]
+    SubOperationsFailed(u16),
 }
 
 impl GatewayError {
@@ -86,6 +91,18 @@ impl GatewayError {
         }
         let message = format!("{error:#}");
         if relay { GatewayError::Backend(message) } else { GatewayError::Internal(message) }
+    }
+
+    /// How many instances an error on a retrieve stream stands for: the
+    /// PACS's count of failed sub-operations, otherwise one.
+    pub fn failed_instances(error: &anyhow::Error) -> u16 {
+        error
+            .chain()
+            .find_map(|cause| match cause.downcast_ref::<GatewayError>() {
+                Some(GatewayError::SubOperationsFailed(n)) => Some(*n),
+                _ => None,
+            })
+            .unwrap_or(1)
     }
 }
 
@@ -142,6 +159,13 @@ mod tests {
         ));
         let timeout = anyhow::Error::new(GatewayError::BackendTimeout("no answer".into()));
         assert!(matches!(GatewayError::from_backend(timeout, false), GatewayError::BackendTimeout(_)));
+    }
+
+    #[test]
+    fn a_retrieve_error_stands_for_its_failed_sub_operations_or_one_instance() {
+        let lost = anyhow::Error::new(GatewayError::SubOperationsFailed(5)).context("C-GET");
+        assert_eq!(GatewayError::failed_instances(&lost), 5);
+        assert_eq!(GatewayError::failed_instances(&anyhow::anyhow!("stream broke")), 1);
     }
 
     #[test]

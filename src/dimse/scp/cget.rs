@@ -91,7 +91,11 @@ where
     while let Some(result) = meter.backend(rx.recv()).await {
         let instance = match result {
             Ok(i) => i,
-            Err(e) => { error!(error = %e, "C-GET retrieve error"); failed += 1; continue; }
+            Err(e) => {
+                error!(error = %e, "C-GET retrieve error");
+                failed = failed.saturating_add(crate::error::GatewayError::failed_instances(&e));
+                continue;
+            }
         };
         let InstanceData { sop_class_uid, sop_instance_uid, transfer_syntax, payload } = instance;
         let (study_uid, series_uid) = match &payload {

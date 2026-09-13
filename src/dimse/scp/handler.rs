@@ -1138,6 +1138,55 @@ mod tests {
         scu.join().unwrap();
     }
 
+    /// Instances the backend's PACS failed to send are counted as failed in
+    /// the C-GET response to the requester, not dropped silently.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cget_handler_reports_sub_operations_the_backend_lost() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let scu = std::thread::spawn(move || {
+            let mut assoc = establish_association_cget(&scu_cfg(addr.port()), None).unwrap();
+            let pc_id = find_study_root_get_pc(&assoc).unwrap();
+            let id = crate::dimse::scu::encode::encode_identifier_dataset(&[
+                (0x0008, 0x0052, crate::dimse::scu::encode::encode_str("STUDY")),
+                (0x0020, 0x000D, crate::dimse::scu::encode::encode_uid("1.2.3")),
+            ]);
+            let mut received = 0;
+            let failed = crate::dimse::scu::cget::execute_cget_with(&mut assoc, pc_id, 1, id, &mut |_| {
+                received += 1;
+                true
+            })
+            .unwrap();
+            let _ = assoc.release();
+            (received, failed)
+        });
+
+        let stream = tokio::task::spawn_blocking(move || listener.accept().unwrap().0)
+            .await.unwrap();
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        tx.send(Ok(InstanceData {
+            sop_class_uid: CT_STORAGE.to_string(),
+            sop_instance_uid: "1.2.3.4.100".to_string(),
+            transfer_syntax: IMPLICIT_VR_LE.to_string(),
+            payload: Default::default(),
+        })).await.unwrap();
+        tx.send(Err(crate::error::GatewayError::SubOperationsFailed(5).into())).await.unwrap();
+        drop(tx);
+        let backend = Backend::Test {
+            echo_ok: true,
+            find_result: Arc::new(Mutex::new(vec![])),
+            find_fail: false,
+            retrieve_result: Arc::new(Mutex::new(vec![])),
+            store_calls: Arc::new(Mutex::new(vec![])),
+            retrieve_stream: Arc::new(Mutex::new(Some(rx))),
+        };
+        let gateway = test_gateway();
+        let guard = gateway.register_scp_assoc("127.0.0.1:0".to_string());
+        handle_connection(stream, &test_config(), &backend, None, guard, Admission::default()).await.unwrap();
+        assert_eq!(scu.join().unwrap(), (1, 5), "one delivered, five reported as failed");
+    }
+
     /// A file-backed payload (a large instance from the archive) reaches the
     /// SCU byte for byte, across read-block and PDV boundaries.
     #[tokio::test(flavor = "multi_thread")]

@@ -41,7 +41,7 @@ use tracing::{debug, warn};
 use super::{
     client::STUDY_ROOT_MOVE,
     cget::CGetResult,
-    encode::{build_c_move_rq, parse_command_field, parse_command_response, parse_c_store_rq_command, build_c_store_rsp},
+    encode::{build_c_move_rq, parse_command_field, parse_command_response, parse_c_store_rq_command, build_c_store_rsp, parse_failed_suboperations},
 };
 use crate::error::{GatewayError, Result};
 
@@ -68,7 +68,7 @@ pub fn execute_cmove_with<S, F>(
     move_aet: &str,
     move_port: u16,
     mut on_instance: F,
-) -> Result<()>
+) -> Result<u16>
 where
     S: Read + Write + CloseSocket,
     F: FnMut(CGetResult) -> bool + Send,
@@ -86,7 +86,7 @@ where
     let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
     let aet = move_aet.to_owned();
 
-    let mut loop_result: Result<()> = Ok(());
+    let mut loop_result: Result<u16> = Ok(0);
     std::thread::scope(|scope| {
         let scp_handle = scope.spawn(move || {
             run_cmove_scp(listener, aet, &mut on_instance, done_rx);
@@ -107,13 +107,15 @@ where
 }
 
 /// Send the C-MOVE-RQ and drain C-MOVE-RSP messages until a terminal status.
+/// Returns the failed sub-operations the PACS reports with a warning (0xB000).
 fn drive_cmove_rsp_loop<S: Read + Write + CloseSocket>(
     assoc: &mut ClientAssociation<S>,
     pc_id: u8,
     message_id: u16,
     identifier_bytes: Vec<u8>,
     move_aet: &str,
-) -> Result<()> {
+) -> Result<u16> {
+    let mut failed: u16 = 0;
     let cmd = build_c_move_rq(STUDY_ROOT_MOVE, move_aet, message_id);
     debug!(pc_id, message_id, move_aet, len = cmd.len(), "Sending C-MOVE-RQ command");
 
@@ -164,7 +166,9 @@ fn drive_cmove_rsp_loop<S: Read + Write + CloseSocket>(
                     0xFF00 | 0xFF01 => continue 'recv, // pending
                     0x0000 => break 'recv,              // success
                     0xB000 => {
-                        warn!("C-MOVE completed with warnings (0xB000)");
+                        failed = parse_failed_suboperations(&cmd_bytes)
+                            .map_err(|e| GatewayError::DicomParse(e.to_string()))?;
+                        warn!(failed, "C-MOVE completed with warnings (0xB000)");
                         break 'recv;
                     }
                     _ => {
@@ -181,7 +185,7 @@ fn drive_cmove_rsp_loop<S: Read + Write + CloseSocket>(
             _ => {}
         }
     }
-    Ok(())
+    Ok(failed)
 }
 
 /// Find the presentation context ID for Study Root C-MOVE on an already-established

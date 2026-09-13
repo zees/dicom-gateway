@@ -114,6 +114,24 @@ pub fn encode_us(value: u16) -> Vec<u8> {
 /// (`CommandDataSetType` (0000,0800) ≠ 0x0101).
 ///
 /// Returns `(status_code, has_dataset)`.
+/// Number of Failed Sub-operations (0000,1022) of a C-GET / C-MOVE response;
+/// 0 when the element is absent.
+pub fn parse_failed_suboperations(cmd_bytes: &[u8]) -> std::io::Result<u16> {
+    let mut cursor = Cursor::new(cmd_bytes);
+    let mut failed = 0;
+    while (cursor.position() as usize) < cmd_bytes.len() {
+        let group  = read_u16_le(&mut cursor)?;
+        let elem   = read_u16_le(&mut cursor)?;
+        let length = read_u32_le(&mut cursor)? as usize;
+        let mut value = vec![0u8; length];
+        cursor.read_exact(&mut value)?;
+        if (group, elem) == (0x0000, 0x1022) && value.len() >= 2 {
+            failed = u16::from_le_bytes([value[0], value[1]]);
+        }
+    }
+    Ok(failed)
+}
+
 pub fn parse_command_response(cmd_bytes: &[u8]) -> std::io::Result<(u16, bool)> {
     let mut cursor = Cursor::new(cmd_bytes);
     let mut status: u16 = 0xFFFF;

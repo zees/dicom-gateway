@@ -342,9 +342,20 @@ fn do_cget_streaming<S>(
 where S: Read + Write + CloseSocket, ClientAssociation<S>: SyncAssociation<S>
 {
     let pc_id = find_study_root_get_pc(&assoc)?;
-    execute_cget_with(&mut assoc, pc_id, 1, id_bytes, on_instance)?;
+    let failed = execute_cget_with(&mut assoc, pc_id, 1, id_bytes, on_instance)?;
     let _ = assoc.release();
-    Ok(())
+    failed_subops(failed)
+}
+
+/// A retrieve the PACS finished with failed sub-operations ends in an error
+/// carrying their count, so the frontend reports the missing instances to its
+/// own client instead of an unqualified success.
+fn failed_subops(failed: u16) -> Result<()> {
+    if failed == 0 {
+        Ok(())
+    } else {
+        Err(GatewayError::SubOperationsFailed(failed).into())
+    }
 }
 
 fn do_cmove_streaming<S, F>(
@@ -360,9 +371,9 @@ where
     F: FnMut(CGetResult) -> bool + Send,
 {
     let pc_id = find_study_root_move_pc(&assoc)?;
-    execute_cmove_with(&mut assoc, pc_id, 1, id_bytes, move_aet, move_port, on_instance)?;
+    let failed = execute_cmove_with(&mut assoc, pc_id, 1, id_bytes, move_aet, move_port, on_instance)?;
     let _ = assoc.release();
-    Ok(())
+    failed_subops(failed)
 }
 
 fn do_cstore_single<S>(

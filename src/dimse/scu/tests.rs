@@ -337,6 +337,86 @@ fn cget_receives_cstore_sub_operations() {
     scp.join().expect("SCP panic");
 }
 
+/// Instances of classes beyond the common image types — key objects, raw
+/// data, registrations — need a context too, or the PACS cannot send them.
+#[test]
+fn cget_association_offers_every_storage_class_the_gateway_accepts() {
+    const KO: &str = "1.2.840.10008.5.1.4.1.1.88.59";
+    const RAW: &str = "1.2.840.10008.5.1.4.1.1.66";
+    const REG: &str = "1.2.840.10008.5.1.4.1.1.66.1";
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let scp = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut assoc = ServerAssociationOptions::new()
+            .accept_called_ae_title()
+            .ae_title("TEST-SCP")
+            .with_abstract_syntax(STUDY_ROOT_GET)
+            .with_abstract_syntax(KO)
+            .with_abstract_syntax(RAW)
+            .with_abstract_syntax(REG)
+            .establish(stream)
+            .expect("SCP establish");
+        let _ = assoc.receive(); // ReleaseRQ
+        let _ = assoc.send(&Pdu::ReleaseRP);
+    });
+
+    let assoc = establish_association_cget(&mock_cfg(addr.port()), None).expect("SCU cget assoc");
+    for class in [KO, RAW, REG] {
+        assert!(
+            assoc.presentation_contexts().iter().any(|pc| pc.abstract_syntax == class),
+            "no context for {class}"
+        );
+    }
+    let _ = assoc.release();
+    scp.join().expect("SCP panic");
+}
+
+/// A PACS that finishes with a warning reports how many sub-operations it
+/// failed; the C-GET hands that count back instead of swallowing it.
+#[test]
+fn cget_returns_the_sub_operations_the_pacs_failed() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let scp = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut assoc = ServerAssociationOptions::new()
+            .accept_called_ae_title()
+            .ae_title("TEST-SCP")
+            .with_abstract_syntax(STUDY_ROOT_GET)
+            .with_abstract_syntax(CT_STORAGE)
+            .establish(stream)
+            .expect("SCP establish");
+        let ctxs = assoc.presentation_contexts().to_vec();
+        let get_pc = ctxs.iter().find(|pc| pc.abstract_syntax == STUDY_ROOT_GET).unwrap().id;
+        let ct_pc = ctxs.iter().find(|pc| pc.abstract_syntax == CT_STORAGE).unwrap().id;
+        let _ = assoc.receive().expect("C-GET-RQ cmd");
+        let _ = assoc.receive().expect("C-GET-RQ identifier");
+        assoc.send(&cmd_pdu(ct_pc, build_cstore_rq_command(CT_STORAGE, 10, "1.2.3.0"))).unwrap();
+        assoc.send(&data_pdu(ct_pc, vec![0u8; 4])).unwrap();
+        let _ = assoc.receive().expect("C-STORE-RSP");
+        // One sent, two failed at the PACS.
+        let rsp = build_cget_rsp_command(STUDY_ROOT_GET, 1, 0xB000, 0, 1, 2, 0);
+        assoc.send(&cmd_pdu(get_pc, rsp)).expect("C-GET-RSP");
+        let _ = assoc.receive(); // ReleaseRQ
+        let _ = assoc.send(&Pdu::ReleaseRP);
+    });
+
+    let mut assoc = establish_association_cget(&mock_cfg(addr.port()), None).expect("SCU cget assoc");
+    let pc_id = find_study_root_get_pc(&assoc).expect("C-GET PC");
+    let mut received = 0;
+    let failed = super::cget::execute_cget_with(&mut assoc, pc_id, 1, vec![], &mut |_| {
+        received += 1;
+        true
+    })
+    .expect("C-GET");
+    assert_eq!((received, failed), (1, 2));
+    let _ = assoc.release();
+    scp.join().expect("SCP panic");
+}
+
 /// An SCP that supports both syntaxes takes the first one offered, so the
 /// offer decides what arrives: RT objects Implicit VR LE (nothing to
 /// transcode, and no Explicit VR length limit to trip over), images Explicit.
