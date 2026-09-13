@@ -180,6 +180,29 @@ pub struct AdminEdit {
     pub accounts: usize,
 }
 
+/// Which operation kinds the admin UI's Performance tab records.
+///
+/// Held as the file's exclusion list rather than a flag per kind, so an id this
+/// editor does not know — written by a newer gateway, say — survives a save.
+#[derive(Default)]
+pub struct PerformanceEdit {
+    pub exclude: Vec<String>,
+}
+
+impl PerformanceEdit {
+    pub fn is_recorded(&self, id: &str) -> bool {
+        !self.exclude.iter().any(|e| e.trim() == id)
+    }
+
+    pub fn set_recorded(&mut self, id: &str, recorded: bool) {
+        if recorded {
+            self.exclude.retain(|e| e.trim() != id);
+        } else if self.is_recorded(id) {
+            self.exclude.push(id.to_string());
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct LogEdit {
     pub level: usize, // 0=trace 1=debug 2=info 3=warn 4=error
@@ -253,6 +276,7 @@ pub struct ConfigDraft {
     pub log: LogEdit,
     pub auth: AuthEdit,
     pub admin: AdminEdit,
+    pub performance: PerformanceEdit,
 }
 
 impl ConfigDraft {
@@ -283,6 +307,9 @@ impl ConfigDraft {
             admin: AdminEdit {
                 bind_addr: "127.0.0.1:8443".into(),
                 ..Default::default()
+            },
+            performance: PerformanceEdit {
+                exclude: config::PerformanceConfig::default().exclude,
             },
             ..Default::default()
         }
@@ -514,6 +541,9 @@ impl ConfigDraft {
             .as_ref().map(|p| p.display().to_string()).unwrap_or_default();
         self.admin.accounts = cfg.admin.users
             .iter().filter(|u| !u.password_hash.trim().is_empty()).count();
+
+        // Performance recording
+        self.performance.exclude = cfg.performance.exclude.clone();
 
         // Auth
         if let Some(auth_cfg) = &cfg.auth {
@@ -783,6 +813,19 @@ impl ConfigDraft {
             set_optional_str(t, "tls_key", &self.admin.tls_key);
         }
 
+        // [performance]
+        //
+        // The [admin] rule again: a file without the table that still holds the
+        // default gets none, while a file carrying it can record any list —
+        // including the empty one that switches the default exclusion off.
+        if self.performance.exclude != config::PerformanceConfig::default().exclude
+            || doc.get("performance").is_some()
+        {
+            let performance = doc["performance"].or_insert(Item::Table(Table::new()));
+            let t = performance.as_table_mut().unwrap();
+            set_value(t, "exclude", Array::from_iter(self.performance.exclude.iter().map(|e| e.trim())));
+        }
+
         // [auth] + [[auth.clients]]
         if self.auth.enabled {
             if self.auth.secret_key.trim().is_empty() {
@@ -990,6 +1033,53 @@ note = "keep me"
         assert_eq!(draft.backend.mode, 0, "archive");
         assert!(draft.archive.accept_any_aet);
         assert_eq!(draft.log.level, 2, "info");
+    }
+
+    #[test]
+    fn the_change_feed_is_not_recorded_by_default_and_no_section_is_written() {
+        let mut draft = draft_of(SAMPLE);
+        assert!(!draft.performance.is_recorded("changes"));
+        assert!(draft.performance.is_recorded("c_find"));
+        let out = written(&mut draft, SAMPLE);
+        assert!(!out.contains("[performance]"), "unexpected section:\n{out}");
+    }
+
+    #[test]
+    fn changing_what_is_recorded_writes_a_section_the_gateway_accepts() {
+        let mut draft = draft_of(SAMPLE);
+        draft.performance.set_recorded("changes", true);
+        draft.performance.set_recorded("c_echo", false);
+        draft.performance.set_recorded("c_echo", false);
+
+        let out = written(&mut draft, SAMPLE);
+
+        assert!(out.contains("[performance]"));
+        let reloaded: Config = toml::from_str(&out).expect("the gateway accepts the result");
+        assert_eq!(reloaded.performance.exclude, ["c_echo"], "no duplicate, no change feed");
+    }
+
+    #[test]
+    fn recording_everything_is_kept_as_an_empty_list_rather_than_the_default() {
+        let original = format!("{SAMPLE}\n[performance]\nexclude = [\"changes\"]\n");
+        let mut draft = draft_of(&original);
+        draft.performance.set_recorded("changes", true);
+
+        let out = written(&mut draft, &original);
+
+        let reloaded: Config = toml::from_str(&out).unwrap();
+        assert!(reloaded.performance.exclude.is_empty(), "dropping the table would bring the default back:\n{out}");
+    }
+
+    #[test]
+    fn an_exclusion_this_editor_does_not_know_survives_a_save() {
+        let original = format!("{SAMPLE}\n[performance]\nexclude = [\"changes\", \"from_a_newer_gateway\"]\n");
+        let mut draft = draft_of(&original);
+        draft.performance.set_recorded("c_find", false);
+
+        let out = written(&mut draft, &original);
+
+        let reloaded: Config = toml::from_str(&out).unwrap();
+        assert_eq!(reloaded.performance.exclude, ["changes", "from_a_newer_gateway", "c_find"]);
     }
 
     #[test]

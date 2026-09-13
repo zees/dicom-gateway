@@ -26,7 +26,7 @@ use std::{
 };
 
 use axum::{
-    extract::{ConnectInfo, Path, Query, Request, State},
+    extract::{ConnectInfo, Extension, Path, Query, Request, State},
     http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     middleware::{self, Next},
     response::{sse::{Event, KeepAlive, Sse}, Html, IntoResponse, Redirect, Response},
@@ -43,7 +43,7 @@ use tracing::{debug, error, info, warn};
 
 use dicom_gateway::{
     observe_client::SubscriptionDto,
-    snapshot::{Hello, Snapshot, PROTOCOL_VERSION},
+    snapshot::{Hello, PerfReportDto, Snapshot, PROTOCOL_VERSION},
 };
 
 use super::auth::{self, Account, LoginThrottle, SessionInfo, Sessions};
@@ -254,6 +254,9 @@ fn build_router(state: AdminState) -> Router {
         .route("/api/sop-class", get(api_sop_class))
         .route("/api/subscriptions", get(api_subscriptions))
         .route("/api/subscriptions/{id}", delete(api_delete_subscription))
+        .route("/api/perf", get(api_perf))
+        .route("/api/perf/reset", post(api_perf_reset))
+        .route("/api/perf/recording", post(api_perf_recording))
         .layer(middleware::from_fn_with_state(state.clone(), require_session))
         .layer(middleware::from_fn(security_headers))
         .layer(TraceLayer::new_for_http())
@@ -693,6 +696,81 @@ async fn api_sop_class(Query(q): Query<SopClassQuery>) -> Json<SopClassAnswer> {
         .unwrap_or_default();
 
     Json(SopClassAnswer { uid: q.uid, name })
+}
+
+// ── Performance ───────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+struct PerfCursors {
+    #[serde(default)]
+    since_op_seq: u64,
+    #[serde(default)]
+    since_assoc_seq: u64,
+    #[serde(default)]
+    generation: u64,
+}
+
+/// Timings for the Performance tab: records newer than the cursors, plus the
+/// current aggregates.
+///
+/// Fetched by the tab while it is open rather than pushed through the live
+/// feed, which every open page receives every second whatever tab it shows.
+async fn api_perf(
+    State(state): State<AdminState>,
+    Query(cursors): Query<PerfCursors>,
+) -> Json<PerfReportDto> {
+    Json(state.gateway.perf.report(
+        cursors.since_op_seq,
+        cursors.since_assoc_seq,
+        cursors.generation,
+    ))
+}
+
+/// Discard every measurement, so a benchmark run starts from nothing.
+///
+/// CSRF-checked by `require_session` like every other POST. Not gated on
+/// `allow_control`: it removes measurements, never data.
+async fn api_perf_reset(State(state): State<AdminState>, req: Request) -> StatusCode {
+    let who = req
+        .extensions()
+        .get::<SessionInfo>()
+        .map(|s| s.user.clone())
+        .unwrap_or_else(|| "(no login configured)".to_string());
+    state.gateway.perf.reset();
+    info!(user = %who, "Performance measurements reset from the admin UI");
+    StatusCode::NO_CONTENT
+}
+
+#[derive(Debug, Deserialize)]
+struct RecordingChange {
+    kind: String,
+    recorded: bool,
+}
+
+/// Switch recording of one operation kind on or off until the next restart.
+///
+/// `[performance] exclude` decides again at startup. This is for "measure the
+/// change feed for a minute" without the restart a configuration save causes,
+/// which would also discard everything measured so far. Gated like reset.
+async fn api_perf_recording(
+    State(state): State<AdminState>,
+    session: Option<Extension<SessionInfo>>,
+    Json(change): Json<RecordingChange>,
+) -> Result<StatusCode, ApiError> {
+    let kind = crate::perf::OpKind::from_id(&change.kind).ok_or_else(|| {
+        ApiError::new(StatusCode::BAD_REQUEST, format!("unknown operation kind: {}", change.kind))
+    })?;
+    state.gateway.perf.set_recorded(kind, change.recorded);
+    let who = session
+        .map(|Extension(s)| s.user)
+        .unwrap_or_else(|| "(no login configured)".to_string());
+    info!(
+        user = %who,
+        kind = kind.id(),
+        recorded = change.recorded,
+        "Performance recording changed from the admin UI until restart"
+    );
+    Ok(StatusCode::NO_CONTENT)
 }
 
 // ── FHIR subscriptions ────────────────────────────────────────────────────────

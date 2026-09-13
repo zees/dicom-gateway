@@ -154,6 +154,27 @@ impl eframe::App for ConfigApp {
             });
         });
 
+        // ── Performance recording: what the browser UI's tab keeps ────────────
+        egui::Panel::bottom("performance_panel").show(ui, |ui| {
+            egui::CollapsingHeader::new("Performance recording").show(ui, |ui| {
+                ui.label(
+                    egui::RichText::new(
+                        "Operations the browser admin UI's Performance tab records. The \
+                         change feed is off by default: clients poll it continuously.",
+                    )
+                    .weak(),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    for op in dicom_gateway::config::PERF_OPERATIONS {
+                        let mut recorded = self.draft.performance.is_recorded(op.id);
+                        if ui.checkbox(&mut recorded, op.label).changed() {
+                            self.draft.performance.set_recorded(op.id, recorded);
+                        }
+                    }
+                });
+            });
+        });
+
         // ── Log panel: full-width strip above the save bar ────────────────────
         egui::Panel::bottom("log_panel").show(ui, |ui| {
             ui.horizontal(|ui| {

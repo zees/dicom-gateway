@@ -23,6 +23,7 @@ use tracing::warn;
 use crate::{
     backend::{Backend, BackendTrait, FindQuery, SendResult, SendStatus},
     dicomweb::client::stow::StowClient,
+    perf::OpMeter,
     push::{execute_push, PushDelivery},
 };
 
@@ -30,15 +31,16 @@ use crate::{
 /// one, and deliver it to `stow` via STOW-RS.
 ///
 /// `on_progress` is called after every instance with the current `SendResult`
-/// so the caller can persist running counters.
+/// so the caller can persist running counters; `meter` times the transaction.
 pub async fn execute_send(
     backend: &Backend,
     stow: &StowClient,
     query: &FindQuery,
     token: Option<&str>,
+    meter: &OpMeter,
     on_progress: impl FnMut(SendResult) + Send,
 ) -> SendResult {
-    let matches = match backend.find(query, token).await {
+    let matches = match meter.backend(backend.find(query, token)).await {
         Ok(m) => m,
         Err(e) => {
             warn!(error = %e, "SEND-RS: find failed");
@@ -52,6 +54,7 @@ pub async fn execute_send(
         &query.level,
         PushDelivery::StowRs { client: stow.clone() },
         token,
+        meter,
         on_progress,
     )
     .await

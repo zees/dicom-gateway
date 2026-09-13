@@ -296,6 +296,9 @@ pub struct Config {
     /// Browser administration and observation UI.
     #[serde(default)]
     pub admin: AdminConfig,
+    /// What the admin UI's Performance tab records.
+    #[serde(default)]
+    pub performance: PerformanceConfig,
     pub auth: Option<AuthConfig>,
     /// FHIR R4 integration — local server or push to external server.
     /// Only active when `backend.mode = "archive"`.
@@ -908,8 +911,62 @@ impl AdminConfig {
     }
 }
 
+// ── Performance measurement ───────────────────────────────────────────────────
+
+/// One kind of operation the admin UI's Performance tab can record.
+#[derive(Debug)]
+pub struct PerfOperation {
+    /// Identifier used in `[performance] exclude` and on the wire.
+    pub id: &'static str,
+    pub label: &'static str,
+}
+
+/// Every recordable operation kind, in the order the Performance tab lists them.
+///
+/// Here rather than beside the gateway's own `OpKind`, because the desktop
+/// configuration editor offers the same list and does not link the gateway.
+/// A test in the gateway pins the two to each other.
+pub const PERF_OPERATIONS: &[PerfOperation] = &[
+    PerfOperation { id: "c_echo", label: "C-ECHO" },
+    PerfOperation { id: "c_find", label: "C-FIND" },
+    PerfOperation { id: "c_get", label: "C-GET" },
+    PerfOperation { id: "c_move", label: "C-MOVE" },
+    PerfOperation { id: "c_store", label: "C-STORE" },
+    PerfOperation { id: "qido_studies", label: "QIDO-RS studies" },
+    PerfOperation { id: "qido_series", label: "QIDO-RS series" },
+    PerfOperation { id: "qido_instances", label: "QIDO-RS instances" },
+    PerfOperation { id: "wado_study", label: "WADO-RS study" },
+    PerfOperation { id: "wado_series", label: "WADO-RS series" },
+    PerfOperation { id: "wado_instance", label: "WADO-RS instance" },
+    PerfOperation { id: "stow", label: "STOW-RS" },
+    PerfOperation { id: "delete", label: "DELETE" },
+    PerfOperation { id: "send_rs", label: "SEND-RS" },
+    PerfOperation { id: "changes", label: "Changes feed" },
+    PerfOperation { id: "fhir", label: "FHIR" },
+];
+
+/// What the admin UI's Performance tab records.
+#[derive(Debug, Clone, Deserialize)]
+pub struct PerformanceConfig {
+    /// Operation kinds not recorded at all, by [`PerfOperation::id`]. The tab
+    /// can switch one back on until the next restart.
+    ///
+    /// Defaults to the change feed: clients poll it continuously, and every
+    /// poll would otherwise be a near-identical row crowding out the rest.
+    /// An id that names no operation is logged and ignored, never fatal.
+    #[serde(default = "default_perf_exclude")]
+    pub exclude: Vec<String>,
+}
+
+impl Default for PerformanceConfig {
+    fn default() -> Self {
+        Self { exclude: default_perf_exclude() }
+    }
+}
+
 // ── Defaults ──────────────────────────────────────────────────────────────────
 
+fn default_perf_exclude() -> Vec<String> { vec!["changes".to_string()] }
 fn default_ae_title() -> String { "DICOM-GATEWAY".to_string() }
 fn default_host() -> String { "0.0.0.0".to_string() }
 fn default_port() -> u16 { 11112 }

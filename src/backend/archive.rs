@@ -11,14 +11,19 @@
  * for more details (https://www.gnu.org/licenses/).
  */
 //! Local file archive backend backed by SQLite.
+//!
+//! Every blocking task goes through [`ArchivePhases`], which splits the
+//! backend time an operation sees into database work, file work and the wait
+//! for a worker thread.
 
 use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
 use dicom_object::InMemDicomObject;
 use tokio::sync::mpsc;
+use tracing::info;
 
-use crate::archive::ArchiveStore;
+use crate::{archive::ArchiveStore, perf::ArchivePhases};
 
 use super::{FindQuery, InstanceData, InstanceId};
 
@@ -40,20 +45,24 @@ pub(super) async fn find(
     let filters = cfind_to_archive_filters(&query.identifier);
     let req = requested_tags(&query.identifier);
     let level = query.level.clone();
-    tokio::task::spawn_blocking(move || -> Result<Vec<InMemDicomObject>> {
+    let phases = ArchivePhases::current();
+    let timing = phases.clone();
+    phases.spawn_blocking(move || -> Result<Vec<InMemDicomObject>> {
+        // Only the queries are database time; building the response datasets
+        // from the rows is the gateway's own work.
         let rows: Vec<InMemDicomObject> = match level.as_str() {
-            "SERIES" => store
-                .find_series(&filters)?
+            "SERIES" => timing
+                .db(|| store.find_series(&filters))?
                 .iter()
                 .filter_map(|r| series_row_to_cfind_dataset(r, &req).ok())
                 .collect(),
-            "IMAGE" | "INSTANCE" => store
-                .find_instances(&filters)?
+            "IMAGE" | "INSTANCE" => timing
+                .db(|| store.find_instances(&filters))?
                 .iter()
                 .filter_map(|r| instance_row_to_cfind_dataset(r, &req).ok())
                 .collect(),
-            _ => store
-                .find_studies(&filters)?
+            _ => timing
+                .db(|| store.find_studies(&filters))?
                 .iter()
                 .filter_map(|r| study_row_to_cfind_dataset(r, &req).ok())
                 .collect(),
@@ -73,25 +82,30 @@ pub(super) async fn retrieve(
         InstanceId::Series  { series_uid, .. } => ("series",   series_uid.clone(), String::new(), String::new()),
         InstanceId::Instance { sop_uid, .. }  => ("instance", sop_uid.clone(),    String::new(), String::new()),
     };
+    let phases = ArchivePhases::current();
     // Phase 1: DB query — returns only metadata (file paths), no file bytes.
-    let stored = tokio::task::spawn_blocking(move || {
-        match id.0 {
-            "study"    => store.get_instances_for_study(&id.1),
-            "series"   => store.get_instances_for_series(&id.1),
-            _          => store.get_instance(&id.1),
-        }
-    })
-    .await??;
+    let timing = phases.clone();
+    let stored = phases
+        .spawn_blocking(move || {
+            timing.db(|| match id.0 {
+                "study"    => store.get_instances_for_study(&id.1),
+                "series"   => store.get_instances_for_series(&id.1),
+                _          => store.get_instance(&id.1),
+            })
+        })
+        .await??;
     // Phase 2: Stream file reads over a bounded channel. The sender
     // pauses when the receiver is not consuming, bounding peak memory
     // to a small number of in-flight instances regardless of study size.
     let (tx, rx) = mpsc::channel(4);
-    tokio::task::spawn_blocking(move || {
+    let timing = phases.clone();
+    phases.spawn_blocking(move || {
         for si in stored {
             // Files are stored as Part-10; return the bare dataset
             // bytes the message paths expect (legacy bare files pass
             // through unchanged).
-            let result = crate::archive::read_instance_bytes(&si.file_path)
+            let result = timing
+                .file(|| crate::archive::read_instance_bytes(&si.file_path))
                 .map(|bytes| InstanceData {
                     sop_class_uid: si.sop_class_uid,
                     sop_instance_uid: si.sop_instance_uid,
@@ -120,7 +134,11 @@ pub(super) async fn list_sop_classes(
         InstanceId::Series { series_uid, .. } => (ScopeColumn::Series, series_uid.clone()),
         InstanceId::Instance { sop_uid, .. } => (ScopeColumn::Instance, sop_uid.clone()),
     };
-    tokio::task::spawn_blocking(move || store.list_sop_classes(column, &uid)).await?
+    let phases = ArchivePhases::current();
+    let timing = phases.clone();
+    phases
+        .spawn_blocking(move || timing.db(|| store.list_sop_classes(column, &uid)))
+        .await?
 }
 
 /// Delete every instance in scope (non-standard DICOMWeb extension); returns
@@ -162,7 +180,9 @@ pub(super) async fn store_batch(
     let items: Vec<InstanceData> = instances.to_vec(); // Bytes clones — no payload copy
     let n = items.len();
 
-    let joined = tokio::task::spawn_blocking(move || -> Vec<Result<()>> {
+    let phases = ArchivePhases::current();
+    let timing = phases.clone();
+    let joined = phases.spawn_blocking(move || -> Vec<Result<()>> {
         // Phase 1: metadata + file writes, one outcome per instance.
         let prepared: Vec<Result<PendingRow>> = items
             .iter()
@@ -175,8 +195,9 @@ pub(super) async fn store_batch(
                 )
                 .map_err(|e| anyhow!("Failed to decode dataset: {e}"))?;
                 let meta = extract_instance_metadata(&obj)?;
-                let file_path =
-                    store.write_instance_file(&instance.bytes, &instance.transfer_syntax, &meta)?;
+                let file_path = timing.file(|| {
+                    store.write_instance_file(&instance.bytes, &instance.transfer_syntax, &meta)
+                })?;
                 Ok(PendingRow {
                     file_path,
                     transfer_syntax: instance.transfer_syntax.clone(),
@@ -187,7 +208,7 @@ pub(super) async fn store_batch(
 
         // Phase 2: all successful rows in one transaction.
         let rows = prepared.iter().filter_map(|r| r.as_ref().ok());
-        match store.insert_rows_batch(rows) {
+        match timing.db(|| store.insert_rows_batch(rows)) {
             Ok(()) => prepared.into_iter().map(|r| r.map(|_| ())).collect(),
             Err(e) => prepared
                 .into_iter()
@@ -215,16 +236,23 @@ pub(super) async fn store(
     let store = Arc::clone(store);
     let bytes = instance.bytes.clone();
     let ts = instance.transfer_syntax.clone();
-    tokio::task::spawn_blocking(move || -> Result<()> {
-        // Sparse read: only the indexed attributes are materialized; the
-        // scan stops before PixelData, so indexing costs the header region
-        // of the dataset, not the instance size.
-        let obj = read_sparse_dataset(&bytes, &ts, ARCHIVE_INDEXED_TAGS, TAG_TREATMENT_SITE)
-            .map_err(|e| anyhow!("Failed to decode dataset: {e}"))?;
-        let meta = extract_instance_metadata(&obj)?;
-        store.store_instance(&bytes, &ts, &meta)?;
-        Ok(())
-    })
-    .await??;
+    let phases = ArchivePhases::current();
+    let timing = phases.clone();
+    phases
+        .spawn_blocking(move || -> Result<()> {
+            // Sparse read: only the indexed attributes are materialized; the
+            // scan stops before PixelData, so indexing costs the header region
+            // of the dataset, not the instance size.
+            let obj = read_sparse_dataset(&bytes, &ts, ARCHIVE_INDEXED_TAGS, TAG_TREATMENT_SITE)
+                .map_err(|e| anyhow!("Failed to decode dataset: {e}"))?;
+            let meta = extract_instance_metadata(&obj)?;
+            // The two halves of `ArchiveStore::store_instance`, timed apart.
+            let file_path = timing.file(|| store.write_instance_file(&bytes, &ts, &meta))?;
+            timing.db(|| store.insert_row(&file_path, &ts, &meta))?;
+            info!(sop_instance = %meta.sop_instance_uid, study = %meta.study_instance_uid,
+                  "Instance stored in archive");
+            Ok(())
+        })
+        .await??;
     Ok(())
 }

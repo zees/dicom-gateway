@@ -163,3 +163,198 @@ pub struct Snapshot {
     pub xfer_seq: u64,
 }
 
+// ── Performance report ────────────────────────────────────────────────────────
+//
+// Deliberately not a field of `Snapshot`: the tray and the attach TUI poll that
+// every second and have no use for a thousand timing rows, so the admin UI
+// fetches these separately and `PROTOCOL_VERSION` stays where it is.
+//
+// Durations are microseconds. Kinds and outcomes travel as their string ids so
+// the enums stay in the gateway, next to the code that measures.
+
+/// Response to the admin UI's `GET /api/perf`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PerfReportDto {
+    /// Bumped on every reset; a client holding rows from another generation
+    /// discards them.
+    pub generation: u64,
+    /// Start of the cumulative aggregates: process start or the last reset.
+    pub since_unix_ms: u64,
+    pub now_unix_ms: u64,
+    /// Length of the `recent` aggregate window.
+    pub window_secs: u64,
+    /// Highest sequence numbers held, for the next request's cursors.
+    pub op_seq: u64,
+    pub assoc_seq: u64,
+    /// Operations newer than the requested cursor, oldest first.
+    pub ops: Vec<OpRecordDto>,
+    pub assocs: Vec<AssocRecordDto>,
+    pub op_summary: Vec<OpSummaryDto>,
+    pub assoc_summary: AssocSummaryDto,
+    /// Every operation kind, recorded or not — what the tab's menu offers.
+    pub kinds: Vec<PerfKindDto>,
+}
+
+/// One recordable operation kind and whether it is currently recorded.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PerfKindDto {
+    pub kind: String,
+    pub label: String,
+    pub protocol: String,
+    pub recorded: bool,
+    /// Switched off by `[performance] exclude` when the instance started.
+    /// With `recorded` true, the tab has switched it back on until restart.
+    pub excluded_in_config: bool,
+}
+
+/// One finished operation: request start to last response byte.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OpRecordDto {
+    pub seq: u64,
+    /// e.g. `c_find`, `wado_study`.
+    pub kind: String,
+    /// e.g. `C-FIND`, `WADO-RS study`.
+    pub label: String,
+    /// `dimse`, `dicomweb` or `fhir`.
+    pub protocol: String,
+    /// Backend that served it: `archive`, `dicomweb` or `dimse`.
+    pub via: String,
+    pub peer: String,
+    pub assoc_id: Option<u64>,
+    /// When the request started arriving.
+    pub unix_ms: u64,
+    pub total_us: u64,
+    pub receive_us: u64,
+    pub backend_us: u64,
+    pub delivery_us: u64,
+    /// `total − receive − backend − delivery`, clamped at zero.
+    pub gateway_us: u64,
+    pub first_us: Option<u64>,
+    pub instances: u64,
+    pub bytes: u64,
+    /// `success`, `warning`, `failure` or `aborted`.
+    pub outcome: String,
+    /// Final DIMSE or HTTP status.
+    pub status: Option<u16>,
+    /// The study the request named, when it named one.
+    pub study_uid: Option<String>,
+    pub series_uid: Option<String>,
+    /// The one instance involved: the one the request named, or the only one
+    /// it moved. Absent when several were.
+    pub sop_instance_uid: Option<String>,
+    /// Distinct SOP classes received or delivered, in the order first seen.
+    pub sop_classes: Vec<SopClassCountDto>,
+    /// How the local archive spent its part of `backend_us`; absent for other
+    /// backends and for archive calls that do no timed work.
+    pub archive: Option<ArchivePhasesDto>,
+}
+
+/// The local archive's own timing, measured inside its worker threads.
+///
+/// For a retrieve of several instances, files are read ahead while earlier
+/// ones are still being delivered, so these can add up to more than the
+/// backend wait.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArchivePhasesDto {
+    /// SQLite: a connection from the pool, then the query or insert.
+    pub db_us: u64,
+    /// Reading or writing the instance files.
+    pub file_us: u64,
+    /// Waiting for a worker thread to start the archive's task.
+    pub queue_us: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SopClassCountDto {
+    pub uid: String,
+    /// Standard name, e.g. `RT Dose Storage`; empty for a private class.
+    pub name: String,
+    /// Instances of this class in the operation.
+    pub count: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OpSummaryDto {
+    pub kind: String,
+    pub label: String,
+    pub protocol: String,
+    pub via: String,
+    /// The last `window_secs`.
+    pub recent: OpStatsDto,
+    /// Since `since_unix_ms`.
+    pub total: OpStatsDto,
+}
+
+/// Latency figures cover completed operations (success and warning) only.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OpStatsDto {
+    pub ok: u64,
+    pub warnings: u64,
+    pub failed: u64,
+    pub aborted: u64,
+    pub p50_us: Option<u64>,
+    pub p95_us: Option<u64>,
+    pub p99_us: Option<u64>,
+    pub max_us: Option<u64>,
+    pub mean_us: Option<u64>,
+    pub mean_receive_us: Option<u64>,
+    pub mean_backend_us: Option<u64>,
+    pub mean_delivery_us: Option<u64>,
+    pub mean_gateway_us: Option<u64>,
+    pub mean_first_us: Option<u64>,
+    /// Means of the archive phases, over the operations that have them.
+    pub mean_db_us: Option<u64>,
+    pub mean_file_us: Option<u64>,
+    pub mean_queue_us: Option<u64>,
+    pub instances: u64,
+    pub bytes: u64,
+    /// Summed duration of the completed operations — the denominator for
+    /// per-operation throughput.
+    pub busy_us: u64,
+}
+
+/// One finished inbound DIMSE association.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AssocRecordDto {
+    pub seq: u64,
+    pub assoc_id: u64,
+    pub peer_aet: String,
+    pub peer_addr: String,
+    /// TCP accept.
+    pub unix_ms: u64,
+    pub total_us: u64,
+    /// Accept → A-ASSOCIATE-AC; absent when negotiation never completed.
+    pub setup_us: Option<u64>,
+    pub ops: u32,
+    pub instances: u64,
+    pub bytes: u64,
+    /// `released`, `peer_aborted`, `aborted`, `idle_timeout`, `refused` or
+    /// `negotiation_failed`.
+    pub outcome: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AssocSummaryDto {
+    pub recent: AssocStatsDto,
+    pub total: AssocStatsDto,
+}
+
+/// Durations cover associations that were established and then ended —
+/// refusals and failed negotiations are only counted, in `failed`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AssocStatsDto {
+    pub released: u64,
+    pub idle_timeout: u64,
+    /// Aborted by either side.
+    pub aborted: u64,
+    pub failed: u64,
+    pub p50_us: Option<u64>,
+    pub p95_us: Option<u64>,
+    pub max_us: Option<u64>,
+    pub mean_us: Option<u64>,
+    pub mean_setup_us: Option<u64>,
+    pub mean_ops: Option<f64>,
+    pub instances: u64,
+    pub bytes: u64,
+}
+

@@ -16,6 +16,7 @@ pub mod auth;
 pub mod changes;
 pub mod delete;
 pub mod http;
+pub mod perf;
 pub mod qido;
 pub mod send;
 pub mod stow;
@@ -245,8 +246,16 @@ pub fn build_router(
         tracing::info!(path = %fhir_mount, "FHIR frontend mounted");
     }
 
+    // On the router, not in front of it: it classifies by the matched route.
+    // SEND-RS, OPTIONS, capabilities and health pass through unmeasured.
+    let http_perf = Arc::new(perf::HttpPerf {
+        recorder: Arc::clone(&state.gateway.perf),
+        via: state.backend.label(),
+        fhir_mount: fhir_path.map(normalize_fhir_path),
+    });
     let router = router
-        .layer(middleware::from_fn_with_state(Arc::clone(&state), track_http_request));
+        .layer(middleware::from_fn_with_state(Arc::clone(&state), track_http_request))
+        .layer(middleware::from_fn_with_state(http_perf, perf::measure_request));
 
     // Inside TraceLayer so shed requests are still traced, outside the in-flight
     // counter so a shed request is never counted as work in progress.

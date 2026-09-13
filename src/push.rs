@@ -39,6 +39,7 @@ use crate::{
         cstore::execute_cstore,
     },
     dimse::STORAGE_SOP_CLASSES,
+    perf::OpMeter,
     tui::{state::{TransferEntry, TransferProtocol}, GatewayState},
 };
 
@@ -87,13 +88,15 @@ pub enum PushDelivery {
 /// connection).
 ///
 /// `on_progress` is called after every delivered (or failed) instance with the
-/// current running counters.
+/// current running counters. `meter` collects the backend wait, the delivery
+/// time and the delivered instances for the Performance tab.
 pub async fn execute_push(
     backend: &Backend,
     matches: &[InMemDicomObject],
     level: &str,
     delivery: PushDelivery,
     token: Option<&str>,
+    meter: &OpMeter,
     mut on_progress: impl FnMut(SendResult) + Send,
 ) -> SendResult {
     let is_instance_level = matches!(level.to_ascii_uppercase().as_str(), "IMAGE" | "INSTANCE");
@@ -106,13 +109,13 @@ pub async fn execute_push(
 
     match delivery {
         PushDelivery::StowRs { client } => {
-            push_stow(backend, matches, level, &client, token, &mut result, &mut on_progress).await;
+            push_stow(backend, matches, level, &client, token, meter, &mut result, &mut on_progress).await;
         }
 
         PushDelivery::DimseCStore { cfg, gateway, move_originator, dest_aet, dest_addr } => {
             push_dimse_streaming(
                 backend, matches, level, &cfg, &gateway, move_originator,
-                &dest_aet, &dest_addr, token, &mut result, &mut on_progress,
+                &dest_aet, &dest_addr, token, meter, &mut result, &mut on_progress,
             ).await;
         }
     }
@@ -132,12 +135,14 @@ pub async fn execute_push(
 
 // ── STOW-RS delivery ──────────────────────────────────────────────────────────
 
+#[allow(clippy::too_many_arguments)]
 async fn push_stow(
     backend: &Backend,
     matches: &[InMemDicomObject],
     level: &str,
     client: &StowClient,
     token: Option<&str>,
+    meter: &OpMeter,
     result: &mut SendResult,
     on_progress: &mut impl FnMut(SendResult),
 ) {
@@ -153,7 +158,7 @@ async fn push_stow(
             }
         };
 
-        let mut rx = match backend.retrieve(&scope, token).await {
+        let mut rx = match meter.backend(backend.retrieve(&scope, token)).await {
             Ok(rx) => rx,
             Err(e) => {
                 warn!(error = %e, "execute_push: retrieve failed");
@@ -164,7 +169,7 @@ async fn push_stow(
             }
         };
 
-        while let Some(chunk) = rx.recv().await {
+        while let Some(chunk) = meter.backend(rx.recv()).await {
             let data = match chunk {
                 Ok(d) => d,
                 Err(e) => {
@@ -179,10 +184,13 @@ async fn push_stow(
             // The SEND-RS destination is a third party named per request, not the
             // configured backend, so it gets the client's own token — never the
             // backend's fallback `auth_token`.
-            match client.store_instance(&data, token).await {
+            match meter.delivery_async(client.store_instance(&data, token)).await {
                 Ok(()) => {
                     info!(sop = %sop, "execute_push: delivered via STOW-RS");
                     result.completed += 1;
+                    meter.instance(&data.sop_class_uid, &sop);
+                    meter.bytes(data.bytes.len() as u64);
+                    meter.first();
                 }
                 Err(e) => {
                     warn!(sop = %sop, error = %e, "execute_push: STOW delivery failed");
@@ -206,6 +214,7 @@ struct InstanceStream<'a> {
     matches: std::slice::Iter<'a, InMemDicomObject>,
     level: &'a str,
     token: Option<&'a str>,
+    meter: &'a OpMeter,
     rx: Option<mpsc::Receiver<anyhow::Result<InstanceData>>>,
 }
 
@@ -215,14 +224,16 @@ impl<'a> InstanceStream<'a> {
         matches: &'a [InMemDicomObject],
         level: &'a str,
         token: Option<&'a str>,
+        meter: &'a OpMeter,
     ) -> Self {
-        Self { backend, matches: matches.iter(), level, token, rx: None }
+        Self { backend, matches: matches.iter(), level, token, meter, rx: None }
     }
 
     async fn next(&mut self, failed: &mut u16) -> Option<InstanceData> {
         loop {
+            let meter = self.meter;
             if let Some(rx) = &mut self.rx {
-                match rx.recv().await {
+                match meter.backend(rx.recv()).await {
                     Some(Ok(data)) => return Some(data),
                     Some(Err(e)) => {
                         warn!(error = %e, "execute_push: retrieve stream error");
@@ -238,7 +249,7 @@ impl<'a> InstanceStream<'a> {
                     warn!("execute_push: match missing UIDs, skipping");
                     *failed += 1;
                 }
-                Some(scope) => match self.backend.retrieve(&scope, self.token).await {
+                Some(scope) => match meter.backend(self.backend.retrieve(&scope, self.token)).await {
                     Ok(rx) => self.rx = Some(rx),
                     Err(e) => {
                         warn!(error = %e, "execute_push: retrieve failed");
@@ -310,33 +321,34 @@ async fn push_dimse_streaming(
     dest_aet: &str,
     dest_addr: &str,
     token: Option<&str>,
+    meter: &OpMeter,
     result: &mut SendResult,
     on_progress: &mut impl FnMut(SendResult),
 ) {
-    let mut stream = InstanceStream::new(backend, matches, level, token);
+    let mut stream = InstanceStream::new(backend, matches, level, token, meter);
 
     let Some(first) = stream.next(&mut result.failed).await else {
         on_progress(result.clone());
         return;
     };
 
-    let sop_pairs = negotiate_sop_pairs(backend, matches, level, token, &first).await;
+    let sop_pairs = meter.backend(negotiate_sop_pairs(backend, matches, level, token, &first)).await;
     let tok = token.map(String::from);
     let orig = move_originator.as_ref().map(|(a, m)| (a.as_str(), *m));
 
     // TLS and plain associations carry different socket types, hence the two
     // arms; both feed the same generic delivery loop.
     if cfg.use_tls_enabled() {
-        match tokio::task::block_in_place(|| establish_association_cstore_tls(cfg, &sop_pairs, tok.as_deref())) {
+        match tokio::task::block_in_place(|| meter.delivery(|| establish_association_cstore_tls(cfg, &sop_pairs, tok.as_deref()))) {
             Ok(assoc) => return deliver_stream(
-                assoc, first, &mut stream, gateway, orig, dest_aet, dest_addr, result, on_progress,
+                assoc, first, &mut stream, gateway, orig, dest_aet, dest_addr, meter, result, on_progress,
             ).await,
             Err(e) => warn!(error = %e, "execute_push: C-STORE TLS association failed"),
         }
     } else {
-        match tokio::task::block_in_place(|| establish_association_cstore(cfg, &sop_pairs, tok.as_deref())) {
+        match tokio::task::block_in_place(|| meter.delivery(|| establish_association_cstore(cfg, &sop_pairs, tok.as_deref()))) {
             Ok(assoc) => return deliver_stream(
-                assoc, first, &mut stream, gateway, orig, dest_aet, dest_addr, result, on_progress,
+                assoc, first, &mut stream, gateway, orig, dest_aet, dest_addr, meter, result, on_progress,
             ).await,
             Err(e) => warn!(error = %e, "execute_push: C-STORE association failed"),
         }
@@ -360,6 +372,7 @@ async fn deliver_stream<S: Read + Write + CloseSocket>(
     move_originator: Option<(&str, u16)>,
     dest_aet: &str,
     dest_addr: &str,
+    meter: &OpMeter,
     result: &mut SendResult,
     on_progress: &mut impl FnMut(SendResult),
 ) {
@@ -367,13 +380,13 @@ async fn deliver_stream<S: Read + Write + CloseSocket>(
     let mut next = Some(first);
     while let Some(data) = next.take() {
         tokio::task::block_in_place(|| push_dimse_one(
-            &mut assoc, data, msg_id, gateway, move_originator, dest_aet, dest_addr,
+            &mut assoc, data, msg_id, gateway, move_originator, dest_aet, dest_addr, meter,
             result, on_progress,
         ));
         msg_id = msg_id.wrapping_add(1);
         next = stream.next(&mut result.failed).await;
     }
-    let _ = tokio::task::block_in_place(|| assoc.release());
+    let _ = tokio::task::block_in_place(|| meter.delivery(|| assoc.release()));
 }
 
 /// Deliver one instance via C-STORE on an established association.
@@ -387,6 +400,7 @@ fn push_dimse_one<S: Read + Write + CloseSocket>(
     move_originator: Option<(&str, u16)>,
     dest_aet: &str,
     dest_addr: &str,
+    meter: &OpMeter,
     result: &mut SendResult,
     on_progress: &mut impl FnMut(SendResult),
 ) {
@@ -434,15 +448,19 @@ fn push_dimse_one<S: Read + Write + CloseSocket>(
         }
     };
 
-    match execute_cstore(
+    let size = bytes.len() as u64;
+    match meter.delivery(|| execute_cstore(
         assoc, pc_id,
         &sop_class, &sop_inst,
         bytes, msg_id,
         move_originator,
-    ) {
+    )) {
         Ok(()) => {
             info!(sop = %sop_inst, "execute_push: delivered via C-STORE");
             result.completed += 1;
+            meter.instance(&sop_class, &sop_inst);
+            meter.bytes(size);
+            meter.first();
             gateway.push_outgoing(TransferEntry {
                 seq: gateway.next_seq(),
                 sop_instance_uid: sop_inst,
@@ -469,7 +487,7 @@ fn push_dimse_one<S: Read + Write + CloseSocket>(
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-fn extract_scope(obj: &InMemDicomObject, level: &str) -> Option<InstanceId> {
+pub(crate) fn extract_scope(obj: &InMemDicomObject, level: &str) -> Option<InstanceId> {
     let study_uid = extract_uid(obj, STUDY_UID_TAG)?;
     match level.to_ascii_uppercase().as_str() {
         "IMAGE" | "INSTANCE" => {
@@ -666,7 +684,7 @@ mod tests {
 
         let result = tokio::time::timeout(
             Duration::from_secs(15),
-            execute_push(&backend, &[study_identifier("1.2.3")], "STUDY", delivery, None, |_| {}),
+            execute_push(&backend, &[study_identifier("1.2.3")], "STUDY", delivery, None, &OpMeter::start(), |_| {}),
         )
         .await
         .expect("delivery deadlocked — instances were drained before connecting");
@@ -698,7 +716,7 @@ mod tests {
             dest_addr: "127.0.0.1:1".to_string(),
         };
         let result = execute_push(
-            &backend, &[study_identifier("1.2.3")], "STUDY", delivery, None, |_| {},
+            &backend, &[study_identifier("1.2.3")], "STUDY", delivery, None, &OpMeter::start(), |_| {},
         ).await;
         assert_eq!(result.completed, 0);
         assert_eq!(result.failed, 0, "no connection may be attempted for an empty retrieve");

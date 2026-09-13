@@ -23,6 +23,7 @@
 
 use std::collections::HashMap;
 
+use crate::config::PERF_OPERATIONS;
 use dicom_gateway::config_edit::draft::{
     ClientAuthEdit, ConfigDraft, AUTH_MODES, BACKEND_MODES, FHIR_MODES, FRONTEND_CLIENT_AUTH_MODES, FRONTEND_MODES,
     FRONTEND_TLS_VERSION_MODE_LABELS, LOG_LEVELS, RETRIEVE_METHODS,
@@ -249,6 +250,29 @@ const FHIR_OAUTH: When = &[
 
 const AUTH_ON: When = &[Clause::Checked("auth.enabled")];
 
+/// One checkbox per entry of [`PERF_OPERATIONS`], in the same order.
+///
+/// Spelled out because field names are `&'static str`; a test pins each to
+/// `performance.<id>` so the two lists cannot drift.
+const PERF_FIELDS: [&str; 16] = [
+    "performance.c_echo",
+    "performance.c_find",
+    "performance.c_get",
+    "performance.c_move",
+    "performance.c_store",
+    "performance.qido_studies",
+    "performance.qido_series",
+    "performance.qido_instances",
+    "performance.wado_study",
+    "performance.wado_series",
+    "performance.wado_instance",
+    "performance.stow",
+    "performance.delete",
+    "performance.send_rs",
+    "performance.changes",
+    "performance.fhir",
+];
+
 /// Every editable field, grouped as the page lays them out.
 pub fn sections(d: &ConfigDraft) -> Vec<Section> {
     vec![
@@ -453,6 +477,21 @@ pub fn sections(d: &ConfigDraft) -> Vec<Section> {
                 boolean("log.file", "Write log files", d.log.file, ""),
             ],
         },
+        Section {
+            key: "logging.performance",
+            group: Group::Logging,
+            title: "Performance",
+            reason: "",
+            when: &[],
+            note: "Operations the Performance tab records. The change feed is off by default: \
+                   clients poll it continuously. The tab itself can switch a kind on or off \
+                   until the next restart.",
+            fields: PERF_FIELDS
+                .iter()
+                .zip(PERF_OPERATIONS)
+                .map(|(name, op)| boolean(name, op.label, d.performance.is_recorded(op.id), ""))
+                .collect(),
+        },
     ]
 }
 
@@ -556,6 +595,10 @@ pub fn apply(d: &mut ConfigDraft, form: &HashMap<String, String>) {
     index_field!("log.level", LOG_LEVELS => log.level);
     d.log.file = b("log.file");
 
+    for (name, op) in PERF_FIELDS.iter().zip(PERF_OPERATIONS) {
+        d.performance.set_recorded(op.id, b(name));
+    }
+
     apply_clients(d, form);
 }
 
@@ -630,6 +673,28 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn performance_fields_follow_the_operation_table() {
+        assert_eq!(PERF_FIELDS.len(), PERF_OPERATIONS.len());
+        for (name, op) in PERF_FIELDS.iter().zip(PERF_OPERATIONS) {
+            assert_eq!(*name, format!("performance.{}", op.id));
+        }
+    }
+
+    #[test]
+    fn an_unticked_operation_is_excluded_from_recording() {
+        let mut draft = ConfigDraft::new();
+        let mut form = HashMap::new();
+        for name in PERF_FIELDS {
+            form.insert(name.to_string(), "on".to_string());
+        }
+        form.remove("performance.c_echo");
+
+        apply(&mut draft, &form);
+
+        assert_eq!(draft.performance.exclude, ["c_echo"], "the change feed ticked back on, C-ECHO off");
     }
 
     #[test]
@@ -781,7 +846,7 @@ mod relevance_tests {
             of(Group::Backend),
             ["Mode", "DIMSE Backend", "DICOMWeb Backend", "Archive"]
         );
-        assert_eq!(of(Group::Logging), ["Logging"]);
+        assert_eq!(of(Group::Logging), ["Logging", "Performance"]);
 
         // Grouped, not interleaved: the renderer emits one sub-nav per group by
         // filtering this list, so a stray section would land in the wrong bar.

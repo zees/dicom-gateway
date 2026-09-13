@@ -35,6 +35,7 @@ use crate::{
     backend::Backend,
     config::{BackendMode, Config},
     dimse::auth::GatewayAccessControl,
+    perf::{AssocMeter, AssocOutcome, OpKind, OpMeter},
     tui::{ScpAssocGuard, ScpOp},
     tui::state::{SubscriptionEvent, TransferEntry, TransferProtocol},
 };
@@ -76,6 +77,15 @@ pub async fn handle_connection(
 
     info!(peer = %peer, "Accepted DICOM connection");
 
+    // Dropped on every way out of this function, which is what records the
+    // association — a failed negotiation included.
+    let mut assoc_meter = AssocMeter::start(
+        Arc::clone(&guard.gateway_state().perf),
+        guard.id,
+        peer.clone(),
+        backend.label(),
+    );
+
     // Only the archive backend validates the presented JWT. In gateway mode the
     // token belongs to the backend target, so the association is accepted here
     // and the token relayed onward by `extract_jwt_from_assoc` below.
@@ -111,7 +121,7 @@ pub async fn handle_connection(
                 .map_err(|e| anyhow!("TLS association negotiation failed: {}", e))
         })?;
         let token = extract_jwt_from_assoc(&assoc);
-        return run_association(assoc, peer, peer_ip, config, backend, guard, token).await;
+        return run_association(assoc, peer, peer_ip, config, backend, guard, token, &mut assoc_meter).await;
     }
 
     let assoc = tokio::task::block_in_place(|| {
@@ -119,7 +129,7 @@ pub async fn handle_connection(
             .map_err(|e| anyhow!("Association negotiation failed: {}", e))
     })?;
     let token = extract_jwt_from_assoc(&assoc);
-    run_association(assoc, peer, peer_ip, config, backend, guard, token).await
+    run_association(assoc, peer, peer_ip, config, backend, guard, token, &mut assoc_meter).await
 }
 
 /// Role negotiation handler for the C-GET SCP association.
@@ -172,6 +182,7 @@ where
         })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_association<S>(
     mut assoc: ServerAssociation<S>,
     peer: String,
@@ -180,12 +191,14 @@ async fn run_association<S>(
     backend: &Backend,
     guard: ScpAssocGuard,
     token: Option<String>,
+    assoc_meter: &mut AssocMeter,
 ) -> Result<()>
 where
     S: Read + Write + CloseSocket + Send + 'static,
     ServerAssociation<S>: SyncAssociation<S>,
 {
     guard.set_aet(assoc.peer_ae_title().trim());
+    assoc_meter.established(assoc.peer_ae_title().trim());
     info!(peer = %peer, peer_ae = assoc.peer_ae_title(), "Association established");
     debug!(
         acceptor_max_pdu = assoc.acceptor_max_pdu_length(),
@@ -217,6 +230,7 @@ where
                 if !allowed {
                     warn!(peer_aet = %peer_aet, peer_ip = %peer_ip,
                           "Caller not in allowed list; aborting association");
+                    assoc_meter.set_outcome(AssocOutcome::Refused);
                     let _ = tokio::task::block_in_place(|| assoc.abort());
                     return Ok(());
                 }
@@ -224,80 +238,109 @@ where
 
     // ── Main receive loop ─────────────────────────────────────────────────────
     loop {
-        let msg = match tokio::task::block_in_place(|| receive_message(&mut assoc)) {
+        let (msg, started) = match tokio::task::block_in_place(|| receive_message(&mut assoc)) {
             Ok(m) => m,
             Err(e) if is_idle_timeout(&e) => {
                 // The socket read timeout fired: no inbound data for the whole
                 // idle window. Reclaim the association slot rather than let a
                 // silent peer hold it indefinitely.
                 info!(peer = %peer, "Association idle timeout; closing");
+                assoc_meter.set_outcome(AssocOutcome::IdleTimeout);
                 let _ = tokio::task::block_in_place(|| assoc.abort());
                 break;
             }
             Err(e) => {
                 error!(error = %e, "Error receiving DIMSE message; aborting association");
+                assoc_meter.set_outcome(AssocOutcome::Aborted);
                 let _ = tokio::task::block_in_place(|| assoc.abort());
                 break;
             }
         };
+
+        // The operation's clock started at its first PDU; everything until the
+        // whole message was in hand is receiving.
+        let meter = OpMeter::started_at(started);
+        meter.add_receive(meter.elapsed());
 
         match msg {
             AssocMessage::CFind { cmd, id_bytes, ctx_id, ts_uid } => {
                 debug!(msg_id = cmd.message_id, sop_class = %cmd.affected_sop_class,
                        ctx_id, ts = %ts_uid, "C-FIND-RQ received");
                 guard.set_op(ScpOp::CFind);
-                if let Err(e) = handle_cfind(&mut assoc, &cmd, &id_bytes, ctx_id, &ts_uid, backend, token.as_deref()).await {
-                    error!(error = %e, "C-FIND processing error");
-                    let rsp = build_cfind_rsp_command(
-                        &cmd.affected_sop_class, cmd.message_id,
-                        STATUS_FAILURE_CANNOT_UNDERSTAND, false,
-                    );
-                    let _ = tokio::task::block_in_place(|| send_command(&mut assoc, ctx_id, rsp));
-                }
+                let status = match handle_cfind(
+                    &mut assoc, &cmd, &id_bytes, ctx_id, &ts_uid, backend, token.as_deref(), &meter,
+                ).await {
+                    Ok(()) => STATUS_SUCCESS,
+                    Err(e) => {
+                        error!(error = %e, "C-FIND processing error");
+                        let rsp = build_cfind_rsp_command(
+                            &cmd.affected_sop_class, cmd.message_id,
+                            STATUS_FAILURE_CANNOT_UNDERSTAND, false,
+                        );
+                        let _ = tokio::task::block_in_place(|| meter.delivery(|| send_command(&mut assoc, ctx_id, rsp)));
+                        STATUS_FAILURE_CANNOT_UNDERSTAND
+                    }
+                };
                 guard.set_op(ScpOp::Idle);
+                assoc_meter.record(&meter, OpKind::CFind, status);
             }
             AssocMessage::CGet { cmd, id_bytes, ctx_id, ts_uid } => {
                 debug!(msg_id = cmd.message_id, sop_class = %cmd.affected_sop_class,
                        ctx_id, ts = %ts_uid, "C-GET-RQ received");
                 guard.set_op(ScpOp::CGet);
                 let (peer_addr, peer_aet) = guard.peer_info();
-                if let Err(e) = handle_cget(
+                let status = match handle_cget(
                     &mut assoc, &cmd, &id_bytes, ctx_id, &ts_uid, backend,
-                    guard.gateway_state(), &peer_aet, &peer_addr, token.as_deref(),
+                    guard.gateway_state(), &peer_aet, &peer_addr, token.as_deref(), &meter,
                 ).await {
-                    error!(error = %e, "C-GET processing error");
-                    let rsp = build_cget_rsp_command(
-                        &cmd.affected_sop_class, cmd.message_id,
-                        STATUS_FAILURE_CANNOT_UNDERSTAND, 0, 0, 0, 0,
-                    );
-                    let _ = tokio::task::block_in_place(|| send_command(&mut assoc, ctx_id, rsp));
-                }
+                    Ok(status) => status,
+                    Err(e) => {
+                        error!(error = %e, "C-GET processing error");
+                        let rsp = build_cget_rsp_command(
+                            &cmd.affected_sop_class, cmd.message_id,
+                            STATUS_FAILURE_CANNOT_UNDERSTAND, 0, 0, 0, 0,
+                        );
+                        let _ = tokio::task::block_in_place(|| meter.delivery(|| send_command(&mut assoc, ctx_id, rsp)));
+                        STATUS_FAILURE_CANNOT_UNDERSTAND
+                    }
+                };
                 guard.set_op(ScpOp::Idle);
+                assoc_meter.record(&meter, OpKind::CGet, status);
             }
             AssocMessage::CMove { cmd, id_bytes, ctx_id, ts_uid } => {
                 debug!(msg_id = cmd.message_id, sop_class = %cmd.affected_sop_class,
                        destination = %cmd.move_destination, ctx_id, ts = %ts_uid, "C-MOVE-RQ received");
                 guard.set_op(ScpOp::CMove);
-                if let Err(e) = handle_cmove(
+                let status = match handle_cmove(
                     &mut assoc, &cmd, &id_bytes, ctx_id, &ts_uid, backend, config, &peer_ip,
-                    guard.gateway_state(), token.as_deref(),
+                    guard.gateway_state(), token.as_deref(), &meter,
                 ).await {
-                    error!(error = %e, "C-MOVE processing error");
-                    let rsp = build_cmove_rsp_command(
-                        &cmd.affected_sop_class, cmd.message_id,
-                        STATUS_FAILURE_CANNOT_UNDERSTAND, 0, 0, 0, 0,
-                    );
-                    let _ = tokio::task::block_in_place(|| send_command(&mut assoc, ctx_id, rsp));
-                }
+                    Ok(status) => status,
+                    Err(e) => {
+                        error!(error = %e, "C-MOVE processing error");
+                        let rsp = build_cmove_rsp_command(
+                            &cmd.affected_sop_class, cmd.message_id,
+                            STATUS_FAILURE_CANNOT_UNDERSTAND, 0, 0, 0, 0,
+                        );
+                        let _ = tokio::task::block_in_place(|| meter.delivery(|| send_command(&mut assoc, ctx_id, rsp)));
+                        STATUS_FAILURE_CANNOT_UNDERSTAND
+                    }
+                };
                 guard.set_op(ScpOp::Idle);
+                assoc_meter.record(&meter, OpKind::CMove, status);
             }
             AssocMessage::CEcho { cmd, ctx_id } => {
                 debug!(msg_id = cmd.message_id, "C-ECHO-RQ received");
                 guard.set_op(ScpOp::CEcho);
-                if let Err(e) = handle_cecho(&mut assoc, &cmd, ctx_id, backend).await {
-                    error!(error = %e, "C-ECHO processing error");
-                }
+                let status = match handle_cecho(&mut assoc, &cmd, ctx_id, backend, &meter).await {
+                    Ok(status) => status,
+                    Err(e) => {
+                        error!(error = %e, "C-ECHO processing error");
+                        STATUS_FAILURE_CANNOT_UNDERSTAND
+                    }
+                };
                 guard.set_op(ScpOp::Idle);
+                assoc_meter.record(&meter, OpKind::CEcho, status);
             }
             AssocMessage::CStore { cmd, data_bytes, ctx_id, ts_uid } => {
                 debug!(msg_id = cmd.message_id, sop_class = %cmd.affected_sop_class,
@@ -306,7 +349,10 @@ where
                 // Bytes: the clone below shares the buffer with the backend
                 // store — no copy of the instance payload.
                 let data_bytes = bytes::Bytes::from(data_bytes);
-                let store_result = handle_cstore(&cmd, data_bytes.clone(), &ts_uid, backend, token.as_deref()).await;
+                let size = data_bytes.len() as u64;
+                let store_result = meter.backend(
+                    handle_cstore(&cmd, data_bytes.clone(), &ts_uid, backend, token.as_deref()),
+                ).await;
                 guard.set_op(ScpOp::Idle);
                 let status = match &store_result {
                     Ok(_) => STATUS_SUCCESS,
@@ -319,9 +365,14 @@ where
                 let rsp = build_cstore_rsp_command(
                     &cmd.affected_sop_class, cmd.message_id, status, &cmd.affected_sop_instance,
                 );
-                if let Err(e) = tokio::task::block_in_place(|| send_command(&mut assoc, ctx_id, rsp)) {
+                if let Err(e) = tokio::task::block_in_place(|| meter.delivery(|| send_command(&mut assoc, ctx_id, rsp))) {
                     error!(error = %e, "Failed to send C-STORE-RSP");
                 }
+                if store_result.is_ok() {
+                    meter.instance(&cmd.affected_sop_class, &cmd.affected_sop_instance);
+                    meter.bytes(size);
+                }
+                assoc_meter.record(&meter, OpKind::CStore, status);
                 // Fire-and-forget: record transfer after response is sent.
                 // UID extraction happens inside the task (it owns data_bytes)
                 // so the association loop can receive the next message at once.
@@ -358,6 +409,7 @@ where
             }
             AssocMessage::Release => {
                 info!(peer = %peer, "Association released");
+                assoc_meter.set_outcome(AssocOutcome::Released);
                 if let Err(e) = tokio::task::block_in_place(|| {
                     assoc.send(&Pdu::ReleaseRP).map_err(|e| anyhow!("Release response failed: {}", e))
                 }) {
@@ -367,6 +419,7 @@ where
             }
             AssocMessage::Abort => {
                 warn!(peer = %peer, "Association aborted by peer");
+                assoc_meter.set_outcome(AssocOutcome::PeerAborted);
                 break;
             }
             AssocMessage::Unknown(field) => {
@@ -652,6 +705,49 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].sop_instance_uid, "1.2.3.4.5");
         assert_eq!(calls[0].sop_class_uid, CT_STORAGE);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cstore_is_measured_per_operation_and_association() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let scu = std::thread::spawn(move || {
+            let sop_class = CT_STORAGE.to_string();
+            let mut assoc = establish_association_cstore(
+                &scu_cfg(addr.port()),
+                &[(sop_class.clone(), IMPLICIT_VR_LE.to_string())],
+                None,
+            ).unwrap();
+            let pc_id = find_pc_for_abstract_syntax(&assoc, &sop_class).unwrap();
+            execute_cstore(&mut assoc, pc_id, &sop_class, "1.2.3.4.5", vec![0u8; 4].into(), 1, None)
+                .unwrap();
+            assoc.release().unwrap();
+        });
+
+        let stream = tokio::task::spawn_blocking(move || listener.accept().unwrap().0)
+            .await.unwrap();
+        let (backend, _) = test_backend(true, vec![], false, vec![]);
+        let gateway = test_gateway();
+        let guard = gateway.register_scp_assoc("127.0.0.1:0".to_string());
+        handle_connection(stream, &test_config(), &backend, None, guard).await.unwrap();
+        scu.join().unwrap();
+
+        let report = gateway.perf.report(0, 0, 0);
+        assert_eq!(report.ops.len(), 1);
+        let op = &report.ops[0];
+        assert_eq!((op.kind.as_str(), op.outcome.as_str()), ("c_store", "success"));
+        assert_eq!((op.instances, op.bytes, op.status), (1, 4, Some(0x0000)));
+        assert_eq!((op.peer.as_str(), op.via.as_str()), ("TEST-SCU", "test"));
+        assert_eq!(op.sop_instance_uid.as_deref(), Some("1.2.3.4.5"));
+        assert_eq!(op.sop_classes[0].uid, CT_STORAGE);
+        assert_eq!(op.sop_classes[0].name, "CT Image Storage");
+
+        assert_eq!(report.assocs.len(), 1, "the association is recorded when the handler returns");
+        let assoc = &report.assocs[0];
+        assert_eq!((assoc.outcome.as_str(), assoc.ops, assoc.instances), ("released", 1, 1));
+        assert!(assoc.setup_us.is_some());
+        assert_eq!(op.assoc_id, Some(assoc.assoc_id));
     }
 
     // ── C-MOVE helpers ───────────────────────────────────────────────────────────

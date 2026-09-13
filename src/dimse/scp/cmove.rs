@@ -25,6 +25,7 @@ use crate::dimse::{
     build_cmove_rsp_command, DimseCommand,
     STATUS_FAILURE_CANNOT_UNDERSTAND, STATUS_SUCCESS, STATUS_WARNING_SUBOP_INCOMPLETE,
 };
+use crate::perf::OpMeter;
 use crate::push::{execute_push, PushDelivery};
 use crate::tui::GatewayState;
 
@@ -43,7 +44,8 @@ pub(super) async fn handle_cmove<S>(
     peer_ip: &str,
     gateway: &Arc<GatewayState>,
     token: Option<&str>,
-) -> Result<()>
+    meter: &OpMeter,
+) -> Result<u16>
 where
     S: Read + Write + CloseSocket,
     ServerAssociation<S>: SyncAssociation<S>,
@@ -52,6 +54,9 @@ where
     let identifier = tokio::task::block_in_place(|| decode_dataset(id_bytes, ts_uid))?;
     let level = query_level(&identifier).unwrap_or_else(|| "STUDY".to_string());
     info!(msg_id = cmd.message_id, level = %level, destination = %destination, "Processing C-MOVE-RQ");
+    if let Some(scope) = crate::push::extract_scope(&identifier, &level) {
+        meter.scope_id(&scope);
+    }
 
     // ── Auto-route: RET<port> → peer IP, extracted port, no TLS ─────────────
     let dest_cfg: MoveDestinationConfig = if let Some(port_str) = destination
@@ -124,7 +129,7 @@ where
     // backend.retrieve() once with the scope extracted from the identifier,
     // which expands to all instances within that study / series / instance.
     let matches = [identifier];
-    let result = execute_push(backend, &matches, &level, delivery, token, |_| {}).await;
+    let result = execute_push(backend, &matches, &level, delivery, token, meter, |_| {}).await;
 
     // Apply C-MOVE terminal status rules (PS3.4 Table C.4-2).
     // "No sub-operations" (completed=0, failed=0) is SUCCESS for C-MOVE,
@@ -147,6 +152,6 @@ where
         &cmd.affected_sop_class, cmd.message_id, final_status,
         0, result.completed, result.failed, result.warning,
     );
-    tokio::task::block_in_place(|| send_command(assoc, ctx_id, rsp))?;
-    Ok(())
+    tokio::task::block_in_place(|| meter.delivery(|| send_command(assoc, ctx_id, rsp)))?;
+    Ok(final_status)
 }

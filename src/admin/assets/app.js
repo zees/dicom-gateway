@@ -513,6 +513,7 @@ async function showDetail(key) {
   const fields = document.getElementById('detail-fields');
   clear(fields);
 
+  document.getElementById('detail-breakdown').hidden = true;
   document.getElementById('detail-title').textContent =
     entry.incoming ? 'Incoming transfer' : 'Outgoing transfer';
 
@@ -668,6 +669,794 @@ async function deleteSubscription(id) {
   loadSubscriptions();
 }
 
+// ── Performance ─────────────────────────────────────────────────────────────
+//
+// Timings come from /api/perf, polled only while the tab is open. The gateway
+// keeps them whether or not anyone is watching, so opening the tab late loses
+// nothing, and a page left on another tab costs the gateway nothing extra.
+
+const PERF_POLL_MS = 2000;
+const MAX_PERF_OPS = 1000;
+const MAX_PERF_ASSOCS = 500;
+// Rows drawn into the tables; the chart plots everything held.
+const PERF_OP_ROWS = 200;
+const PERF_ASSOC_ROWS = 100;
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+// Fixed order: a protocol keeps its colour whatever the filter shows.
+const PROTOCOLS = [
+  { id: 'dimse', label: 'DIMSE' },
+  { id: 'dicomweb', label: 'DICOMweb' },
+  { id: 'fhir', label: 'FHIR' },
+];
+
+const OUTCOME_LABELS = {
+  success: 'success',
+  warning: 'warning',
+  failure: 'failed',
+  aborted: 'aborted',
+  released: 'released',
+  peer_aborted: 'aborted by peer',
+  idle_timeout: 'idle timeout',
+  refused: 'refused',
+  negotiation_failed: 'negotiation failed',
+};
+
+// Operation kinds the viewer has hidden. Stored as the hidden set rather than
+// the shown one, so a kind that appears later is visible until hidden.
+const PERF_HIDDEN_KEY = 'dicom-gateway.perf-hidden-kinds';
+
+function loadHiddenKinds() {
+  try {
+    const stored = JSON.parse(localStorage.getItem(PERF_HIDDEN_KEY) || '[]');
+    return new Set(Array.isArray(stored) ? stored : []);
+  } catch (_) {
+    return new Set();
+  }
+}
+
+function saveHiddenKinds() {
+  try {
+    localStorage.setItem(PERF_HIDDEN_KEY, JSON.stringify([...perf.hiddenKinds]));
+  } catch (_) {
+    // Storage blocked: the filter simply does not survive a reload.
+  }
+}
+
+const perf = {
+  hiddenKinds: loadHiddenKinds(),
+  // Kinds the filter menu was last built from, so it is rebuilt only when a
+  // new kind appears and never under the pointer of someone using it.
+  menuSignature: null,
+  // Generation and start time of the rows held, so a reset or a restart —
+  // both of which start the sequence numbers over — is noticed.
+  key: null,
+  opSeq: 0,
+  assocSeq: 0,
+  ops: [],
+  assocs: [],
+  report: null,
+  timer: null,
+  loading: false,
+  points: [],
+  active: null,
+};
+
+function protocolLabel(id) {
+  const entry = PROTOCOLS.find((p) => p.id === id);
+  return entry ? entry.label : id;
+}
+
+function outcomeLabel(outcome) {
+  return OUTCOME_LABELS[outcome] || outcome;
+}
+
+function isCompleted(op) {
+  return op.outcome === 'success' || op.outcome === 'warning';
+}
+
+/** Microseconds, in whichever unit keeps the number short. */
+function fmtUs(us) {
+  if (us === null || us === undefined) return '—';
+  if (us < 1000) return `${us} µs`;
+  if (us < 10000) return `${(us / 1000).toFixed(2)} ms`;
+  if (us < 1e6) return `${(us / 1000).toFixed(us < 100000 ? 1 : 0)} ms`;
+  if (us < 60e6) return `${(us / 1e6).toFixed(2)} s`;
+  return fmtDuration(us / 1e6);
+}
+
+/** A decade on the chart's axis: 100 µs, 1 ms, 10 s. */
+function fmtDecade(us) {
+  if (us < 1000) return `${us} µs`;
+  if (us < 1e6) return `${us / 1000} ms`;
+  return `${us / 1e6} s`;
+}
+
+function fmtBytes(n) {
+  if (!n) return '—';
+  const units = ['B', 'kB', 'MB', 'GB', 'TB'];
+  let value = n;
+  let i = 0;
+  while (value >= 1000 && i < units.length - 1) {
+    value /= 1000;
+    i += 1;
+  }
+  return `${value.toFixed(i && value < 10 ? 1 : 0)} ${units[i]}`;
+}
+
+/** `amount / unit` per second of operation time. */
+function fmtRate(amount, busyUs, unit) {
+  if (!amount || !busyUs) return '—';
+  const rate = amount / unit / (busyUs / 1e6);
+  if (rate >= 100) return rate.toFixed(0);
+  return rate.toFixed(rate >= 10 ? 1 : 2);
+}
+
+function statusText(op) {
+  if (op.status === null || op.status === undefined) return null;
+  return op.protocol === 'dimse'
+    ? `0x${op.status.toString(16).toUpperCase().padStart(4, '0')}`
+    : String(op.status);
+}
+
+function numCell(text) {
+  return el('td', 'num', text);
+}
+
+/** Backend time, with the archive's database / file / thread-wait split beneath. */
+function backendCell(us, phases) {
+  const td = numCell(fmtUs(us));
+  if (phases) {
+    td.appendChild(el('span', 'phase-split',
+      `db ${fmtUs(phases.db_us)} · file ${fmtUs(phases.file_us)} · wait ${fmtUs(phases.queue_us)}`));
+    td.title = 'Archive: database · file I/O · waiting for a worker thread';
+  }
+  return td;
+}
+
+function outcomeCell(outcome) {
+  return el('td', `outcome ${outcome}`, outcomeLabel(outcome));
+}
+
+function setPerfPolling(on) {
+  clearInterval(perf.timer);
+  perf.timer = null;
+  if (!on) {
+    hidePerfTooltip();
+    return;
+  }
+  loadPerf();
+  perf.timer = setInterval(loadPerf, PERF_POLL_MS);
+}
+
+async function loadPerf() {
+  if (perf.loading || document.hidden) return;
+  perf.loading = true;
+  try {
+    await fetchPerf();
+  } finally {
+    perf.loading = false;
+  }
+}
+
+async function fetchPerf() {
+  const params = new URLSearchParams({
+    since_op_seq: perf.opSeq,
+    since_assoc_seq: perf.assocSeq,
+    generation: perf.report ? perf.report.generation : 0,
+  });
+
+  let report;
+  try {
+    const res = await api(`/api/perf?${params}`);
+    if (!res || !res.ok) return;
+    report = await res.json();
+  } catch (_) {
+    return; // the live feed already shows that the gateway is unreachable
+  }
+
+  // A reset or a restart starts the sequence numbers over. Rows from before
+  // would mix two runs and the cursors just sent meant nothing, so start again.
+  const key = `${report.generation}:${report.since_unix_ms}`;
+  if (perf.key !== key) {
+    const heldRows = perf.opSeq > 0 || perf.assocSeq > 0;
+    perf.key = key;
+    perf.ops = [];
+    perf.assocs = [];
+    perf.opSeq = 0;
+    perf.assocSeq = 0;
+    if (heldRows) {
+      await fetchPerf();
+      return;
+    }
+  }
+
+  for (const op of report.ops) perf.ops.push(op);
+  if (perf.ops.length > MAX_PERF_OPS) perf.ops.splice(0, perf.ops.length - MAX_PERF_OPS);
+  for (const assoc of report.assocs) perf.assocs.push(assoc);
+  if (perf.assocs.length > MAX_PERF_ASSOCS) perf.assocs.splice(0, perf.assocs.length - MAX_PERF_ASSOCS);
+
+  perf.opSeq = report.op_seq;
+  perf.assocSeq = report.assoc_seq;
+  perf.report = report;
+  renderPerf();
+}
+
+function renderPerf() {
+  const report = perf.report;
+  if (!report) return;
+
+  const windowKey = document.getElementById('perf-window').value;
+  const protocol = document.getElementById('perf-protocol').value;
+  const shown = (id) => protocol === 'all' || id === protocol;
+  const kindShown = (item) => shown(item.protocol) && !perf.hiddenKinds.has(item.kind);
+
+  document.getElementById('perf-since').textContent = windowKey === 'recent'
+    ? `Summaries cover the last ${Math.round(report.window_secs / 60)} minutes.`
+    : `Summaries cover everything since ${new Date(report.since_unix_ms).toLocaleString()}.`;
+
+  renderOpFilterMenu(report.kinds);
+  renderPerfSummary(report.op_summary.filter(kindShown), windowKey);
+  // Associations are not filtered by operation: hiding C-ECHO does not make
+  // the associations that carried one any shorter.
+  renderAssocSummary(report.assoc_summary[windowKey], shown('dimse'));
+
+  const ops = perf.ops.filter(kindShown);
+  renderPerfChart(ops);
+  renderPerfOps(ops);
+  renderPerfAssocs(shown('dimse') ? perf.assocs : null);
+}
+
+function recordTitle(kind) {
+  if (kind.excluded_in_config) {
+    return kind.recorded
+      ? 'Recording until the next restart; [performance] exclude in the configuration switches it off'
+      : 'Not recorded: [performance] exclude in the configuration. Tick to record until the next restart';
+  }
+  return kind.recorded
+    ? 'Recorded. Untick to stop recording until the next restart'
+    : 'Not recorded until the next restart';
+}
+
+/**
+ * The operations menu: per kind, whether this page shows it and whether the
+ * gateway records it at all.
+ *
+ * "show" is this browser's view and costs nothing to change. "record" is the
+ * gateway's, shared by everyone watching, and lasts until the next restart —
+ * the configuration file's [performance] section decides the default.
+ */
+function renderOpFilterMenu(kinds) {
+  const signature = kinds.map((k) => `${k.kind}:${k.recorded}:${k.excluded_in_config}`).join(',');
+  if (signature !== perf.menuSignature) {
+    perf.menuSignature = signature;
+    const menu = document.getElementById('perf-op-filter-menu');
+    clear(menu);
+
+    const grid = el('div', 'op-filter-grid');
+    grid.append(
+      el('span', 'op-filter-head', 'Operation'),
+      el('span', 'op-filter-head', 'show'),
+      el('span', 'op-filter-head', 'record'),
+    );
+
+    // The kinds arrive grouped by protocol, in the summary table's order.
+    let group = null;
+    for (const kind of kinds) {
+      if (kind.protocol !== group) {
+        group = kind.protocol;
+        grid.appendChild(el('span', 'op-filter-group', protocolLabel(group)));
+      }
+
+      const name = el('span', kind.recorded ? null : 'not-recorded', kind.label);
+      if (kind.excluded_in_config) name.appendChild(el('span', 'op-filter-flag', 'off in config'));
+
+      const show = el('input');
+      show.type = 'checkbox';
+      show.dataset.kind = kind.kind;
+      show.dataset.role = 'show';
+      show.checked = !perf.hiddenKinds.has(kind.kind);
+      show.title = `Show ${kind.label} on this page`;
+
+      const record = el('input');
+      record.type = 'checkbox';
+      record.dataset.kind = kind.kind;
+      record.dataset.role = 'record';
+      record.checked = kind.recorded;
+      record.title = recordTitle(kind);
+
+      grid.append(name, show, record);
+    }
+    menu.appendChild(grid);
+
+    const actions = el('div', 'op-filter-actions');
+    for (const action of ['all', 'none']) {
+      const button = el('button', null, `show ${action}`);
+      button.type = 'button';
+      button.dataset.action = action;
+      actions.appendChild(button);
+    }
+    menu.appendChild(actions);
+    menu.appendChild(el('p', 'op-filter-note',
+      'Recording changes apply to everyone and last until the next restart.'));
+  }
+
+  const hidden = kinds.filter((k) => perf.hiddenKinds.has(k.kind)).length;
+  const unrecorded = kinds.filter((k) => !k.recorded).length;
+  const parts = [];
+  if (hidden) parts.push(`${hidden} hidden`);
+  if (unrecorded) parts.push(`${unrecorded} not recorded`);
+  document.getElementById('perf-op-filter-label').textContent =
+    `operations: ${parts.length ? parts.join(' · ') : 'all'}`;
+}
+
+function setKindsHidden(kinds, hidden) {
+  for (const kind of kinds) {
+    if (hidden) perf.hiddenKinds.add(kind);
+    else perf.hiddenKinds.delete(kind);
+  }
+  saveHiddenKinds();
+  for (const box of document.querySelectorAll('#perf-op-filter-menu input[data-role=show]')) {
+    box.checked = !perf.hiddenKinds.has(box.dataset.kind);
+  }
+  renderPerf();
+}
+
+async function setKindRecorded(box) {
+  const recorded = box.checked;
+  box.disabled = true;
+  try {
+    const res = await api('/api/perf/recording', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ kind: box.dataset.kind, recorded }),
+    });
+    if (!res) return;
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      window.alert(body.error || `Change failed (${res.status})`);
+      box.checked = !recorded;
+      return;
+    }
+  } catch (e) {
+    window.alert(`Change failed: ${e}`);
+    box.checked = !recorded;
+    return;
+  } finally {
+    box.disabled = false;
+  }
+  loadPerf();
+}
+
+function renderPerfSummary(rows, windowKey) {
+  const table = document.getElementById('perf-summary');
+  const live = rows.filter((s) => {
+    const st = s[windowKey];
+    return st.ok + st.warnings + st.failed + st.aborted > 0;
+  });
+
+  if (!live.length) {
+    let text = windowKey === 'recent' ? 'no operations in the last 5 minutes' : 'no operations measured yet';
+    if (perf.hiddenKinds.size) text += ' among the operations shown';
+    emptyRow(table, 17, text);
+    return;
+  }
+
+  const body = table.tBodies[0];
+  clear(body);
+  for (const s of live) {
+    const st = s[windowKey];
+    const tr = el('tr');
+    tr.append(
+      el('td', null, s.label),
+      el('td', null, s.via),
+      numCell(st.ok),
+      numCell(st.warnings || '—'),
+      numCell(st.failed || '—'),
+      numCell(st.aborted || '—'),
+      numCell(fmtUs(st.p50_us)),
+      numCell(fmtUs(st.p95_us)),
+      numCell(fmtUs(st.p99_us)),
+      numCell(fmtUs(st.max_us)),
+      numCell(st.mean_receive_us ? fmtUs(st.mean_receive_us) : '—'),
+      backendCell(st.mean_backend_us, st.mean_db_us === null ? null : {
+        db_us: st.mean_db_us,
+        file_us: st.mean_file_us,
+        queue_us: st.mean_queue_us,
+      }),
+      numCell(fmtUs(st.mean_gateway_us)),
+      numCell(fmtUs(st.mean_delivery_us)),
+      numCell(fmtUs(st.mean_first_us)),
+      numCell(fmtRate(st.instances, st.busy_us, 1)),
+      numCell(fmtRate(st.bytes, st.busy_us, 1e6)),
+    );
+    body.appendChild(tr);
+  }
+}
+
+function renderAssocSummary(stats, dimseShown) {
+  const table = document.getElementById('perf-assoc-summary');
+  if (!dimseShown) {
+    emptyRow(table, 11, 'associations are DIMSE only');
+    return;
+  }
+  if (stats.released + stats.idle_timeout + stats.aborted + stats.failed === 0) {
+    emptyRow(table, 11, 'no associations in this window');
+    return;
+  }
+
+  const body = table.tBodies[0];
+  clear(body);
+  const tr = el('tr');
+  tr.append(
+    numCell(stats.released),
+    numCell(stats.idle_timeout || '—'),
+    numCell(stats.aborted || '—'),
+    numCell(stats.failed || '—'),
+    numCell(fmtUs(stats.p50_us)),
+    numCell(fmtUs(stats.p95_us)),
+    numCell(fmtUs(stats.max_us)),
+    numCell(fmtUs(stats.mean_setup_us)),
+    numCell(stats.mean_ops === null ? '—' : stats.mean_ops.toFixed(1)),
+    numCell(stats.instances || '—'),
+    numCell(fmtBytes(stats.bytes)),
+  );
+  body.appendChild(tr);
+}
+
+function renderPerfOps(ops) {
+  const table = document.getElementById('perf-ops');
+  document.getElementById('perf-op-count').textContent = ops.length;
+  if (!ops.length) {
+    emptyRow(table, 12, 'no operations measured yet');
+    return;
+  }
+
+  const body = table.tBodies[0];
+  clear(body);
+  const oldest = Math.max(0, ops.length - PERF_OP_ROWS);
+  for (let i = ops.length - 1; i >= oldest; i -= 1) {
+    const op = ops[i];
+    const tr = el('tr');
+    tr.dataset.seq = op.seq;
+
+    const peer = el('td', null, orDash(op.peer));
+    peer.title = op.peer;
+
+    tr.append(
+      el('td', 'col-time', fmtTime(op.unix_ms)),
+      el('td', null, op.label),
+      peer,
+      numCell(fmtUs(op.total_us)),
+      numCell(op.receive_us ? fmtUs(op.receive_us) : '—'),
+      backendCell(op.backend_us, op.archive),
+      numCell(fmtUs(op.gateway_us)),
+      numCell(fmtUs(op.delivery_us)),
+      numCell(fmtUs(op.first_us)),
+      numCell(op.instances || '—'),
+      numCell(fmtBytes(op.bytes)),
+      outcomeCell(op.outcome),
+    );
+    body.appendChild(tr);
+  }
+}
+
+function renderPerfAssocs(assocs) {
+  const table = document.getElementById('perf-assocs');
+  document.getElementById('perf-assoc-count').textContent = assocs ? assocs.length : 0;
+  if (!assocs) {
+    emptyRow(table, 9, 'associations are DIMSE only');
+    return;
+  }
+  if (!assocs.length) {
+    emptyRow(table, 9, 'no associations measured yet');
+    return;
+  }
+
+  const body = table.tBodies[0];
+  clear(body);
+  const oldest = Math.max(0, assocs.length - PERF_ASSOC_ROWS);
+  for (let i = assocs.length - 1; i >= oldest; i -= 1) {
+    const a = assocs[i];
+    const tr = el('tr');
+    tr.append(
+      el('td', 'col-time', fmtTime(a.unix_ms)),
+      el('td', null, orDash(a.peer_aet)),
+      el('td', null, a.peer_addr),
+      numCell(fmtUs(a.total_us)),
+      numCell(fmtUs(a.setup_us)),
+      numCell(a.ops),
+      numCell(a.instances || '—'),
+      numCell(fmtBytes(a.bytes)),
+      outcomeCell(a.outcome),
+    );
+    body.appendChild(tr);
+  }
+}
+
+// ── Performance chart ───────────────────────────────────────────────────────
+//
+// One dot per operation: when it finished on x, its total latency on a log
+// scale on y — a C-ECHO and a study retrieve differ by five orders of
+// magnitude. Colour is the frontend protocol; an operation that did not
+// complete is drawn hollow, so the distinction never rests on colour alone.
+
+function svgEl(tag, attrs, className) {
+  const node = document.createElementNS(SVG_NS, tag);
+  for (const [name, value] of Object.entries(attrs)) node.setAttribute(name, value);
+  if (className) node.setAttribute('class', className);
+  return node;
+}
+
+function legendItem(dotClass, text) {
+  const item = el('span', 'legend-item');
+  item.append(el('span', dotClass), el('span', null, text));
+  return item;
+}
+
+function renderPerfLegend(ops) {
+  const legend = document.getElementById('perf-legend');
+  clear(legend);
+  const present = PROTOCOLS.filter((p) => ops.some((op) => op.protocol === p.id));
+  // A single protocol is named by the filter; a key earns its place at two.
+  if (present.length > 1) {
+    for (const p of present) legend.appendChild(legendItem(`legend-dot ${p.id}`, p.label));
+  }
+  if (ops.some((op) => !isCompleted(op))) {
+    legend.appendChild(legendItem('legend-dot hollow', 'failed or aborted'));
+  }
+}
+
+function renderPerfChart(ops) {
+  const container = document.getElementById('perf-chart');
+  const svg = document.getElementById('perf-svg');
+  hidePerfTooltip();
+  perf.points = [];
+  renderPerfLegend(ops);
+
+  const width = container.clientWidth;
+  // A hidden tab measures as zero; the tab redraws on its next poll.
+  if (!width || !perf.report) return;
+
+  const height = 260;
+  const m = { top: 12, right: 16, bottom: 28, left: 64 };
+  svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
+  svg.setAttribute('width', width);
+  svg.setAttribute('height', height);
+  svg.replaceChildren();
+
+  if (!ops.length) {
+    const note = svgEl('text', { x: width / 2, y: height / 2, 'text-anchor': 'middle' }, 'chart-empty');
+    note.textContent = 'no operations to plot';
+    svg.appendChild(note);
+    return;
+  }
+
+  const ends = ops.map((op) => op.unix_ms + op.total_us / 1000);
+  const now = perf.report.now_unix_ms;
+  // At least a minute wide, so a single burst is not stretched edge to edge.
+  const start = Math.min(now - 60000, ...ends);
+  const end = Math.max(now, ...ends);
+
+  const totals = ops.map((op) => Math.max(op.total_us, 1));
+  const lo = Math.floor(Math.log10(Math.min(...totals)));
+  const hi = Math.max(lo + 1, Math.ceil(Math.log10(Math.max(...totals))));
+
+  const plotW = Math.max(1, width - m.left - m.right);
+  const plotH = height - m.top - m.bottom;
+  const x = (ms) => m.left + ((ms - start) / (end - start)) * plotW;
+  const y = (us) => m.top + plotH - ((Math.log10(Math.max(us, 1)) - lo) / (hi - lo)) * plotH;
+
+  for (let decade = lo; decade <= hi; decade += 1) {
+    const yy = y(10 ** decade);
+    svg.appendChild(svgEl('line', { x1: m.left, x2: width - m.right, y1: yy, y2: yy },
+      decade === lo ? 'chart-axis' : 'chart-grid'));
+    const label = svgEl('text', { x: m.left - 8, y: yy + 4, 'text-anchor': 'end' }, 'chart-tick');
+    label.textContent = fmtDecade(10 ** decade);
+    svg.appendChild(label);
+  }
+
+  const TICKS = 4;
+  for (let i = 0; i <= TICKS; i += 1) {
+    const ms = start + ((end - start) * i) / TICKS;
+    const anchor = i === 0 ? 'start' : i === TICKS ? 'end' : 'middle';
+    const label = svgEl('text', { x: x(ms), y: height - 8, 'text-anchor': anchor }, 'chart-tick');
+    label.textContent = fmtTime(ms).slice(0, 8);
+    svg.appendChild(label);
+  }
+
+  // Completed operations first, so a failure is never buried under them.
+  const order = ops.map((_, i) => i)
+    .sort((a, b) => Number(!isCompleted(ops[a])) - Number(!isCompleted(ops[b])));
+  for (const i of order) {
+    const op = ops[i];
+    const cx = x(ends[i]);
+    const cy = y(op.total_us);
+    const dot = svgEl('circle', { cx, cy, r: 4 },
+      `chart-dot ${op.protocol}${isCompleted(op) ? '' : ' hollow'}`);
+    svg.appendChild(dot);
+    perf.points.push({ cx, cy, op, dot, end: ends[i] });
+  }
+}
+
+/** The dot nearest the pointer, if it is within reach of one. */
+function nearestPoint(ev) {
+  const rect = document.getElementById('perf-svg').getBoundingClientRect();
+  const px = ev.clientX - rect.left;
+  const py = ev.clientY - rect.top;
+  // Near is enough: nobody reliably lands on an 8 px dot.
+  let best = null;
+  let bestDistance = 24 * 24;
+  for (const point of perf.points) {
+    const d = (point.cx - px) ** 2 + (point.cy - py) ** 2;
+    if (d <= bestDistance) {
+      best = point;
+      bestDistance = d;
+    }
+  }
+  return best;
+}
+
+function perfHover(ev) {
+  const point = nearestPoint(ev);
+  if (perf.active && perf.active !== point) perf.active.dot.classList.remove('active');
+  perf.active = point;
+
+  const tip = document.getElementById('perf-tooltip');
+  if (!point) {
+    tip.hidden = true;
+    return;
+  }
+  point.dot.classList.add('active');
+
+  const { op } = point;
+  clear(tip);
+  tip.appendChild(el('strong', null, fmtUs(op.total_us)));
+  tip.appendChild(el('div', null, `${op.label} · ${protocolLabel(op.protocol)}`));
+  if (op.sop_classes.length === 1) {
+    tip.appendChild(el('div', 'muted', op.sop_classes[0].name || op.sop_classes[0].uid));
+  } else if (op.sop_classes.length > 1) {
+    tip.appendChild(el('div', 'muted', `${op.sop_classes.length} SOP classes`));
+  }
+  tip.appendChild(el('div', 'muted', `${orDash(op.peer)} · ${fmtTime(point.end)}`));
+  if (op.outcome !== 'success') {
+    tip.appendChild(el('div', `outcome ${op.outcome}`, outcomeLabel(op.outcome)));
+  }
+  tip.hidden = false;
+
+  const box = document.getElementById('perf-chart');
+  const right = point.cx + 14;
+  const left = right + tip.offsetWidth > box.clientWidth ? point.cx - 14 - tip.offsetWidth : right;
+  tip.style.left = `${Math.max(0, left)}px`;
+  tip.style.top = `${Math.max(0, point.cy - tip.offsetHeight / 2)}px`;
+}
+
+function hidePerfTooltip() {
+  if (perf.active) perf.active.dot.classList.remove('active');
+  perf.active = null;
+  const tip = document.getElementById('perf-tooltip');
+  if (tip) tip.hidden = true;
+}
+
+function showPerfDetail(seq) {
+  const op = perf.ops.find((o) => o.seq === seq);
+  if (!op) return;
+
+  const fields = document.getElementById('detail-fields');
+  clear(fields);
+  document.getElementById('detail-title').textContent = `${op.label} · ${fmtUs(op.total_us)}`;
+
+  const status = statusText(op);
+  const rows = [
+    ['Started', new Date(op.unix_ms).toLocaleString()],
+    ['Protocol', protocolLabel(op.protocol)],
+    ['Backend', op.via],
+    [op.kind === 'send_rs' ? 'Destination' : 'Peer', orDash(op.peer)],
+    ['Association', op.assoc_id === null ? '—' : op.assoc_id],
+    ['Outcome', status ? `${outcomeLabel(op.outcome)} (status ${status})` : outcomeLabel(op.outcome)],
+  ];
+
+  // What it was about — only what the operation named or moved, so a study
+  // retrieve shows its study and its SOP classes but no single instance.
+  if (op.study_uid) rows.push(['Study UID', op.study_uid]);
+  if (op.series_uid) rows.push(['Series UID', op.series_uid]);
+  if (op.sop_instance_uid) rows.push(['SOP instance', op.sop_instance_uid]);
+  if (op.sop_classes.length) {
+    rows.push([op.sop_classes.length === 1 ? 'SOP class' : 'SOP classes', sopClassLines(op.sop_classes)]);
+  }
+
+  // Size per instance is what tells a heavy RT Dose from a light RT Plan.
+  const perInstance = op.sop_classes.length && op.instances > 1 && op.bytes
+    ? ` · ${fmtBytes(op.bytes / op.instances)} per instance`
+    : '';
+  rows.push(
+    ['First result after', fmtUs(op.first_us)],
+    ['Instances', op.instances || '—'],
+    ['Size', `${fmtBytes(op.bytes)}${perInstance}`],
+  );
+
+  for (const [label, value] of rows) {
+    fields.appendChild(el('dt', null, label));
+    const dd = el('dd');
+    if (value instanceof Node) dd.appendChild(value);
+    else dd.textContent = String(value);
+    fields.appendChild(dd);
+  }
+
+  renderBreakdown(op);
+  document.getElementById('detail').hidden = false;
+}
+
+/** One line per SOP class: its standard name where known, how many, its UID. */
+function sopClassLines(classes) {
+  const box = el('div', 'sop-classes');
+  for (const c of classes) {
+    const line = el('div', null, c.name || c.uid);
+    if (classes.length > 1 || c.count > 1) line.appendChild(el('span', 'sop-count', ` × ${c.count}`));
+    if (c.name) line.appendChild(el('span', 'sop-uid', c.uid));
+    box.appendChild(line);
+  }
+  return box;
+}
+
+/** Where the operation's time went, one bar per part of the total. */
+function renderBreakdown(op) {
+  const box = document.getElementById('detail-breakdown');
+  clear(box);
+  const parts = [
+    ['Receive', op.receive_us, 'Receiving the request payload'],
+    ['Backend', op.backend_us, 'Waiting on the backend'],
+  ];
+  if (op.archive) {
+    // Measured inside the archive's own worker threads. For a retrieve of many
+    // instances, files are read ahead while earlier ones are still delivered,
+    // so these can add up to more than the backend wait above.
+    parts.push(
+      ['database', op.archive.db_us, 'SQLite: a connection from the pool, then the query or insert', true],
+      ['files', op.archive.file_us, 'Reading or writing the instance files', true],
+      ['thread wait', op.archive.queue_us, 'Waiting for a worker thread to start the archive task', true],
+    );
+  }
+  parts.push(
+    ['Gateway', op.gateway_us, 'Decoding, transcoding, encoding and scheduling in the gateway'],
+    ['Delivery', op.delivery_us, 'Writing the response to the requester or destination'],
+  );
+  const total = Math.max(op.total_us, 1);
+  for (const [label, us, hint, sub] of parts) {
+    const share = (100 * us) / total;
+    const row = el('div', sub ? 'breakdown-row sub' : 'breakdown-row');
+    row.title = hint;
+    const track = el('span', 'breakdown-track');
+    const bar = el('span', 'breakdown-bar');
+    bar.style.width = `${Math.min(100, share).toFixed(1)}%`;
+    track.appendChild(bar);
+    row.append(
+      el('span', 'breakdown-label', label),
+      track,
+      el('span', 'breakdown-value', `${fmtUs(us)} · ${Math.round(share)} %`),
+    );
+    box.appendChild(row);
+  }
+  box.hidden = false;
+}
+
+async function resetPerf() {
+  if (!window.confirm('Discard all performance measurements of this instance?')) return;
+  try {
+    const res = await api('/api/perf/reset', { method: 'POST' });
+    if (!res) return;
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      window.alert(body.error || `Reset failed (${res.status})`);
+      return;
+    }
+  } catch (e) {
+    window.alert(`Reset failed: ${e}`);
+    return;
+  }
+  loadPerf();
+}
+
 // ── Tabs ────────────────────────────────────────────────────────────────────
 //
 // Simpler than the configuration page's: nothing here depends on a mode being
@@ -689,6 +1478,7 @@ function selectTab(name) {
   }
   // A diagram measured while its tab was hidden has no size to work from.
   if (name === 'Overview') drawTopology();
+  setPerfPolling(name === 'Performance');
 }
 
 function setTabAvailable(name, available) {
@@ -855,6 +1645,47 @@ function init() {
   });
 
   document.getElementById('subs-reload').addEventListener('click', loadSubscriptions);
+
+  document.getElementById('perf-window').addEventListener('change', renderPerf);
+  document.getElementById('perf-protocol').addEventListener('change', renderPerf);
+  document.getElementById('perf-reset').addEventListener('click', resetPerf);
+
+  const opFilter = document.getElementById('perf-op-filter');
+  const opMenu = document.getElementById('perf-op-filter-menu');
+  opMenu.addEventListener('change', (ev) => {
+    const box = ev.target.closest('input[data-kind]');
+    if (!box) return;
+    if (box.dataset.role === 'record') setKindRecorded(box);
+    else setKindsHidden([box.dataset.kind], !box.checked);
+  });
+  opMenu.addEventListener('click', (ev) => {
+    const button = ev.target.closest('button[data-action]');
+    if (!button || !perf.report) return;
+    setKindsHidden(perf.report.kinds.map((k) => k.kind), button.dataset.action === 'none');
+  });
+  // A menu, not a disclosure: it closes when the pointer goes elsewhere.
+  document.addEventListener('click', (ev) => {
+    if (opFilter.open && !opFilter.contains(ev.target)) opFilter.open = false;
+  });
+
+  const chart = document.getElementById('perf-chart');
+  chart.addEventListener('pointermove', perfHover);
+  chart.addEventListener('pointerleave', hidePerfTooltip);
+  chart.addEventListener('click', (ev) => {
+    const point = nearestPoint(ev);
+    if (point) showPerfDetail(point.op.seq);
+  });
+  document.getElementById('perf-ops').addEventListener('click', (ev) => {
+    const row = ev.target.closest('tr[data-seq]');
+    if (row) showPerfDetail(Number(row.dataset.seq));
+  });
+  // The chart is laid out to its container's width.
+  window.addEventListener('resize', () => {
+    if (perf.timer) renderPerf();
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && perf.timer) loadPerf();
+  });
 
   setInterval(updateUptime, 1000);
   connect();

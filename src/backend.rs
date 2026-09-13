@@ -157,6 +157,17 @@ pub trait BackendTrait: Send + Sync {
 // stays inline — it is trivial and only exists under `cfg(test)`.
 
 impl Backend {
+    /// Short name of the backend kind, as the Performance tab shows it.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Backend::DicomWeb { .. } => "dicomweb",
+            Backend::Dimse { .. } => "dimse",
+            Backend::LocalArchive(_) => "archive",
+            #[cfg(test)]
+            Backend::Test { .. } => "test",
+        }
+    }
+
     /// Credential to present to the backend for this operation.
     ///
     /// A client that authenticated for itself keeps its own identity: its token

@@ -35,6 +35,7 @@
     <button type="button" class="tab current" role="tab" data-tab="Overview" aria-selected="true">Overview</button>
     <button type="button" class="tab" role="tab" data-tab="Transfers" aria-selected="false">Transfers</button>
     <button type="button" class="tab" role="tab" data-tab="Associations" aria-selected="false">Associations</button>
+    <button type="button" class="tab" role="tab" data-tab="Performance" aria-selected="false">Performance</button>
     <button type="button" class="tab" role="tab" data-tab="Log" aria-selected="false">Log</button>
     <button type="button" class="tab" role="tab" data-tab="TLS" aria-selected="false"
             data-reason="Only when the frontend has a certificate configured">TLS</button>
@@ -95,6 +96,122 @@
     </table>
   </section>
 
+  <!-- ── Performance ──────────────────────────────────────────────────── -->
+  <section class="panel" role="tabpanel" data-panel="Performance" hidden>
+    <h2>
+      Performance
+      <span class="controls">
+        <label for="perf-window">summaries</label>
+        <select id="perf-window">
+          <option value="recent" selected>last 5 minutes</option>
+          <option value="total">since start</option>
+        </select>
+        <label for="perf-protocol">protocol</label>
+        <select id="perf-protocol">
+          <option value="all" selected>all</option>
+          <option value="dimse">DIMSE</option>
+          <option value="dicomweb">DICOMweb</option>
+          <option value="fhir">FHIR</option>
+        </select>
+        <details class="op-filter" id="perf-op-filter">
+          <summary id="perf-op-filter-label">operations: all</summary>
+          <div class="op-filter-menu" id="perf-op-filter-menu"></div>
+        </details>
+        <button type="button" id="perf-reset">reset</button>
+      </span>
+    </h2>
+    <p class="perf-note" id="perf-since">loading…</p>
+
+    <h3 class="perf-heading">Operations</h3>
+    <div class="table-scroll">
+    <table class="grid perf-table" id="perf-summary">
+      <thead>
+        <tr>
+          <th>Operation</th>
+          <th title="Backend that served it">Via</th>
+          <th class="num" title="Completed successfully">OK</th>
+          <th class="num" title="Completed with warnings or partial failures">Warn</th>
+          <th class="num">Failed</th>
+          <th class="num" title="The requester went away before the response was complete">Aborted</th>
+          <th class="num" title="Half of the completed operations finished within this">p50</th>
+          <th class="num">p95</th>
+          <th class="num">p99</th>
+          <th class="num">Max</th>
+          <th class="num" title="Mean time receiving the request payload">Receive</th>
+          <th class="num" title="Mean time waiting on the backend">Backend</th>
+          <th class="num" title="Mean time in the gateway itself: decoding, transcoding, encoding, scheduling">Gateway</th>
+          <th class="num" title="Mean time writing the response to the requester or destination">Delivery</th>
+          <th class="num" title="Mean time to the first result">First</th>
+          <th class="num" title="Instances per second of operation time">Inst/s</th>
+          <th class="num" title="Megabytes per second of operation time">MB/s</th>
+        </tr>
+      </thead>
+      <tbody><tr class="empty"><td colspan="17">no operations measured yet</td></tr></tbody>
+    </table>
+    </div>
+    <p class="perf-note">Latency and throughput cover completed operations only.
+      Each operation runs from its request arriving to the last response byte
+      leaving; percentiles are accurate to about 9&nbsp;%.</p>
+
+    <h3 class="perf-heading">DIMSE associations</h3>
+    <div class="table-scroll">
+    <table class="grid perf-table" id="perf-assoc-summary">
+      <thead>
+        <tr>
+          <th class="num">Released</th>
+          <th class="num">Idle timeout</th>
+          <th class="num" title="Aborted by either side">Aborted</th>
+          <th class="num" title="Refused callers and failed negotiations">Failed</th>
+          <th class="num">p50</th>
+          <th class="num">p95</th>
+          <th class="num">Max</th>
+          <th class="num" title="Mean time from TCP accept to A-ASSOCIATE-AC">Setup</th>
+          <th class="num">Ops / assoc</th>
+          <th class="num">Instances</th>
+          <th class="num">Size</th>
+        </tr>
+      </thead>
+      <tbody><tr class="empty"><td colspan="11">no associations measured yet</td></tr></tbody>
+    </table>
+    </div>
+
+    <h3 class="perf-heading">Latency over time</h3>
+    <div class="perf-legend" id="perf-legend"></div>
+    <div class="perf-chart" id="perf-chart">
+      <svg id="perf-svg" role="img" aria-label="Total latency of recent operations over time, logarithmic scale"></svg>
+      <div class="perf-tooltip" id="perf-tooltip" hidden></div>
+    </div>
+
+    <h3 class="perf-heading">Recent operations <span class="count" id="perf-op-count">0</span></h3>
+    <div class="table-scroll">
+    <table class="grid perf-table perf-ops" id="perf-ops">
+      <thead>
+        <tr>
+          <th>Time</th><th>Operation</th><th>Peer</th>
+          <th class="num">Total</th><th class="num">Receive</th><th class="num">Backend</th>
+          <th class="num">Gateway</th><th class="num">Delivery</th><th class="num">First</th>
+          <th class="num">Inst</th><th class="num">Size</th><th>Outcome</th>
+        </tr>
+      </thead>
+      <tbody><tr class="empty"><td colspan="12">no operations measured yet</td></tr></tbody>
+    </table>
+    </div>
+
+    <h3 class="perf-heading">Recent associations <span class="count" id="perf-assoc-count">0</span></h3>
+    <div class="table-scroll">
+    <table class="grid perf-table" id="perf-assocs">
+      <thead>
+        <tr>
+          <th>Time</th><th>Peer AE</th><th>Address</th>
+          <th class="num">Duration</th><th class="num">Setup</th><th class="num">Ops</th>
+          <th class="num">Inst</th><th class="num">Size</th><th>Outcome</th>
+        </tr>
+      </thead>
+      <tbody><tr class="empty"><td colspan="9">no associations measured yet</td></tr></tbody>
+    </table>
+    </div>
+  </section>
+
   <!-- ── Log ──────────────────────────────────────────────────────────── -->
   <section class="panel" role="tabpanel" data-panel="Log" hidden>
     <h2>
@@ -139,6 +256,7 @@
   <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="detail-title">
     <h3 id="detail-title">Transfer</h3>
     <dl class="fields" id="detail-fields"></dl>
+    <div class="breakdown" id="detail-breakdown" hidden></div>
     <button type="button" id="detail-close">Close</button>
   </div>
 </div>

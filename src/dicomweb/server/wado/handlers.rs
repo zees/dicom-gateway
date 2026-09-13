@@ -30,7 +30,9 @@ use crate::{
     backend::{BackendTrait, InstanceData, InstanceId},
     dicomweb::part10::instance_part10_header,
     dicomweb::server::auth::AuthToken,
+    dicomweb::server::perf::meter_of,
     error::GatewayError,
+    perf::OpMeter,
     tui::state::{TransferEntry, TransferProtocol},
     AppState,
 };
@@ -68,8 +70,10 @@ async fn retrieve_response(
     id: InstanceId,
     study_uid: String,
     series_uid: String,
+    meter: OpMeter,
 ) -> Response {
-    let mut rx = match state.backend.retrieve(&id, token).await {
+    meter.scope_id(&id);
+    let mut rx = match meter.backend(state.backend.retrieve(&id, token)).await {
         Ok(rx) => rx,
         Err(e) => {
             error!(error = %e, "WADO-RS retrieve failed");
@@ -78,7 +82,7 @@ async fn retrieve_response(
     };
 
     // Peek the first instance before committing the status code.
-    let first = match rx.recv().await {
+    let first = match meter.backend(rx.recv()).await {
         None => return StatusCode::NO_CONTENT.into_response(),
         Some(Err(e)) => {
             error!(error = %e, "WADO-RS retrieve failed");
@@ -92,7 +96,7 @@ async fn retrieve_response(
         Done,
     }
 
-    let ctx = (state, study_uid, series_uid, peer_addr);
+    let ctx = (state, study_uid, series_uid, peer_addr, meter);
     let body_stream = futures_util::stream::unfold(
         (BodyState::Next(Some(first)), rx, ctx),
         |(body_state, mut rx, ctx)| async move {
@@ -102,12 +106,13 @@ async fn retrieve_response(
                 BodyState::Next(pending) => {
                     let instance = match pending {
                         Some(i) => Some(i),
-                        None => match rx.recv().await {
+                        None => match ctx.4.backend(rx.recv()).await {
                             Some(Ok(i)) => Some(i),
                             Some(Err(e)) => {
                                 // Headers already sent: log and truncate the
                                 // body (no closing delimiter).
                                 error!(error = %e, "WADO-RS retrieve stream error; truncating response");
+                                ctx.4.fail();
                                 return None;
                             }
                             None => None,
@@ -121,11 +126,14 @@ async fn retrieve_response(
                         Some(instance) => match instance_chunks(&instance) {
                             Ok(c) => {
                                 record_wado_outgoing(&ctx.0, &instance, &ctx.1, &ctx.2, &ctx.3);
+                                // Bytes are counted by the response body itself.
+                                ctx.4.instance(&instance.sop_class_uid, &instance.sop_instance_uid);
                                 chunks = c;
                                 BodyState::Next(None)
                             }
                             Err(e) => {
                                 error!(error = %e, "WADO-RS part synthesis failed; truncating response");
+                                ctx.4.fail();
                                 return None;
                             }
                         },
@@ -177,30 +185,33 @@ pub async fn retrieve_study(
     State(state): State<Arc<AppState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Extension(auth): Extension<Option<AuthToken>>,
+    meter: Option<Extension<OpMeter>>,
     Path(study_uid): Path<String>,
 ) -> Response {
     info!(study_uid = %study_uid, "WADO-RS: retrieve study");
     let token = auth.as_ref().map(|t| t.0.as_str());
     let id = InstanceId::Study { study_uid: study_uid.clone() };
-    retrieve_response(state, addr.to_string(), token, id, study_uid, String::new()).await
+    retrieve_response(state, addr.to_string(), token, id, study_uid, String::new(), meter_of(meter)).await
 }
 
 pub async fn retrieve_series(
     State(state): State<Arc<AppState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Extension(auth): Extension<Option<AuthToken>>,
+    meter: Option<Extension<OpMeter>>,
     Path((study_uid, series_uid)): Path<(String, String)>,
 ) -> Response {
     info!(study_uid = %study_uid, series_uid = %series_uid, "WADO-RS: retrieve series");
     let token = auth.as_ref().map(|t| t.0.as_str());
     let id = InstanceId::Series { study_uid: study_uid.clone(), series_uid: series_uid.clone() };
-    retrieve_response(state, addr.to_string(), token, id, study_uid, series_uid).await
+    retrieve_response(state, addr.to_string(), token, id, study_uid, series_uid, meter_of(meter)).await
 }
 
 pub async fn retrieve_instance(
     State(state): State<Arc<AppState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Extension(auth): Extension<Option<AuthToken>>,
+    meter: Option<Extension<OpMeter>>,
     Path((study_uid, series_uid, sop_uid)): Path<(String, String, String)>,
 ) -> Response {
     info!(study_uid = %study_uid, series_uid = %series_uid, sop_uid = %sop_uid, "WADO-RS: retrieve instance");
@@ -210,5 +221,5 @@ pub async fn retrieve_instance(
         series_uid: series_uid.clone(),
         sop_uid,
     };
-    retrieve_response(state, addr.to_string(), token, id, study_uid, series_uid).await
+    retrieve_response(state, addr.to_string(), token, id, study_uid, series_uid, meter_of(meter)).await
 }

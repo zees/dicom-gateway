@@ -19,7 +19,7 @@ use std::{
     time::{Instant, SystemTime},
 };
 
-use crate::archive::ArchiveStore;
+use crate::{archive::ArchiveStore, perf::PerfRecorder};
 
 // ── DIMSE SCP per-association state ───────────────────────────────────────────
 
@@ -190,6 +190,8 @@ pub struct GatewayState {
     /// Set once at startup when the backend is a local archive. Exposed so the
     /// TUI can list / delete FHIR subscriptions stored in SQLite.
     pub archive_store:     OnceLock<Arc<ArchiveStore>>,
+    /// Operation and association timings for the admin Performance tab.
+    pub perf:              Arc<PerfRecorder>,
 }
 
 impl GatewayState {
@@ -208,6 +210,7 @@ impl GatewayState {
             next_log_seq:      AtomicU64::new(1),
             subscription_tx:   std::sync::OnceLock::new(),
             archive_store:     OnceLock::new(),
+            perf:              Arc::new(PerfRecorder::new()),
         })
     }
 

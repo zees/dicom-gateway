@@ -20,20 +20,23 @@ use tracing::{info, warn};
 
 use crate::backend::{Backend, BackendTrait};
 use crate::dimse::{build_cecho_rsp_command, DimseCommand, STATUS_FAILURE, STATUS_SUCCESS};
+use crate::perf::OpMeter;
 
 use super::pdu::send_command;
 
+/// Answer a C-ECHO-RQ and return the status sent.
 pub(super) async fn handle_cecho<S>(
     assoc: &mut ServerAssociation<S>,
     cmd: &DimseCommand,
     ctx_id: u8,
     backend: &Backend,
-) -> Result<()>
+    meter: &OpMeter,
+) -> Result<u16>
 where
     S: Read + Write + CloseSocket,
     ServerAssociation<S>: SyncAssociation<S>,
 {
-    let status = match backend.echo().await {
+    let status = match meter.backend(backend.echo()).await {
         Ok(_) => STATUS_SUCCESS,
         Err(e) => {
             warn!(error = %e, "Backend echo failed for C-ECHO");
@@ -41,7 +44,7 @@ where
         }
     };
     let rsp = build_cecho_rsp_command(&cmd.affected_sop_class, cmd.message_id, status);
-    send_command(assoc, ctx_id, rsp)?;
+    meter.delivery(|| send_command(assoc, ctx_id, rsp))?;
     info!(msg_id = cmd.message_id, status, "C-ECHO-RSP sent");
-    Ok(())
+    Ok(status)
 }

@@ -22,6 +22,7 @@ mod limits;
 mod archive;
 mod backend;
 mod fhir;
+mod perf;
 mod push;
 mod tui;
 mod observe;
@@ -170,8 +171,14 @@ fn main() -> Result<()> {
     // Build GatewayConfig from the loaded configuration.
     let gateway_cfg = build_gateway_config(&config, &config_path);
     let gateway = GatewayState::new(gateway_cfg);
+    let unknown_perf_kinds = gateway.perf.configure(&config.performance.exclude);
 
     init_logging(&config.log, &config_path, use_tui, Arc::clone(&gateway))?;
+
+    // A typo in what to measure must not keep the gateway from serving.
+    for id in unknown_perf_kinds {
+        warn!(entry = %id, "Unknown operation kind in [performance] exclude; ignored");
+    }
 
     match cli.command.unwrap_or(Command::Run) {
         Command::Run => {

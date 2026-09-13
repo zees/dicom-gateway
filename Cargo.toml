@@ -112,6 +112,7 @@ rfd = "0.17"
 # Tray application (dicom-gateway-tray binary)
 # Opens log files / folders in the desktop's default handler.
 opener = "0.8"
+http-body = "1"
 
 [dev-dependencies]
 tempfile = "3"
