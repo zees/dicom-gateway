@@ -22,6 +22,7 @@
 //! match a negotiated DIMSE context happens at the sub-op send site.
 
 use anyhow::{anyhow, Result};
+use bytes::{Buf, Bytes, BytesMut};
 use futures_util::StreamExt;
 use memchr::memmem;
 use tokio::sync::mpsc;
@@ -148,7 +149,7 @@ impl WadoClient {
                             match parser.try_extract() {
                                 PartResult::Part(data) => {
                                     count += 1;
-                                    if tx.send(parse_part(data.into())).await.is_err() {
+                                    if tx.send(parse_part(data)).await.is_err() {
                                         return; // C-GET handler dropped the receiver
                                     }
                                 }
@@ -172,9 +173,14 @@ impl WadoClient {
 
 // ── Incremental multipart parser ──────────────────────────────────────────────
 
+/// Largest `Content-Length` taken at its word when reserving buffer space.
+/// The header comes from the remote server; a bigger part still parses, it
+/// just grows the buffer as it arrives instead of in one allocation.
+const MAX_PART_RESERVE: usize = 1 << 30;
+
 enum PartResult {
-    /// A complete part body was extracted from the buffer.
-    Part(Vec<u8>),
+    /// A complete part body, handed out without copying it from the buffer.
+    Part(Bytes),
     /// The closing `--boundary--` delimiter was found; no more parts.
     End,
     /// Not enough data yet; call `feed` with the next chunk and retry.
@@ -186,7 +192,13 @@ struct IncrementalMultipartParser {
     delim: Vec<u8>,
     /// Precomputed searcher for `delim` (SIMD-accelerated substring search).
     finder: memmem::Finder<'static>,
-    buf: Vec<u8>,
+    /// A part's body is split off this buffer and frozen, so it leaves the
+    /// parser without a copy — a multi-hundred-megabyte RT Dose is then held
+    /// once, not twice.
+    buf: BytesMut,
+    /// Cap on space reserved from a part's `Content-Length`
+    /// ([`MAX_PART_RESERVE`]; lower in tests).
+    max_reserve: usize,
     /// Whether the first boundary has been located in `buf`.
     past_first_boundary: bool,
     /// Absolute offset into `buf` up to which the current part's body has
@@ -202,9 +214,24 @@ impl IncrementalMultipartParser {
         Self {
             finder: memmem::Finder::new(&delim).into_owned(),
             delim,
-            buf: Vec::new(),
+            buf: BytesMut::new(),
+            max_reserve: MAX_PART_RESERVE,
             past_first_boundary: false,
             body_scanned: 0,
+        }
+    }
+
+    /// Make room for the rest of a part whose headers announce its length.
+    ///
+    /// The body then arrives into one allocation of about its own size.
+    /// Growing by doubling instead would copy it repeatedly while it downloads,
+    /// and the frozen part would keep the doubled capacity alive for as long as
+    /// it is being sent on.
+    fn reserve_part(&mut self, body_start: usize, body_len: usize) {
+        // The body, its trailing CRLF, and the next delimiter with its suffix.
+        let wanted = body_start + body_len.min(self.max_reserve) + 2 + self.delim.len() + 2;
+        if let Some(additional) = wanted.checked_sub(self.buf.len()) {
+            self.buf.reserve(additional);
         }
     }
 
@@ -221,11 +248,11 @@ impl IncrementalMultipartParser {
                 let keep = self.delim.len().saturating_sub(1);
                 let len = self.buf.len();
                 if len > keep {
-                    self.buf.drain(..len - keep);
+                    self.buf.advance(len - keep);
                 }
                 return PartResult::Incomplete;
             };
-            self.buf.drain(..d_off);
+            self.buf.advance(d_off);
             self.past_first_boundary = true;
         }
 
@@ -259,6 +286,9 @@ impl IncrementalMultipartParser {
         } else {
             return PartResult::Incomplete;
         };
+        if let Some(body_len) = content_length(&self.buf[header_start..body_start]) {
+            self.reserve_part(body_start, body_len);
+        }
 
         // ── Step 5: find next boundary (marks end of this part's body) ────────
         // Resume where the previous scan stopped, minus an overlap of
@@ -284,15 +314,29 @@ impl IncrementalMultipartParser {
             raw_end
         };
 
-        let part_data = self.buf[body_start..body_end].to_vec();
-        // Drain everything up to the next boundary so the next call starts there.
-        self.buf.drain(..raw_end);
+        // Split off everything up to the next boundary, so the buffer starts
+        // there, and narrow the split-off piece to the body — no bytes move.
+        let mut part = self.buf.split_to(raw_end);
+        part.advance(body_start);
+        part.truncate(body_end - body_start);
 
-        PartResult::Part(part_data)
+        PartResult::Part(part.freeze())
     }
 }
 
 // ── Shared helpers ────────────────────────────────────────────────────────────
+
+/// The `Content-Length` a multipart part declares in its header block.
+fn content_length(headers: &[u8]) -> Option<usize> {
+    std::str::from_utf8(headers).ok()?.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        if name.trim().eq_ignore_ascii_case("content-length") {
+            value.trim().parse().ok()
+        } else {
+            None
+        }
+    })
+}
 
 fn extract_boundary(content_type: &str) -> Option<&str> {
     content_type.split(';').find_map(|part| {
@@ -417,7 +461,7 @@ mod tests {
             parser.feed(chunk);
             loop {
                 match parser.try_extract() {
-                    PartResult::Part(p) => parts.push(p),
+                    PartResult::Part(p) => parts.push(p.to_vec()),
                     PartResult::End => return (parts, true),
                     PartResult::Incomplete => break,
                 }
@@ -455,6 +499,52 @@ mod tests {
         assert!(ended, "closing delimiter must be recognised");
         assert_eq!(parts.len(), 1);
         assert_eq!(parts[0], payload);
+    }
+
+    /// The extracted body is a view into the parser's buffer, not a copy.
+    #[test]
+    fn parser_hands_out_parts_without_copying() {
+        let boundary = "nocopy_bnd";
+        let payload = b"payload that must not be copied".to_vec();
+        let body = make_multipart_body(boundary, std::slice::from_ref(&payload));
+        let body_offset = format!("--{}\r\nContent-Type: application/dicom\r\n\r\n", boundary).len();
+
+        let mut parser = IncrementalMultipartParser::new(boundary);
+        parser.feed(&body);
+        let base = parser.buf.as_ptr();
+        let PartResult::Part(part) = parser.try_extract() else { panic!("part expected") };
+        assert_eq!(&part[..], &payload[..]);
+        assert_eq!(part.as_ptr(), base.wrapping_add(body_offset), "the part must point into the buffer");
+    }
+
+    /// A declared `Content-Length` makes room for the whole body as soon as
+    /// the part headers are in, so it downloads into a single allocation.
+    #[test]
+    fn content_length_reserves_the_body_up_front() {
+        let len = 4 * 1024 * 1024;
+        let head = format!("--b\r\nContent-Type: application/dicom\r\nContent-Length: {len}\r\n\r\n");
+        let mut parser = IncrementalMultipartParser::new("b");
+        parser.feed(head.as_bytes());
+        parser.feed(b"first body bytes");
+        assert!(matches!(parser.try_extract(), PartResult::Incomplete));
+        assert!(parser.buf.capacity() >= len, "capacity {}", parser.buf.capacity());
+    }
+
+    #[test]
+    fn an_absurd_content_length_is_not_reserved() {
+        let head = "--b\r\ncontent-length: 1000000000000000\r\n\r\nx";
+        let mut parser = IncrementalMultipartParser::new("b");
+        parser.max_reserve = 1 << 20;
+        parser.feed(head.as_bytes());
+        assert!(matches!(parser.try_extract(), PartResult::Incomplete));
+        assert!(parser.buf.capacity() <= 2 << 20, "capacity {}", parser.buf.capacity());
+    }
+
+    #[test]
+    fn content_length_is_read_case_insensitively() {
+        assert_eq!(content_length(b"Content-Type: application/dicom\r\nCONTENT-LENGTH: 42\r\n\r\n"), Some(42));
+        assert_eq!(content_length(b"Content-Type: application/dicom\r\n\r\n"), None);
+        assert_eq!(content_length(b"Content-Length: many\r\n\r\n"), None);
     }
 
     #[tokio::test]
