@@ -33,7 +33,11 @@ use axum::{
     routing::{delete, get, post},
     Form, Json, Router,
 };
-use axum_server::tls_rustls::RustlsConfig;
+use axum::serve::ListenerExt;
+use axum_server::{
+    accept::NoDelayAcceptor,
+    tls_rustls::{RustlsAcceptor, RustlsConfig},
+};
 use futures_util::{stream, Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
@@ -206,8 +210,14 @@ async fn serve(state: AdminState) -> anyhow::Result<()> {
                 // leave would stall shutdown behind an idle browser tab.
                 shutdown_handle.graceful_shutdown(Some(Duration::from_secs(5)));
             });
-            axum_server::from_tcp_rustls(listener, RustlsConfig::from_config(tls_cfg))
+            // TCP_NODELAY, as on the DICOMWeb frontend: a response's small last
+            // write would otherwise wait ~40 ms for the browser's delayed ACK.
+            axum_server::from_tcp(listener)
                 .context("cannot adopt the admin listener")?
+                .acceptor(
+                    RustlsAcceptor::new(RustlsConfig::from_config(tls_cfg))
+                        .acceptor(NoDelayAcceptor),
+                )
                 .handle(handle)
                 .serve(router.into_make_service_with_connect_info::<SocketAddr>())
                 .await?;
@@ -215,7 +225,12 @@ async fn serve(state: AdminState) -> anyhow::Result<()> {
         None => {
             info!(url = %url, "Admin UI listening (no TLS — loopback only)");
             let listener = tokio::net::TcpListener::from_std(listener)
-                .context("cannot adopt the admin listener")?;
+                .context("cannot adopt the admin listener")?
+                .tap_io(|tcp| {
+                    if let Err(e) = tcp.set_nodelay(true) {
+                        tracing::debug!(error = %e, "Could not set TCP_NODELAY on an admin connection");
+                    }
+                });
             axum::serve(
                 listener,
                 router.into_make_service_with_connect_info::<SocketAddr>(),

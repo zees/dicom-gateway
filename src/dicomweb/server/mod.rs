@@ -33,10 +33,14 @@ use axum::{
     routing::{get, options, post},
     Router,
 };
-use axum_server::tls_rustls::RustlsConfig;
+use axum::serve::ListenerExt;
+use axum_server::{
+    accept::NoDelayAcceptor,
+    tls_rustls::{RustlsAcceptor, RustlsConfig},
+};
 use tokio::sync::{watch, Semaphore};
 use tower_http::trace::TraceLayer;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::{
     app_state::AppState,
@@ -329,13 +333,22 @@ pub async fn run(
             info!("DICOMWeb server shutting down");
             shutdown_handle.graceful_shutdown(None);
         });
-        axum_server::bind_rustls(addr, tls)
+        // TCP_NODELAY on every connection, as for DIMSE: a response ends with a
+        // small final write (the last chunk), which Nagle's algorithm would
+        // otherwise hold back for the client's delayed ACK — ~40 ms after the
+        // gateway considers the response sent.
+        axum_server::bind(addr)
+            .acceptor(RustlsAcceptor::new(tls).acceptor(NoDelayAcceptor))
             .handle(handle)
             .serve(router.into_make_service_with_connect_info::<SocketAddr>())
             .await?;
     } else {
         info!(addr = %addr, "DICOMWeb server listening (HTTP)");
-        let listener = tokio::net::TcpListener::bind(addr).await?;
+        let listener = tokio::net::TcpListener::bind(addr).await?.tap_io(|tcp| {
+            if let Err(e) = tcp.set_nodelay(true) {
+                debug!(error = %e, "Could not set TCP_NODELAY on a DICOMWeb connection");
+            }
+        });
         axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>())
             .with_graceful_shutdown(async move {
                 loop {
