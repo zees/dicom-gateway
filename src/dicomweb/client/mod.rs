@@ -12,6 +12,7 @@
  */
 pub mod echo;
 pub mod qido;
+mod retry;
 pub mod stow;
 pub mod wado;
 

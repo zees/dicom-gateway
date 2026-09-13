@@ -75,6 +75,8 @@ Required when `backend.mode = "dicom_web"`.
 | `max_parallel_connections` | integer | `20` | Ceiling on concurrent WADO-RS GETs. Process-wide: the cap is shared by every retrieve in flight, not applied per request. The pool divides itself between concurrent retrieves, so a large one cannot monopolise it and a retrieve starting mid-transfer gets connections straight away. Ignored when `parallel_retrieve_threshold` is absent. |
 | `acquire_timeout_secs` | integer | `300` | Seconds a retrieve waits for a free connection in that pool before failing the instance. `0` waits indefinitely. Ignored when `parallel_retrieve_threshold` is absent. |
 
+When the server answers a QIDO-RS or WADO-RS request with `503 Service Unavailable` or `429 Too Many Requests`, the gateway sends it again up to three times. It waits as long as `Retry-After` asks, but never more than 2 s per attempt; without that header it waits 100, 500 and 1000 ms. Other errors are reported at once. STOW-RS uploads are not retried.
+
 ## `[dimse_client]` — DIMSE SCU backend
 
 Required when `backend.mode = "dimse"`.
@@ -96,6 +98,8 @@ Required when `backend.mode = "dimse"`.
 | `retrieve_method` | string | `"c_get"` | `"c_get"` or `"c_move"` |
 | `move_aet` | string | — | Local AE title for the C-MOVE listener; required when `retrieve_method = "c_move"`. Accepts `RET<port>` convention. |
 | `move_port` | integer | — | TCP port for the local C-MOVE listener; optional when encoded in `move_aet` via `RET<port>` |
+
+When the PACS turns an association away as transient — typically because it is at its association limit — the gateway retries after 10, 50, 200, 500 and 1000 ms before failing the C-FIND, C-GET, C-MOVE or C-STORE. The operation keeps its connection permit while it waits. A permanent rejection or a failed connection is reported at once, and C-ECHO is never retried.
 
 ## `[archive]` — Local archive backend
 

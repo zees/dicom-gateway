@@ -107,8 +107,7 @@ impl WadoClient {
         if let Some(tok) = token {
             req = req.header(reqwest::header::AUTHORIZATION, format!("Bearer {tok}"));
         }
-        let resp = req
-            .send()
+        let resp = super::retry::send_retrying(req)
             .await
             .map_err(|e| anyhow!("WADO-RS request failed: {}", e))?;
 
@@ -459,6 +458,31 @@ mod tests {
         assert!(ended, "closing delimiter must be recognised");
         assert_eq!(parts.len(), 1);
         assert_eq!(parts[0], payload);
+    }
+
+    #[tokio::test]
+    async fn retrieve_retries_a_busy_server() {
+        let server = MockServer::start().await;
+        let boundary = "busy_boundary";
+        let body = make_multipart_body(boundary, &[make_dicom_part("1.2.840.10008.5.1.4.1.1.2", "1.2.3.9")]);
+        let ct = format!("multipart/related; type=\"application/dicom\"; boundary={}", boundary);
+        Mock::given(method("GET"))
+            .and(path("/studies/S1/series/SE1/instances/I1"))
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "0"))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/studies/S1/series/SE1/instances/I1"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(body, &ct))
+            .with_priority(2)
+            .mount(&server)
+            .await;
+
+        let client = WadoClient::new(&test_cfg(server.uri()));
+        let mut rx = client.retrieve_instance("S1", "SE1", "I1", None).await.unwrap();
+        assert_eq!(rx.recv().await.unwrap().unwrap().sop_instance_uid, "1.2.3.9");
     }
 
     #[tokio::test]

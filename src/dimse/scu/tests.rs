@@ -1,8 +1,14 @@
-use std::net::TcpListener;
+use std::io::Read;
+use std::net::{TcpListener, TcpStream};
+use std::time::Duration;
 
 use dicom_ul::{
     association::server::ServerAssociationOptions,
-    pdu::{PDataValue, PDataValueType, Pdu},
+    pdu::{
+        writer::write_pdu, AssociationRJ, AssociationRJResult,
+        AssociationRJServiceProviderPresentationReason, AssociationRJServiceUserReason,
+        AssociationRJSource, PDataValue, PDataValueType, Pdu,
+    },
 };
 
 use crate::config::{DimseClientConfig, RetrieveMethod};
@@ -101,6 +107,74 @@ fn cecho_succeeds() {
     execute_cecho(&mut assoc, 1).expect("C-ECHO");
     assoc.release().expect("release");
     scp.join().expect("SCP panic");
+}
+
+// ── Association rejection ────────────────────────────────────────────────────
+
+/// Answer a connection with A-ASSOCIATE-RJ, as an SCP at its limit does.
+fn reject(mut stream: TcpStream, result: AssociationRJResult, source: AssociationRJSource) {
+    let mut rq = [0u8; 16384];
+    let _ = stream.read(&mut rq); // the A-ASSOCIATE-RQ
+    write_pdu(&mut stream, &Pdu::AssociationRJ(AssociationRJ { result, source })).expect("A-ASSOCIATE-RJ");
+}
+
+fn limit_exceeded() -> AssociationRJSource {
+    AssociationRJSource::ServiceProviderPresentation(
+        AssociationRJServiceProviderPresentationReason::LocalLimitExceeded,
+    )
+}
+
+#[test]
+fn association_rejected_at_the_limit_is_retried_until_accepted() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let scp = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (stream, _) = listener.accept().unwrap();
+            reject(stream, AssociationRJResult::Transient, limit_exceeded());
+        }
+        let (stream, _) = listener.accept().unwrap();
+        let mut assoc = ServerAssociationOptions::new()
+            .accept_called_ae_title()
+            .ae_title("TEST-SCP")
+            .with_abstract_syntax(STUDY_ROOT_FIND)
+            .establish(stream)
+            .expect("SCP establish");
+        let _ = assoc.receive(); // ReleaseRQ
+        let _ = assoc.send(&Pdu::ReleaseRP);
+    });
+
+    let assoc = establish_association(&mock_cfg(addr.port()), None)
+        .expect("accepted on the third attempt");
+    let _ = assoc.release();
+    scp.join().expect("SCP panic");
+}
+
+#[test]
+fn permanent_rejection_is_not_retried() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let scp = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        reject(
+            stream,
+            AssociationRJResult::Permanent,
+            AssociationRJSource::ServiceUser(AssociationRJServiceUserReason::NoReasonGiven),
+        );
+        listener
+    });
+
+    assert!(establish_association(&mock_cfg(addr.port()), None).is_err());
+    let listener = scp.join().expect("SCP panic");
+    // A retry would already be knocking after the first 10 ms pause.
+    std::thread::sleep(Duration::from_millis(100));
+    listener.set_nonblocking(true).unwrap();
+    assert!(
+        matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "a permanent rejection must not be retried"
+    );
 }
 
 // ── C-FIND ───────────────────────────────────────────────────────────────────
@@ -268,7 +342,7 @@ fn cget_association_negotiates_rt_implicit_and_images_explicit() {
         let _ = assoc.send(&Pdu::ReleaseRP);
     });
 
-    let mut assoc = establish_association_cget(&mock_cfg(addr.port()), None).expect("SCU cget assoc");
+    let assoc = establish_association_cget(&mock_cfg(addr.port()), None).expect("SCU cget assoc");
     let negotiated = |sop_class: &str| {
         assoc.presentation_contexts()
             .iter()

@@ -21,8 +21,11 @@ use std::net::TcpStream;
 use std::sync::Arc;
 use std::time::Duration;
 
-use dicom_ul::{association::client::TlsStream, ClientAssociationOptions};
-use tracing::debug;
+use dicom_ul::{
+    association::client::TlsStream, pdu::AssociationRJResult, ClientAssociation,
+    ClientAssociationOptions,
+};
+use tracing::{debug, info, warn};
 
 use crate::backend::tls::{self, OutboundTlsPaths};
 use crate::config::DimseClientConfig;
@@ -107,6 +110,90 @@ fn without_nagle_tls(
     assoc
 }
 
+/// Pauses before each retry of an association the peer turned away with a
+/// *transient* A-ASSOCIATE-RJ — typically its association limit, when other
+/// callers hold the slots for a moment. About 1.8 s in all: long enough to
+/// outlast a large transfer on a neighbouring association, short enough that
+/// a PACS that stays full still gets its failure reported promptly.
+const REJECTED_RETRY_PAUSES_MS: &[u64] = &[10, 50, 200, 500, 1000];
+
+/// Run `attempt` until it succeeds, fails for a reason `retryable` rejects, or
+/// the pauses run out.
+///
+/// Nothing above this layer reschedules a failed operation: a C-GET refused
+/// once is an image the requester never receives. The caller keeps its
+/// outbound-association permit across the pauses, so the slot does not go to
+/// another operation that would be turned away the same way.
+fn retry_rejected<T, E: std::fmt::Display>(
+    pauses_ms: &[u64],
+    mut attempt: impl FnMut() -> std::result::Result<T, E>,
+    retryable: impl Fn(&E) -> bool,
+    mut pause: impl FnMut(Duration),
+) -> Result<T> {
+    let mut pauses = pauses_ms.iter();
+    let mut retries = 0usize;
+    loop {
+        match attempt() {
+            Ok(value) => {
+                if retries > 0 {
+                    info!(retries, "DIMSE association accepted after retrying");
+                }
+                return Ok(value);
+            }
+            Err(e) if retryable(&e) => {
+                let Some(&ms) = pauses.next() else {
+                    warn!(retries, error = %e, "DIMSE association still rejected, giving up");
+                    return Err(GatewayError::Dimse(e.to_string()));
+                };
+                retries += 1;
+                debug!(retry = retries, pause_ms = ms, error = %e, "DIMSE association rejected, retrying");
+                pause(Duration::from_millis(ms));
+            }
+            Err(e) => return Err(GatewayError::Dimse(e.to_string())),
+        }
+    }
+}
+
+/// Only a rejection the peer actually sent and marked transient is worth
+/// another attempt. A connect failure is not: when the PACS is down, retrying
+/// would multiply the connect timeout for every operation.
+fn is_transient_rejection(e: &dicom_ul::association::Error) -> bool {
+    matches!(
+        e,
+        dicom_ul::association::Error::Rejected { association_rj, .. }
+            if association_rj.result == AssociationRJResult::Transient
+    )
+}
+
+fn establish_retrying(
+    opts: ClientAssociationOptions<'_>,
+    addr: String,
+) -> Result<ClientAssociation<TcpStream>> {
+    retry_rejected(
+        REJECTED_RETRY_PAUSES_MS,
+        || opts.clone().establish(addr.as_str()),
+        is_transient_rejection,
+        std::thread::sleep,
+    )
+    .map(without_nagle)
+}
+
+fn establish_tls_retrying(
+    opts: ClientAssociationOptions<'_>,
+    addr: String,
+) -> Result<ClientAssociation<TlsStream>> {
+    retry_rejected(
+        REJECTED_RETRY_PAUSES_MS,
+        || opts.clone().establish_tls(addr.as_str()),
+        is_transient_rejection,
+        std::thread::sleep,
+    )
+    .map(without_nagle_tls)
+}
+
+// C-ECHO is deliberately not retried: it is a health probe, and a peer at its
+// limit should show up as such rather than as a slow success.
+
 /// Open a new DIMSE association to the configured PACS and negotiate the
 /// presentation contexts needed for C-FIND operations.
 ///
@@ -131,9 +218,7 @@ pub fn establish_association(
         .read_timeout(READ_TIMEOUT)
         .with_presentation_context(STUDY_ROOT_FIND, vec![IMPLICIT_VR_LE, EXPLICIT_VR_LE]);
     if let Some(tok) = token { opts = opts.jwt(tok); }
-    opts.establish(addr)
-        .map(without_nagle)
-        .map_err(|e| GatewayError::Dimse(e.to_string()))
+    establish_retrying(opts, addr)
 }
 
 /// Open a DIMSE association negotiating Study Root C-GET plus a broad set of
@@ -168,10 +253,7 @@ pub fn establish_association_cget(
     }
 
     if let Some(tok) = token { options = options.jwt(tok); }
-    options
-        .establish(addr)
-        .map(without_nagle)
-        .map_err(|e| GatewayError::Dimse(e.to_string()))
+    establish_retrying(options, addr)
 }
 
 /// Open a DIMSE-TLS association negotiating Study Root C-FIND.
@@ -201,9 +283,7 @@ pub fn establish_association_tls(
         .tls_config(tls)
         .server_name(server_name);
     if let Some(tok) = token { opts = opts.jwt(tok); }
-    opts.establish_tls(addr)
-        .map(without_nagle_tls)
-        .map_err(|e| GatewayError::Dimse(e.to_string()))
+    establish_tls_retrying(opts, addr)
 }
 
 /// Open a DIMSE association negotiating Study Root C-MOVE.
@@ -230,9 +310,7 @@ pub fn establish_association_cmove(
             vec![IMPLICIT_VR_LE, EXPLICIT_VR_LE],
         );
     if let Some(tok) = token { opts = opts.jwt(tok); }
-    opts.establish(addr)
-        .map(without_nagle)
-        .map_err(|e| GatewayError::Dimse(e.to_string()))
+    establish_retrying(opts, addr)
 }
 
 /// Open a DIMSE-TLS association negotiating Study Root C-MOVE.
@@ -264,9 +342,7 @@ pub fn establish_association_cmove_tls(
         .tls_config(tls)
         .server_name(server_name);
     if let Some(tok) = token { opts = opts.jwt(tok); }
-    opts.establish_tls(addr)
-        .map(without_nagle_tls)
-        .map_err(|e| GatewayError::Dimse(e.to_string()))
+    establish_tls_retrying(opts, addr)
 }
 
 /// Open a DIMSE-TLS association negotiating Study Root C-GET plus storage SOP classes.
@@ -301,10 +377,7 @@ pub fn establish_association_cget_tls(
         );
     }
     if let Some(tok) = token { options = options.jwt(tok); }
-    options
-        .establish_tls(addr)
-        .map(without_nagle_tls)
-        .map_err(|e| GatewayError::Dimse(e.to_string()))
+    establish_tls_retrying(options, addr)
 }
 
 /// Open a DIMSE-TLS association for outbound C-STORE operations.
@@ -340,10 +413,7 @@ pub fn establish_association_cstore_tls(
         );
     }
     if let Some(tok) = token { options = options.jwt(tok); }
-    options
-        .establish_tls(addr)
-        .map(without_nagle_tls)
-        .map_err(|e| GatewayError::Dimse(e.to_string()))
+    establish_tls_retrying(options, addr)
 }
 
 // ─── TLS config builder ───────────────────────────────────────────────────────
@@ -443,8 +513,45 @@ pub fn establish_association_cstore(
     }
 
     if let Some(tok) = token { options = options.jwt(tok); }
-    options
-        .establish(addr)
-        .map(without_nagle)
-        .map_err(|e| GatewayError::Dimse(e.to_string()))
+    establish_retrying(options, addr)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Runs `retry_rejected` over scripted attempt outcomes, recording pauses.
+    fn run(outcomes: Vec<std::result::Result<u8, &'static str>>) -> (Result<u8>, usize, Vec<u64>) {
+        let mut outcomes = outcomes.into_iter();
+        let mut attempts = 0;
+        let mut paused = Vec::new();
+        let result = retry_rejected(
+            &[10, 50],
+            || { attempts += 1; outcomes.next().expect("no attempt beyond the script") },
+            |e| *e == "busy",
+            |d| paused.push(d.as_millis() as u64),
+        );
+        (result, attempts, paused)
+    }
+
+    #[test]
+    fn retries_a_transient_rejection_until_accepted() {
+        let (result, attempts, paused) = run(vec![Err("busy"), Err("busy"), Ok(7)]);
+        assert_eq!(result.unwrap(), 7);
+        assert_eq!((attempts, paused), (3, vec![10, 50]));
+    }
+
+    #[test]
+    fn gives_up_once_the_pauses_run_out() {
+        let (result, attempts, paused) = run(vec![Err("busy"), Err("busy"), Err("busy")]);
+        assert!(result.unwrap_err().to_string().contains("busy"));
+        assert_eq!((attempts, paused), (3, vec![10, 50]));
+    }
+
+    #[test]
+    fn does_not_retry_other_failures() {
+        let (result, attempts, paused) = run(vec![Err("connection refused")]);
+        assert!(result.is_err());
+        assert_eq!((attempts, paused), (1, vec![]));
+    }
 }

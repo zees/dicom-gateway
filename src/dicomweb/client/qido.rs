@@ -172,8 +172,7 @@ impl QidoClient {
         if let Some(tok) = token {
             req = req.header(reqwest::header::AUTHORIZATION, format!("Bearer {tok}"));
         }
-        let resp = req
-            .send()
+        let resp = super::retry::send_retrying(req)
             .await
             .map_err(|e| anyhow!("QIDO-RS request failed: {}", e))?;
 
@@ -256,6 +255,28 @@ mod tests {
             "00100010": {"vr": "PN", "Value": [{"Alphabetic": "Doe^John"}]},
             "0020000D": {"vr": "UI", "Value": ["1.2.840.99999.1"]}
         }])
+    }
+
+    #[tokio::test]
+    async fn query_studies_retries_a_busy_server() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/studies"))
+            .respond_with(ResponseTemplate::new(503).insert_header("Retry-After", "0"))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/studies"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(one_study_json()))
+            .with_priority(2)
+            .mount(&server)
+            .await;
+
+        let client = QidoClient::new(&test_cfg(server.uri()));
+        let results = client.query_studies(&[], &[], None).await.unwrap();
+        assert_eq!(results.len(), 1);
     }
 
     #[tokio::test]
