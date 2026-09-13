@@ -13,8 +13,8 @@
 //! Local file archive backend backed by SQLite.
 //!
 //! Every blocking task goes through [`ArchivePhases`], which splits the
-//! backend time an operation sees into database work, file work and the wait
-//! for a worker thread.
+//! backend time an operation sees into database work, file work, the wait
+//! for a worker thread and the wait for the operation to pick the result up.
 
 use std::sync::Arc;
 
@@ -99,7 +99,7 @@ pub(super) async fn retrieve(
     // to a small number of in-flight instances regardless of study size.
     let (tx, rx) = mpsc::channel(4);
     let timing = phases.clone();
-    phases.spawn_blocking(move || {
+    phases.spawn_detached(move || {
         for si in stored {
             // Files are stored as Part-10; return the bare dataset
             // bytes the message paths expect (legacy bare files pass
@@ -112,10 +112,14 @@ pub(super) async fn retrieve(
                     transfer_syntax: si.transfer_syntax,
                     bytes,
                 });
+            timing.handoff();
             if tx.blocking_send(result).is_err() {
                 break; // receiver dropped; stop reading
             }
         }
+        // Closing the channel is a handoff too: the stream's last wait ends here.
+        timing.handoff();
+        drop(tx);
     });
     Ok(rx)
 }

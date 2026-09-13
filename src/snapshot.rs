@@ -262,6 +262,9 @@ pub struct ArchivePhasesDto {
     pub file_us: u64,
     /// Waiting for a worker thread to start the archive's task.
     pub queue_us: u64,
+    /// The archive's result ready, waiting for the operation's task to be
+    /// polled again and pick it up.
+    pub resume_us: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -306,6 +309,7 @@ pub struct OpStatsDto {
     pub mean_db_us: Option<u64>,
     pub mean_file_us: Option<u64>,
     pub mean_queue_us: Option<u64>,
+    pub mean_resume_us: Option<u64>,
     pub instances: u64,
     pub bytes: u64,
     /// Summed duration of the completed operations — the denominator for

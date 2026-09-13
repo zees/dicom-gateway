@@ -149,6 +149,7 @@ async fn local_archive_times_database_and_file_work_for_the_awaiting_operation()
     };
     let mut rx = retrieve.backend(backend.retrieve(&id, None)).await.unwrap();
     assert!(retrieve.backend(rx.recv()).await.unwrap().is_ok());
+    assert!(retrieve.backend(rx.recv()).await.is_none());
     perf.record_op(&retrieve, done(OpKind::WadoInstance));
 
     // No meter awaiting: nothing to attribute the work to, and nothing breaks.
@@ -160,6 +161,7 @@ async fn local_archive_times_database_and_file_work_for_the_awaiting_operation()
         assert!(archive.db_us > 0, "{}: no database time", op.kind);
         assert!(archive.file_us > 0, "{}: no file time", op.kind);
         assert!(op.backend_us >= archive.queue_us, "{}: thread wait is part of the backend wait", op.kind);
+        assert!(op.backend_us >= archive.resume_us, "{}: pickup is part of the backend wait", op.kind);
     }
 }
 

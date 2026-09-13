@@ -803,13 +803,15 @@ function numCell(text) {
   return el('td', 'num', text);
 }
 
-/** Backend time, with the archive's database / file / thread-wait split beneath. */
+/** Backend time, with the archive's database / file / thread-wait / resume split beneath. */
 function backendCell(us, phases) {
   const td = numCell(fmtUs(us));
   if (phases) {
     td.appendChild(el('span', 'phase-split',
-      `db ${fmtUs(phases.db_us)} · file ${fmtUs(phases.file_us)} · wait ${fmtUs(phases.queue_us)}`));
-    td.title = 'Archive: database · file I/O · waiting for a worker thread';
+      `db ${fmtUs(phases.db_us)} · file ${fmtUs(phases.file_us)} · wait ${fmtUs(phases.queue_us)}` +
+      ` · resume ${fmtUs(phases.resume_us)}`));
+    td.title = 'Archive: database · file I/O · waiting for a worker thread · '
+      + 'result ready, waiting for the request to resume';
   }
   return td;
 }
@@ -1063,6 +1065,7 @@ function renderPerfSummary(rows, windowKey) {
         db_us: st.mean_db_us,
         file_us: st.mean_file_us,
         queue_us: st.mean_queue_us,
+        resume_us: st.mean_resume_us,
       }),
       numCell(fmtUs(st.mean_gateway_us)),
       numCell(fmtUs(st.mean_delivery_us)),
@@ -1415,6 +1418,8 @@ function renderBreakdown(op) {
       ['database', op.archive.db_us, 'SQLite: a connection from the pool, then the query or insert', true],
       ['files', op.archive.file_us, 'Reading or writing the instance files', true],
       ['thread wait', op.archive.queue_us, 'Waiting for a worker thread to start the archive task', true],
+      ['resume', op.archive.resume_us,
+        'The archive result was ready; waiting for the request to be scheduled again to pick it up', true],
     );
   }
   parts.push(

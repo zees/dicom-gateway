@@ -66,6 +66,17 @@ busy the split shows the time in `thread wait`. For multi-instance retrieves
 files are read ahead while earlier instances are delivered, so the phases can
 exceed the backend wait. Delete and C-ECHO are not split.
 
+A fourth part, `resume`, covers the other side of the handoff: the archive's
+result is ready, but the operation's async task has not been polled again yet.
+An awaited blocking task stamps its end, and the join counts from there. The
+retrieve reader stamps the meter (`ArchivePhases::handoff`) before each
+channel send and before closing the channel, and `OpMeter::backend` counts
+from the stamp (or the start of its wait, or the last pickup counted, whichever
+is later) to the end of the wait. Added after a live CT instance showed 2.7 ms
+of backend against 0.8 ms of database, files and thread wait. A large
+`resume` with little `thread wait` points at busy gateway async workers; both
+large at once points at the machine being short of CPU.
+
 Backend time is **wait** time, measured where the operation awaits the backend.
 The DICOMweb backend prefetches instances in parallel (plan 08), so a retrieve
 whose backend downloads overlap its deliveries correctly shows less backend

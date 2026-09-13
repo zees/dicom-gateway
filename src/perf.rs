@@ -257,6 +257,13 @@ struct MeterInner {
     db_us: AtomicU64,
     file_us: AtomicU64,
     queue_us: AtomicU64,
+    resume_us: AtomicU64,
+    /// When the archive last handed a result over that nobody has picked up
+    /// yet, in microseconds since `started`; `UNSET` when there is none.
+    handoff_at: AtomicU64,
+    /// When a pickup was last counted, same clock — nothing before it is
+    /// counted twice.
+    resumed_at: AtomicU64,
     /// The archive timed work for this operation, so the phases mean something
     /// even when they are zero.
     phased: AtomicBool,
@@ -323,6 +330,9 @@ impl OpMeter {
             db_us: AtomicU64::new(0),
             file_us: AtomicU64::new(0),
             queue_us: AtomicU64::new(0),
+            resume_us: AtomicU64::new(0),
+            handoff_at: AtomicU64::new(UNSET),
+            resumed_at: AtomicU64::new(0),
             phased: AtomicBool::new(false),
         }))
     }
@@ -347,11 +357,33 @@ impl OpMeter {
     ///
     /// While `fut` runs this meter is also the one [`ArchivePhases::current`]
     /// finds, so the archive can time its own phases for this operation.
+    ///
+    /// If the archive handed a result over through a channel while this call
+    /// waited, the time from that handoff until the wait ended is counted as
+    /// its pickup — see [`ArchivePhases::handoff`].
     pub async fn backend<F: Future>(&self, fut: F) -> F::Output {
         let t = Instant::now();
+        let waiting_since = micros(self.elapsed());
         let out = BACKEND_METER.scope(self.clone(), fut).await;
+        let handoff = self.0.handoff_at.swap(UNSET, Ordering::Relaxed);
+        if handoff != UNSET {
+            let from = handoff
+                .max(waiting_since)
+                .max(self.0.resumed_at.load(Ordering::Relaxed));
+            self.add_resume(from);
+        }
         self.add_backend(t.elapsed());
         out
+    }
+
+    /// Count the time from `since_us` (on this meter's clock) until now as the
+    /// wait for the awaiting task to pick up an archive result.
+    fn add_resume(&self, since_us: u64) {
+        let now = micros(self.elapsed());
+        self.0
+            .resume_us
+            .fetch_add(now.saturating_sub(since_us), Ordering::Relaxed);
+        self.0.resumed_at.store(now, Ordering::Relaxed);
     }
 
     /// Run blocking `f`, counting it as delivery time.
@@ -465,7 +497,11 @@ enum Phase {
 }
 
 /// The local archive's timing of its own work for one operation: database,
-/// files, and how long its blocking tasks waited for a worker thread.
+/// files, how long its blocking tasks waited for a worker thread, and how long
+/// its finished results waited for the operation's task to pick them up.
+///
+/// The last two are both waits for a CPU: a thread wait on the archive's side,
+/// a pickup (resume) on the gateway's async side.
 ///
 /// Taken from the backend call the operation is awaiting, so no meter has to
 /// be threaded through the backend interface. Outside such a call — the
@@ -482,11 +518,40 @@ impl ArchivePhases {
         Self(meter)
     }
 
-    /// `tokio::task::spawn_blocking`, noting how long `f` waited to start.
+    /// `tokio::task::spawn_blocking` for a task the caller awaits: notes how
+    /// long `f` waited to start, and how long its result then waited until the
+    /// awaiting task resumed.
     ///
-    /// That wait is where a machine with every core busy shows up: the task is
-    /// ready, but no thread gets to run it.
-    pub fn spawn_blocking<F, T>(&self, f: F) -> tokio::task::JoinHandle<T>
+    /// Both are where a machine with every core busy shows up: the work is
+    /// ready, but no thread gets to run it. The task is spawned at once, as
+    /// with tokio's own; only the pickup is timed when the result is awaited.
+    pub fn spawn_blocking<F, T>(
+        &self,
+        f: F,
+    ) -> impl Future<Output = Result<T, tokio::task::JoinError>> + use<F, T>
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        let meter = self.0.clone();
+        let task = self.spawn_detached(move || {
+            let out = f();
+            (out, meter.as_ref().map(|m| micros(m.elapsed())))
+        });
+        let meter = self.0.clone();
+        async move {
+            let (out, finished) = task.await?;
+            if let (Some(meter), Some(finished)) = (meter, finished) {
+                meter.add_resume(finished);
+            }
+            Ok(out)
+        }
+    }
+
+    /// `tokio::task::spawn_blocking` for a task nobody awaits, such as a reader
+    /// feeding a channel: notes only how long `f` waited to start. Call
+    /// [`Self::handoff`] before each result it passes on.
+    pub fn spawn_detached<F, T>(&self, f: F) -> tokio::task::JoinHandle<T>
     where
         F: FnOnce() -> T + Send + 'static,
         T: Send + 'static,
@@ -499,6 +564,23 @@ impl ArchivePhases {
             }
             f()
         })
+    }
+
+    /// A result is about to be passed on — sent into a channel, or the channel
+    /// closed. The operation's next backend wait counts from here until it
+    /// ends as pickup time.
+    ///
+    /// Only the oldest handoff not yet picked up is kept: a result sent while
+    /// an earlier one still waits is received without waiting.
+    pub fn handoff(&self) {
+        if let Some(meter) = &self.0 {
+            let _ = meter.0.handoff_at.compare_exchange(
+                UNSET,
+                micros(meter.elapsed()),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+        }
     }
 
     /// Run `f` as database work.
@@ -557,8 +639,9 @@ struct OpRecord {
     outcome: Outcome,
     status: Option<u16>,
     details: Details,
-    /// `[database, files, thread wait]` in microseconds, when the archive timed them.
-    archive: Option<[u64; 3]>,
+    /// `[database, files, thread wait, pickup]` in microseconds, when the
+    /// archive timed them.
+    archive: Option<[u64; 4]>,
 }
 
 impl OpRecord {
@@ -591,10 +674,11 @@ impl OpRecord {
             bytes: self.bytes,
             outcome: self.outcome.id().to_string(),
             status: self.status,
-            archive: self.archive.map(|[db_us, file_us, queue_us]| ArchivePhasesDto {
+            archive: self.archive.map(|[db_us, file_us, queue_us, resume_us]| ArchivePhasesDto {
                 db_us,
                 file_us,
                 queue_us,
+                resume_us,
             }),
             study_uid: self.details.study_uid.clone(),
             series_uid: self.details.series_uid.clone(),
@@ -834,6 +918,7 @@ struct OpStats {
     sum_db_us: u64,
     sum_file_us: u64,
     sum_queue_us: u64,
+    sum_resume_us: u64,
     /// Completed operations the archive timed.
     phased_n: u64,
 }
@@ -862,10 +947,11 @@ impl OpStats {
         }
         self.instances += r.instances;
         self.bytes += r.bytes;
-        if let Some([db, file, queue]) = r.archive {
+        if let Some([db, file, queue, resume]) = r.archive {
             self.sum_db_us += db;
             self.sum_file_us += file;
             self.sum_queue_us += queue;
+            self.sum_resume_us += resume;
             self.phased_n += 1;
         }
     }
@@ -890,6 +976,7 @@ impl OpStats {
             mean_db_us: mean(self.sum_db_us, self.phased_n),
             mean_file_us: mean(self.sum_file_us, self.phased_n),
             mean_queue_us: mean(self.sum_queue_us, self.phased_n),
+            mean_resume_us: mean(self.sum_resume_us, self.phased_n),
             instances: self.instances,
             bytes: self.bytes,
             busy_us: self.sum_us,
@@ -915,6 +1002,7 @@ impl Merge for OpStats {
         self.sum_db_us += o.sum_db_us;
         self.sum_file_us += o.sum_file_us;
         self.sum_queue_us += o.sum_queue_us;
+        self.sum_resume_us += o.sum_resume_us;
         self.phased_n += o.phased_n;
         self.instances += o.instances;
         self.bytes += o.bytes;
@@ -1158,6 +1246,7 @@ impl PerfRecorder {
                     m.db_us.load(Ordering::Relaxed),
                     m.file_us.load(Ordering::Relaxed),
                     m.queue_us.load(Ordering::Relaxed),
+                    m.resume_us.load(Ordering::Relaxed),
                 ]
             }),
         };
@@ -1430,7 +1519,15 @@ mod tests {
                     .spawn_blocking(move || inner.db(|| std::thread::sleep(Duration::from_millis(2))))
                     .await
                     .unwrap();
+                // Work after the join is not pickup time.
                 phases.file(|| std::thread::sleep(Duration::from_millis(3)));
+            })
+            .await;
+        // A result handed over that the operation's task is slow to pick up.
+        meter
+            .backend(async {
+                ArchivePhases::current().handoff();
+                tokio::time::sleep(Duration::from_millis(4)).await;
             })
             .await;
         perf.record_op(&meter, done(OpKind::WadoInstance, Outcome::Success));
@@ -1445,7 +1542,13 @@ mod tests {
         assert!(archive.db_us >= 2000, "db {}", archive.db_us);
         assert!(archive.file_us >= 3000, "file {}", archive.file_us);
         assert!(
-            report.ops[0].backend_us >= archive.db_us + archive.file_us + archive.queue_us,
+            (4000..7000).contains(&archive.resume_us),
+            "pickup covers the slow wake only, not the file work: {}",
+            archive.resume_us
+        );
+        assert!(
+            report.ops[0].backend_us
+                >= archive.db_us + archive.file_us + archive.queue_us + archive.resume_us,
             "the phases are part of the backend wait"
         );
         assert!(report.ops[1].archive.is_none());
