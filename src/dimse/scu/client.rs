@@ -27,7 +27,7 @@ use tracing::debug;
 use crate::backend::tls::{self, OutboundTlsPaths};
 use crate::config::DimseClientConfig;
 use crate::error::{GatewayError, Result};
-use crate::dimse::VERIFICATION_SOP_CLASS;
+use crate::dimse::{RT_SOP_CLASSES, VERIFICATION_SOP_CLASS};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
@@ -70,6 +70,22 @@ pub const COMMON_STORAGE_SOP_CLASSES: &[&str] = &[
     "1.2.840.10008.5.1.4.1.1.481.3", // RT Structure Set Storage
     "1.2.840.10008.5.1.4.1.1.481.5", // RT Plan Storage
 ];
+
+/// Transfer syntaxes to offer for receiving `sop_class` as a C-GET sub-operation.
+///
+/// The SCP takes the first offered syntax it supports, so the order decides
+/// what arrives. RT objects are offered Implicit VR LE only: attributes such as
+/// DVH Data can exceed Explicit VR's 16-bit length limit, and RT objects are
+/// commonly stored implicit, so asking for explicit would make the PACS
+/// transcode — slowly, and not always successfully. DICOM Browser negotiates
+/// the same way.
+fn cget_storage_transfer_syntaxes(sop_class: &str) -> Vec<&'static str> {
+    if RT_SOP_CLASSES.contains(&sop_class) {
+        vec![IMPLICIT_VR_LE]
+    } else {
+        vec![EXPLICIT_VR_LE, IMPLICIT_VR_LE]
+    }
+}
 
 // ─── Association establishment ────────────────────────────────────────────────
 
@@ -147,7 +163,7 @@ pub fn establish_association_cget(
     for sop_class in COMMON_STORAGE_SOP_CLASSES {
         options = options.with_presentation_context(
             *sop_class,
-            vec![EXPLICIT_VR_LE, IMPLICIT_VR_LE],
+            cget_storage_transfer_syntaxes(sop_class),
         );
     }
 
@@ -281,7 +297,7 @@ pub fn establish_association_cget_tls(
     for sop_class in COMMON_STORAGE_SOP_CLASSES {
         options = options.with_presentation_context(
             *sop_class,
-            vec![EXPLICIT_VR_LE, IMPLICIT_VR_LE],
+            cget_storage_transfer_syntaxes(sop_class),
         );
     }
     if let Some(tok) = token { options = options.jwt(tok); }

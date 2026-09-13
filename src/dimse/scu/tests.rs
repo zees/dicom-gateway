@@ -16,12 +16,13 @@ use super::cfind::{execute_cfind, find_study_root_pc};
 use super::cget::{execute_cget, find_study_root_get_pc};
 use super::client::{
     establish_association, establish_association_cget, establish_association_cstore,
-    establish_association_echo, STUDY_ROOT_FIND, STUDY_ROOT_GET,
+    establish_association_echo, EXPLICIT_VR_LE, IMPLICIT_VR_LE, STUDY_ROOT_FIND, STUDY_ROOT_GET,
 };
 use super::cstore::{execute_cstore, find_pc_for_abstract_syntax};
 use super::echo::execute_cecho;
 
 const CT_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.2";
+const RT_DOSE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.481.2";
 
 fn mock_cfg(port: u16) -> DimseClientConfig {
     DimseClientConfig {
@@ -240,6 +241,43 @@ fn cget_receives_cstore_sub_operations() {
     let results = execute_cget(&mut assoc, pc_id, 1, vec![]).expect("C-GET");
     assert_eq!(results.len(), 2);
     let _ = assoc.release(); // SCP may close first
+    scp.join().expect("SCP panic");
+}
+
+/// An SCP that supports both syntaxes takes the first one offered, so the
+/// offer decides what arrives: RT objects Implicit VR LE (nothing to
+/// transcode, and no Explicit VR length limit to trip over), images Explicit.
+#[test]
+fn cget_association_negotiates_rt_implicit_and_images_explicit() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let scp = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut assoc = ServerAssociationOptions::new()
+            .accept_called_ae_title()
+            .ae_title("TEST-SCP")
+            .with_abstract_syntax(STUDY_ROOT_GET)
+            .with_abstract_syntax(CT_STORAGE)
+            .with_abstract_syntax(RT_DOSE_STORAGE)
+            .with_transfer_syntax(EXPLICIT_VR_LE)
+            .with_transfer_syntax(IMPLICIT_VR_LE)
+            .establish(stream)
+            .expect("SCP establish");
+        let _ = assoc.receive(); // ReleaseRQ
+        let _ = assoc.send(&Pdu::ReleaseRP);
+    });
+
+    let mut assoc = establish_association_cget(&mock_cfg(addr.port()), None).expect("SCU cget assoc");
+    let negotiated = |sop_class: &str| {
+        assoc.presentation_contexts()
+            .iter()
+            .find(|pc| pc.abstract_syntax == sop_class)
+            .map(|pc| pc.transfer_syntax.clone())
+    };
+    assert_eq!(negotiated(RT_DOSE_STORAGE).as_deref(), Some(IMPLICIT_VR_LE));
+    assert_eq!(negotiated(CT_STORAGE).as_deref(), Some(EXPLICIT_VR_LE));
+    let _ = assoc.release();
     scp.join().expect("SCP panic");
 }
 
