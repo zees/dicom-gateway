@@ -30,6 +30,8 @@ pub struct Instance {
     pub live: Option<Live>,
     /// Ports parsed out of the config, for orientation in the row.
     pub summary: Option<String>,
+    /// The instance's browser UI, when its configuration asks for one.
+    pub admin: Option<AdminLink>,
     /// Set when the config does not parse — the row stays visible, greyed, so
     /// a typo is obvious instead of the instance silently disappearing.
     pub config_error: Option<String>,
@@ -37,6 +39,20 @@ pub struct Instance {
     pub busy: Option<&'static str>,
     /// Result of the last action, shown inline.
     pub message: Option<Message>,
+}
+
+/// Where this instance's browser UI is, and whether it will actually come up.
+#[derive(Clone)]
+pub struct AdminLink {
+    /// URL to open, with a wildcard bind already rewritten to loopback.
+    pub url: String,
+    /// Why the listener will refuse to start, when it will.
+    ///
+    /// Carried rather than dropped so the tooltip can say *why* the button is
+    /// dead. The refusal is otherwise only visible in that instance's log,
+    /// which is precisely where an operator wondering "why is there no web UI"
+    /// does not think to look.
+    pub refusal: Option<String>,
 }
 
 #[derive(Clone)]
@@ -156,6 +172,7 @@ mod tests {
                 dw_backend_active: 0,
             }),
             summary: None,
+            admin: None,
             config_error: None,
             busy: None,
             message: None,

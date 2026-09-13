@@ -10,6 +10,7 @@
  * but WITHOUT ANY WARRANTY. See the GNU Affero General Public License
  * for more details (https://www.gnu.org/licenses/).
  */
+mod admin;
 mod app_state;
 mod auth;
 mod config;
@@ -21,6 +22,7 @@ mod limits;
 mod archive;
 mod backend;
 mod fhir;
+mod perf;
 mod push;
 mod tui;
 mod observe;
@@ -72,6 +74,12 @@ enum Command {
     Service {
         #[command(subcommand)]
         command: service_ctl::ServiceCommand,
+    },
+
+    /// Manage administrator accounts for the browser UI
+    Admin {
+        #[command(subcommand)]
+        command: AdminCommand,
     },
 
     /// Attach the TUI to a running instance over its observe socket
@@ -151,6 +159,11 @@ fn main() -> Result<()> {
         return service_ctl::dispatch(&cmd, &config_path);
     }
 
+    if let Some(Command::Admin { command }) = &cli.command {
+        let AdminCommand::Passwd { name } = command;
+        return admin::passwd::run(name);
+    }
+
     let config = config::load(&config_path)?;
 
     let use_tui = tui::is_tty() && !cli.no_tui;
@@ -158,8 +171,14 @@ fn main() -> Result<()> {
     // Build GatewayConfig from the loaded configuration.
     let gateway_cfg = build_gateway_config(&config, &config_path);
     let gateway = GatewayState::new(gateway_cfg);
+    let unknown_perf_kinds = gateway.perf.configure(&config.performance.exclude);
 
     init_logging(&config.log, &config_path, use_tui, Arc::clone(&gateway))?;
+
+    // A typo in what to measure must not keep the gateway from serving.
+    for id in unknown_perf_kinds {
+        warn!(entry = %id, "Unknown operation kind in [performance] exclude; ignored");
+    }
 
     match cli.command.unwrap_or(Command::Run) {
         Command::Run => {
@@ -196,6 +215,11 @@ fn main() -> Result<()> {
                 allow_control: config.observe.allow_control,
                 observer: observe::observer(&config, &config_path),
             };
+
+            // Resolved here for the same reason as the observe endpoint: the
+            // config is moved into run_frontend below.  A refusal is logged by
+            // `prepare` and leaves the gateway running.
+            let admin_opts = admin::prepare(&config, &config_path);
 
             let rt = tokio::runtime::Runtime::new()?;
             let result = rt.block_on(async {
@@ -236,6 +260,10 @@ fn main() -> Result<()> {
                     );
                 }
 
+                if let Some(opts) = admin_opts {
+                    admin::spawn(opts, Arc::clone(&gateway), stop_rx.clone());
+                }
+
                 run_frontend(config, stop_rx, gateway).await
             });
 
@@ -259,7 +287,8 @@ fn main() -> Result<()> {
         }
 
         // All handled before the config is loaded.
-        Command::Service { .. }
+        Command::Admin { .. }
+        | Command::Service { .. }
         | Command::Install
         | Command::Uninstall
         | Command::Start
@@ -275,6 +304,15 @@ fn main() -> Result<()> {
         }
 
     }
+}
+
+#[derive(Subcommand, Clone)]
+enum AdminCommand {
+    /// Hash a password for an [[admin.users]] entry
+    Passwd {
+        /// Account name
+        name: String,
+    },
 }
 
 pub async fn run_frontend(

@@ -19,6 +19,125 @@ The TUI refreshes every 2 seconds. Press `Ctrl-C` to stop the gateway.
 
 ---
 
+## Browser UI
+
+With `[admin] enabled = true`, an instance serves the same live state as the TUI at its `bind_addr` — useful where there is no terminal to attach one, and the natural view when several instances run side by side, since each serves its own page on its own port.
+
+```toml
+[admin]
+enabled   = true
+bind_addr = "127.0.0.1:8443"
+```
+
+The page is organised in tabs:
+
+| Tab | Shows |
+|---|---|
+| Overview | The instance's shape: frontends on the left, the backend on the right, connected by the routes between them. Live counters sit in each box. |
+| Transfers | The last 200 instances in each direction, merged into one list newest-first, filterable to one direction. Click a row for the UIDs and peer. Drag a column edge in the heading to resize it; double-click the edge to reset. |
+| Associations | Open DIMSE associations with their current command and age. |
+| Performance | Timings of recent operations and associations: summaries, a latency chart and per-request breakdowns. Every column is explained in [Performance Tab](07_performance_tab.md). |
+| Log | The in-memory log ring, filterable by level. |
+| TLS | The frontend certificate — greyed out when none is configured. |
+| Subscriptions | FHIR subscriptions — greyed out without the archive backend. |
+
+All six boxes are always drawn — the three frontends and the three backends — so the picture has the same shape on every instance. The ones this deployment does not use are dashed and marked *not configured*, carry no counter, and nothing connects to them.
+
+On the Overview tab the connecting lines follow the data: with the archive backend, the DIMSE and DICOMWeb frontends join at a single point before reaching the archive, because they are two doors into the same store, while FHIR reaches it on its own line. With a DICOMWeb or DIMSE backend, the frontend connects straight through to it. The lines are measured from the boxes, so they follow a resized window; below about 760px the columns stack and the lines are dropped rather than looping back on themselves.
+
+The startup log prints the URL to open, scheme included:
+
+```
+INFO Admin UI listening (no TLS — loopback only) url=http://127.0.0.1:8443/
+```
+
+It is plain HTTP unless `admin.tls_cert` and `admin.tls_key` are both set — the frontend's certificate is never borrowed for it, so the scheme follows from the `[admin]` section alone.
+
+The page updates about once a second over server-sent events, and reconnects on its own after a restart. It needs no internet access: everything it loads comes from the gateway itself.
+
+Two limits are worth knowing before relying on it:
+
+- **A stopped instance serves no page.** The UI lives inside the gateway process, so first-time setup and diagnosing an instance that will not start still belong to `dicom-gateway-config` or the log files.
+- **Leaving loopback has requirements.** A non-loopback `bind_addr` needs `admin.tls_cert`/`admin.tls_key` and at least one `[[admin.users]]` account, or the listener refuses to start; see `[admin]` in the configuration reference.
+
+### Finding an instance's UI
+
+Because each instance serves its own page on its own port, something has to keep track of which is which. That is the tray application, which is the only component that sees every configuration in a deployment folder at once.
+
+Each row shows its instance's URL beside the ports it occupies, and a **Web UI** button opens it in the browser. The button is disabled, with the reason in its tooltip, when the instance has no `[admin] enabled = true`, when it is not running, or when its `[admin]` section would be refused at startup — so a configuration that will not come up says so in the tray rather than only in that instance's log.
+
+A wildcard `bind_addr` such as `0.0.0.0:8443` is offered as `http://127.0.0.1:8443/`: a wildcard is an address to listen on, not one to browse to. Note that it still counts as leaving loopback, and so still needs TLS and an account.
+
+### Assigning the ports
+
+The default `bind_addr` is the same in every configuration file, so two instances that both enable the UI will claim the same port. Nothing is lost when they do — the second instance logs one error and carries on serving DICOM — but only one of them gets a UI:
+
+```
+ERROR Admin UI could not start — the gateway keeps running. Each instance needs its own [admin] bind_addr. addr=127.0.0.1:8443 error=Address already in use (os error 98)
+```
+
+The tray reports this before it happens. Its port check covers the DIMSE, DICOMWeb and admin ports of every instance in the folder, and a clash appears as a warning above the list:
+
+```
+⚠ Port 8443 is claimed by gateway and archive — only one can bind it.
+```
+
+An instance can only ever check its own ports, which is why this check lives in the tray. To fix a clash, open the instance in `dicom-gateway-config` and give it its own port under **Browser admin UI**; that panel also carries the certificate and key fields, and warns about the same conditions the gateway refuses on.
+
+### Editing the configuration
+
+The **Configuration** link opens a form over the same `config.toml` the desktop editor writes, through the same code — normalisation, warnings and the `toml_edit` round-trip all live in the library both editors share. Comments, key order and tables the gateway does not own survive a save.
+
+The form is organised in two levels, following the two halves a gateway has — what it accepts, and where it sends — with logging left over as its own thing:
+
+| Tab | Sections |
+|---|---|
+| Frontend | Mode, DIMSE Frontend, DICOMWeb Frontend, FHIR, Authentication, TLS |
+| Backend | Mode, DIMSE Backend, DICOMWeb Backend, Archive, and Lists when the file has any |
+| Logging | — |
+
+Only the top level is a tab strip. Choosing one opens its own area below, with that group's sections listed down the left-hand side and the open one filling the rest — so the second level reads as navigation within the area it controls rather than as a competing row of tabs. On a narrow window the list becomes a scrollable strip above the fields.
+
+A section that does not apply to this instance is greyed out rather than removed, and its tooltip says what would bring it back — an archive gateway greys "DICOMWeb Backend" as *Only when the Backend Mode is "dicom_web"*. Changing a mode updates the list immediately, and a save reopens the section you saved from, its group with it.
+
+Sections share one area, which keeps the height of the largest of them, so the **Save** button below stays where it is instead of moving as you switch between a section with two fields and one with a dozen.
+
+Each group always keeps at least its **Mode** section, so a top-level tab is never a dead control. When a mode change closes the section you are on, the form moves to the next available one *in the same group* rather than throwing you back to the start.
+
+Within a tab, fields that do not apply are hidden: backend certificate paths wait for **Use TLS**, the C-MOVE fields for the `c_move` retrieve method, the signing key for **Enabled**. Nothing is ever *disabled*, so every setting is still saved — switching a mode back and forth never loses what was configured for the other one.
+
+A save:
+
+1. checks that the result is a configuration the gateway can actually start with, and writes nothing if it is not — the message names the table and the field at fault;
+2. copies the previous contents to `config.toml.bak`;
+3. writes the new file beside the old one and renames it into place.
+
+The gateway watches its own configuration file, so **saving restarts the instance**. Sessions do not survive that, so you sign in again; the page says so before you press Save.
+
+Repeating entries — allowed callers, C-MOVE destinations — are shown but not editable here, under **Backend → Lists**, and are preserved verbatim by a save. Edit those in `dicom-gateway-config` or in the file. JWT clients are the exception: they are added, removed and issued tokens under **Frontend → Authentication**.
+
+Set `[admin] allow_config_write = false` to serve the form read-only.
+
+### Testing a connection
+
+Each backend sub-tab has a **Test connection** button, and so does FHIR. It probes the values currently in the form rather than the ones on disk, so a change can be checked before it is saved: a C-ECHO for the DIMSE backend, an OPTIONS/health/HEAD sequence for DICOMWeb, and a metadata request for FHIR.
+
+### Choosing a file
+
+Path fields have a **Browse** button. It lists only the directories this instance already works in — the configuration's own folder, the log directory and the archive — and never returns file contents.
+
+### Accounts
+
+```bash
+dicom-gateway admin passwd operator     # prints an [[admin.users]] block to paste
+```
+
+Any configured account makes the UI require a login, loopback included. Five failed attempts from one address lock it out for five minutes, and both outcomes are logged with the account name and the peer address.
+
+The same data is available without a browser: `GET /api/snapshot` returns the snapshot as JSON, and `dicom-gateway attach --json` prints the equivalent from the observe socket.
+
+---
+
 ## Logging
 
 | `log.level` | Output |

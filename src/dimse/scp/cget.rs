@@ -25,6 +25,7 @@ use crate::dimse::{
     STATUS_FAILURE_CANNOT_UNDERSTAND, STATUS_PENDING, STATUS_SUCCESS,
     STATUS_WARNING_SUBOP_INCOMPLETE,
 };
+use crate::perf::OpMeter;
 use crate::tui::GatewayState;
 use crate::tui::state::{TransferEntry, TransferProtocol};
 
@@ -47,7 +48,8 @@ pub(super) async fn handle_cget<S>(
     dest_aet: &str,
     dest_addr: &str,
     token: Option<&str>,
-) -> Result<()>
+    meter: &OpMeter,
+) -> Result<u16>
 where
     S: Read + Write + CloseSocket,
     ServerAssociation<S>: SyncAssociation<S>,
@@ -77,7 +79,8 @@ where
         }
     };
 
-    let mut rx = backend.retrieve(&id, token).await
+    meter.scope_id(&id);
+    let mut rx = meter.backend(backend.retrieve(&id, token)).await
         .map_err(|e| anyhow!("C-GET backend retrieve error: {e}"))?;
 
     let mut completed: u16 = 0;
@@ -85,13 +88,14 @@ where
     let mut warnings: u16 = 0;
     let mut next_msg_id: u16 = cmd.message_id.wrapping_add(1);
 
-    while let Some(result) = rx.recv().await {
+    while let Some(result) = meter.backend(rx.recv()).await {
         let instance = match result {
             Ok(i) => i,
             Err(e) => { error!(error = %e, "C-GET retrieve error"); failed += 1; continue; }
         };
         let InstanceData { sop_class_uid, sop_instance_uid, transfer_syntax, bytes } = instance;
         let (study_uid, series_uid) = extract_transfer_uids(&bytes, &transfer_syntax);
+        let size = bytes.len() as u64;
         match tokio::task::block_in_place(|| {
             do_cstore_subop_raw(
                 assoc,
@@ -100,11 +104,15 @@ where
                 bytes,
                 &transfer_syntax,
                 &mut next_msg_id,
+                meter,
             )
         }) {
             Ok(status) => {
                 update_counters(status, &mut completed, &mut failed, &mut warnings);
                 if status == 0x0000 || status & 0xF000 == 0xB000 {
+                    meter.instance(&sop_class_uid, &sop_instance_uid);
+                    meter.bytes(size);
+                    meter.first();
                     gateway.push_outgoing(TransferEntry {
                         seq: gateway.next_seq(),
                         sop_instance_uid,
@@ -126,7 +134,7 @@ where
             &cmd.affected_sop_class, cmd.message_id, STATUS_PENDING,
             0, completed, failed, warnings,
         );
-        tokio::task::block_in_place(|| send_command(assoc, ctx_id, rsp))?;
+        tokio::task::block_in_place(|| meter.delivery(|| send_command(assoc, ctx_id, rsp)))?;
     }
 
     let final_status = if failed == 0 && warnings == 0 {
@@ -142,8 +150,8 @@ where
         &cmd.affected_sop_class, cmd.message_id, final_status,
         0, completed, failed, warnings,
     );
-    tokio::task::block_in_place(|| send_command(assoc, ctx_id, rsp))?;
-    Ok(())
+    tokio::task::block_in_place(|| meter.delivery(|| send_command(assoc, ctx_id, rsp)))?;
+    Ok(final_status)
 }
 
 /// Send one C-STORE sub-op using raw bytes, transcoding only if the stored
@@ -156,6 +164,7 @@ fn do_cstore_subop_raw<S>(
     raw: bytes::Bytes,
     stored_ts: &str,
     next_msg_id: &mut u16,
+    meter: &OpMeter,
 ) -> Result<u16>
 where
     S: Read + Write + CloseSocket,
@@ -180,10 +189,13 @@ where
     debug!(sop_instance = %sop_instance_uid, ctx_id = store_ctx_id,
            ts = %negotiated_ts, bytes = dataset_bytes.len(), "Sending C-STORE-RQ");
 
-    send_command(assoc, store_ctx_id, store_cmd)?;
-    send_data_chunked(assoc, store_ctx_id, dataset_bytes, send_max_pdu as usize)?;
-
-    let status = receive_cstore_rsp(assoc)?;
+    // Transcoding above is the gateway's own work; only the exchange with the
+    // requester counts as delivery.
+    let status = meter.delivery(|| -> Result<u16> {
+        send_command(assoc, store_ctx_id, store_cmd)?;
+        send_data_chunked(assoc, store_ctx_id, dataset_bytes, send_max_pdu as usize)?;
+        receive_cstore_rsp(assoc)
+    })?;
     debug!(status, "C-STORE-RSP received");
     Ok(status)
 }

@@ -14,7 +14,7 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use axum::{
     body::Body,
@@ -28,8 +28,9 @@ use tracing::{error, info, warn};
 use crate::{
     backend::{BackendTrait, InstanceData},
     dicomweb::part10::parse_part,
-    dicomweb::server::auth::AuthToken,
+    dicomweb::server::{auth::AuthToken, perf::meter_of},
     dimse::scp::pdu::extract_transfer_uids,
+    perf::OpMeter,
     error::GatewayError,
     tui::state::{SubscriptionEvent, TransferEntry, TransferProtocol},
     AppState,
@@ -96,10 +97,12 @@ pub async fn store_instances(
     State(state): State<Arc<AppState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Extension(auth): Extension<Option<AuthToken>>,
+    meter: Option<Extension<OpMeter>>,
     headers: HeaderMap,
     body: Body,
 ) -> Response {
     info!("STOW-RS: store instances");
+    let meter = meter_of(meter);
 
     let peer_addr = addr.to_string();
     let token = auth.as_ref().map(|t| t.0.as_str());
@@ -112,7 +115,11 @@ pub async fn store_instances(
         None => return (StatusCode::BAD_REQUEST, "Missing Content-Type header").into_response(),
     };
 
-    let instances = match parse_instances(&content_type, body).await {
+    // The body is parsed as it arrives, so this is the upload.
+    let receiving = Instant::now();
+    let parsed = parse_instances(&content_type, body).await;
+    meter.add_receive(receiving.elapsed());
+    let instances = match parsed {
         Ok(i) if i.is_empty() => {
             return (StatusCode::BAD_REQUEST, "No DICOM instances found in request body")
                 .into_response()
@@ -137,7 +144,7 @@ pub async fn store_instances(
         datas.push(data);
         uid_pairs.push((study_instance_uid, series_instance_uid));
     }
-    let outcomes = state.backend.store_batch(&datas, token).await;
+    let outcomes = meter.backend(state.backend.store_batch(&datas, token)).await;
 
     for ((data, (study_instance_uid, series_instance_uid)), outcome) in
         datas.into_iter().zip(uid_pairs).zip(outcomes)
@@ -145,6 +152,8 @@ pub async fn store_instances(
         match outcome {
             Ok(()) => {
                 info!(sop_instance = %data.sop_instance_uid, "STOW-RS: stored instance");
+                meter.instance(&data.sop_class_uid, &data.sop_instance_uid);
+                meter.bytes(data.bytes.len() as u64);
                 state.gateway.emit_subscription_event(SubscriptionEvent {
                     study_uid:  study_instance_uid.clone(),
                     series_uid: series_instance_uid.clone(),

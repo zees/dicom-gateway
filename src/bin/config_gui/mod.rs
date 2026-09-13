@@ -14,8 +14,7 @@
 
 mod models;
 mod utils;
-mod cert_retrieve;
-mod echo;
+mod probe;
 mod components;
 mod app;
 mod dialogs;

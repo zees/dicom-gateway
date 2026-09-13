@@ -1,0 +1,715 @@
+/*
+ * DICOM Gateway: A DICOM gateway translating DIMSE <-> DICOMWeb
+ * Copyright (C) 2026 IHE-RO Tooling Group
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published by
+ * the Free Software Foundation, version 3.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY. See the GNU Affero General Public License
+ * for more details (https://www.gnu.org/licenses/).
+ */
+//! Rendering the configuration form.
+//!
+//! Server-rendered: the page arrives complete, and the only JavaScript on it
+//! runs the probe buttons and the path picker. A form that needs a framework to
+//! display a text input would be a strange thing to ship to a hospital network.
+
+use std::fmt::Write as _;
+
+use dicom_gateway::config_edit::ConfigDraft;
+
+use super::form::{self, sections, Field, Group, Kind, Section};
+
+/// Section keys this module dispatches on.
+///
+/// Named rather than spelled out at each use: the probe buttons were once
+/// matched on the tab's *title* and silently stopped rendering when the titles
+/// were reworded, because a `match` arm that matches nothing is not an error.
+const AUTH_KEY: &str = "frontend.auth";
+const FHIR_KEY: &str = "frontend.fhir";
+const DIMSE_BACKEND_KEY: &str = "backend.dimse";
+const DICOMWEB_BACKEND_KEY: &str = "backend.dicomweb";
+const LISTS_KEY: &str = "backend.lists";
+
+/// One entry in a tab bar.
+struct Tab {
+    key: &'static str,
+    group: Group,
+    title: &'static str,
+    /// Encoded rule, for the browser to re-evaluate as modes change.
+    when: String,
+    reason: &'static str,
+    enabled: bool,
+}
+
+/// Escape text going into element content or an attribute value.
+///
+/// Field values come from the configuration file, which an operator edits by
+/// hand — a stray `<` in a comment or an AE title must not become markup.
+pub fn escape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for c in value.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// One banner above the form: what just happened, and whether it went well.
+pub struct Banner {
+    pub kind: &'static str,
+    pub text: String,
+}
+
+/// The whole page.
+pub fn render(
+    draft: &ConfigDraft,
+    config_path: &str,
+    csrf: &str,
+    user: &str,
+    read_only: bool,
+    banner: Option<&Banner>,
+    warnings: &[String],
+    // Tab to open, when the operator was already on one.
+    active_tab: Option<&str>,
+) -> String {
+    let mut body = String::with_capacity(16 * 1024);
+
+    let _ = write!(
+        body,
+        r#"<header class="topbar">
+  <div class="identity">
+    <h1>Configuration</h1>
+    <span class="meta">{path}</span>
+  </div>
+  <div class="status">
+    <a href="/" class="link">← Dashboard</a>{signout}
+  </div>
+</header>
+<main>"#,
+        path = escape(config_path),
+        signout = if user.is_empty() {
+            String::new()
+        } else {
+            format!(
+                r#"<button type="button" id="logout">Sign out {}</button>"#,
+                escape(user)
+            )
+        }
+    );
+
+    if let Some(banner) = banner {
+        // A freshly issued token is the one thing on this page the operator has
+        // to copy exactly, so it gets its own line in a monospaced block rather
+        // than being run together with the sentence explaining it.
+        match banner.text.split_once('\n') {
+            Some((explanation, secret)) if banner.kind == "token" => {
+                let _ = write!(
+                    body,
+                    r#"<div class="banner token"><p>{explanation}</p><code class="secret">{secret}</code></div>"#,
+                    explanation = escape(explanation),
+                    secret = escape(secret)
+                );
+            }
+            _ => {
+                let _ = write!(
+                    body,
+                    r#"<p class="banner {kind}">{text}</p>"#,
+                    kind = banner.kind,
+                    text = escape(&banner.text)
+                );
+            }
+        }
+    }
+
+    if !warnings.is_empty() {
+        body.push_str(r#"<div class="panel warnings"><h2>Warnings</h2><ul>"#);
+        for warning in warnings {
+            let _ = write!(body, "<li>{}</li>", escape(warning));
+        }
+        body.push_str("</ul></div>");
+    }
+
+    if read_only {
+        body.push_str(
+            r#"<p class="banner">This instance is configured with
+            <code>[admin] allow_config_write = false</code>, so the form is read-only.</p>"#,
+        );
+    }
+
+    let values = form::values(draft);
+    let all = sections(draft);
+
+    // Every tab, in bar order, as (key, group, title, rule, reason, available).
+    //
+    // The repeating lists join the Backend group rather than standing alone:
+    // allowed callers belong to the archive and C-MOVE destinations to the DIMSE
+    // backend, so that is where an operator goes looking for them.
+    let available = |section: &Section| form::holds(section.when, &values);
+    let mut tabs: Vec<Tab> = all
+        .iter()
+        .map(|s| Tab {
+            key: s.key,
+            group: s.group,
+            title: s.title,
+            when: form::encode(s.when),
+            reason: s.reason,
+            enabled: available(s),
+        })
+        .collect();
+    if has_lists(draft) {
+        let after_backend = tabs
+            .iter()
+            .rposition(|t| t.group == Group::Backend)
+            .map_or(tabs.len(), |i| i + 1);
+        tabs.insert(
+            after_backend,
+            Tab {
+                key: LISTS_KEY,
+                group: Group::Backend,
+                title: "Lists",
+                when: String::new(),
+                reason: "",
+                enabled: true,
+            },
+        );
+    }
+
+    // The tab to open: the one the operator was last on, when it is still
+    // available, otherwise the first that is.
+    let active = active_tab
+        .filter(|wanted| tabs.iter().any(|t| t.key == *wanted && t.enabled))
+        .map(str::to_string)
+        .or_else(|| tabs.iter().find(|t| t.enabled).map(|t| t.key.to_string()))
+        .unwrap_or_default();
+    let active_group = tabs
+        .iter()
+        .find(|t| t.key == active)
+        .map(|t| t.group)
+        .unwrap_or(Group::Frontend);
+
+    let _ = write!(
+        body,
+        r#"<form method="post" action="/config" id="config-form">
+        <input type="hidden" name="csrf" value="{csrf}">
+        <input type="hidden" name="tab" id="active-tab" value="{active}">"#,
+        csrf = escape(csrf),
+        active = escape(&active)
+    );
+
+    // ── Tab bars ────────────────────────────────────────────────────────────
+    //
+    // Two levels: the halves of a gateway on top, their settings underneath.
+    // A tab that does not apply is shown disabled with its reason as the
+    // tooltip, rather than removed: an operator looking for the archive
+    // settings should learn that they are a backend mode away, not be left
+    // wondering where the section went.
+    body.push_str(r#"<nav class="tabs top-tabs" role="tablist">"#);
+    for group in Group::ALL {
+        // A group is only dead if nothing inside it can be opened. In practice
+        // every group holds an unconditional tab, but deriving it keeps that a
+        // fact about the sections rather than an assumption in the markup.
+        let enabled = tabs.iter().any(|t| t.group == group && t.enabled);
+        let _ = write!(
+            body,
+            r#"<button type="button" class="tab{current}" role="tab" data-group="{key}"
+               {disabled}aria-selected="{selected}">{title}</button>"#,
+            key = group.key(),
+            title = escape(group.title()),
+            current = if group == active_group { " current" } else { "" },
+            selected = group == active_group,
+            disabled = if enabled { "" } else { "disabled " }
+        );
+    }
+    body.push_str("</nav>");
+
+    // One card per group, holding its sub-tabs down the side and the open
+    // panel beside them. Two stacked tab strips read as two competing bars;
+    // nesting the second inside the area it controls makes the hierarchy plain
+    // without a second row of chrome.
+    body.push_str(r#"<div class="group-body">"#);
+    for group in Group::ALL {
+        let _ = write!(
+            body,
+            r#"<nav class="sub-tabs" role="tablist" data-group-tabs="{key}"{hidden}>"#,
+            key = group.key(),
+            hidden = if group == active_group { "" } else { " hidden" }
+        );
+        for tab in tabs.iter().filter(|t| t.group == group) {
+            let _ = write!(
+                body,
+                r#"<button type="button" class="tab{current}" role="tab" data-tab="{key}"
+                   data-group="{group}" data-when="{when}" data-reason="{reason}"{disabled}{tooltip}
+                   aria-selected="{selected}">{title}</button>"#,
+                key = escape(tab.key),
+                group = group.key(),
+                title = escape(tab.title),
+                when = escape(&tab.when),
+                reason = escape(tab.reason),
+                current = if tab.key == active { " current" } else { "" },
+                selected = tab.key == active,
+                disabled = if tab.enabled { "" } else { " disabled" },
+                tooltip = if tab.enabled || tab.reason.is_empty() {
+                    String::new()
+                } else {
+                    format!(r#" title="{}""#, escape(tab.reason))
+                }
+            );
+        }
+        body.push_str("</nav>");
+    }
+    body.push_str(r#"<div class="panels">"#);
+
+    // ── Panels ──────────────────────────────────────────────────────────────
+    //
+    // Every panel stays in the document whether or not its tab is open. The
+    // fields inside are still submitted, so moving between modes never discards
+    // what was configured for the one being left.
+    for section in &all {
+        // The heading names the group as well as the tab: "Mode" alone, read
+        // from a printed page or a screenshot, says nothing about which half of
+        // the gateway it configures. Titles that already carry the group name
+        // are left alone — "Frontend · DIMSE Frontend" says it twice.
+        let heading = if section.title.contains(section.group.title()) {
+            section.title.to_string()
+        } else {
+            format!("{} · {}", section.group.title(), section.title)
+        };
+        // Open/closed is a class, not the `hidden` attribute: the panels are
+        // stacked in one grid cell so the area keeps the height of the tallest,
+        // and `hidden` would take the closed ones out of the layout entirely.
+        let _ = write!(
+            body,
+            r#"<section class="panel{open}" role="tabpanel" data-panel="{key}" data-group="{group}"><h2>{heading}</h2>"#,
+            key = escape(section.key),
+            group = section.group.key(),
+            heading = escape(&heading),
+            open = if section.key == active { " open" } else { "" }
+        );
+        if !section.note.is_empty() {
+            let _ = write!(body, r#"<p class="note">{}</p>"#, section.note);
+        }
+        body.push_str(r#"<div class="fields-grid">"#);
+        for field in &section.fields {
+            render_field(&mut body, field, read_only, &values);
+        }
+        body.push_str("</div>");
+        if section.key == AUTH_KEY {
+            render_clients(&mut body, draft, read_only);
+        }
+        render_probe(&mut body, section.key, read_only);
+        body.push_str("</section>");
+    }
+
+    render_lists(&mut body, draft, &active);
+    body.push_str("</div></div>");
+
+    if !read_only {
+        body.push_str(
+            r#"<div class="save-bar">
+            <button type="submit" class="primary">Save</button>
+            <span class="note">Saving rewrites the file and the instance restarts itself,
+            which signs you out.</span>
+            </div>"#,
+        );
+    }
+
+    body.push_str("</form></main>");
+    body.push_str(r#"<div class="modal" id="picker" hidden><div class="modal-box">
+        <h3>Choose a file</h3>
+        <p class="note" id="picker-path"></p>
+        <ul class="picker-list" id="picker-list"></ul>
+        <button type="button" id="picker-close">Cancel</button>
+    </div></div>"#);
+    body.push_str(r#"<script src="/assets/config.js"></script>"#);
+
+    page(&body)
+}
+
+fn render_field(
+    body: &mut String,
+    field: &Field,
+    read_only: bool,
+    values: &std::collections::HashMap<String, String>,
+) {
+    let disabled = if read_only { " disabled" } else { "" };
+    let id = format!("f-{}", field.name);
+
+    let input = match &field.kind {
+        Kind::Bool => {
+            let checked = if field.value == "true" { " checked" } else { "" };
+            format!(
+                r#"<input type="checkbox" id="{id}" name="{name}"{checked}{disabled}>"#,
+                name = escape(field.name)
+            )
+        }
+        Kind::Select(labels) => {
+            let selected: usize = field.value.parse().unwrap_or(0);
+            let mut options = String::new();
+            for (index, label) in labels.iter().enumerate() {
+                let _ = write!(
+                    options,
+                    r#"<option value="{index}"{sel}>{label}</option>"#,
+                    sel = if index == selected { " selected" } else { "" },
+                    label = escape(label)
+                );
+            }
+            format!(
+                r#"<select id="{id}" name="{name}"{disabled}>{options}</select>"#,
+                name = escape(field.name)
+            )
+        }
+        Kind::Path => format!(
+            r#"<span class="with-button">
+                <input type="text" id="{id}" name="{name}" value="{value}"{disabled}>
+                <button type="button" class="browse" data-for="{id}"{disabled}>Browse</button>
+            </span>"#,
+            name = escape(field.name),
+            value = escape(&field.value)
+        ),
+        Kind::Secret => format!(
+            r#"<input type="password" id="{id}" name="{name}" value="{value}" autocomplete="off"{disabled}>"#,
+            name = escape(field.name),
+            value = escape(&field.value)
+        ),
+        Kind::Number => format!(
+            r#"<input type="text" inputmode="numeric" id="{id}" name="{name}" value="{value}"{disabled}>"#,
+            name = escape(field.name),
+            value = escape(&field.value)
+        ),
+        Kind::Text => format!(
+            r#"<input type="text" id="{id}" name="{name}" value="{value}"{disabled}>"#,
+            name = escape(field.name),
+            value = escape(&field.value)
+        ),
+    };
+
+    let hint = if field.hint.is_empty() {
+        String::new()
+    } else {
+        format!(r#"<span class="hint">{}</span>"#, escape(field.hint))
+    };
+
+    // Hidden, never disabled: a disabled control is not submitted, so hiding a
+    // field that way would quietly clear whatever the operator had configured
+    // for the mode they are not currently looking at.
+    let _ = write!(
+        body,
+        r#"<div class="field" data-when="{when}"{hidden}><label for="{id}">{label}</label>{input}{hint}</div>"#,
+        when = escape(&form::encode(field.when)),
+        hidden = if form::holds(field.when, values) { "" } else { " hidden" },
+        label = escape(field.label)
+    );
+}
+
+/// The JWT clients: editable rows, plus the buttons that add, remove and issue
+/// a token for one.
+///
+/// Each button submits the whole form with an `action`, so the server works
+/// from the values on screen rather than from the file — a client added next to
+/// an unsaved AE title change keeps both. None of these actions writes
+/// anything; only Save does.
+fn render_clients(body: &mut String, draft: &ConfigDraft, read_only: bool) {
+    let disabled = if read_only { " disabled" } else { "" };
+
+    body.push_str(
+        r#"<div class="clients"><h3>Clients</h3>
+        <p class="note">Each client presents a bearer token. Only its hash is
+        stored, so a token is shown once when it is issued and cannot be
+        recovered afterwards — issue a new one instead.</p>"#,
+    );
+
+    if draft.auth.clients.is_empty() {
+        body.push_str(r#"<p class="note">No clients yet.</p>"#);
+    } else {
+        body.push_str(
+            r#"<table class="grid clients-table"><thead><tr>
+            <th>AE title</th><th>Description</th><th>Token</th><th></th>
+            </tr></thead><tbody>"#,
+        );
+        for (row, client) in draft.auth.clients.iter().enumerate() {
+            let fingerprint = if client.token_hash.trim().is_empty() {
+                "no token".to_string()
+            } else {
+                format!(
+                    "sha256:{}…",
+                    &client.token_hash[..8.min(client.token_hash.len())]
+                )
+            };
+            let _ = write!(
+                body,
+                r#"<tr>
+                <td><input type="text" name="{prefix}.{row}.ae_title" value="{aet}"{disabled}></td>
+                <td><input type="text" name="{prefix}.{row}.description" value="{desc}"{disabled}></td>
+                <td class="fingerprint">{fingerprint}
+                    <input type="hidden" name="{prefix}.{row}.token_hash" value="{hash}"></td>
+                <td class="row-actions">
+                    <button type="submit" name="action" value="generate-token:{row}"{disabled}>Issue token</button>
+                    <button type="submit" name="action" value="remove-client:{row}"{disabled}>Remove</button>
+                </td></tr>"#,
+                prefix = super::form::CLIENT_PREFIX,
+                aet = escape(&client.ae_title),
+                desc = escape(&client.description),
+                hash = escape(&client.token_hash),
+            );
+        }
+        body.push_str("</tbody></table>");
+    }
+
+    let _ = write!(
+        body,
+        r#"<button type="submit" name="action" value="add-client" class="add"{disabled}>Add client</button></div>"#
+    );
+}
+
+/// The connectivity check that belongs to a section, where there is one.
+fn render_probe(body: &mut String, section: &str, read_only: bool) {
+    let probe = match section {
+        DIMSE_BACKEND_KEY => "dimse",
+        DICOMWEB_BACKEND_KEY => "dicomweb",
+        FHIR_KEY => "fhir",
+        _ => return,
+    };
+    let _ = write!(
+        body,
+        r#"<div class="probe">
+            <button type="button" class="probe-run" data-probe="{probe}"{disabled}>Test connection</button>
+            <span class="probe-result" data-probe-result="{probe}"></span>
+        </div>"#,
+        disabled = if read_only { " disabled" } else { "" }
+    );
+}
+
+/// The repeating entries, shown but not editable here.
+///
+/// They are kept verbatim through a save, so an operator is never silently
+/// relieved of an allowed caller or a C-MOVE destination by visiting this page —
+/// but editing a list in a form needs its own design, and the desktop editor
+/// already has one.
+/// Whether this configuration has any repeating entries to show.
+fn has_lists(draft: &ConfigDraft) -> bool {
+    !draft.archive.allowed_callers.is_empty() || !draft.move_destinations.is_empty()
+}
+
+fn render_lists(body: &mut String, draft: &ConfigDraft, active: &str) {
+    let mut rows = String::new();
+
+    for caller in &draft.archive.allowed_callers {
+        let _ = write!(
+            rows,
+            "<tr><td>Allowed caller</td><td>{}</td><td>{}</td></tr>",
+            escape(&caller.aet),
+            escape(&caller.ip)
+        );
+    }
+    for dest in &draft.move_destinations {
+        let _ = write!(
+            rows,
+            "<tr><td>C-MOVE destination</td><td>{}</td><td>{}:{}</td></tr>",
+            escape(&dest.ae_title),
+            escape(&dest.host),
+            escape(&dest.port)
+        );
+    }
+    if rows.is_empty() {
+        return;
+    }
+
+    let _ = write!(
+        body,
+        r#"<section class="panel lists{open}" role="tabpanel" data-panel="backend.lists" data-group="backend"><h2>Backend · Lists</h2>
+        <p class="note">Kept as they are by a save. Edit these in
+        <code>dicom-gateway-config</code> or in the file.</p>
+        <table class="grid"><tbody>{rows}</tbody></table></section>"#,
+        open = if active == LISTS_KEY { " open" } else { "" },
+    );
+}
+
+fn page(body: &str) -> String {
+    format!(
+        r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Configuration — DICOM Gateway</title>
+<link rel="stylesheet" href="/assets/style.css">
+<link rel="icon" href="data:,">
+</head>
+<body>
+{body}
+</body>
+</html>
+"#
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn page(draft: &ConfigDraft, active: Option<&str>) -> String {
+        render(draft, "/etc/gw/config.toml", "csrf", "ops", false, None, &[], active)
+    }
+
+    /// Every key this module dispatches on has to name a real section.
+    ///
+    /// The regression: the probe buttons were matched on the tab's *title*
+    /// ("DIMSE backend") while the section was called "DIMSE Backend", so the
+    /// `match` fell through to `_ => return` and no Test-connection button was
+    /// ever rendered. A `match` arm that matches nothing is not a compile error,
+    /// so only this can catch it.
+    #[test]
+    fn every_dispatch_key_names_a_real_section() {
+        let draft = ConfigDraft::new();
+        let keys: Vec<&str> = sections(&draft).iter().map(|s| s.key).collect();
+        for key in [AUTH_KEY, FHIR_KEY, DIMSE_BACKEND_KEY, DICOMWEB_BACKEND_KEY] {
+            assert!(keys.contains(&key), "{key} matches no section");
+        }
+        // The lists panel is synthesised here rather than by `sections`.
+        assert!(!keys.contains(&LISTS_KEY));
+    }
+
+    #[test]
+    fn a_backend_offers_its_probe_button() {
+        let mut draft = ConfigDraft::new();
+        draft.backend.mode = 2; // dimse
+        let html = page(&draft, None);
+        assert!(html.contains(r#"data-probe="dimse""#), "no DIMSE probe button");
+
+        draft.backend.mode = 1; // dicom_web
+        let html = page(&draft, None);
+        assert!(html.contains(r#"data-probe="dicomweb""#), "no DICOMWeb probe button");
+
+        draft.backend.mode = 0; // archive, which brings FHIR with it
+        let html = page(&draft, None);
+        assert!(html.contains(r#"data-probe="fhir""#), "no FHIR probe button");
+    }
+
+    #[test]
+    fn the_page_carries_both_tab_levels() {
+        let html = page(&ConfigDraft::new(), None);
+        for group in Group::ALL {
+            assert!(
+                html.contains(&format!(r#"data-group="{}""#, group.key())),
+                "{} has no top-level tab",
+                group.title()
+            );
+            assert!(
+                html.contains(&format!(r#"data-group-tabs="{}""#, group.key())),
+                "{} has no sub-tab bar",
+                group.title()
+            );
+        }
+        // Both "Mode" tabs exist and are told apart by key, not by label.
+        assert!(html.contains(r#"data-tab="frontend.mode""#));
+        assert!(html.contains(r#"data-tab="backend.mode""#));
+    }
+
+    fn open_panels(html: &str) -> Vec<String> {
+        let mut open = Vec::new();
+        for chunk in html.split("<section class=\"panel").skip(1) {
+            let head = &chunk[..chunk.find('>').unwrap_or(0)];
+            if head.starts_with(" open") || head.contains(" lists open") {
+                let key = head.split("data-panel=\"").nth(1).unwrap_or("");
+                open.push(key[..key.find('"').unwrap_or(0)].to_string());
+            }
+        }
+        open
+    }
+
+    /// Exactly one section is open, and none is taken out of the layout.
+    ///
+    /// The panels share one grid cell so the area keeps the height of the
+    /// tallest and the Save button below it does not move. `hidden` would
+    /// remove a closed panel from the layout and bring the jumping back.
+    #[test]
+    fn closed_sections_stay_in_the_layout() {
+        let mut draft = ConfigDraft::new();
+        draft.archive.allowed_callers.push(Default::default());
+        let html = page(&draft, None);
+
+        assert_eq!(open_panels(&html), vec!["frontend.mode".to_string()]);
+
+        // No panel may carry the `hidden` attribute: the stylesheet's global
+        // rule for it is `display: none !important`, which would drop the
+        // closed panels out of the grid and bring the jumping back.
+        for chunk in html.split("<section class=\"panel").skip(1) {
+            let head = &chunk[..chunk.find('>').unwrap_or(0)];
+            assert!(!head.contains("hidden"), "panel closed with `hidden`: {head}");
+        }
+    }
+
+    /// The lists panel is emitted separately, so it has its own chance to miss
+    /// the active tab and leave the area blank.
+    #[test]
+    fn the_lists_section_opens_when_it_is_the_active_tab() {
+        let mut draft = ConfigDraft::new();
+        draft.archive.allowed_callers.push(Default::default());
+        let html = page(&draft, Some(LISTS_KEY));
+
+        assert_eq!(open_panels(&html), vec![LISTS_KEY.to_string()]);
+    }
+
+    /// The sub-tabs and the panel they switch live in one card, so the group
+    /// reads as an area rather than as a second tab strip under the first.
+    #[test]
+    fn the_sub_tabs_sit_inside_the_group_card_with_their_panels() {
+        let mut draft = ConfigDraft::new();
+        draft.archive.allowed_callers.push(Default::default());
+        let html = page(&draft, None);
+
+        let card = html.find(r#"<div class="group-body">"#).expect("no group card");
+        let panels = html.find(r#"<div class="panels">"#).expect("no panels area");
+        let nav = html.find(r#"data-group-tabs="frontend""#).expect("no sub-nav");
+        let close = html.find(r#"</div></div><div class="save-bar""#)
+            .or_else(|| html.find(r#"</div></div>"#))
+            .expect("the card is never closed");
+
+        assert!(card < nav && nav < panels, "the sub-nav belongs inside the card");
+        assert!(panels < close, "the panels belong inside the card");
+
+        // Including the synthesised Lists panel, which is emitted separately.
+        let lists = html.find(r#"data-panel="backend.lists""#).expect("no lists panel");
+        assert!(panels < lists && lists < close, "Lists escaped the card");
+
+        // The sub-navs are no longer a horizontal tab strip.
+        assert!(!html.contains(r#"class="tabs sub-tabs""#));
+    }
+
+    /// Opening the page on a tab the current modes have closed must not leave
+    /// every panel hidden.
+    #[test]
+    fn an_unavailable_remembered_tab_falls_back() {
+        let mut draft = ConfigDraft::new();
+        draft.backend.mode = 0; // archive: the DICOMWeb backend tab is closed
+        let html = page(&draft, Some("backend.dicomweb"));
+
+        assert!(
+            html.contains(r#"value="frontend.mode""#),
+            "expected a fallback to the first available tab"
+        );
+    }
+
+    #[test]
+    fn a_remembered_tab_that_still_applies_is_reopened() {
+        let mut draft = ConfigDraft::new();
+        draft.backend.mode = 0;
+        let html = page(&draft, Some("backend.archive"));
+
+        assert!(html.contains(r#"value="backend.archive""#));
+
+        // ...and its group opens with it: the Backend sub-tab bar is the one
+        // left unhidden, and the Frontend one is not.
+        assert!(html.contains(r#"data-group-tabs="backend">"#), "backend bar hidden");
+        assert!(html.contains(r#"data-group-tabs="frontend" hidden>"#), "frontend bar shown");
+    }
+}

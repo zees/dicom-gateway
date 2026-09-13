@@ -13,13 +13,14 @@
 use std::path::Path;
 use eframe::egui;
 use super::models::*;
-use super::utils::apply_dicomweb_dns_san_fallback;
-use super::cert_retrieve::persist_backend_trusted_ca;
+use dicom_gateway::config_edit::apply_dns_san_fallback;
+use dicom_gateway::pki::CertDetails;
+use dicom_gateway::probe::cert::persist_trusted_ca;
 
 impl ConfigApp {
     pub(super) fn show_cert_dialog(&mut self, ctx: &egui::Context) {
         let mut open = self.cert_dialog.is_some();
-        let mut action: Option<(FrontendTlsTarget, CertDetailsEdit)> = None;
+        let mut action: Option<(FrontendTlsTarget, CertDetails)> = None;
 
         if let Some(dialog) = self.cert_dialog.as_mut() {
             let mut clicked_generate = false;
@@ -193,7 +194,7 @@ impl ConfigApp {
 
         if trust_clicked {
             if let Some(prompt) = self.backend_cert_prompt.take() {
-                match persist_backend_trusted_ca(
+                match persist_trusted_ca(
                     self.config_path.parent().unwrap_or_else(|| Path::new(".")),
                     prompt.target,
                     &prompt.cert.chain_der,
@@ -201,33 +202,33 @@ impl ConfigApp {
                     Ok(path) => {
                         match prompt.target {
                             BackendTlsTarget::Dimse => {
-                                self.dimse_client.tls_ca_cert = path.display().to_string();
-                                self.dimse_client.use_tls = true;
-                                if self.dimse_client.tls_server_name.trim().is_empty() {
-                                    self.dimse_client.tls_server_name = prompt.cert.server_name_hint.clone();
+                                self.draft.dimse_client.tls_ca_cert = path.display().to_string();
+                                self.draft.dimse_client.use_tls = true;
+                                if self.draft.dimse_client.tls_server_name.trim().is_empty() {
+                                    self.draft.dimse_client.tls_server_name = prompt.cert.server_name_hint.clone();
                                 }
                                 self.run_dimse_echo();
                             }
                             BackendTlsTarget::DicomWeb => {
-                                self.dw_backend.tls_ca_cert = path.display().to_string();
-                                self.dw_backend.use_tls = true;
-                                if self.dw_backend.tls_server_name.trim().is_empty() {
-                                    self.dw_backend.tls_server_name = prompt.cert.server_name_hint.clone();
+                                self.draft.dw_backend.tls_ca_cert = path.display().to_string();
+                                self.draft.dw_backend.use_tls = true;
+                                if self.draft.dw_backend.tls_server_name.trim().is_empty() {
+                                    self.draft.dw_backend.tls_server_name = prompt.cert.server_name_hint.clone();
                                 }
-                                if let Ok(Some(rewritten_endpoint)) = apply_dicomweb_dns_san_fallback(
-                                    &self.dw_backend.endpoint,
+                                if let Ok(Some(rewritten_endpoint)) = apply_dns_san_fallback(
+                                    &self.draft.dw_backend.endpoint,
                                     &prompt.cert.sans,
                                 ) {
-                                    self.dw_backend.endpoint = rewritten_endpoint;
+                                    self.draft.dw_backend.endpoint = rewritten_endpoint;
                                 }
                                 self.run_dicomweb_echo();
                             }
                             BackendTlsTarget::FhirEndpoint => {
-                                self.fhir.tls_ca_cert = path.display().to_string();
+                                self.draft.fhir.tls_ca_cert = path.display().to_string();
                                 self.run_fhir_echo();
                             }
                             BackendTlsTarget::FhirOAuth => {
-                                self.fhir.oauth_tls_ca_cert = path.display().to_string();
+                                self.draft.fhir.oauth_tls_ca_cert = path.display().to_string();
                                 self.run_fhir_oauth_echo();
                             }
                         }

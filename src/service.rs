@@ -132,6 +132,7 @@ fn run_service(_arguments: Vec<OsString>) -> Result<()> {
 
     let gateway_cfg = crate::build_gateway_config(&config, &config_path);
     let gateway = crate::tui::GatewayState::new(gateway_cfg);
+    let unknown_perf_kinds = gateway.perf.configure(&config.performance.exclude);
 
     // Without this a service produced no log file at all — the config's
     // `[log] file` setting was simply never acted on.
@@ -141,6 +142,9 @@ fn run_service(_arguments: Vec<OsString>) -> Result<()> {
         false,
         std::sync::Arc::clone(&gateway),
     )?;
+    for id in unknown_perf_kinds {
+        tracing::warn!(entry = %id, "Unknown operation kind in [performance] exclude; ignored");
+    }
     info!(
         version = env!("CARGO_PKG_VERSION"),
         instance = %instance,

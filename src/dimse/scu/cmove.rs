@@ -216,6 +216,7 @@ fn run_cmove_scp(
                     warn!("C-MOVE SCP: set_blocking failed: {e}");
                     continue;
                 }
+                crate::dimse::disable_nagle(&stream);
 
                 let mut scp_opts = ServerAssociationOptions::new()
                     .ae_title(move_aet.as_str())

@@ -19,7 +19,7 @@ use dicom_gateway::{
     instance::Scope,
 };
 
-use super::model::Instance;
+use super::model::{AdminLink, Instance};
 
 /// Scan `folder` for configuration files.
 ///
@@ -110,9 +110,9 @@ fn describe(path: &Path, scope: Scope) -> Instance {
     let config = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let name = config::instance_name(&config);
 
-    let (summary, config_error) = match config::load(&config) {
-        Ok(cfg) => (Some(summarize(&cfg)), None),
-        Err(e) => (None, Some(e.to_string())),
+    let (summary, admin, config_error) = match config::load(&config) {
+        Ok(cfg) => (Some(summarize(&cfg)), admin_link(&cfg), None),
+        Err(e) => (None, None, Some(e.to_string())),
     };
 
     Instance {
@@ -122,6 +122,7 @@ fn describe(path: &Path, scope: Scope) -> Instance {
         status: None,
         live: None,
         summary,
+        admin,
         config_error,
         busy: None,
         message: None,
@@ -180,7 +181,27 @@ pub fn ports(config: &Path) -> Vec<u16> {
     {
         ports.push(port);
     }
+    // The admin UI binds a port like anything else, and its default is the same
+    // in every configuration — so two instances that both enable it collide
+    // unless someone moved one. Only an *enabled* UI claims the port; a
+    // disabled one binds nothing and must not be reported as a conflict.
+    if cfg.admin.enabled
+        && let Ok(addr) = cfg.admin.socket_addr()
+    {
+        ports.push(addr.port());
+    }
     ports
+}
+
+/// The browser UI this instance offers, if any.
+///
+/// `None` covers both "switched off" and "the bind address does not parse":
+/// neither yields something a browser could usefully be pointed at.
+fn admin_link(cfg: &Config) -> Option<AdminLink> {
+    Some(AdminLink {
+        url: cfg.admin.browse_url()?,
+        refusal: cfg.admin.listen_refusal(),
+    })
 }
 
 /// Instances that would fight over the same TCP port.
@@ -206,6 +227,19 @@ pub fn port_conflicts(instances: &[Instance]) -> Vec<(u16, Vec<String>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A configuration that passes `config::load`, which validates.
+    ///
+    /// A half-written config is reported as a config error and claims no ports
+    /// at all — correct, but it means a fixture missing its backend never
+    /// reaches the code under test here.
+    fn gateway(admin: &str) -> String {
+        format!(
+            "[frontend]\nmode = \"dimse\"\n\n\
+             [backend]\nmode = \"archive\"\n\n\
+             [archive]\ndir = \"./data\"\n\n{admin}"
+        )
+    }
 
     fn write(dir: &std::path::Path, name: &str, body: &str) -> PathBuf {
         let path = dir.join(name);
@@ -269,6 +303,119 @@ mod tests {
         assert!(error.is_none(), "unexpected scan error: {error:?}");
         assert_eq!(instances.len(), 1);
         assert_eq!(instances[0].name, "gateway");
+    }
+
+    #[test]
+    fn two_instances_sharing_the_admin_port_are_reported() {
+        // The whole point of the tray seeing every config at once: an embedded
+        // admin UI can only ever check its own port, and the default is the
+        // same in every file, so this collision is invisible from inside an
+        // instance.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let body = gateway("[admin]\nenabled = true\n");
+        write(dir.path(), "gateway.toml", &body);
+        write(dir.path(), "archive.toml", &body);
+
+        let (instances, _) = scan(dir.path(), Scope::User);
+        let conflicts = port_conflicts(&instances);
+
+        let (port, names) = conflicts
+            .iter()
+            .find(|(p, _)| *p == 8443)
+            .expect("the shared admin port should be reported");
+        assert_eq!(*port, 8443);
+        assert_eq!(names.len(), 2);
+    }
+
+    #[test]
+    fn a_disabled_admin_ui_claims_no_port() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Both name the same admin port, but neither switches the UI on, so
+        // neither actually binds it.
+        let body = gateway("[admin]\nbind_addr = \"127.0.0.1:8443\"\n");
+        write(dir.path(), "gateway.toml", &body);
+        write(dir.path(), "archive.toml", &body);
+
+        let (instances, _) = scan(dir.path(), Scope::User);
+        assert!(
+            !port_conflicts(&instances).iter().any(|(p, _)| *p == 8443),
+            "a UI that is switched off binds nothing"
+        );
+    }
+
+    #[test]
+    fn moving_one_admin_port_resolves_the_conflict() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write(dir.path(), "gateway.toml", &gateway("[admin]\nenabled = true\n"));
+        write(
+            dir.path(),
+            "archive.toml",
+            &gateway("[admin]\nenabled = true\nbind_addr = \"127.0.0.1:8444\"\n"),
+        );
+
+        let (instances, _) = scan(dir.path(), Scope::User);
+        // Both still claim the default DIMSE port; only the admin one moved.
+        assert!(
+            !port_conflicts(&instances).iter().any(|(p, _)| *p == 8443),
+            "the admin ports no longer overlap"
+        );
+    }
+
+    #[test]
+    fn an_instance_offers_its_ui_link_only_when_it_is_enabled() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write(
+            dir.path(),
+            "on.toml",
+            &gateway("[admin]\nenabled = true\nbind_addr = \"127.0.0.1:8443\"\n"),
+        );
+        write(dir.path(), "off.toml", &gateway(""));
+
+        let (instances, _) = scan(dir.path(), Scope::User);
+        let on = instances.iter().find(|i| i.name == "on").expect("on");
+        let off = instances.iter().find(|i| i.name == "off").expect("off");
+
+        let link = on.admin.as_ref().expect("an enabled UI offers a link");
+        assert_eq!(link.url, "http://127.0.0.1:8443/");
+        assert!(link.refusal.is_none(), "loopback needs no TLS");
+        assert!(off.admin.is_none());
+    }
+
+    #[test]
+    fn a_wildcard_bind_is_browsable_at_loopback_but_still_needs_tls() {
+        // Two different questions about the same address: `0.0.0.0` is not a
+        // useful thing to *browse*, so the link rewrites it to loopback — but
+        // it does reach the LAN, so the listener still demands TLS. Getting
+        // only the first half right would offer a tidy link to a UI that never
+        // comes up.
+        let dir = tempfile::tempdir().expect("tempdir");
+        write(
+            dir.path(),
+            "gateway.toml",
+            &gateway("[admin]\nenabled = true\nbind_addr = \"0.0.0.0:8443\"\n"),
+        );
+
+        let (instances, _) = scan(dir.path(), Scope::User);
+        let link = instances[0].admin.as_ref().expect("link");
+        assert_eq!(link.url, "http://127.0.0.1:8443/");
+        assert!(link.refusal.is_some(), "a wildcard bind reaches the network");
+    }
+
+    #[test]
+    fn a_ui_that_will_refuse_to_start_says_so_on_the_link() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Reachable from the LAN but with no TLS and no account: the listener
+        // refuses at startup, and without this the tray would offer a button
+        // that opens a browser onto nothing.
+        write(
+            dir.path(),
+            "gateway.toml",
+            &gateway("[admin]\nenabled = true\nbind_addr = \"10.0.0.5:8443\"\n"),
+        );
+
+        let (instances, _) = scan(dir.path(), Scope::User);
+        let link = instances[0].admin.as_ref().expect("link");
+        assert!(link.refusal.as_deref().unwrap_or_default().contains("TLS"));
     }
 
     #[test]

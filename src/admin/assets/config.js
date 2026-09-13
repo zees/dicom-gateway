@@ -1,0 +1,280 @@
+/*
+ * DICOM Gateway admin UI — the configuration form.
+ *
+ * The page arrives complete from the server. This runs the three things a form
+ * post cannot: the connectivity probes, the path picker, and signing out.
+ */
+
+'use strict';
+
+const formEl = document.getElementById('config-form');
+const csrf = formEl ? formEl.querySelector('input[name="csrf"]').value : '';
+
+/** Current field values, so a probe tests what is on screen, not what is on disk. */
+function formBody() {
+  return new URLSearchParams(new FormData(formEl));
+}
+
+// ── Connectivity probes ─────────────────────────────────────────────────────
+
+for (const button of document.querySelectorAll('.probe-run')) {
+  button.addEventListener('click', async () => {
+    const kind = button.dataset.probe;
+    const out = document.querySelector(`[data-probe-result="${kind}"]`);
+
+    button.disabled = true;
+    out.className = 'probe-result busy';
+    out.textContent = 'testing…';
+
+    try {
+      const res = await fetch(`/api/probe/${encodeURIComponent(kind)}`, {
+        method: 'POST',
+        headers: {
+          'X-CSRF-Token': csrf,
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
+        body: formBody(),
+      });
+
+      if (res.status === 401) {
+        window.location.href = '/login';
+        return;
+      }
+
+      const answer = await res.json();
+      out.className = `probe-result ${answer.ok ? 'ok' : 'bad'}`;
+      out.textContent = answer.message || answer.error || 'no answer';
+    } catch (e) {
+      out.className = 'probe-result bad';
+      out.textContent = String(e);
+    } finally {
+      button.disabled = false;
+    }
+  });
+}
+
+// ── Path picker ─────────────────────────────────────────────────────────────
+
+const picker = document.getElementById('picker');
+const pickerList = document.getElementById('picker-list');
+const pickerPath = document.getElementById('picker-path');
+let pickerTarget = null;
+
+function closePicker() {
+  picker.hidden = true;
+  pickerTarget = null;
+}
+
+async function browse(dir) {
+  let listing;
+  try {
+    const res = await fetch(`/api/paths?dir=${encodeURIComponent(dir || '')}`);
+    if (res.status === 401) {
+      window.location.href = '/login';
+      return;
+    }
+    listing = await res.json();
+  } catch (e) {
+    pickerPath.textContent = String(e);
+    return;
+  }
+
+  if (listing.error) {
+    pickerPath.textContent = listing.error;
+    return;
+  }
+
+  pickerPath.textContent = listing.dir || 'This instance’s folders';
+  pickerList.replaceChildren();
+
+  if (listing.parent) {
+    pickerList.appendChild(entryRow({ name: '..', path: listing.parent, is_dir: true }));
+  }
+  for (const entry of listing.entries) {
+    pickerList.appendChild(entryRow(entry));
+  }
+}
+
+function entryRow(entry) {
+  const li = document.createElement('li');
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = entry.is_dir ? 'dir' : 'file';
+  button.textContent = entry.is_dir ? `${entry.name}/` : entry.name;
+  button.addEventListener('click', () => {
+    if (entry.is_dir) {
+      browse(entry.path);
+    } else if (pickerTarget) {
+      pickerTarget.value = entry.path;
+      closePicker();
+    }
+  });
+  li.appendChild(button);
+  return li;
+}
+
+for (const button of document.querySelectorAll('.browse')) {
+  button.addEventListener('click', () => {
+    pickerTarget = document.getElementById(button.dataset.for);
+    picker.hidden = false;
+    // Start where the field already points, so an existing path opens in place.
+    const current = pickerTarget.value.trim();
+    browse(current ? current.replace(/\/[^/]*$/, '') : '');
+  });
+}
+
+document.getElementById('picker-close').addEventListener('click', closePicker);
+picker.addEventListener('click', (ev) => {
+  if (ev.target === picker) closePicker();
+});
+document.addEventListener('keydown', (ev) => {
+  if (ev.key === 'Escape') closePicker();
+});
+
+// ── Sign out ────────────────────────────────────────────────────────────────
+
+const logout = document.getElementById('logout');
+if (logout) {
+  logout.addEventListener('click', async () => {
+    await fetch('/logout', { method: 'POST', headers: { 'X-CSRF-Token': csrf } });
+    window.location.href = '/login';
+  });
+}
+
+// ── Tabs and relevance ──────────────────────────────────────────────────────
+//
+// Each tab carries the rule that decides whether its section applies, encoded
+// as `select:backend.mode=0;checked:fhir.enabled`. The server has already
+// applied them once, so the page arrives correct; this keeps up as the operator
+// changes a mode.
+//
+// A tab that does not apply is disabled and explains itself through its
+// tooltip, rather than disappearing — someone looking for the archive settings
+// should learn they are a backend mode away, not wonder where the section went.
+//
+// Panels stay in the document whichever tab is open, and fields are hidden by
+// the `hidden` attribute rather than disabled: a disabled control is not
+// submitted, and switching modes must never discard the settings of the mode
+// being left.
+
+// Two levels of tab: the group buttons on top, the section buttons under them.
+// Only the section key is state — the group follows from it, so there is one
+// thing to round-trip through the form rather than two that could disagree.
+const groupTabs = Array.from(document.querySelectorAll('.top-tabs [data-group]'));
+const subNavs = Array.from(document.querySelectorAll('[data-group-tabs]'));
+const tabs = Array.from(document.querySelectorAll('.sub-tabs [data-tab]'));
+const panels = Array.from(document.querySelectorAll('[data-panel]'));
+const activeTabInput = document.getElementById('active-tab');
+
+function controlValue(name) {
+  const el = formEl.elements[name];
+  if (!el) return null;
+  if (el.type === 'checkbox') return el.checked ? 'true' : 'false';
+  return el.value;
+}
+
+function ruleHolds(encoded) {
+  if (!encoded) return true;
+  return encoded.split(';').every((clause) => {
+    const [kind, rest] = clause.split(':');
+    if (kind === 'checked') return controlValue(rest) === 'true';
+    if (kind === 'select') {
+      const [name, values] = rest.split('=');
+      return values.split(',').includes(controlValue(name));
+    }
+    return true;
+  });
+}
+
+function groupOf(name) {
+  const tab = tabs.find((t) => t.dataset.tab === name);
+  return tab ? tab.dataset.group : null;
+}
+
+function selectTab(name) {
+  const group = groupOf(name);
+
+  for (const tab of groupTabs) {
+    const current = tab.dataset.group === group;
+    tab.classList.toggle('current', current);
+    tab.setAttribute('aria-selected', String(current));
+  }
+  for (const nav of subNavs) {
+    nav.hidden = nav.dataset.groupTabs !== group;
+  }
+  for (const tab of tabs) {
+    const current = tab.dataset.tab === name;
+    tab.classList.toggle('current', current);
+    tab.setAttribute('aria-selected', String(current));
+  }
+  for (const panel of panels) {
+    // A class, not `hidden`: the panels share one grid cell so the area keeps
+    // the height of the tallest, which taking them out of the layout would undo.
+    panel.classList.toggle('open', panel.dataset.panel === name);
+  }
+  if (activeTabInput) activeTabInput.value = name;
+}
+
+// Open a group: its first selectable section, or its first section at all.
+function selectGroup(group) {
+  const inGroup = tabs.filter((t) => t.dataset.group === group);
+  const target = inGroup.find((t) => !t.disabled) || inGroup[0];
+  if (target) selectTab(target.dataset.tab);
+}
+
+function currentTab() {
+  const tab = tabs.find((t) => t.classList.contains('current'));
+  return tab ? tab.dataset.tab : null;
+}
+
+function applyRelevance() {
+  // Fields first: a tab's own controls decide what the rest of the form shows.
+  for (const el of formEl.querySelectorAll('.field[data-when]')) {
+    el.hidden = !ruleHolds(el.dataset.when);
+  }
+
+  for (const tab of tabs) {
+    if (!('when' in tab.dataset)) continue;
+    const applies = ruleHolds(tab.dataset.when);
+    tab.disabled = !applies;
+    if (!applies && tab.dataset.reason) {
+      tab.title = tab.dataset.reason;
+    } else {
+      tab.removeAttribute('title');
+    }
+  }
+
+  // A group is dead only when everything inside it is.
+  for (const tab of groupTabs) {
+    const inGroup = tabs.filter((t) => t.dataset.group === tab.dataset.group);
+    tab.disabled = inGroup.length > 0 && inGroup.every((t) => t.disabled);
+  }
+
+  // The open tab may have just become unavailable — a mode change can do that.
+  // Stay in the same group if anything there is still selectable: a backend
+  // mode change should not throw the operator back to the frontend.
+  const open = tabs.find((t) => t.dataset.tab === currentTab());
+  if (!open || open.disabled) {
+    const sameGroup = open
+      && tabs.find((t) => t.dataset.group === open.dataset.group && !t.disabled);
+    const fallback = sameGroup || tabs.find((t) => !t.disabled);
+    if (fallback) selectTab(fallback.dataset.tab);
+  }
+}
+
+for (const tab of tabs) {
+  tab.addEventListener('click', () => {
+    if (!tab.disabled) selectTab(tab.dataset.tab);
+  });
+}
+
+for (const tab of groupTabs) {
+  tab.addEventListener('click', () => {
+    if (!tab.disabled) selectGroup(tab.dataset.group);
+  });
+}
+
+if (formEl) {
+  formEl.addEventListener('change', applyRelevance);
+  applyRelevance();
+}

@@ -31,6 +31,7 @@ enum Intent {
     OpenLog(String),
     OpenLogFolder(String),
     Observe(String),
+    OpenWebUi(String),
     EditConfig(String),
     SetScope(String, Scope),
     Prune(String),
@@ -130,6 +131,7 @@ pub fn window(app: &mut TrayApp, ui: &mut egui::Ui) {
             Intent::Action(name, verb) => app.on_action(&name, verb),
             Intent::OpenLog(name) => app.on_open_log(&name),
             Intent::Observe(name) => app.on_observe(&name),
+            Intent::OpenWebUi(name) => app.on_open_web_ui(&name),
             Intent::OpenLogFolder(name) => {
                 if let Some(inst) = app.instances().iter().find(|i| i.name == name) {
                     let dir = logs::dir_for(&inst.config);
@@ -204,6 +206,37 @@ fn instance_row(ui: &mut egui::Ui, inst: &super::model::Instance, intents: &mut 
                 .clicked()
             {
                 intents.push(Intent::OpenLog(inst.name.clone()));
+            }
+
+            // Gated on the admin listener rather than the observe one, and a
+            // refusal is spelled out here rather than left in the instance's
+            // log — which is not where someone wondering "why is there no web
+            // UI" thinks to look.
+            let web_blocked = match (inst.admin.as_ref(), inst.is_reachable()) {
+                (None, _) => Some(
+                    "This instance has no browser UI: set [admin] enabled = true \
+                     in its configuration."
+                        .to_string(),
+                ),
+                (Some(link), _) if link.refusal.is_some() => link.refusal.clone(),
+                (Some(_), false) => {
+                    Some("Nothing is listening: start the instance first.".to_string())
+                }
+                (Some(_), true) => None,
+            };
+            let web = ui.add_enabled(
+                web_blocked.is_none(),
+                egui::Button::new("Web UI"),
+            );
+            let web = match (&web_blocked, inst.admin.as_ref()) {
+                (Some(reason), _) => web.on_disabled_hover_text(reason),
+                (None, Some(link)) => {
+                    web.on_hover_text(format!("Open {} in the browser", link.url))
+                }
+                (None, None) => web,
+            };
+            if web.clicked() {
+                intents.push(Intent::OpenWebUi(inst.name.clone()));
             }
 
             // Gated on the observe endpoint answering, not on service state:
@@ -289,6 +322,22 @@ fn instance_row(ui: &mut egui::Ui, inst: &super::model::Instance, intents: &mut 
                 .on_hover_text(err);
         } else if let Some(summary) = &inst.summary {
             ui.label(egui::RichText::new(summary).weak().monospace());
+        }
+
+        // The answer to "which instance is on which port" — the one question
+        // the embedded UI cannot answer, because it only ever sees itself.
+        if let Some(link) = &inst.admin {
+            ui.label(egui::RichText::new("·").weak());
+            let text = egui::RichText::new(&link.url).monospace();
+            match &link.refusal {
+                Some(reason) => {
+                    ui.colored_label(egui::Color32::from_rgb(200, 120, 60), text)
+                        .on_hover_text(reason);
+                }
+                None => {
+                    ui.label(text.weak());
+                }
+            }
         }
 
         ui.label(egui::RichText::new("·").weak());

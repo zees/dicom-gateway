@@ -25,7 +25,24 @@ use crate::{
     frontend_tls::{self, FrontendListener, ServerTls},
     tui::GatewayState,
 };
-use super::handler::{handle_connection, reject_connection};
+use super::handler::{handle_connection, reject_connection, Admission};
+
+/// Turn a connection away at the association limit and record it, so refusals
+/// show up in the Performance tab and not only in the log.
+fn refuse(
+    stream: std::net::TcpStream,
+    peer_addr: std::net::SocketAddr,
+    gateway: &Arc<GatewayState>,
+    backend: &Backend,
+) {
+    let meter = crate::perf::AssocMeter::start(
+        Arc::clone(&gateway.perf),
+        gateway.refused_scp_assoc_id(),
+        peer_addr.to_string(),
+        backend.label(),
+    );
+    tokio::task::spawn_blocking(move || reject_connection(stream, meter));
+}
 
 pub async fn run(
     config: Config,
@@ -93,6 +110,8 @@ pub async fn run(
                             error!(peer = %peer_addr, error = %e, "Failed to set blocking mode");
                             continue;
                         }
+                        // Before TLS, if any: the TLS stream writes through this socket.
+                        crate::dimse::disable_nagle(&std_stream);
                         // Inactivity guard. A read timeout only fires while the
                         // gateway is actually waiting for peer data, so it never
                         // interrupts an active transfer — but it does reclaim the
@@ -114,7 +133,7 @@ pub async fn run(
                                     cap_now = peers.current_cap_for(peer_addr.ip()),
                                     "Per-peer association limit reached, sending A-ASSOCIATE-RJ"
                                 );
-                                tokio::task::spawn_blocking(move || reject_connection(std_stream));
+                                refuse(std_stream, peer_addr, &gateway, &backend);
                                 continue;
                             }
                         };
@@ -127,7 +146,7 @@ pub async fn run(
                                     max = config.frontend.scp.max_associations,
                                     "Max associations reached, sending A-ASSOCIATE-RJ"
                                 );
-                                tokio::task::spawn_blocking(move || reject_connection(std_stream));
+                                refuse(std_stream, peer_addr, &gateway, &backend);
                                 continue;
                             }
                         };
@@ -136,11 +155,10 @@ pub async fn run(
                         let backend = Arc::clone(&backend);
                         let tls = tls_config.clone();
                         let guard = gateway.register_scp_assoc(peer_addr.to_string());
+                        let admission = Admission::new(permit, peer_slot);
 
                         tokio::spawn(async move {
-                            let _permit = permit;
-                            let _peer_slot = peer_slot;
-                            if let Err(e) = handle_connection(std_stream, &config, &backend, tls, guard).await {
+                            if let Err(e) = handle_connection(std_stream, &config, &backend, tls, guard, admission).await {
                                 error!(peer = %peer_addr, error = %e, "Connection handler error");
                             }
                         });

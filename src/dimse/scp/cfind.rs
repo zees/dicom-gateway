@@ -19,11 +19,13 @@ use dicom_ul::association::{server::ServerAssociation, CloseSocket, SyncAssociat
 use tracing::{debug, info};
 
 use crate::backend::{Backend, BackendTrait, FindQuery};
+use crate::perf::OpMeter;
 use crate::dimse::{build_cfind_rsp_command, DimseCommand, STATUS_PENDING, STATUS_SUCCESS};
 
-use super::mapping::query_level;
+use super::mapping::{cget_uids, query_level};
 use super::pdu::{decode_dataset, encode_dataset, send_command, send_data};
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_cfind<S>(
     assoc: &mut ServerAssociation<S>,
     cmd: &DimseCommand,
@@ -32,6 +34,7 @@ pub(super) async fn handle_cfind<S>(
     ts_uid: &str,
     backend: &Backend,
     token: Option<&str>,
+    meter: &OpMeter,
 ) -> Result<()>
 where
     S: Read + Write + CloseSocket,
@@ -52,11 +55,15 @@ where
         }
     }
 
+    let (study_uid, series_uid, sop_uid) = cget_uids(&identifier);
+    meter.scope(study_uid.as_deref(), series_uid.as_deref(), sop_uid.as_deref());
+
     let query = FindQuery { level: level.clone(), identifier };
-    let matches = backend.find(&query, token).await
+    let matches = meter.backend(backend.find(&query, token)).await
         .map_err(|e| anyhow!("C-FIND backend error: {e}"))?;
 
     let total = matches.len();
+    meter.instances(total as u64);
     for (i, dataset) in matches.iter().enumerate() {
         let (cmd_bytes, data_bytes) = tokio::task::block_in_place(|| {
             let data_bytes = encode_dataset(dataset, ts_uid)?;
@@ -68,14 +75,18 @@ where
 
         debug!(msg_id = cmd.message_id, match_index = i, of_total = total,
                bytes = data_bytes.len(), "Sending C-FIND-RSP pending");
-        tokio::task::block_in_place(|| send_command(assoc, ctx_id, cmd_bytes))?;
-        tokio::task::block_in_place(|| send_data(assoc, ctx_id, data_bytes))?;
+        meter.bytes(data_bytes.len() as u64);
+        tokio::task::block_in_place(|| meter.delivery(|| -> Result<()> {
+            send_command(assoc, ctx_id, cmd_bytes)?;
+            send_data(assoc, ctx_id, data_bytes)
+        }))?;
+        meter.first();
     }
 
     info!(msg_id = cmd.message_id, matches = total, "Sending C-FIND-RSP success");
     let cmd_bytes = build_cfind_rsp_command(
         &cmd.affected_sop_class, cmd.message_id, STATUS_SUCCESS, false,
     );
-    tokio::task::block_in_place(|| send_command(assoc, ctx_id, cmd_bytes))?;
+    tokio::task::block_in_place(|| meter.delivery(|| send_command(assoc, ctx_id, cmd_bytes)))?;
     Ok(())
 }

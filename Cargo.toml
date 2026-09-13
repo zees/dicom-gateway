@@ -75,6 +75,9 @@ base64 = "0.22"
 # Authentication
 # v10 requires an explicit crypto backend; reuse aws-lc-rs (already pulled in by rustls).
 jsonwebtoken = { version = "10", features = ["aws_lc_rs"] }
+# Admin UI passwords. SHA-256 above hashes bearer tokens, which are already
+# high-entropy; a password needs a memory-hard KDF with a per-hash salt.
+argon2 = "0.6"
 sha2 = "0.11"
 hex = "0.4"
 rand = "0.10"
@@ -93,17 +96,23 @@ uuid = { version = "1", features = ["v4"] }
 ratatui = "0.30"
 crossterm = { version = "0.29", features = ["event-stream"] }
 
+# Config editing — shared by the desktop editor and the browser one, so these
+# live in the library rather than behind a GUI binary. `toml_edit` round-trips a
+# configuration without losing its comments, `rcgen` issues self-signed frontend
+# certificates, `time` dates them.
+toml_edit = "0.25"
+rcgen = "0.14"
+time = "0.3"
+
 # Config GUI (dicom-gateway-config binary)
 eframe = { version = "0.35", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
 egui = "0.35"
-toml_edit = "0.25"
 rfd = "0.17"
-rcgen = "0.14"
-time = "0.3"
 
 # Tray application (dicom-gateway-tray binary)
 # Opens log files / folders in the desktop's default handler.
 opener = "0.8"
+http-body = "1"
 
 [dev-dependencies]
 tempfile = "3"

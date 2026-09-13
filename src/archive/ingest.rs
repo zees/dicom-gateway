@@ -99,7 +99,7 @@ impl ArchiveStore {
     /// [`store_instance`](Self::store_instance) this performs no filesystem write —
     /// it is used both by `store_instance` (after it writes the file) and by the
     /// startup reconcile, which indexes files already on disk.
-    pub(super) fn insert_row(&self, file_path: &str, transfer_syntax: &str, meta: &InstanceMetadata) -> Result<()> {
+    pub(crate) fn insert_row(&self, file_path: &str, transfer_syntax: &str, meta: &InstanceMetadata) -> Result<()> {
         let conn = self.db.get()?;
         Self::insert_row_on(&conn, file_path, transfer_syntax, meta)
     }

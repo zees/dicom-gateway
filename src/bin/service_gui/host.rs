@@ -105,6 +105,13 @@ impl Host {
                     running: i.is_running(),
                     installed: i.is_installed(),
                     reachable: i.is_reachable(),
+                    // A UI that will refuse to start offers no menu entry: the
+                    // window has room to explain why, a tray menu does not.
+                    web_url: i
+                        .admin
+                        .as_ref()
+                        .filter(|link| link.refusal.is_none())
+                        .map(|link| link.url.clone()),
                 })
                 .collect(),
         });
@@ -211,6 +218,21 @@ impl Host {
         }
     }
 
+    fn open_web_ui(&self, name: &str) {
+        let Some(url) = self
+            .instances
+            .iter()
+            .find(|i| i.name == name)
+            .and_then(|i| i.admin.as_ref())
+            .map(|link| link.url.clone())
+        else {
+            return;
+        };
+        if let Err(e) = opener::open_browser(&url) {
+            eprintln!("{name}: cannot open {url}: {e}");
+        }
+    }
+
     /// Run until the tray's Quit is chosen.
     pub fn run(mut self, commands: Receiver<TrayCommand>, start_visible: bool) {
         if start_visible {
@@ -224,6 +246,7 @@ impl Host {
                 Ok(TrayCommand::Stop(name)) => self.act(&name, Verb::Stop),
                 Ok(TrayCommand::OpenLog(name)) => self.open_log(&name),
                 Ok(TrayCommand::Observe(name)) => self.observe(&name),
+                Ok(TrayCommand::OpenWebUi(name)) => self.open_web_ui(&name),
                 Ok(TrayCommand::Quit) => break,
                 Err(RecvTimeoutError::Timeout) => {}
                 // The tray service is gone; without it this process has no UI.

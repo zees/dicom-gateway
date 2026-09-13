@@ -27,7 +27,9 @@ use tracing::{error, info};
 use crate::{
     backend::{BackendTrait, InstanceId},
     dicomweb::server::auth::AuthToken,
+    dicomweb::server::perf::meter_of,
     error::GatewayError,
+    perf::OpMeter,
     AppState,
 };
 
@@ -38,13 +40,16 @@ async fn delete_response(
     peer_addr: String,
     token: Option<&str>,
     id: InstanceId,
+    meter: OpMeter,
 ) -> Response {
     if !state.allow_delete {
         return method_not_allowed();
     }
-    match state.backend.delete(&id, token).await {
+    meter.scope_id(&id);
+    match meter.backend(state.backend.delete(&id, token)).await {
         Ok(Some(0)) => (StatusCode::NOT_FOUND, "No matching instances").into_response(),
         Ok(Some(deleted)) => {
+            meter.instances(deleted as u64);
             info!(peer = %peer_addr, deleted, "DELETE: instances removed from archive");
             Json(serde_json::json!({ "deleted": deleted })).into_response()
         }
@@ -71,35 +76,38 @@ pub async fn delete_study(
     State(state): State<Arc<AppState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Extension(auth): Extension<Option<AuthToken>>,
+    meter: Option<Extension<OpMeter>>,
     Path(study_uid): Path<String>,
 ) -> Response {
     info!(study_uid = %study_uid, "DELETE (non-standard): delete study");
     let token = auth.as_ref().map(|t| t.0.as_str());
     let id = InstanceId::Study { study_uid };
-    delete_response(state, addr.to_string(), token, id).await
+    delete_response(state, addr.to_string(), token, id, meter_of(meter)).await
 }
 
 pub async fn delete_series(
     State(state): State<Arc<AppState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Extension(auth): Extension<Option<AuthToken>>,
+    meter: Option<Extension<OpMeter>>,
     Path((study_uid, series_uid)): Path<(String, String)>,
 ) -> Response {
     info!(study_uid = %study_uid, series_uid = %series_uid, "DELETE (non-standard): delete series");
     let token = auth.as_ref().map(|t| t.0.as_str());
     let id = InstanceId::Series { study_uid, series_uid };
-    delete_response(state, addr.to_string(), token, id).await
+    delete_response(state, addr.to_string(), token, id, meter_of(meter)).await
 }
 
 pub async fn delete_instance(
     State(state): State<Arc<AppState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Extension(auth): Extension<Option<AuthToken>>,
+    meter: Option<Extension<OpMeter>>,
     Path((study_uid, series_uid, sop_uid)): Path<(String, String, String)>,
 ) -> Response {
     info!(study_uid = %study_uid, series_uid = %series_uid, sop_uid = %sop_uid,
           "DELETE (non-standard): delete instance");
     let token = auth.as_ref().map(|t| t.0.as_str());
     let id = InstanceId::Instance { study_uid, series_uid, sop_uid };
-    delete_response(state, addr.to_string(), token, id).await
+    delete_response(state, addr.to_string(), token, id, meter_of(meter)).await
 }

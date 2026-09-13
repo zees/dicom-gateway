@@ -12,7 +12,7 @@
  */
 //! Shared PDU I/O helpers and codec utilities for the SCP handler.
 
-use std::io::{Read, Write};
+use std::{io::{Read, Write}, time::Instant};
 
 use anyhow::{anyhow, Context, Result};
 use dicom_core::{header::Header, DataElement, PrimitiveValue, Tag, VR};
@@ -45,7 +45,11 @@ pub(super) enum AssocMessage {
 
 // ── Message receiving ─────────────────────────────────────────────────────────
 
-pub(super) fn receive_message<S>(assoc: &mut ServerAssociation<S>) -> Result<AssocMessage>
+/// Receive one complete DIMSE message.
+///
+/// Also returns when its first P-DATA PDU arrived: the operation starts there,
+/// so receiving a large C-STORE dataset is part of its measured time.
+pub(super) fn receive_message<S>(assoc: &mut ServerAssociation<S>) -> Result<(AssocMessage, Instant)>
 where
     S: Read + Write + CloseSocket,
     ServerAssociation<S>: SyncAssociation<S>,
@@ -55,16 +59,18 @@ where
     let mut ctx_id: u8 = 0;
     let mut cmd_complete = false;
     let mut data_complete = false;
+    let mut first_pdu: Option<Instant> = None;
 
     loop {
         if cmd_complete {
             let cmd = DimseCommand::parse(&cmd_bytes)?;
             if !cmd.has_dataset() || data_complete {
+                let started = first_pdu.unwrap_or_else(Instant::now);
                 if cmd.command_field == C_ECHO_RQ {
-                    return Ok(AssocMessage::CEcho { cmd, ctx_id });
+                    return Ok((AssocMessage::CEcho { cmd, ctx_id }, started));
                 }
                 let ts_uid = resolve_ts(assoc, ctx_id);
-                return Ok(dispatch(cmd, data_bytes, ctx_id, ts_uid));
+                return Ok((dispatch(cmd, data_bytes, ctx_id, ts_uid), started));
             }
         }
 
@@ -75,6 +81,7 @@ where
 
         match pdu {
             Pdu::PData { data } => {
+                first_pdu.get_or_insert_with(Instant::now);
                 for pdv in data {
                     log_pdv(&pdv);
                     match pdv.value_type {
@@ -90,8 +97,8 @@ where
                     }
                 }
             }
-            Pdu::ReleaseRQ => return Ok(AssocMessage::Release),
-            Pdu::AbortRQ { .. } => return Ok(AssocMessage::Abort),
+            Pdu::ReleaseRQ => return Ok((AssocMessage::Release, Instant::now())),
+            Pdu::AbortRQ { .. } => return Ok((AssocMessage::Abort, Instant::now())),
             other => {
                 debug!("Ignoring unexpected PDU during message receive: {:?}", other);
             }

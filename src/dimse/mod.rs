@@ -23,6 +23,20 @@ pub mod scu;
 
 use anyhow::{anyhow, Result};
 
+/// Send every PDU as soon as it is written.
+///
+/// DIMSE often writes several small PDUs in a row without waiting for an
+/// answer: a pending C-GET-RSP followed by the next C-STORE-RQ, or the last
+/// pending response followed by the final one. With Nagle's algorithm on, the
+/// second write waits for the peer's delayed ACK — about 40 ms on Linux,
+/// up to 200 ms on Windows — once per association, or once per instance on a
+/// series C-GET. Call on every DIMSE socket, before any TLS wrapping.
+pub(crate) fn disable_nagle(stream: &std::net::TcpStream) {
+    if let Err(e) = stream.set_nodelay(true) {
+        tracing::warn!(error = %e, "Could not disable Nagle's algorithm on a DIMSE socket");
+    }
+}
+
 // ── Command field values ──────────────────────────────────────────────────────
 
 pub const C_FIND_RQ: u16 = 0x0020;
@@ -479,6 +493,19 @@ mod tests {
         assert_eq!(cmd.message_id_resp, 1);
         assert_eq!(cmd.status, STATUS_SUCCESS);
         assert!(!cmd.has_dataset());
+    }
+
+    #[test]
+    fn dimse_sockets_send_without_nagle_delay() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (accepted, _) = listener.accept().unwrap();
+        assert!(!accepted.nodelay().unwrap(), "Nagle is on by default");
+
+        disable_nagle(&accepted);
+        disable_nagle(&client);
+        assert!(accepted.nodelay().unwrap());
+        assert!(client.nodelay().unwrap());
     }
 
     #[test]

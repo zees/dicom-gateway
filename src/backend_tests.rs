@@ -119,6 +119,52 @@ async fn local_archive_store_then_retrieve_by_study_uid() {
     assert!(rx.recv().await.is_none());
 }
 
+/// The archive splits its backend time into database and file work for the
+/// operation awaiting it — and without one, stores and retrieves as before.
+#[tokio::test]
+async fn local_archive_times_database_and_file_work_for_the_awaiting_operation() {
+    use crate::perf::{OpDone, OpKind, OpMeter, Outcome, PerfRecorder};
+
+    let dir = tempfile::tempdir().unwrap();
+    let backend = archive_backend(dir.path()).await;
+    let perf = PerfRecorder::new();
+    let done = |kind| OpDone {
+        kind,
+        outcome: Outcome::Success,
+        status: None,
+        via: "archive",
+        peer: String::new(),
+        assoc_id: None,
+    };
+
+    let store = OpMeter::start();
+    store.backend(backend.store(&minimal_instance(), None)).await.unwrap();
+    perf.record_op(&store, done(OpKind::CStore));
+
+    let retrieve = OpMeter::start();
+    let id = InstanceId::Instance {
+        study_uid: "1.2.3".into(),
+        series_uid: "1.2.3.4".into(),
+        sop_uid: "1.2.3.4.5".into(),
+    };
+    let mut rx = retrieve.backend(backend.retrieve(&id, None)).await.unwrap();
+    assert!(retrieve.backend(rx.recv()).await.unwrap().is_ok());
+    assert!(retrieve.backend(rx.recv()).await.is_none());
+    perf.record_op(&retrieve, done(OpKind::WadoInstance));
+
+    // No meter awaiting: nothing to attribute the work to, and nothing breaks.
+    assert!(backend.retrieve(&id, None).await.unwrap().recv().await.unwrap().is_ok());
+
+    let ops = perf.report(0, 0, 0).ops;
+    for op in &ops {
+        let archive = op.archive.as_ref().expect("the archive timed its phases");
+        assert!(archive.db_us > 0, "{}: no database time", op.kind);
+        assert!(archive.file_us > 0, "{}: no file time", op.kind);
+        assert!(op.backend_us >= archive.queue_us, "{}: thread wait is part of the backend wait", op.kind);
+        assert!(op.backend_us >= archive.resume_us, "{}: pickup is part of the backend wait", op.kind);
+    }
+}
+
 #[tokio::test]
 async fn local_archive_delete_removes_stored_study() {
     let dir = tempfile::tempdir().unwrap();

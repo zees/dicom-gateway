@@ -16,6 +16,19 @@ Clients present a credential the same way in both cases:
 
 ---
 
+## Managing clients from the browser UI
+
+The **Authentication** tab of the browser UI lists the registered clients and edits them in place.
+
+- **Add client** appends a row; fill in the AE title and a description.
+- **Issue token** signs a token for that row's AE title, stores its hash, and shows the token once in a green block. It is not shown again and cannot be recovered — issue a new one instead. It is also not written anywhere until you press **Save**, so copy it first.
+- **Remove** drops the row from the form. Like every other change, it reaches the file only on **Save**.
+
+Issuing a token turns `[auth] enabled` on and mints `secret_key` if it is blank, since a token has to be signed by something.
+
+The token itself is never logged: the gateway keeps only its hash, and a log file is not a place for a credential.
+
+
 ## Archive mode — access control
 
 With `backend.mode = "archive"`, the `[auth]` section controls who may reach the archive. When it is present, every request on both frontends must carry a token whose SHA-256 hash matches a registered client; unrecognized or missing tokens are rejected (`401 Unauthorized` on HTTP, A-ASSOCIATE-RJ on DIMSE). When the `[auth]` section is absent, all requests are accepted without authentication.

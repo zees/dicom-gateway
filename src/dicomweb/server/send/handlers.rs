@@ -47,6 +47,7 @@ use crate::{
         },
     },
     dimse::scp::mapping::query_level,
+    perf::{OpDone, OpKind, OpMeter, Outcome},
 };
 use super::{execute::execute_send, response::send_result_to_dicom_json};
 
@@ -97,6 +98,10 @@ async fn handle_post_send(
     token: Option<String>,
     identifier_bytes: Vec<u8>,
 ) -> Response {
+    // What gets measured is the transaction, not this POST: its clock starts
+    // here and stops when the background delivery has finished.
+    let meter = OpMeter::start();
+
     // 1. Validate destination URL.
     let destination_url = match destination {
         Some(d) if !d.is_empty() => d,
@@ -154,6 +159,7 @@ async fn handle_post_send(
             &stow,
             &query,
             token.as_deref(),
+            &meter,
             |progress| {
                 let state = Arc::clone(&state_clone);
                 let uid = tx_uid_clone.clone();
@@ -169,6 +175,20 @@ async fn handle_post_send(
             },
         )
         .await;
+
+        let outcome = match result.status {
+            SendStatus::Success => Outcome::Success,
+            SendStatus::Warning => Outcome::Warning,
+            SendStatus::Pending | SendStatus::Failure => Outcome::Failure,
+        };
+        state_clone.gateway.perf.record_op(&meter, OpDone {
+            kind: OpKind::SendRs,
+            outcome,
+            status: None,
+            via: state_clone.backend.label(),
+            peer: destination_url.clone(),
+            assoc_id: None,
+        });
 
         // Persist terminal result.
         state_clone.update_send(&tx_uid_clone, result).await;
