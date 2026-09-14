@@ -167,6 +167,7 @@ fn run_service(_arguments: Vec<OsString>) -> Result<()> {
         allow_control: config.observe.allow_control,
         observer: crate::observe::observer(&config, &config_path),
     };
+    let admin_opts = crate::admin::prepare(&config, &config_path);
 
     let rt = tokio::runtime::Runtime::new()?;
     let result = rt.block_on(async move {
@@ -177,6 +178,9 @@ fn run_service(_arguments: Vec<OsString>) -> Result<()> {
                 std::sync::Arc::clone(&gateway),
                 stop_rx.clone(),
             );
+        }
+        if let Some(opts) = admin_opts {
+            crate::admin::spawn(opts, std::sync::Arc::clone(&gateway), stop_rx.clone());
         }
         crate::run_frontend(config, stop_rx, gateway).await
     });

@@ -1249,8 +1249,8 @@ mod tests {
             [admin]
             enabled = true
             bind_addr = "10.0.0.5:8443"
-            tls_cert = "{}"
-            tls_key = "{}"
+            tls_cert = '{}'
+            tls_key = '{}'
             [[admin.users]]
             name = "ops"
             password_hash = "$argon2id$v=19$m=1,t=1,p=1$c2FsdA$hash"

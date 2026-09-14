@@ -1573,8 +1573,9 @@ mod tests {
                     .spawn_blocking(move || inner.db(|| std::thread::sleep(Duration::from_millis(2))))
                     .await
                     .unwrap();
-                // Work after the join is not pickup time.
-                phases.file(|| std::thread::sleep(Duration::from_millis(3)));
+                // Work after the join is not pickup time. Long enough to stand
+                // out from the coarse (~15.6 ms) timer wake-ups on Windows.
+                phases.file(|| std::thread::sleep(Duration::from_millis(40)));
             })
             .await;
         // A result handed over that the operation's task is slow to pick up.
@@ -1594,9 +1595,9 @@ mod tests {
         let report = perf.report(0, 0, 0);
         let archive = report.ops[0].archive.as_ref().expect("phases recorded");
         assert!(archive.db_us >= 2000, "db {}", archive.db_us);
-        assert!(archive.file_us >= 3000, "file {}", archive.file_us);
+        assert!(archive.file_us >= 40_000, "file {}", archive.file_us);
         assert!(
-            (4000..7000).contains(&archive.resume_us),
+            (4000..40_000).contains(&archive.resume_us),
             "pickup covers the slow wake only, not the file work: {}",
             archive.resume_us
         );
