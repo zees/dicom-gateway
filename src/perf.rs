@@ -262,6 +262,9 @@ struct MeterInner {
     file_us: AtomicU64,
     queue_us: AtomicU64,
     resume_us: AtomicU64,
+    /// Reads of file-backed instances made while they were being sent — also
+    /// in `file_us` and `backend_us`, and taken out of the delivery around them.
+    streamed_us: AtomicU64,
     /// When the archive last handed a result over that nobody has picked up
     /// yet, in microseconds since `started`; `UNSET` when there is none.
     handoff_at: AtomicU64,
@@ -335,6 +338,7 @@ impl OpMeter {
             file_us: AtomicU64::new(0),
             queue_us: AtomicU64::new(0),
             resume_us: AtomicU64::new(0),
+            streamed_us: AtomicU64::new(0),
             handoff_at: AtomicU64::new(UNSET),
             resumed_at: AtomicU64::new(0),
             phased: AtomicBool::new(false),
@@ -390,20 +394,30 @@ impl OpMeter {
         self.0.resumed_at.store(now, Ordering::Relaxed);
     }
 
-    /// Run blocking `f`, counting it as delivery time.
+    /// Run blocking `f`, counting it as delivery time — less the reads of a
+    /// file-backed instance it made while sending, which
+    /// [`ArchivePhases::streamed_read`] counts as backend time instead.
     pub fn delivery<T>(&self, f: impl FnOnce() -> T) -> T {
-        let t = Instant::now();
+        let (t, streamed) = (Instant::now(), self.0.streamed_us.load(Ordering::Relaxed));
         let out = f();
-        self.add_delivery(t.elapsed());
+        self.add_delivery_since(t, streamed);
         out
     }
 
-    /// Await `fut`, counting the wait as delivery time.
+    /// Await `fut`, counting the wait as delivery time, less streamed reads as
+    /// in [`Self::delivery`].
     pub async fn delivery_async<F: Future>(&self, fut: F) -> F::Output {
-        let t = Instant::now();
+        let (t, streamed) = (Instant::now(), self.0.streamed_us.load(Ordering::Relaxed));
         let out = fut.await;
-        self.add_delivery(t.elapsed());
+        self.add_delivery_since(t, streamed);
         out
+    }
+
+    fn add_delivery_since(&self, t: Instant, streamed_before: u64) {
+        let read = self.0.streamed_us.load(Ordering::Relaxed).saturating_sub(streamed_before);
+        self.0
+            .delivery_us
+            .fetch_add(micros(t.elapsed()).saturating_sub(read), Ordering::Relaxed);
     }
 
     /// The response was cut short after its status had gone out — a WADO-RS
@@ -595,6 +609,21 @@ impl ArchivePhases {
     /// Run `f` as file work.
     pub fn file<T>(&self, f: impl FnOnce() -> T) -> T {
         self.timed(Phase::File, f)
+    }
+
+    /// Run `f` as a read of a file-backed instance made while the instance is
+    /// being sent, on whatever thread that happens: file work and backend
+    /// time, as if it had been read up front. [`OpMeter::delivery`] leaves it
+    /// out of the delivery it is part of; a WADO-RS response never counted it.
+    pub fn streamed_read<T>(&self, f: impl FnOnce() -> T) -> T {
+        let Some(meter) = &self.0 else { return f() };
+        let t = Instant::now();
+        let out = f();
+        let us = micros(t.elapsed());
+        for counter in [&meter.0.file_us, &meter.0.backend_us, &meter.0.streamed_us] {
+            counter.fetch_add(us, Ordering::Relaxed);
+        }
+        out
     }
 
     fn timed<T>(&self, phase: Phase, f: impl FnOnce() -> T) -> T {
@@ -1356,6 +1385,27 @@ impl PerfRecorder {
 
 #[cfg(test)]
 mod tests {
+    /// A read of a file-backed instance made while it is being sent counts as
+    /// file work and backend time, and is left out of the delivery around it.
+    #[tokio::test]
+    async fn streamed_reads_count_as_backend_and_file_not_delivery() {
+        use std::sync::atomic::Ordering::Relaxed;
+        use std::time::Duration;
+
+        let meter = super::OpMeter::start();
+        let phases = meter.backend(async { super::ArchivePhases::current() }).await;
+        let backend_before = meter.0.backend_us.load(Relaxed);
+        meter.delivery(|| {
+            phases.streamed_read(|| std::thread::sleep(Duration::from_millis(30)));
+            std::thread::sleep(Duration::from_millis(10));
+        });
+        let file = meter.0.file_us.load(Relaxed);
+        let backend = meter.0.backend_us.load(Relaxed) - backend_before;
+        let delivery = meter.0.delivery_us.load(Relaxed);
+        assert!(file >= 30_000 && backend >= 30_000, "file {file} µs, backend {backend} µs");
+        assert!((10_000..25_000).contains(&delivery), "delivery {delivery} µs must leave the read out");
+    }
+
     use super::*;
 
     fn done(kind: OpKind, outcome: Outcome) -> OpDone {

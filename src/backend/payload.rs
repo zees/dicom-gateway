@@ -23,6 +23,8 @@ use std::sync::Arc;
 use bytes::Bytes;
 use futures_util::Stream;
 
+use crate::perf::ArchivePhases;
+
 /// Size of each read from a file payload when it is streamed.
 pub const FILE_CHUNK: usize = 1 << 20;
 
@@ -54,6 +56,16 @@ impl From<Vec<u8>> for Payload {
 }
 
 impl Payload {
+    /// Time the reads of a file payload against `phases`: as file work and
+    /// backend time of the operation that retrieved it, wherever the reads
+    /// happen. An in-memory payload is returned unchanged.
+    pub fn timed_by(self, phases: ArchivePhases) -> Self {
+        match self {
+            Payload::File(file) => Payload::File(FileSlice { phases, ..file }),
+            memory => memory,
+        }
+    }
+
     /// Dataset length in bytes.
     pub fn len(&self) -> u64 {
         match self {
@@ -128,11 +140,13 @@ pub struct FileSlice {
     file: Arc<File>,
     offset: u64,
     len: u64,
+    /// Where reads are timed; untimed until [`Payload::timed_by`].
+    phases: ArchivePhases,
 }
 
 impl FileSlice {
     pub fn new(file: File, offset: u64, len: u64) -> Self {
-        Self { file: Arc::new(file), offset, len }
+        Self { file: Arc::new(file), offset, len, phases: ArchivePhases::default() }
     }
 
     pub fn len(&self) -> u64 {
@@ -146,7 +160,12 @@ impl FileSlice {
     /// The part of this slice from `from` bytes in, sharing the open file.
     pub fn tail(&self, from: u64) -> FileSlice {
         let from = from.min(self.len);
-        Self { file: Arc::clone(&self.file), offset: self.offset + from, len: self.len - from }
+        Self {
+            file: Arc::clone(&self.file),
+            offset: self.offset + from,
+            len: self.len - from,
+            phases: self.phases.clone(),
+        }
     }
 
     /// Up to `max` bytes starting `pos` bytes into the slice (fewer only at its end).
@@ -158,7 +177,7 @@ impl FileSlice {
     pub fn read_vec(&self, pos: u64, max: usize) -> io::Result<Vec<u8>> {
         let len = (self.len.saturating_sub(pos)).min(max as u64) as usize;
         let mut buf = vec![0u8; len];
-        read_exact_at(&self.file, &mut buf, self.offset + pos).map_err(|e| {
+        self.phases.streamed_read(|| read_exact_at(&self.file, &mut buf, self.offset + pos)).map_err(|e| {
             if e.kind() == io::ErrorKind::UnexpectedEof {
                 io::Error::new(e.kind(), "archive file is shorter than when it was opened")
             } else {

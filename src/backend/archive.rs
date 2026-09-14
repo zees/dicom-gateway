@@ -98,7 +98,8 @@ pub(super) async fn retrieve(
     // pauses when the receiver is not consuming, bounding peak memory
     // to a small number of in-flight instances regardless of study size.
     // Large files are only opened here; their bytes are read while they are
-    // sent, which the operation counts as delivery.
+    // sent. The payload carries these phases along, so those reads still count
+    // as this operation's file work and backend time, not as delivery.
     let (tx, rx) = mpsc::channel(4);
     let timing = phases.clone();
     phases.spawn_detached(move || {
@@ -112,7 +113,7 @@ pub(super) async fn retrieve(
                     sop_class_uid: si.sop_class_uid,
                     sop_instance_uid: si.sop_instance_uid,
                     transfer_syntax: si.transfer_syntax,
-                    payload,
+                    payload: payload.timed_by(timing.clone()),
                 });
             timing.handoff();
             if tx.blocking_send(result).is_err() {

@@ -98,7 +98,7 @@ The four figures are measured inside the archive itself:
 | Part | Meaning |
 |---|---|
 | **db** | SQLite: getting a connection from the pool, then running the query or insert. |
-| **file** | Reading or writing the instance files on disk. An instance of 4 MB or more is not read up front: only opening its file and locating the dataset count here, and its bytes are read while it is sent, as part of delivery. |
+| **file** | Reading or writing the instance files on disk. An instance of 4 MB or more is not read up front but from its file while it is being sent; those reads count here too, and as backend time, never as delivery. |
 | **wait** | How long the archive's work waited for a free worker thread before it could start. |
 | **resume** | The archive's result was ready, but the request had not been scheduled again to pick it up. |
 
