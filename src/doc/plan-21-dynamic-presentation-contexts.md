@@ -1,26 +1,40 @@
 # Plan 21 — Dynamic presentation contexts for outbound associations
 
-> *Status: proposed 2026-09-14, not implemented. Builds on plan 15 (private SOP
-> Classes, also not implemented) and replaces its §4 decision to keep the C-GET
-> proposal a static list.*
+> *Status: proposed 2026-09-14, revised 2026-09-15 to a hybrid (built-in list
+> plus recovery) instead of discovering classes before every retrieve; open
+> questions 1, 2 and 4 answered the same day (see *Decisions taken*). Not
+> implemented. Depends on plan 15 (private SOP Classes) for the acceptor side
+> and the `[dimse_client] extra_sop_classes` key, and replaces its §4.*
 
 ## Motivation
 
 An association carries at most **128 presentation contexts**: each needs an odd
-ID from 1 to 255. A peer that hard-codes its context set to that ceiling — as a
-second archive in use at our site does — leaves no room for anything it did not
-anticipate, and any list that grows towards the ceiling fails the moment it
-crosses it.
+ID from 1 to 255. A peer that hard-codes its context set to that ceiling leaves
+no room for anything it did not anticipate, and any list that grows towards the
+ceiling fails the moment it crosses it.
 
-Since 2026-09-13 the gateway's own C-GET proposal is such a list: every C-GET
-it sends to a PACS proposes Study Root GET plus all 89 entries of
+A second archive in use at our site does exactly that: as **requester** it
+proposes one static list of 128 contexts for C-GET, and the same list for
+C-STORE. The gateway cannot widen that peer's list. It can accept every class
+on it (plan 15), pass the list on unchanged to a PACS behind it (§2a), show
+which classes the list lacks (§8), and keep its own proposals from running into
+the same wall (§1–§4).
+
+The ceiling only binds the side that **proposes**. As acceptor the gateway
+answers whatever a peer proposes; what matters there is whether it accepts the
+classes, which is plan 15. This plan is about the gateway's own proposals.
+
+Since 2026-09-13 the gateway's C-GET proposal is a fixed list: every C-GET it
+sends to a PACS proposes Study Root GET plus all 89 entries of
 `STORAGE_SOP_CLASSES` — 90 contexts, whatever is being retrieved. That fixed a
 real loss (key objects, raw data and registrations were not proposed and went
-missing), but it trades one static list for a longer one.
+missing), but any class outside the list — a private one, or a standard class
+added to DICOM later — is still lost.
 
-Goal: every outbound association proposes the storage contexts **the transfer
-actually needs**, stays below 128 by construction, and never depends on a list
-that has to be kept long enough.
+Goal: every outbound association stays at or below 128 contexts by
+construction, proposes what the requester can actually receive when that is
+known, and recovers an instance whose class was not proposed instead of
+losing it — without paying anything extra on a retrieve that did not need it.
 
 ---
 
@@ -28,9 +42,11 @@ that has to be kept long enough.
 
 ### Outbound C-GET (DIMSE backend) — static, 90 contexts
 
-`establish_association_cget` / `_cget_tls` (src/dimse/scu/client.rs) loop over
-`STORAGE_SOP_CLASSES` (src/dimse/mod.rs, 89 entries). One context per class:
-RT classes Implicit VR LE only, all others Explicit then Implicit VR LE.
+`establish_association_cget` / `_cget_tls` (src/dimse/scu/client.rs:247-281,
+:371-406) loop over `STORAGE_SOP_CLASSES` (src/dimse/mod.rs:90, 89 entries).
+One context per class: RT classes Implicit VR LE only
+(`cget_storage_transfer_syntaxes`, client.rs:65), all others Explicit then
+Implicit VR LE.
 
 Measured on 2026-09-13 against the local archive: proposing 89 instead of 17
 classes raised association setup from p50 0.11 to 0.19 ms and the association
@@ -49,46 +65,52 @@ count either.
 ### Outbound C-STORE (push, C-MOVE to a DIMSE destination, DIMSE store)
 
 * `backend::dimse::store` / `store_batch` derive `(class, transfer syntax)`
-  pairs from the instances — already dynamic, but uncapped.
-* `push::negotiate_sop_pairs` asks the backend's `list_sop_classes`. The
-  archive and DICOMweb backends answer; the **DIMSE backend returns `Ok(None)`**
-  (src/backend.rs), so push falls back to all 89 classes plus the first
-  instance's pair.
+  pairs from the instances (src/backend/dimse.rs:299-302, :223) — already
+  exact, but uncapped.
+* `push::negotiate_sop_pairs` (src/push.rs:273-305) asks the backend's
+  `list_sop_classes`. The archive and DICOMweb backends answer exactly; the
+  **DIMSE backend returns `Ok(None)`** (src/backend.rs:264-277), so push falls
+  back to all 89 classes plus the first instance's pair — also uncapped.
 * `push_dimse_one` skips an instance whose class has no accepted context
-  (plan 15 §5 proposes a supplementary association for it).
+  (src/push.rs:433); plan 15 §5 replaces that with a supplementary
+  single-instance association.
 
-### Inbound (gateway as SCP)
+### How a missing class shows up today
 
-The acceptor has no count problem — it answers whatever ≤128 contexts a peer
-proposes — but it accepts only the fixed storage list. An unlisted class a peer
-proposes is refused. That is plan 15 §1–3 (`extra_sop_classes`,
-`accept_unknown_sop_classes`, guardrails) and is not repeated here.
+Since 2026-09-13 a PACS that fails sub-operations is no longer silent, but the
+C-GET SCU reads the failed count only when the final status is `0xB000`
+(src/dimse/scu/cget.rs:246-268). Every other final status becomes
+`GatewayError::DimseStatus` and the count is lost. That matters here: when
+**all** sub-operations fail — a single-instance retrieve of an unproposed
+class — a PACS answers a failure status, and the gateway's own archive answers
+`0xC000` (src/dimse/scp/cget.rs:153-159).
 
-### What a failure looks like today
+A final C-GET-RSP may also carry an identifier with the Failed SOP Instance
+UID List (0008,0058). The SCU loop does not read it; the data PDV is left
+unread before release.
 
-Since 2026-09-13 a class that was not proposed is no longer silent: the PACS
-fails the sub-operation, the gateway reads the failed count from the final
-C-GET/C-MOVE response and passes it on (`GatewayError::SubOperationsFailed`) —
-a DIMSE requester gets `0xB000` with the instance counted as failed, a WADO-RS
-response ends without its closing boundary.
-
-### What a PACS can tell us before a retrieve
+### What a PACS can tell us
 
 Checked against the local archive:
 
-* IMAGE-level C-FIND returns `SOPClassUID (0008,0016)` — usable.
+* IMAGE-level C-FIND returns `SOPClassUID (0008,0016)`; the SCU already asks
+  for it (`instance_return_attrs`, src/dimse/scu/cfind.rs:206-214).
 * STUDY-level `SOPClassesInStudy (0008,0062)` is **not** returned. It is an
   optional key, so no PACS can be relied on for it.
 * In the Study Root model an IMAGE-level query needs the series UID, so a
-  study-scope discovery is one SERIES-level query plus one IMAGE-level query
+  study-scope inventory is one SERIES-level query plus one IMAGE-level query
   per series.
-
-`SOPClassUID` at IMAGE level is not a key every PACS is obliged to return, so
-discovery must be allowed to come back empty.
+* The Failed SOP Instance UID List is required by the standard on a final
+  response with failures, but not every PACS sends it, and it carries no SOP
+  Class. It cannot replace the inventory.
 
 ---
 
 ## Design
+
+The hybrid in one sentence: **propose a known list up front, and pay for
+finding out what is actually in the study only when the PACS reports that
+something did not arrive.**
 
 ### 1. One builder for proposed storage contexts
 
@@ -104,6 +126,7 @@ impl StorageContexts {
     pub fn new(service_contexts: usize) -> Self;
     pub fn add(&mut self, sop_class: &str, transfer_syntaxes: &[&str]) -> bool; // false when full
     pub fn len(&self) -> usize;
+    pub fn contains(&self, sop_class: &str) -> bool;
     pub fn apply(&self, opts: ClientAssociationOptions) -> ClientAssociationOptions;
 }
 
@@ -111,62 +134,134 @@ pub const MAX_PRESENTATION_CONTEXTS: usize = 128;
 ```
 
 Every SCU builder that proposes storage contexts goes through it:
-`establish_association_cget[_tls]` (takes the class list as a parameter instead
-of reading `STORAGE_SOP_CLASSES`), `establish_association_cstore[_tls]`, and
+`establish_association_cget[_tls]` (take a `StorageContexts` instead of
+reading `STORAGE_SOP_CLASSES`), `establish_association_cstore[_tls]`, and
 push. `add` refuses the 129th context and the builder logs a `warn!` naming
 what was left out. The transfer syntax rule from 2026-09-13 moves into the
 builder: RT classes Implicit VR LE only, others Explicit then Implicit.
 
 This alone makes dicom-ul's silent wrap-around impossible.
 
-### 2. Where the class list comes from
+### 2. What a C-GET association proposes
 
-The DIMSE backend resolves the classes for a retrieve in this order and uses
-the first source that answers:
-
-**a) The requester's own contexts.** When the retrieve serves a DIMSE C-GET
-(`dimse::scp::cget::handle_cget`), the requester has already told the gateway
-which storage classes it can receive: the storage contexts accepted on its
-association (`assoc.presentation_contexts()`, minus Q/R and Verification).
-Proposing exactly those upstream costs nothing and is precise — an instance
-of any other class could not be delivered to the requester anyway. The
-requester itself was held to 128 including its own GET context, so the
-gateway's proposal (same classes + Study Root GET) fits as well.
+**a) DIMSE requester → the requester's own classes.** When the retrieve
+serves a DIMSE C-GET (`dimse::scp::cget::handle_cget`), the requester has
+already told the gateway which storage classes it can receive: the storage
+contexts accepted on its association (`assoc.presentation_contexts()` with
+reason `Acceptance`, minus Q/R and Verification). The gateway proposes exactly
+those upstream. It costs nothing and is precise — an instance of any other
+class could not be delivered to the requester anyway, so there is no recovery
+step (§3) for this case. The requester was itself held to 128 contexts
+including at least one Q/R context, and the builder collapses one class
+proposed with several transfer syntaxes into one entry, so the gateway's
+proposal (those classes + Study Root GET) always fits.
 
 DICOM Browser proposes 14 storage classes, so its per-image C-GETs through a
-DIMSE-backend relay drop from 90 contexts to about 15.
+DIMSE-backend relay drop from 90 contexts to about 15. A peer proposing a
+hard-coded set of 127 classes gets that set passed on unchanged.
 
-**b) Discovery from the PACS.** For retrieves without a DIMSE requester —
-WADO-RS through a DICOMweb→DIMSE relay, push, SEND-RS — implement
-`list_sop_classes` for the DIMSE backend with C-FIND, on one association:
+**b) Everything else → the base list.** WADO-RS through a DICOMweb→DIMSE
+relay, push, SEND-RS and C-MOVE-SCP retrieves propose, in this order until the
+builder is full:
+
+1. `STORAGE_SOP_CLASSES` (89);
+2. `[dimse_client] extra_sop_classes` (plan 15 §1);
+3. the backend's learned classes (§4), most recently needed first.
+
+With Study Root GET that leaves 38 places for configured and learned classes
+today. A unit test pins that the built-in list alone fits.
+
+### 3. Recovery when the PACS reports failed sub-operations
+
+Only for base-list C-GETs (§2b). C-MOVE needs none: the PACS proposes its own
+contexts to the gateway's promiscuous sub-SCP (src/dimse/scu/cmove.rs:228).
+
+**Trigger.** The final C-GET-RSP reports failed sub-operations
+(0000,1022) > 0, whatever its status — `0xB000`, `0xA702` or `0xCxxx`. The SCU
+loop parses the count for every final status and reads (and discards, apart
+from logging) an identifier that follows it.
+
+**Inventory.** `backend::dimse::retrieve` already sees every instance in its
+`forward` closure; it records the delivered SOP Instance UIDs. After the first
+C-GET's association is released, and still under the same connection-pool
+permit, it issues an IMAGE-level C-FIND for the retrieve's scope, returning
+SOPInstanceUID and SOPClassUID:
 
 | Scope | Queries |
 |---|---|
-| Instance | IMAGE level for the instance's **series** (fills the cache for its neighbours) |
+| Instance | IMAGE level for that instance |
 | Series | IMAGE level for the series |
 | Study | SERIES level, then IMAGE level per series |
 
-Responses without `SOPClassUID` make the result `None` → fall through to (c).
+`missing` = inventory − delivered. `unproposed` = the classes of `missing`
+that the first association did not propose.
 
-**c) The static fallback.** `STORAGE_SOP_CLASSES` plus plan 15's
-`extra_sop_classes`, through the builder, so it is capped like everything else.
-A unit test pins that the built-in list alone fits.
+**Decision.**
 
-### 3. Discovery cache
+* `unproposed` is empty → the failures were genuine (the class was proposed
+  and the PACS still failed). Report `SubOperationsFailed(n)` as today; no
+  second attempt.
+* The inventory lacks SOPClassUID, or the C-FIND fails → report as today, with
+  one `warn!` explaining that recovery was not possible.
+* Otherwise → **second C-GET** for exactly the missing instances of the
+  unproposed classes, on a new association proposing only those classes
+  (split into several associations if they exceed 127, which never happens
+  with real data). The identifier is IMAGE level with the missing SOP
+  Instance UIDs as a UID list (list-of-UID matching, PS3.4 C.4.2.2.1),
+  grouped per series. A PACS that answers the UID list with a failure and no
+  sub-operations gets one C-GET per instance instead.
 
-A viewer retrieving 112 images one C-GET at a time through a DICOMweb→DIMSE
-relay must not trigger 112 discoveries. `Backend::Dimse` gains a small cache:
+Instances already delivered are never requested again, so nothing reaches the
+client twice. A WADO-RS multipart response receives the recovered parts at
+its end, before the closing boundary. The error the retrieve finally reports
+counts only the instances still missing after recovery.
 
-* key `(study UID, series UID)` → distinct SOP classes of that series;
-* bounded (e.g. 1024 series) with a short TTL (e.g. 60 s);
-* concurrent lookups of the same series share one C-FIND (single-flight), so a
-  burst of ten parallel image retrieves issues one query, not ten;
-* an entry is dropped when a retrieve that used it ends in
-  `SubOperationsFailed`, so a series that changed under the cache is
-  rediscovered on the next retrieve. The failed retrieve itself is not
-  repeated: a C-GET retry would deliver the already-sent instances twice.
+**Cost.** Nothing on a retrieve whose classes were all proposed. On a
+retrieve that needed recovery: one C-FIND round (per series for a study) plus
+one association, once — §4 keeps the next retrieve from paying again.
 
-### 4. Retrieve hint plumbing
+### 4. Learned classes
+
+Each class recovered in §3 is added to a small set on `Backend::Dimse`:
+
+* capacity: the room the builder has left after the built-in and configured
+  lists (38 minus the configured count today);
+* least recently needed class evicted first when full;
+* **persisted** in `learned-sop-classes.json` in the instance directory
+  (`config::base_dir`, beside the config file, where the log directory and
+  archive already live). Written on every change — learn, forget, eviction —
+  as a temporary file renamed over the old one, the pattern of
+  `ConfigDraft::write` (src/config_edit/draft.rs:943-963). Changes are rare,
+  so there is no batching.
+
+```json
+{
+  "version": 1,
+  "backends": {
+    "PACS_AE@pacs.example:104": [
+      { "uid": "1.2.826.0.1.3680043.2.1234.5.1", "first_learned": 1789000000,
+        "last_needed": 1789003600, "recoveries": 3, "instances": 41 }
+    ]
+  }
+}
+```
+
+Entries are kept per backend identity (called AE, host, port): pointing the
+instance at a different PACS loads nothing learned from the old one, and
+pointing it back restores it. A missing or unreadable file starts empty with a
+`warn!` and is rewritten on the next change; it never stops the instance from
+starting.
+
+A viewer loading a private-class series one image at a time through a
+DICOMweb→DIMSE relay therefore pays recovery on the first image only, and a
+restart does not bring the cost back. Learning a class logs an `info!`.
+
+Learned classes and `[dimse_client] extra_sop_classes` differ in ownership
+only: the configured list is never evicted and is reviewed like any other
+setting; the learned list maintains itself and is managed from the dashboard
+(§8).
+
+### 5. Retrieve hint plumbing
 
 `BackendTrait::retrieve` gains a parameter:
 
@@ -178,31 +273,70 @@ pub struct RetrieveOptions {
 }
 ```
 
-Call sites: `handle_cget` fills it from its association; the WADO-RS handler
-and both push paths pass `RetrieveOptions::default()`. The archive and DICOMweb
-backends ignore it. The `Test` backend records it, for the tests below.
-
-### 5. Splitting a study C-GET that needs more than 127 classes
-
-If a study-scope retrieve resolves to more classes than fit, the DIMSE backend
-issues one C-GET **per series**, each on its own association with that series'
-classes. Realistic studies are nowhere near this; the path exists so the
-failure mode is "slower", never "invalid association".
+Call sites: `handle_cget` (src/dimse/scp/cget.rs:83) fills it from its
+association; the WADO-RS handler (src/dicomweb/server/wado/handlers.rs:85)
+and both push paths (src/push.rs:161, :252) pass
+`RetrieveOptions::default()`. The archive and DICOMweb backends ignore it.
+The `Test` backend records it, for the tests below.
 
 ### 6. Push to DIMSE destinations
 
-Push already asks `list_sop_classes`; with §2b it gets a real answer from a
-DIMSE backend instead of the 89-class fallback, and §1 caps it. Plan 15 §5's
-supplementary single-instance association for an instance whose class was not
-negotiated is the necessary complement and is taken into this plan's steps if
-plan 15 has not landed first.
+No inventory here. `negotiate_sop_pairs` builds its list through the capped
+builder: the archive and DICOMweb backends' exact listing, or for the DIMSE
+backend the §2b base list plus the first instance's class. Plan 15 §5's
+supplementary single-instance association delivers any instance whose class
+did not make it into the association; that is the push-side counterpart of §3
+and is taken into this plan's steps if plan 15 has not landed first.
 
 ### 7. Observability
 
-One `info!` per outbound storage negotiation: number of contexts proposed and
-their source — `requester`, `discovered`, `cached` or `fallback` — with the
-class list at `debug!`. When the builder has to leave classes out, the `warn!`
-names them.
+* One `info!` per outbound storage negotiation: number of contexts and the
+  source — `requester` or `base` (with the learned count) — with the class
+  list at `debug!`.
+* One `info!` per recovery: instances missing, unproposed classes, instances
+  recovered, instances still failed.
+* A `warn!` when the builder leaves classes out, naming them.
+
+### 8. Dashboard tab "SOP Classes"
+
+A new admin dashboard tab next to Performance
+(src/admin/assets/index.html:34-44), polled only while it is open, like the
+Performance tab (src/admin/assets/app.js:674-676). Four sections:
+
+1. **Learned classes** — UID, name (standard dictionary, resolved the way
+   `/api/sop-class` already does, src/admin/server.rs:704-714), first
+   learned, last needed, recoveries, instances recovered, and the places used
+   (e.g. "3 of 38"). A **Forget** button per row removes the class from memory
+   and file. No button writes `extra_sop_classes`: saving the config restarts
+   the instance (src/admin/config_routes.rs:137-138), so the tab shows the UID
+   ready to copy and the config page stays the one place that restarts.
+2. **Recent recoveries** — time, scope UID, instances missing, unproposed
+   classes, recovered, still failed. In memory, last 100.
+3. **Refused at negotiation** (inbound) — peer AE and address, proposed
+   abstract syntax, name, times refused, last seen. Fed from the acceptor's
+   presentation-context check (src/dimse/scp/handler.rs:238-245). This is the
+   list to copy into `[frontend.scp] extra_sop_classes` (plan 15). In memory.
+4. **Not offered by the requester** (inbound C-GET) — peer AE, SOP class,
+   name, instances that could not be sent, last seen. Fed from the
+   sub-operation failure "No presentation context for SOP class"
+   (src/dimse/scp/cget.rs:187-188). This is the second archive's case: the
+   classes its static list lacks, which no gateway setting can fix. In memory.
+
+Sections 1–2 appear only with a DIMSE backend retrieving by C-GET; sections
+3–4 in every mode with a DIMSE frontend. When neither applies the tab is
+disabled through `setTabAvailable` (src/admin/assets/app.js:1490), driven by
+two new flags in `ConfigDto`, which the hello message already carries
+(src/snapshot.rs:137-146).
+
+API, beside the perf routes (src/admin/server.rs:272-274) and behind the same
+session and CSRF checks as `POST /api/perf/reset`:
+
+* `GET /api/sop-classes` → `{ capacity, learned, recoveries, refused, not_offered }`
+* `POST /api/sop-classes/forget` with `{ uid }`
+
+The counters for sections 3–4 live on `GatewayState` (src/tui/state.rs:174),
+bounded (e.g. 256 peer/class pairs, least recently seen dropped); sections 1–2
+come from `Backend::Dimse`.
 
 ---
 
@@ -214,46 +348,69 @@ names them.
 2. **C-GET/C-STORE builders** — `establish_association_cget[_tls]` take a
    `StorageContexts`; `establish_association_cstore[_tls]` build through it.
    (src/dimse/scu/client.rs)
-3. **retrieve options** — `RetrieveOptions` on `BackendTrait::retrieve`; the
-   four call sites (src/dimse/scp/cget.rs, src/dicomweb/server/wado/handlers.rs,
-   src/push.rs ×2); `Test` backend records it. (src/backend.rs)
-4. **requester classes** — `handle_cget` collects the accepted storage contexts
+3. **C-GET SCU final response** — failed count for every final status;
+   read the trailing identifier; return status and count instead of
+   turning a failure status into `DimseStatus`. (src/dimse/scu/cget.rs,
+   src/dimse/scu/encode.rs)
+4. **retrieve options** — `RetrieveOptions` on `BackendTrait::retrieve`; the
+   four call sites; `Test` backend records it. (src/backend.rs)
+5. **requester classes** — `handle_cget` collects the accepted storage contexts
    of its association into `RetrieveOptions`.
-5. **discovery** — DIMSE `list_sop_classes` via C-FIND at the scopes above,
-   one association per discovery. (src/backend/dimse.rs, src/dimse/scu/cfind.rs)
-6. **cache** — TTL + size bound + single-flight + invalidation on
-   `SubOperationsFailed`; constructed with the backend in both builders in
-   src/main.rs.
-7. **resolution in retrieve** — requester → cache/discovery → fallback;
-   per-series split beyond the cap. (src/backend/dimse.rs)
+6. **base list + learned set** — `STORAGE_SOP_CLASSES`,
+   `[dimse_client] extra_sop_classes`, learned classes; the set lives on
+   `Backend::Dimse`, constructed in both backend builders in src/main.rs;
+   loaded from and written to `learned-sop-classes.json` in the instance
+   directory.
+7. **recovery** — delivered-UID tracking, inventory C-FIND, second C-GET with
+   UID list and per-instance fallback, learning. (src/backend/dimse.rs,
+   src/dimse/scu/cfind.rs)
 8. **push** — negotiation through the builder; supplementary association if
    plan 15 §5 is not done yet. (src/push.rs)
-9. **logging** — §7.
-10. **docs** — DCS doc/dcs/05_2_dimse_services.md §5.2.5.1 ("All Storage SOP
-    classes listed in 9 are proposed") must describe the resolution order;
-    a short section in doc/manual/06_operations.md on what the log lines mean.
+9. **logging and counters** — §7; the refused and not-offered counters on
+   `GatewayState` (§8). (src/dimse/scp/handler.rs, src/dimse/scp/cget.rs,
+   src/tui/state.rs)
+10. **dashboard tab** — `GET /api/sop-classes`, `POST /api/sop-classes/forget`,
+    the `ConfigDto` flags, the panel and its polling. (src/admin/server.rs,
+    src/snapshot.rs, src/admin/assets/index.html, app.js, style.css)
+11. **docs** — DCS doc/dcs/05_2_dimse_services.md §5.2.5.1 ("All Storage SOP
+    classes listed in 9 are proposed", :29) must describe what is proposed and
+    the recovery pass; a manual page for the tab next to
+    doc/manual/07_performance_tab.md, including how to move a learned class
+    into `extra_sop_classes`; doc/manual/06_operations.md gets the negotiation
+    and recovery log lines.
 
 ## Tests
 
 * **Builder:** 127 storage classes + Study Root GET build; the 128th storage
-  class is refused with a warning; duplicates collapse; the built-in fallback
-  list fits.
+  class is refused with a warning; duplicates collapse; the built-in list
+  fits.
 * **Requester classes reach the backend:** a C-GET SCU proposing three storage
   classes to the SCP — the `Test` backend receives exactly those three in
   `RetrieveOptions`.
 * **Relay proposes what the requester accepted:** a mock PACS records the
   A-ASSOCIATE-RQ; a C-GET through the DIMSE backend with a three-class hint
-  proposes four contexts.
-* **Discovery:** a mock PACS answering SERIES and IMAGE C-FINDs with
-  `SOPClassUID` yields the distinct classes; answers without it yield `None`
-  and the retrieve uses the fallback.
-* **Cache:** two retrieves in the same series issue one discovery; ten
-  concurrent ones issue one; a retrieve ending in `SubOperationsFailed` drops
-  the entry.
+  proposes four contexts, and no recovery runs when it reports a failure.
+* **Final status parsing:** failed counts are read from `0xB000`, `0xA702` and
+  `0xC000` final responses, with and without a trailing identifier.
+* **Recovery:** the gateway's own SCP with an archive backend serves as the
+  PACS (it counts no-context sub-operations as failed). A series holding one
+  instance of a class outside the base list, retrieved through the DIMSE
+  backend, arrives complete after one inventory and one second C-GET; the
+  same retrieve again proposes the learned class and runs no recovery.
+* **Genuine failure:** a class that was proposed but whose sub-operation fails
+  runs the inventory, no second C-GET, and reports `SubOperationsFailed`.
+* **No SOPClassUID in the inventory:** today's error, one warning.
+* **UID list refused:** a mock PACS failing a multi-UID identifier gets one
+  C-GET per missing instance.
 * **Ceiling:** a mock PACS that refuses any A-ASSOCIATE-RQ with more than N
   contexts still serves a retrieve whose classes fit N.
-* **Split:** a study resolving to more than 127 classes is retrieved per series
-  and arrives complete.
+* **Persistence:** a learned class survives a restart; entries of another
+  backend identity are not loaded; a corrupt file starts empty with a warning
+  and is rewritten on the next change; Forget removes the entry from memory
+  and file.
+* **Tab API:** `/api/sop-classes` lists a learned class, a context refused to
+  a test SCU, and a C-GET sub-operation the requester offered no context for;
+  Forget without a session or CSRF token is refused.
 
 ## Verification
 
@@ -264,42 +421,67 @@ Against the local archive with the relays used on 2026-09-13:
   the 17-class figure (p50 ≈ 0.11 ms).
 * getscu study C-GET of the MMRO PET/CT study through the DIMSE→DIMSE relay:
   387/387 instances.
-* WADO-RS study retrieve through the DICOMweb→DIMSE relay: `source=discovered`,
-  then `cached` for per-instance retrieves of the same series; 387 parts with
-  closing boundary.
-* The second archive with the hard-coded context set: a retrieve through the
-  gateway that fails today completes.
+* WADO-RS study retrieve through the DICOMweb→DIMSE relay: `source=base`,
+  387 parts with closing boundary, no recovery.
+* A scratch archive with plan 15's `extra_sop_classes` holding a
+  private-class instance: WADO-RS through a DICOMweb→DIMSE relay recovers it
+  once, the next retrieve proposes it up front — also after the relay has
+  restarted — and the tab lists it.
+* The second archive as C-GET requester against the gateway: with plan 15 every
+  class on its list is accepted; instances of classes its list lacks appear
+  under *Not offered by the requester*, and nothing else is missing.
 
-## Open questions for Christof
+## Decisions taken (2026-09-15)
 
-1. **Which direction hits the ceiling at the second archive?** When it is the
-   *requester* (its C-GET SCU proposes its fixed set to the gateway), §2a makes
-   the gateway follow that set and plan 15 decides whether the gateway accepts
-   all of it. When it is the *PACS behind the gateway*, §2b/§3 keep the
-   gateway's proposal small. The design covers both; the answer decides which
-   verification matters and whether plan 15 has to land first.
-2. **Discovery cost.** On loopback a C-FIND round costs 1–7 ms; over a WAN it is
-   several round trips per new series. Acceptable, or should discovery be
-   switchable per backend (`[dimse_client] discover_sop_classes = true`)?
-3. **Cache TTL and size** — 60 s / 1024 series as defaults, not configurable?
-4. **Transfer syntaxes from the requester.** With §2a the gateway also knows
-   which transfer syntax the requester accepted per class and could propose
-   that first, avoiding a transcode at the relay. RT classes would stay
-   Implicit-only. In scope, or a follow-up?
+* **The second archive is the requester.** It proposes one static list for
+  C-GET and the same list for C-STORE. Plan 15 (acceptance) and §2a cover it;
+  §8's *Not offered by the requester* shows its gaps.
+* **Learned classes are persisted** (§4) **and have their own dashboard tab**
+  (§8).
+* **No completeness check for now.** A PACS that skips unproposed instances
+  and still reports success is not detected. An optional inventory after every
+  base-list retrieve can be added later.
+
+## Open question for Christof
+
+**Transfer syntaxes from the requester.** The gateway proposes every non-RT
+class to the PACS as Explicit VR LE first, then Implicit, whatever the
+requester accepted. When the two disagree, the same data is converted twice: a
+PACS that stores Implicit converts to Explicit because the gateway asked for
+that first, and the relay converts back because the requester accepted only
+Implicit. That is what happened to RT objects before 2026-09-13 (RTSTRUCT
+7.5 MB, ~700 ms at the archive), fixed then for RT classes alone. With §2a the
+gateway knows the transfer syntax the requester accepted per class and could
+propose that one first: the data is then converted at most once, at the PACS,
+and the relay forwards it unchanged. It pays off only for requesters whose
+choice differs from Explicit-first. In scope, or a follow-up?
 
 ## Rejected alternatives
 
-**Keep the static list and just cap it.** Stays at ~90 contexts for every
-retrieve, pays the setup cost per image, and still fails the moment a class
-outside the list is needed — the problem this plan exists to remove.
+**Discover the classes before every retrieve** (this plan's first revision).
+A C-FIND round per new series on every retrieve, plus a cache with TTL,
+single-flight and invalidation to make that affordable — paid by every
+retrieve to serve the rare one with an unlisted class.
+
+**Keep the static list and only cap it.** Stays at ~90 contexts for every
+retrieve and still loses any class outside the list. The hybrid keeps the
+list as its base and adds what the list lacks.
 
 **Ask for `SOPClassesInStudy (0008,0062)` once per study.** One query instead
 of one per series, but the key is optional and the local archive does not
 return it; the code would need the per-series path anyway.
 
-**Renegotiate after a failed sub-operation.** Presentation contexts are fixed
-for the life of an association; a C-GET cannot add a context mid-transfer, and
-repeating the C-GET on a new association re-sends what already arrived.
+**Repeat the whole C-GET after a failure.** Presentation contexts are fixed
+for the life of an association, and a repeated C-GET re-sends what already
+arrived. §3 asks only for the missing instances, on an association proposing
+only their classes.
+
+**Rely on the Failed SOP Instance UID List.** Not every PACS sends it, and it
+has no SOP Class, so the second association could not be built from it.
+
+**Split a study C-GET per series beyond 127 classes.** Not needed any more:
+the requester's classes and the base list fit by construction, and recovery
+splits its own associations by class.
 
 **Use C-MOVE instead of C-GET.** The PACS then proposes its own contexts to the
 gateway's promiscuous sub-SCP, so no list is needed on the gateway's side. It
