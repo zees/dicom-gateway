@@ -424,6 +424,7 @@ async fn dimse_backend_retrieve_streams_during_cget() {
             retrieve_method: RetrieveMethod::CGet,
             move_aet: None,
             move_port: None,
+            extra_sop_classes: Vec::new(),
         }),
         semaphore: Arc::new(Semaphore::new(1)),
     };
@@ -532,6 +533,7 @@ async fn dimse_backend_store_batch_uses_one_association() {
             retrieve_method: RetrieveMethod::CGet,
             move_aet: None,
             move_port: None,
+            extra_sop_classes: Vec::new(),
         }),
         semaphore: Arc::new(Semaphore::new(1)),
     };

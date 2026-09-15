@@ -36,13 +36,17 @@ The gateway supports transcoding between Implicit VR Little Endian and Explicit 
 
 ### 5.2.5.2 SCP of the Storage SOP Classes
 
-The **DICOM-GATEWAY-SCP** accepts C-STORE-RQ for all Storage SOP classes listed in 9. The received dataset is forwarded to the configured backend:
+The **DICOM-GATEWAY-SCP** accepts C-STORE-RQ for all Storage SOP classes listed in 9. The accepted set is configurable: `[frontend.scp] extra_sop_classes` adds further SOP Classes, typically private (vendor) storage classes, and `accept_unknown_sop_classes = true` accepts any proposed abstract syntax. The received dataset is forwarded to the configured backend regardless of its SOP Class:
 
 - **DICOMWeb backend:** forwarded via STOW-RS `POST {base_url}/studies`.
 - **DIMSE SCU backend:** forwarded via C-STORE-RQ to the configured PACS.
 - **Local Archive:** stored to `{archive.dir}/{StudyUID}/{SeriesUID}/{SOPUID}.dcm` and indexed in SQLite.
 
 The C-STORE-RSP is sent before transfer recording bookkeeping completes (the peer is not blocked waiting for side-effects).
+
+The same accepted set governs C-GET retrieval: the storage presentation contexts a C-GET SCU proposes for its sub-operations are negotiated against it, so an instance of a SOP Class the gateway did not accept cannot be returned on that association and is counted as a failed sub-operation.
+
+When `accept_unknown_sop_classes` is enabled, services the gateway does not implement are refused after negotiation rather than during it: a C-FIND, C-GET or C-MOVE request on a Query/Retrieve information model other than Patient Root or Study Root (for example Modality Worklist) is answered with status 0122H (SOP Class not supported), and any DIMSE-N request (for example MPPS or Storage Commitment) causes an A-ABORT.
 
 ## 5.2.6 Storage Commitment Service
 

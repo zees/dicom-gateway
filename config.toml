@@ -1,4 +1,9 @@
-[scp]
+[frontend]
+mode = "both"
+#mode = "dicom_web"
+#mode = "dimse"
+
+[frontend.scp]
 # AE title this gateway advertises
 ae_title = "DICOM-GATEWAY"
 # Listen address
@@ -8,11 +13,12 @@ port = 11112
 # Maximum PDU size in bytes (0 = use default)
 max_pdu_length = 4194304
 max_associations = 200
-
-[frontend]
-mode = "both"
-#mode = "dicom_web"
-#mode = "dimse"
+# Private/vendor storage SOP Class UIDs to accept on top of the built-in set.
+#extra_sop_classes = ["1.2.826.0.1.3680043.2.1234.5.1"]
+# Accept any abstract syntax a peer proposes, listed or not. Services the
+# gateway does not implement are then refused per request (status 0122H, or an
+# A-ABORT for DIMSE-N) instead of at negotiation.
+#accept_unknown_sop_classes = false
 
 [frontend.dicomweb]
 bind_addr = "0.0.0.0:5136"

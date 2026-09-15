@@ -355,6 +355,15 @@ pub struct ScpConfig {
     /// timeout. Default: 300.
     #[serde(default = "default_scp_idle_timeout_secs")]
     pub idle_timeout_secs: u64,
+    /// Abstract syntaxes accepted on top of the built-in set — typically
+    /// private (vendor) storage SOP Class UIDs.
+    #[serde(default)]
+    pub extra_sop_classes: Vec<String>,
+    /// Accept every abstract syntax a peer proposes, listed or not. Services
+    /// the gateway does not implement are then refused at DIMSE level instead
+    /// of at negotiation. Default: false.
+    #[serde(default)]
+    pub accept_unknown_sop_classes: bool,
 }
 
 impl Default for ScpConfig {
@@ -367,6 +376,8 @@ impl Default for ScpConfig {
             max_associations: default_max_associations(),
             max_associations_per_peer: None,
             idle_timeout_secs: default_scp_idle_timeout_secs(),
+            extra_sop_classes: Vec::new(),
+            accept_unknown_sop_classes: false,
         }
     }
 }
@@ -567,6 +578,10 @@ pub struct DimseClientConfig {
     /// TCP port on which the local C-MOVE listener binds (`0.0.0.0:<port>`).
     /// Optional when `move_aet` encodes the port via the `RET<port>` convention.
     pub move_port: Option<u16>,
+    /// Private (vendor) storage SOP Class UIDs to propose on outbound
+    /// associations to the PACS, on top of the built-in set.
+    #[serde(default)]
+    pub extra_sop_classes: Vec<String>,
 }
 
 impl DimseClientConfig {
@@ -1058,7 +1073,23 @@ pub fn load(path: &Path) -> Result<Config> {
     Ok(config)
 }
 
+/// Whether `uid` is syntactically a DICOM UID: at most 64 characters of
+/// dot-separated numeric components, none empty.
+fn is_valid_uid(uid: &str) -> bool {
+    !uid.is_empty()
+        && uid.len() <= 64
+        && uid.split('.').all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+}
+
 pub fn validate(config: &Config) -> Result<()> {
+    let extra_lists = std::iter::once(("frontend.scp", &config.frontend.scp.extra_sop_classes))
+        .chain(config.dimse_client.as_ref().map(|dc| ("dimse_client", &dc.extra_sop_classes)));
+    for (section, uids) in extra_lists {
+        if let Some(bad) = uids.iter().find(|uid| !is_valid_uid(uid.trim())) {
+            return Err(anyhow!("[{section}] extra_sop_classes: {bad:?} is not a valid UID"));
+        }
+    }
+
     if config.fhir.is_some() && config.backend.mode != BackendMode::Archive {
         return Err(anyhow!(
             "[fhir] requires backend.mode = \"archive\""
@@ -1548,6 +1579,25 @@ bind_addr = \"0.0.0.0:8080\"
         let fe = cfg.frontend.dicomweb.unwrap();
         assert_eq!(fe.max_concurrent_requests, 100);
         assert_eq!(fe.per_client_cap(), Some(PeerCap::Elastic { total: 100 }));
+    }
+
+    #[test]
+    fn private_sop_class_keys_default_off_and_their_uids_are_checked() {
+        let cfg = parse("");
+        assert!(cfg.frontend.scp.extra_sop_classes.is_empty());
+        assert!(!cfg.frontend.scp.accept_unknown_sop_classes);
+
+        let cfg = parse("[frontend.scp]
+extra_sop_classes = [\"1.2.826.0.1.3680043.2.1234.5.1\"]
+accept_unknown_sop_classes = true
+");
+        assert_eq!(cfg.frontend.scp.extra_sop_classes, ["1.2.826.0.1.3680043.2.1234.5.1"]);
+        assert!(cfg.frontend.scp.accept_unknown_sop_classes);
+
+        assert!(is_valid_uid("1.2.826.0.1.3680043.2.1234.5.1"));
+        for bad in ["", "1..2", ".1.2", "1.2.", "1.2.x", "1.2 3", "1".repeat(65).as_str()] {
+            assert!(!is_valid_uid(bad), "{bad:?}");
+        }
     }
 
     #[test]

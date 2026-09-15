@@ -34,7 +34,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::{
     backend::Backend,
-    config::{BackendMode, Config},
+    config::{BackendMode, Config, ScpConfig},
     dimse::auth::GatewayAccessControl,
     limits::PeerSlot,
     perf::{AssocMeter, AssocOutcome, OpKind, OpMeter},
@@ -43,10 +43,10 @@ use crate::{
 };
 use crate::dimse::{
     build_cfind_rsp_command, build_cget_rsp_command, build_cmove_rsp_command,
-    build_cstore_rsp_command,
-    EXPLICIT_VR_LE, IMPLICIT_VR_LE,
+    build_cstore_rsp_command, is_supported_qr_model,
+    C_CANCEL_RQ, EXPLICIT_VR_LE, IMPLICIT_VR_LE,
     PATIENT_ROOT_FIND, PATIENT_ROOT_GET, PATIENT_ROOT_MOVE,
-    STATUS_FAILURE_CANNOT_UNDERSTAND, STATUS_SUCCESS,
+    STATUS_FAILURE_CANNOT_UNDERSTAND, STATUS_SOP_CLASS_NOT_SUPPORTED, STATUS_SUCCESS,
     STORAGE_SOP_CLASSES,
     STUDY_ROOT_FIND, STUDY_ROOT_GET, STUDY_ROOT_MOVE,
     VERIFICATION_SOP_CLASS,
@@ -140,6 +140,13 @@ pub async fn handle_connection(
     for sop in STORAGE_SOP_CLASSES {
         opts = opts.with_abstract_syntax(*sop);
     }
+    for sop in &config.frontend.scp.extra_sop_classes {
+        opts = opts.with_abstract_syntax(sop.trim());
+    }
+    // `false` is dicom-ul's default too; set either way so the policy is
+    // visible here. Q/R models and DIMSE commands the gateway does not
+    // implement are refused in the receive loop instead.
+    opts = opts.promiscuous(config.frontend.scp.accept_unknown_sop_classes);
 
     if let Some(tls) = tls_config {
         let assoc = tokio::task::block_in_place(|| {
@@ -237,8 +244,17 @@ where
     for pc in assoc.presentation_contexts() {
         use dicom_ul::pdu::PresentationContextResultReason;
         if pc.reason == PresentationContextResultReason::Acceptance {
-            debug!(ctx_id = pc.id, abstract_syntax = %pc.abstract_syntax,
-                   transfer_syntax = %pc.transfer_syntax, "Presentation context accepted");
+            if config.frontend.scp.accept_unknown_sop_classes
+                && !is_listed_abstract_syntax(&pc.abstract_syntax, &config.frontend.scp)
+            {
+                // What promiscuous acceptance let through — the UIDs an
+                // operator would pin into `extra_sop_classes`.
+                info!(peer = %peer, ctx_id = pc.id, abstract_syntax = %pc.abstract_syntax,
+                      "Accepted unlisted abstract syntax {}", pc.abstract_syntax);
+            } else {
+                debug!(ctx_id = pc.id, abstract_syntax = %pc.abstract_syntax,
+                       transfer_syntax = %pc.transfer_syntax, "Presentation context accepted");
+            }
         } else {
             debug!(ctx_id = pc.id, abstract_syntax = %pc.abstract_syntax,
                    reason = ?pc.reason, "Presentation context rejected");
@@ -294,6 +310,14 @@ where
             AssocMessage::CFind { cmd, id_bytes, ctx_id, ts_uid } => {
                 debug!(msg_id = cmd.message_id, sop_class = %cmd.affected_sop_class,
                        ctx_id, ts = %ts_uid, "C-FIND-RQ received");
+                if !is_supported_qr_model(&cmd.affected_sop_class) {
+                    let rsp = build_cfind_rsp_command(
+                        &cmd.affected_sop_class, cmd.message_id, STATUS_SOP_CLASS_NOT_SUPPORTED, false,
+                    );
+                    refuse_unsupported_model(&mut assoc, ctx_id, &cmd.affected_sop_class, rsp, &meter);
+                    assoc_meter.record(&meter, OpKind::CFind, STATUS_SOP_CLASS_NOT_SUPPORTED);
+                    continue;
+                }
                 guard.set_op(ScpOp::CFind);
                 let status = match handle_cfind(
                     &mut assoc, &cmd, &id_bytes, ctx_id, &ts_uid, backend, token.as_deref(), &meter,
@@ -315,6 +339,14 @@ where
             AssocMessage::CGet { cmd, id_bytes, ctx_id, ts_uid } => {
                 debug!(msg_id = cmd.message_id, sop_class = %cmd.affected_sop_class,
                        ctx_id, ts = %ts_uid, "C-GET-RQ received");
+                if !is_supported_qr_model(&cmd.affected_sop_class) {
+                    let rsp = build_cget_rsp_command(
+                        &cmd.affected_sop_class, cmd.message_id, STATUS_SOP_CLASS_NOT_SUPPORTED, 0, 0, 0, 0,
+                    );
+                    refuse_unsupported_model(&mut assoc, ctx_id, &cmd.affected_sop_class, rsp, &meter);
+                    assoc_meter.record(&meter, OpKind::CGet, STATUS_SOP_CLASS_NOT_SUPPORTED);
+                    continue;
+                }
                 guard.set_op(ScpOp::CGet);
                 let (peer_addr, peer_aet) = guard.peer_info();
                 let status = match handle_cget(
@@ -338,6 +370,14 @@ where
             AssocMessage::CMove { cmd, id_bytes, ctx_id, ts_uid } => {
                 debug!(msg_id = cmd.message_id, sop_class = %cmd.affected_sop_class,
                        destination = %cmd.move_destination, ctx_id, ts = %ts_uid, "C-MOVE-RQ received");
+                if !is_supported_qr_model(&cmd.affected_sop_class) {
+                    let rsp = build_cmove_rsp_command(
+                        &cmd.affected_sop_class, cmd.message_id, STATUS_SOP_CLASS_NOT_SUPPORTED, 0, 0, 0, 0,
+                    );
+                    refuse_unsupported_model(&mut assoc, ctx_id, &cmd.affected_sop_class, rsp, &meter);
+                    assoc_meter.record(&meter, OpKind::CMove, STATUS_SOP_CLASS_NOT_SUPPORTED);
+                    continue;
+                }
                 guard.set_op(ScpOp::CMove);
                 let status = match handle_cmove(
                     &mut assoc, &cmd, &id_bytes, ctx_id, &ts_uid, backend, config, &peer_ip,
@@ -451,13 +491,52 @@ where
                 assoc_meter.set_outcome(AssocOutcome::PeerAborted);
                 break;
             }
+            AssocMessage::Unknown(C_CANCEL_RQ) => {
+                // Arrived after the operation it cancels had already finished;
+                // PS3.7 has the SCP ignore it.
+                debug!(peer = %peer, "C-CANCEL-RQ for no pending operation; ignoring");
+            }
             AssocMessage::Unknown(field) => {
-                warn!(command_field = field, "Unsupported DIMSE command; ignoring");
+                // DIMSE-N (MPPS, Storage Commitment, …) and anything else the
+                // gateway does not implement. Silence would leave the peer
+                // blocked until its read timeout; an abort is immediate.
+                warn!(peer = %peer, command_field = %format!("{field:04X}H"),
+                      "Unsupported DIMSE command; aborting association");
+                assoc_meter.set_outcome(AssocOutcome::Aborted);
+                let _ = tokio::task::block_in_place(|| assoc.abort());
+                break;
             }
         }
     }
 
     Ok(())
+}
+
+/// Whether `uid` is on the SCP's own list — the built-in abstract syntaxes plus
+/// `extra_sop_classes` — rather than accepted only by `accept_unknown_sop_classes`.
+fn is_listed_abstract_syntax(uid: &str, scp: &ScpConfig) -> bool {
+    uid == VERIFICATION_SOP_CLASS
+        || is_supported_qr_model(uid)
+        || STORAGE_SOP_CLASSES.contains(&uid)
+        || scp.extra_sop_classes.iter().any(|s| s.trim() == uid)
+}
+
+/// Answer a C-FIND/C-GET/C-MOVE on an information model the SCP does not
+/// implement (e.g. Modality Worklist) with the prepared 0122H response.
+fn refuse_unsupported_model<S>(
+    assoc: &mut ServerAssociation<S>,
+    ctx_id: u8,
+    sop_class: &str,
+    rsp: Vec<u8>,
+    meter: &OpMeter,
+) where
+    S: Read + Write + CloseSocket + Send + 'static,
+    ServerAssociation<S>: SyncAssociation<S>,
+{
+    warn!(sop_class, "Query/Retrieve request on an unsupported information model; refusing");
+    if let Err(e) = tokio::task::block_in_place(|| meter.delivery(|| send_command(assoc, ctx_id, rsp))) {
+        warn!(error = %e, "Failed to send SOP-class-not-supported response");
+    }
 }
 
 // ── Connection rejection ──────────────────────────────────────────────────────
@@ -514,11 +593,12 @@ mod tests {
     use crate::config::Config;
     use crate::dimse::{
         DimseCommand,
-        STATUS_SUCCESS,
-        STUDY_ROOT_FIND,
+        C_CANCEL_RQ, C_FIND_RQ, C_FIND_RSP,
+        STATUS_SOP_CLASS_NOT_SUPPORTED, STATUS_SUCCESS,
+        STUDY_ROOT_FIND, STUDY_ROOT_GET, VERIFICATION_SOP_CLASS,
     };
     use crate::dimse::scu::cfind::{execute_cfind, find_study_root_pc};
-    use crate::dimse::scu::cget::{execute_cget, find_study_root_get_pc};
+    use crate::dimse::scu::cget::{execute_cget, execute_cget_with, find_study_root_get_pc};
     use crate::dimse::scu::client::{
         establish_association, establish_association_cget, establish_association_echo,
         establish_association_cstore, IMPLICIT_VR_LE, STUDY_ROOT_MOVE,
@@ -594,6 +674,7 @@ mod tests {
             retrieve_method: RetrieveMethod::CGet,
             move_aet: None,
             move_port: None,
+            extra_sop_classes: Vec::new(),
         }
     }
 
@@ -1283,5 +1364,320 @@ mod tests {
             scp_confirmed,
             "acceptor must confirm the proposed Storage SCP role in the Association-AC",
         );
+    }
+
+    // ── Private SOP classes ──────────────────────────────────────────────────────
+
+    const PRIVATE_STORAGE: &str = "1.2.826.0.1.3680043.2.1234.5.1";
+    const MODALITY_WORKLIST_FIND: &str = "1.2.840.10008.5.1.4.31";
+    const MPPS: &str = "1.2.840.10008.3.1.2.3.3";
+    const N_CREATE_RQ: u16 = 0x0140;
+
+    fn config_accepting(extra: &[&str], accept_unknown: bool) -> Config {
+        let mut cfg = test_config();
+        cfg.frontend.scp.extra_sop_classes = extra.iter().map(|s| s.to_string()).collect();
+        cfg.frontend.scp.accept_unknown_sop_classes = accept_unknown;
+        cfg
+    }
+
+    /// Accept one connection on `listener` and run it to completion.
+    async fn serve_one(listener: TcpListener, cfg: &Config, backend: &Backend) {
+        let stream = tokio::task::spawn_blocking(move || listener.accept().unwrap().0)
+            .await.unwrap();
+        let gateway = test_gateway();
+        let guard = gateway.register_scp_assoc("127.0.0.1:0".to_string());
+        handle_connection(stream, cfg, backend, None, guard, Admission::default()).await.unwrap();
+    }
+
+    /// A DIMSE command set with an arbitrary command field.
+    fn command_set(command_field: u16, sop_class: &str, message_id: u16, has_dataset: bool) -> Vec<u8> {
+        fn element(element: u16, value: &[u8]) -> Vec<u8> {
+            let mut out = vec![0, 0];
+            out.extend(element.to_le_bytes());
+            out.extend((value.len() as u32).to_le_bytes());
+            out.extend(value);
+            out
+        }
+        let mut uid = sop_class.as_bytes().to_vec();
+        if uid.len() % 2 == 1 {
+            uid.push(0);
+        }
+        let dataset_type: u16 = if has_dataset { 0x0000 } else { 0x0101 };
+        let mut tail = element(0x0002, &uid);
+        tail.extend(element(0x0100, &command_field.to_le_bytes()));
+        tail.extend(element(0x0110, &message_id.to_le_bytes()));
+        tail.extend(element(0x0800, &dataset_type.to_le_bytes()));
+        let mut out = element(0x0000, &(tail.len() as u32).to_le_bytes());
+        out.extend(tail);
+        out
+    }
+
+    fn pc_for(assoc: &dicom_ul::ClientAssociation<std::net::TcpStream>, sop_class: &str) -> u8 {
+        assoc.presentation_contexts().iter()
+            .find(|pc| pc.abstract_syntax == sop_class)
+            .map(|pc| pc.id)
+            .unwrap()
+    }
+
+    /// Propose `sop_class` next to Verification — so the association
+    /// establishes either way — and report whether it was accepted.
+    async fn proposal_is_accepted(cfg: Config, sop_class: &'static str) -> bool {
+        use dicom_ul::pdu::PresentationContextResultReason;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let scu = std::thread::spawn(move || {
+            let assoc = ClientAssociationOptions::new()
+                .calling_ae_title("TEST-SCU")
+                .called_ae_title("GATEWAY")
+                .with_presentation_context(VERIFICATION_SOP_CLASS, vec![IMPLICIT_VR_LE])
+                .with_presentation_context(sop_class, vec![IMPLICIT_VR_LE])
+                .establish(format!("127.0.0.1:{port}"))
+                .unwrap();
+            let accepted = assoc.presentation_contexts().iter().any(|pc| {
+                pc.abstract_syntax == sop_class && pc.reason == PresentationContextResultReason::Acceptance
+            });
+            let _ = assoc.release();
+            accepted
+        });
+        let (backend, _) = test_backend(true, vec![], false, vec![]);
+        serve_one(listener, &cfg, &backend).await;
+        scu.join().unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_private_storage_class_is_refused_by_default() {
+        assert!(!proposal_is_accepted(test_config(), PRIVATE_STORAGE).await);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unlisted_private_class_is_accepted_when_unknown_classes_are() {
+        assert!(proposal_is_accepted(config_accepting(&[], true), PRIVATE_STORAGE).await);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_listed_private_class_is_stored_with_its_uid_intact() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let scu = std::thread::spawn(move || {
+            let pairs = [(PRIVATE_STORAGE.to_string(), IMPLICIT_VR_LE.to_string())];
+            let mut assoc = establish_association_cstore(&scu_cfg(port), &pairs, None).unwrap();
+            let pc_id = find_pc_for_abstract_syntax(&assoc, PRIVATE_STORAGE).expect("context accepted");
+            execute_cstore(&mut assoc, pc_id, PRIVATE_STORAGE, "1.2.3.4.5", vec![0u8; 4].into(), 1, None)
+                .unwrap();
+            assoc.release().unwrap();
+        });
+        let (backend, store_calls) = test_backend(true, vec![], false, vec![]);
+        serve_one(listener, &config_accepting(&[PRIVATE_STORAGE], false), &backend).await;
+        scu.join().unwrap();
+
+        let calls = store_calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].sop_class_uid, PRIVATE_STORAGE);
+    }
+
+    fn private_instance_bytes() -> Vec<u8> {
+        use dicom_core::{DataElement, PrimitiveValue, Tag, VR};
+        use dicom_transfer_syntax_registry::entries::IMPLICIT_VR_LITTLE_ENDIAN;
+
+        let mut obj = InMemDicomObject::new_empty();
+        for (tag, value) in [
+            (Tag(0x0008, 0x0016), PRIVATE_STORAGE),
+            (Tag(0x0008, 0x0018), "1.2.3.4.5"),
+            (Tag(0x0020, 0x000D), "1.2.3"),
+            (Tag(0x0020, 0x000E), "1.2.3.4"),
+        ] {
+            obj.put(DataElement::new(tag, VR::UI, PrimitiveValue::from(value)));
+        }
+        let mut bytes = Vec::new();
+        obj.write_dataset_with_ts(&mut bytes, &IMPLICIT_VR_LITTLE_ENDIAN.erased()).unwrap();
+        bytes
+    }
+
+    /// C-GET study 1.2.3, proposing the private class with the SCP role.
+    /// Returns the instances received and the operation's outcome.
+    fn cget_private_study(port: u16) -> (usize, crate::error::Result<u16>) {
+        let mut assoc = ClientAssociationOptions::new()
+            .calling_ae_title("TEST-SCU")
+            .called_ae_title("GATEWAY")
+            .with_presentation_context(STUDY_ROOT_GET, vec![IMPLICIT_VR_LE])
+            .with_presentation_context(PRIVATE_STORAGE, vec![IMPLICIT_VR_LE])
+            .with_role_selection(PRIVATE_STORAGE, false, true)
+            .establish(format!("127.0.0.1:{port}"))
+            .unwrap();
+        let pc_id = find_study_root_get_pc(&assoc).unwrap();
+        let id = encode_identifier_dataset(&[
+            (0x0008, 0x0052, encode_str("STUDY")),
+            (0x0020, 0x000D, encode_uid("1.2.3")),
+        ]);
+        let mut received = 0;
+        let outcome = execute_cget_with(&mut assoc, pc_id, 1, id, &mut |result| {
+            assert_eq!(result.sop_class_uid, PRIVATE_STORAGE);
+            received += 1;
+            true
+        });
+        let _ = assoc.release();
+        (received, outcome)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_private_class_round_trips_through_the_archive_only_when_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_path_buf();
+        let store = tokio::task::spawn_blocking(move || crate::archive::ArchiveStore::open(path))
+            .await.unwrap().unwrap();
+        let backend = Backend::LocalArchive(Arc::new(store));
+        let listed = config_accepting(&[PRIVATE_STORAGE], false);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let scu = std::thread::spawn(move || {
+            let pairs = [(PRIVATE_STORAGE.to_string(), IMPLICIT_VR_LE.to_string())];
+            let mut assoc = establish_association_cstore(&scu_cfg(port), &pairs, None).unwrap();
+            let pc_id = find_pc_for_abstract_syntax(&assoc, PRIVATE_STORAGE).unwrap();
+            execute_cstore(&mut assoc, pc_id, PRIVATE_STORAGE, "1.2.3.4.5", private_instance_bytes().into(), 1, None)
+                .unwrap();
+            assoc.release().unwrap();
+        });
+        serve_one(listener, &listed, &backend).await;
+        scu.join().unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let scu = std::thread::spawn(move || cget_private_study(port));
+        serve_one(listener, &listed, &backend).await;
+        let (received, outcome) = scu.join().unwrap();
+        assert_eq!(received, 1);
+        assert!(matches!(outcome, Ok(0)), "{outcome:?}");
+
+        // Not listed: the requester's storage context is refused, so the one
+        // sub-operation fails and the C-GET as a whole does.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let scu = std::thread::spawn(move || cget_private_study(port));
+        serve_one(listener, &test_config(), &backend).await;
+        let (received, outcome) = scu.join().unwrap();
+        assert_eq!(received, 0);
+        assert!(
+            matches!(outcome, Err(crate::error::GatewayError::DimseStatus(0xC000))),
+            "{outcome:?}",
+        );
+    }
+
+    /// Regression guard: `handle_cfind` never looks at the SOP class, so a
+    /// worklist query used to be answered with study matches.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_worklist_query_is_refused_without_matches() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let scu = std::thread::spawn(move || {
+            let mut assoc = ClientAssociationOptions::new()
+                .calling_ae_title("TEST-SCU")
+                .called_ae_title("GATEWAY")
+                .with_presentation_context(MODALITY_WORKLIST_FIND, vec![IMPLICIT_VR_LE])
+                .establish(format!("127.0.0.1:{port}"))
+                .unwrap();
+            let pc_id = pc_for(&assoc, MODALITY_WORKLIST_FIND);
+            let id = encode_identifier_dataset(&[(0x0010, 0x0010, encode_str(""))]);
+            assoc.send(&Pdu::PData { data: vec![
+                PDataValue {
+                    presentation_context_id: pc_id,
+                    value_type: PDataValueType::Command,
+                    is_last: true,
+                    data: command_set(C_FIND_RQ, MODALITY_WORKLIST_FIND, 1, true),
+                },
+                PDataValue { presentation_context_id: pc_id, value_type: PDataValueType::Data, is_last: true, data: id },
+            ]}).unwrap();
+            let Ok(Pdu::PData { data }) = assoc.receive() else { panic!("expected a response") };
+            let cmd_bytes = data.into_iter().find(|v| v.value_type == PDataValueType::Command).unwrap().data;
+            let cmd = DimseCommand::parse(&cmd_bytes).unwrap();
+            let _ = assoc.release();
+            (cmd.command_field, cmd.status)
+        });
+        // A match the backend would happily return.
+        let (backend, _) = test_backend(true, vec![InMemDicomObject::new_empty()], false, vec![]);
+        serve_one(listener, &config_accepting(&[], true), &backend).await;
+        assert_eq!(scu.join().unwrap(), (C_FIND_RSP, STATUS_SOP_CLASS_NOT_SUPPORTED));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dimse_n_request_aborts_the_association_instead_of_hanging() {
+        use std::time::{Duration, Instant};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let scu = std::thread::spawn(move || {
+            let mut assoc = ClientAssociationOptions::new()
+                .calling_ae_title("TEST-SCU")
+                .called_ae_title("GATEWAY")
+                .with_presentation_context(MPPS, vec![IMPLICIT_VR_LE])
+                .read_timeout(Duration::from_secs(30))
+                .establish(format!("127.0.0.1:{port}"))
+                .unwrap();
+            let pc_id = pc_for(&assoc, MPPS);
+            assoc.send(&Pdu::PData { data: vec![PDataValue {
+                presentation_context_id: pc_id,
+                value_type: PDataValueType::Command,
+                is_last: true,
+                data: command_set(N_CREATE_RQ, MPPS, 1, false),
+            }]}).unwrap();
+            let started = Instant::now();
+            let reply = assoc.receive();
+            (started.elapsed(), matches!(reply, Ok(Pdu::PData { .. })))
+        });
+        let (backend, _) = test_backend(true, vec![], false, vec![]);
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            serve_one(listener, &config_accepting(&[], true), &backend),
+        )
+        .await
+        .expect("the handler must not wait on the peer");
+        let (elapsed, got_response) = scu.join().unwrap();
+        assert!(!got_response, "no N-RSP is synthesised");
+        assert!(elapsed < Duration::from_secs(10), "the peer saw the abort, not its read timeout");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_late_c_cancel_is_ignored() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let scu = std::thread::spawn(move || {
+            let mut assoc = establish_association_echo(&scu_cfg(port), None).unwrap();
+            let pc_id = pc_for(&assoc, VERIFICATION_SOP_CLASS);
+            assoc.send(&Pdu::PData { data: vec![PDataValue {
+                presentation_context_id: pc_id,
+                value_type: PDataValueType::Command,
+                is_last: true,
+                data: command_set(C_CANCEL_RQ, "", 7, false),
+            }]}).unwrap();
+            execute_cecho(&mut assoc, 2).unwrap();
+            assoc.release().unwrap();
+        });
+        let (backend, _) = test_backend(true, vec![], false, vec![]);
+        serve_one(listener, &test_config(), &backend).await;
+        scu.join().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_scp_role_is_confirmed_for_a_private_class() {
+        use dicom_ul::association::Association;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let scu = std::thread::spawn(move || {
+            let assoc = ClientAssociationOptions::new()
+                .calling_ae_title("TEST-SCU")
+                .called_ae_title("GATEWAY")
+                .with_presentation_context(PRIVATE_STORAGE, vec![IMPLICIT_VR_LE])
+                .with_role_selection(PRIVATE_STORAGE, false, true)
+                .establish(format!("127.0.0.1:{port}"))
+                .unwrap();
+            let scp_confirmed = assoc.requestor_roles_for(PRIVATE_STORAGE).scp;
+            let _ = assoc.release();
+            scp_confirmed
+        });
+        let (backend, _) = test_backend(true, vec![], false, vec![]);
+        serve_one(listener, &config_accepting(&[PRIVATE_STORAGE], false), &backend).await;
+        assert!(scu.join().unwrap(), "the Storage SCP role must be confirmed for a private class");
     }
 }

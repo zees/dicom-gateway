@@ -293,6 +293,17 @@ pub(super) fn show_dimse_client(ui: &mut egui::Ui, dc: &mut DimseClientEdit) -> 
             ui.text_edit_singleline(&mut dc.move_port);
             ui.end_row();
         }
+        ui.label("Extra SOP classes");
+        ui.add(
+            egui::TextEdit::multiline(&mut dc.extra_sop_classes)
+                .desired_rows(2)
+                .hint_text("one UID per line"),
+        )
+        .on_hover_text(
+            "Private (vendor) storage SOP Class UIDs to propose to the PACS on top of \
+             the built-in set.",
+        );
+        ui.end_row();
         ui.label("Use TLS");
         ui.checkbox(&mut dc.use_tls, "DICOM-TLS");
         ui.end_row();

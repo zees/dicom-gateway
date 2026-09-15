@@ -558,6 +558,7 @@ body.centered {
 
 .field input[type="text"],
 .field input[type="password"],
+.field textarea,
 .field select {
   font: inherit;
   font-size: 13px;

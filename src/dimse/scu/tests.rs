@@ -47,6 +47,7 @@ fn mock_cfg(port: u16) -> DimseClientConfig {
         retrieve_method: RetrieveMethod::CGet,
         move_aet: None,
         move_port: None,
+        extra_sop_classes: Vec::new(),
     }
 }
 

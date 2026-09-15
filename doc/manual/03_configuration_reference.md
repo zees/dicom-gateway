@@ -37,6 +37,8 @@ Used when `frontend.mode = "dimse"` or `"both"`.
 | `max_associations` | integer | `10` | Maximum concurrent associations |
 | `max_associations_per_peer` | integer | elastic | Maximum concurrent associations from a single source IP, so one busy caller cannot consume every slot. Omitted (the default) shares the pool: `max_associations` divided by the number of peers currently connected, so a lone caller may use all of it and gives ground only when another peer appears. A number sets a fixed ceiling instead; `0` disables the cap. A fixed ceiling is rarely what you want — DICOM viewers routinely open one association per image and fan out a whole series at once. |
 | `idle_timeout_secs` | integer | `300` | Close an association after this long with no inbound data. Only counts time spent waiting for the peer, so active transfers are never cut off. `0` disables the timeout. |
+| `extra_sop_classes` | array of strings | `[]` | Abstract syntaxes to accept on top of the built-in Storage, Query/Retrieve and Verification SOP Classes — typically private (vendor) storage SOP Class UIDs. The accepted set also limits what a C-GET requester can retrieve: an instance whose class the gateway refused on that association fails as a sub-operation. |
+| `accept_unknown_sop_classes` | bool | `false` | Accept every abstract syntax a peer proposes, listed or not. For sites that do not know their vendor UIDs in advance. Services the gateway does not implement are then refused per request instead of at negotiation: a C-FIND, C-GET or C-MOVE on an unsupported information model (e.g. Modality Worklist) gets status `0122H`, and a DIMSE-N request (MPPS, Storage Commitment) aborts the association. Each class accepted this way is logged at `info` ("Accepted unlisted abstract syntax …") so it can be moved into `extra_sop_classes`. |
 
 ## `[frontend.dicomweb]` — DICOMWeb HTTP frontend
 
@@ -98,6 +100,7 @@ Required when `backend.mode = "dimse"`.
 | `retrieve_method` | string | `"c_get"` | `"c_get"` or `"c_move"` |
 | `move_aet` | string | — | Local AE title for the C-MOVE listener; required when `retrieve_method = "c_move"`. Accepts `RET<port>` convention. |
 | `move_port` | integer | — | TCP port for the local C-MOVE listener; optional when encoded in `move_aet` via `RET<port>` |
+| `extra_sop_classes` | array of strings | `[]` | Private (vendor) storage SOP Class UIDs to propose on outbound associations to the PACS, on top of the built-in set. Also added to the classes proposed when forwarding PACS instances to a C-MOVE destination. |
 
 When the PACS turns an association away as transient — typically because it is at its association limit — the gateway retries after 10, 50, 200, 500 and 1000 ms before failing the C-FIND, C-GET, C-MOVE or C-STORE. The operation keeps its connection permit while it waits. A permanent rejection or a failed connection is reported at once, and C-ECHO is never retried.
 

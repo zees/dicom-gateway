@@ -83,6 +83,8 @@ pub fn values(d: &ConfigDraft) -> HashMap<String, String> {
 /// How one field is presented and parsed.
 pub enum Kind {
     Text,
+    /// Multi-line text, one entry per line.
+    List,
     /// Text plus a "browse" affordance rooted at the instance's own directories.
     Path,
     Number,
@@ -171,6 +173,10 @@ pub struct Section {
 
 fn text(name: &'static str, label: &'static str, value: &str, hint: &'static str) -> Field {
     Field { name, label, kind: Kind::Text, value: value.to_string(), hint, when: &[] }
+}
+
+fn list(name: &'static str, label: &'static str, value: &str, hint: &'static str) -> Field {
+    Field { name, label, kind: Kind::List, value: value.to_string(), hint, when: &[] }
 }
 
 fn path(name: &'static str, label: &'static str, value: &str, hint: &'static str) -> Field {
@@ -304,6 +310,11 @@ pub fn sections(d: &ConfigDraft) -> Vec<Section> {
                 number("scp.max_assoc_per_peer", "Max per peer", &d.scp.max_assoc_per_peer,
                     "blank shares the pool between peers; 0 disables the cap"),
                 number("scp.idle_timeout_secs", "Idle timeout", &d.scp.idle_timeout_secs, "seconds"),
+                list("scp.extra_sop_classes", "Extra SOP classes", &d.scp.extra_sop_classes,
+                    "one UID per line — private storage classes to accept besides the built-in set"),
+                boolean("scp.accept_unknown_sop_classes", "Accept unknown SOP classes",
+                    d.scp.accept_unknown_sop_classes,
+                    "accept every proposed abstract syntax; unsupported services are refused per request"),
             ],
         },
         Section {
@@ -415,6 +426,8 @@ pub fn sections(d: &ConfigDraft) -> Vec<Section> {
                     .when(&[Clause::SelectIn("backend.mode", &[2]), Clause::SelectIn("dimse_client.retrieve_method", &[1])]),
                 number("dimse_client.move_port", "C-MOVE listen port", &d.dimse_client.move_port, "")
                     .when(&[Clause::SelectIn("backend.mode", &[2]), Clause::SelectIn("dimse_client.retrieve_method", &[1])]),
+                list("dimse_client.extra_sop_classes", "Extra SOP classes", &d.dimse_client.extra_sop_classes,
+                    "one UID per line — private storage classes to propose besides the built-in set"),
                 secret("dimse_client.auth_token", "Bearer token", &d.dimse_client.auth_token, ""),
                 boolean("dimse_client.use_tls", "Use TLS", d.dimse_client.use_tls, ""),
                 text("dimse_client.tls_server_name", "Server name", &d.dimse_client.tls_server_name, "").when(DIMSE_BACKEND_TLS),
@@ -523,6 +536,8 @@ pub fn apply(d: &mut ConfigDraft, form: &HashMap<String, String>) {
     text_field!("scp.max_assoc" => scp.max_assoc);
     text_field!("scp.max_assoc_per_peer" => scp.max_assoc_per_peer);
     text_field!("scp.idle_timeout_secs" => scp.idle_timeout_secs);
+    text_field!("scp.extra_sop_classes" => scp.extra_sop_classes);
+    d.scp.accept_unknown_sop_classes = b("scp.accept_unknown_sop_classes");
 
     text_field!("frontend.bind_addr" => frontend.bind_addr);
     text_field!("frontend.path" => frontend.path);
@@ -567,6 +582,7 @@ pub fn apply(d: &mut ConfigDraft, form: &HashMap<String, String>) {
     text_field!("dimse_client.move_aet" => dimse_client.move_aet);
     text_field!("dimse_client.move_port" => dimse_client.move_port);
     text_field!("dimse_client.auth_token" => dimse_client.auth_token);
+    text_field!("dimse_client.extra_sop_classes" => dimse_client.extra_sop_classes);
     text_field!("dimse_client.tls_server_name" => dimse_client.tls_server_name);
     text_field!("dimse_client.tls_ca_cert" => dimse_client.tls_ca_cert);
     text_field!("dimse_client.tls_client_cert" => dimse_client.tls_client_cert);

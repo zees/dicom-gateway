@@ -1,6 +1,9 @@
 # Plan 15 — Private SOP Classes across the DIMSE frontend and backend
 
-> *Status: proposed, not implemented. Facts refreshed 2026-09-15 against
+> *Status: implemented 2026-09-15 (steps 1–4, 6–8; step 5 is plan 21's). A late
+> C-CANCEL-RQ is ignored rather than aborted, and the push supplementary
+> association is opened in src/push.rs so C-MOVE originator fields survive.
+> Facts refreshed 2026-09-15 against
 > `improve-gateway-performance`. §4 (outbound C-GET proposal) is superseded by
 > plan 21; the `[dimse_client] extra_sop_classes` key defined here is still
 > needed there. Land this plan before plan 21.*

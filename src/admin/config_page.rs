@@ -390,6 +390,11 @@ fn render_field(
             name = escape(field.name),
             value = escape(&field.value)
         ),
+        Kind::List => format!(
+            r#"<textarea id="{id}" name="{name}" rows="3" spellcheck="false"{disabled}>{value}</textarea>"#,
+            name = escape(field.name),
+            value = escape(&field.value)
+        ),
     };
 
     let hint = if field.hint.is_empty() {

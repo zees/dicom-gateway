@@ -114,6 +114,11 @@ where
         retrieve_method: RetrieveMethod::CGet,
         move_aet: None,
         move_port: None,
+        // Private classes the operator listed for the PACS: a backend that
+        // cannot list the classes it holds may still deliver them.
+        extra_sop_classes: config.dimse_client.as_ref()
+            .map(|dc| dc.extra_sop_classes.clone())
+            .unwrap_or_default(),
     };
 
     let originator_aet = assoc.peer_ae_title().trim().to_string();

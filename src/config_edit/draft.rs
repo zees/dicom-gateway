@@ -51,6 +51,9 @@ pub struct ScpEdit {
     /// Empty string = key absent, i.e. derive a quarter of `max_assoc`; `0` disables the cap.
     pub max_assoc_per_peer: String,
     pub idle_timeout_secs: String,
+    /// One UID per line (commas and spaces also separate); empty = key absent.
+    pub extra_sop_classes: String,
+    pub accept_unknown_sop_classes: bool,
 }
 
 #[derive(Default)]
@@ -150,6 +153,8 @@ pub struct DimseClientEdit {
     pub tls_client_key: String,
     /// Fallback token for clients that cannot authenticate themselves. Empty = none.
     pub auth_token: String,
+    /// One UID per line, as for [`ScpEdit::extra_sop_classes`].
+    pub extra_sop_classes: String,
 }
 
 #[derive(Default, Clone)]
@@ -246,6 +251,19 @@ pub const LOG_LEVELS: &[&str] = &["trace", "debug", "info", "warn", "error"];
 /// every key on every save would therefore strip an operator's annotations the
 /// first time they pressed Save — which is the opposite of why writes go
 /// through `toml_edit` at all.
+/// Write a UID list typed as free text, or remove the key when it holds none.
+fn set_uid_list(table: &mut Table, key: &str, text: &str) {
+    let uids: Vec<&str> = text
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|s| !s.is_empty())
+        .collect();
+    if uids.is_empty() {
+        table.remove(key);
+    } else {
+        set_value(table, key, Array::from_iter(uids));
+    }
+}
+
 fn set_value(table: &mut Table, key: &str, v: impl Into<toml_edit::Value>) {
     let decor = table
         .get(key)
@@ -334,6 +352,8 @@ impl ConfigDraft {
         self.scp.max_assoc_per_peer = cfg.frontend.scp.max_associations_per_peer
             .map(|n| n.to_string()).unwrap_or_default();
         self.scp.idle_timeout_secs = cfg.frontend.scp.idle_timeout_secs.to_string();
+        self.scp.extra_sop_classes = cfg.frontend.scp.extra_sop_classes.join("\n");
+        self.scp.accept_unknown_sop_classes = cfg.frontend.scp.accept_unknown_sop_classes;
 
         // Frontend
         self.frontend.mode = match cfg.frontend.mode {
@@ -515,6 +535,7 @@ impl ConfigDraft {
             self.dimse_client.tls_client_cert = dc.tls_client_cert.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
             self.dimse_client.tls_client_key = dc.tls_client_key.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
             self.dimse_client.auth_token = dc.auth_token.clone().unwrap_or_default();
+            self.dimse_client.extra_sop_classes = dc.extra_sop_classes.join("\n");
         }
 
         // Move destinations
@@ -591,6 +612,13 @@ impl ConfigDraft {
                 set_optional_int(st, "max_associations_per_peer", &self.scp.max_assoc_per_peer);
                 if let Ok(p) = self.scp.idle_timeout_secs.trim().parse::<i64>() {
                     set_value(st, "idle_timeout_secs", p);
+                }
+                set_uid_list(st, "extra_sop_classes", &self.scp.extra_sop_classes);
+                // Omitted when off, so existing configs stay untouched.
+                if self.scp.accept_unknown_sop_classes {
+                    set_value(st, "accept_unknown_sop_classes", true);
+                } else {
+                    st.remove("accept_unknown_sop_classes");
                 }
             }
 
@@ -766,6 +794,7 @@ impl ConfigDraft {
                     t.remove("tls_client_key");
                 }
                 set_optional_str(t, "auth_token", &self.dimse_client.auth_token);
+                set_uid_list(t, "extra_sop_classes", &self.dimse_client.extra_sop_classes);
             }
             _ => { doc.remove("dimse_client"); }
         }
@@ -1238,6 +1267,26 @@ note = "keep me"
         draft.scp.max_assoc_per_peer = "4".to_string();
         let out = written(&mut draft, SAMPLE);
         assert!(out.contains("max_associations_per_peer = 4"), "{out}");
+    }
+
+    #[test]
+    fn extra_sop_classes_are_written_as_a_list_and_read_back_one_per_line() {
+        let mut draft = draft_of(SAMPLE);
+        draft.scp.extra_sop_classes = "1.2.3.4\n\n 1.2.3.5, 1.2.3.6 ".to_string();
+        draft.scp.accept_unknown_sop_classes = true;
+        let out = written(&mut draft, SAMPLE);
+        assert!(out.contains(r#"extra_sop_classes = ["1.2.3.4", "1.2.3.5", "1.2.3.6"]"#), "{out}");
+        assert!(out.contains("accept_unknown_sop_classes = true"), "{out}");
+
+        let reread = draft_of(&out);
+        assert_eq!(reread.scp.extra_sop_classes, "1.2.3.4\n1.2.3.5\n1.2.3.6");
+        assert!(reread.scp.accept_unknown_sop_classes);
+
+        draft.scp.extra_sop_classes = " \n".to_string();
+        draft.scp.accept_unknown_sop_classes = false;
+        let out = written(&mut draft, &out);
+        assert!(!out.contains("extra_sop_classes"), "{out}");
+        assert!(!out.contains("accept_unknown_sop_classes"), "{out}");
     }
 
     /// Enabling authentication without a key mints one — and the draft has to

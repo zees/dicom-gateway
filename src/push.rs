@@ -22,6 +22,8 @@ use std::io::{Read, Write};
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use anyhow::{anyhow, Context};
+use bytes::Bytes;
 use dicom_core::Tag;
 use dicom_object::InMemDicomObject;
 use dicom_ul::association::CloseSocket;
@@ -267,15 +269,17 @@ impl<'a> InstanceStream<'a> {
 /// (`list_sop_classes`, one QIDO-RS query for the DICOMweb backend), each
 /// proposed with the first instance's transfer syntax (every proposed context
 /// also offers Explicit VR LE as an alternative). Fallback when the backend
-/// has no cheap listing: the standard storage SOP-class list, mirroring what
-/// the SCP side accepts. The first instance's own (class, TS) pair is always
-/// included.
+/// has no cheap listing: the standard storage SOP-class list plus the
+/// operator's `extra_sop_classes`. The first instance's own (class, TS) pair
+/// is always included. An instance whose class still has no accepted context
+/// is delivered over a supplementary association (see `push_dimse_one`).
 async fn negotiate_sop_pairs(
     backend: &Backend,
     matches: &[InMemDicomObject],
     level: &str,
     token: Option<&str>,
     first: &InstanceData,
+    extra_sop_classes: &[String],
 ) -> Vec<(String, String)> {
     let mut classes: Vec<String> = Vec::new();
     let mut listed = true;
@@ -296,7 +300,10 @@ async fn negotiate_sop_pairs(
     let mut pairs: Vec<(String, String)> = if listed && !classes.is_empty() {
         classes.into_iter().map(|c| (c, ts.clone())).collect()
     } else {
-        STORAGE_SOP_CLASSES.iter().map(|c| (c.to_string(), ts.clone())).collect()
+        STORAGE_SOP_CLASSES.iter().map(|c| c.to_string())
+            .chain(extra_sop_classes.iter().map(|c| c.trim().to_string()))
+            .map(|c| (c, ts.clone()))
+            .collect()
     };
     pairs.push((first.sop_class_uid.clone(), ts));
     pairs.sort();
@@ -332,7 +339,9 @@ async fn push_dimse_streaming(
         return;
     };
 
-    let sop_pairs = meter.backend(negotiate_sop_pairs(backend, matches, level, token, &first)).await;
+    let sop_pairs = meter.backend(negotiate_sop_pairs(
+        backend, matches, level, token, &first, &cfg.extra_sop_classes,
+    )).await;
     let tok = token.map(String::from);
     let orig = move_originator.as_ref().map(|(a, m)| (a.as_str(), *m));
 
@@ -341,14 +350,14 @@ async fn push_dimse_streaming(
     if cfg.use_tls_enabled() {
         match tokio::task::block_in_place(|| meter.delivery(|| establish_association_cstore_tls(cfg, &sop_pairs, tok.as_deref()))) {
             Ok(assoc) => return deliver_stream(
-                assoc, first, &mut stream, gateway, orig, dest_aet, dest_addr, meter, result, on_progress,
+                assoc, first, &mut stream, cfg, tok.as_deref(), gateway, orig, dest_aet, dest_addr, meter, result, on_progress,
             ).await,
             Err(e) => warn!(error = %e, "execute_push: C-STORE TLS association failed"),
         }
     } else {
         match tokio::task::block_in_place(|| meter.delivery(|| establish_association_cstore(cfg, &sop_pairs, tok.as_deref()))) {
             Ok(assoc) => return deliver_stream(
-                assoc, first, &mut stream, gateway, orig, dest_aet, dest_addr, meter, result, on_progress,
+                assoc, first, &mut stream, cfg, tok.as_deref(), gateway, orig, dest_aet, dest_addr, meter, result, on_progress,
             ).await,
             Err(e) => warn!(error = %e, "execute_push: C-STORE association failed"),
         }
@@ -368,6 +377,8 @@ async fn deliver_stream<S: Read + Write + CloseSocket>(
     mut assoc: ClientAssociation<S>,
     first: InstanceData,
     stream: &mut InstanceStream<'_>,
+    cfg: &DimseClientConfig,
+    token: Option<&str>,
     gateway: &Arc<GatewayState>,
     move_originator: Option<(&str, u16)>,
     dest_aet: &str,
@@ -380,7 +391,7 @@ async fn deliver_stream<S: Read + Write + CloseSocket>(
     let mut next = Some(first);
     while let Some(data) = next.take() {
         tokio::task::block_in_place(|| push_dimse_one(
-            &mut assoc, data, msg_id, gateway, move_originator, dest_aet, dest_addr, meter,
+            &mut assoc, data, msg_id, cfg, token, gateway, move_originator, dest_aet, dest_addr, meter,
             result, on_progress,
         ));
         msg_id = msg_id.wrapping_add(1);
@@ -396,6 +407,8 @@ fn push_dimse_one<S: Read + Write + CloseSocket>(
     assoc: &mut ClientAssociation<S>,
     data: InstanceData,
     msg_id: u16,
+    cfg: &DimseClientConfig,
+    token: Option<&str>,
     gateway: &Arc<GatewayState>,
     move_originator: Option<(&str, u16)>,
     dest_aet: &str,
@@ -427,45 +440,22 @@ fn push_dimse_one<S: Read + Write + CloseSocket>(
         .find(|pc| pc.abstract_syntax == sop_class)
         .map(|pc| (pc.id, pc.transfer_syntax.clone()));
 
-    let (pc_id, negotiated_ts) = match pc_info {
-        Some(info) => info,
+    let outcome = match pc_info {
+        Some((pc_id, negotiated_ts)) => transcode(raw_bytes, &data_ts, &negotiated_ts)
+            .and_then(|bytes| send_cstore(assoc, pc_id, &sop_class, &sop_inst, bytes, msg_id, move_originator, meter)),
+        // The up-front proposal did not cover this class — the backend could
+        // not list its classes, or the destination refused that context.
+        // Propose exactly this instance's class on an association of its own
+        // rather than dropping the instance.
         None => {
-            warn!(sop_class = %sop_class, "execute_push: no accepted PC, skipping instance");
-            result.failed += 1;
-            result.failed_uids.push(sop_inst);
-            result.remaining = result.remaining.saturating_sub(1);
-            on_progress(result.clone());
-            return;
+            info!(sop_class = %sop_class, sop = %sop_inst,
+                  "execute_push: no accepted PC; delivering over a supplementary association");
+            store_supplementary(cfg, token, &sop_class, &sop_inst, raw_bytes, &data_ts, move_originator, meter)
         }
     };
 
-    // Transcode bytes to the negotiated transfer syntax if necessary.
-    let bytes = if data_ts == negotiated_ts {
-        raw_bytes
-    } else {
-        match decode_dataset(&raw_bytes, &data_ts)
-            .and_then(|obj| encode_dataset(&obj, &negotiated_ts))
-        {
-            Ok(b) => b.into(),
-            Err(e) => {
-                warn!(error = %e, sop = %sop_inst, "execute_push: transcode failed");
-                result.failed += 1;
-                result.failed_uids.push(sop_inst);
-                result.remaining = result.remaining.saturating_sub(1);
-                on_progress(result.clone());
-                return;
-            }
-        }
-    };
-
-    let size = bytes.len() as u64;
-    match meter.delivery(|| execute_cstore(
-        assoc, pc_id,
-        &sop_class, &sop_inst,
-        bytes, msg_id,
-        move_originator,
-    )) {
-        Ok(()) => {
+    match outcome {
+        Ok(size) => {
             info!(sop = %sop_inst, "execute_push: delivered via C-STORE");
             result.completed += 1;
             meter.instance(&sop_class, &sop_inst);
@@ -493,6 +483,75 @@ fn push_dimse_one<S: Read + Write + CloseSocket>(
 
     result.remaining = result.remaining.saturating_sub(1);
     on_progress(result.clone());
+}
+
+/// Re-encode `bytes` from `from` to `to` when the two differ.
+fn transcode(bytes: Bytes, from: &str, to: &str) -> anyhow::Result<Bytes> {
+    if from == to {
+        return Ok(bytes);
+    }
+    let obj = decode_dataset(&bytes, from).context("transcode failed")?;
+    Ok(encode_dataset(&obj, to).context("transcode failed")?.into())
+}
+
+/// C-STORE one instance on `pc_id`; returns the bytes sent.
+#[allow(clippy::too_many_arguments)]
+fn send_cstore<S: Read + Write + CloseSocket>(
+    assoc: &mut ClientAssociation<S>,
+    pc_id: u8,
+    sop_class: &str,
+    sop_inst: &str,
+    bytes: Bytes,
+    msg_id: u16,
+    move_originator: Option<(&str, u16)>,
+    meter: &OpMeter,
+) -> anyhow::Result<u64> {
+    let size = bytes.len() as u64;
+    meter.delivery(|| execute_cstore(assoc, pc_id, sop_class, sop_inst, bytes, msg_id, move_originator))?;
+    Ok(size)
+}
+
+/// Deliver one instance over an association proposing only its own class.
+#[allow(clippy::too_many_arguments)]
+fn store_supplementary(
+    cfg: &DimseClientConfig,
+    token: Option<&str>,
+    sop_class: &str,
+    sop_inst: &str,
+    raw_bytes: Bytes,
+    data_ts: &str,
+    move_originator: Option<(&str, u16)>,
+    meter: &OpMeter,
+) -> anyhow::Result<u64> {
+    let pairs = [(sop_class.to_string(), data_ts.to_string())];
+    if cfg.use_tls_enabled() {
+        let assoc = meter.delivery(|| establish_association_cstore_tls(cfg, &pairs, token))?;
+        store_and_release(assoc, sop_class, sop_inst, raw_bytes, data_ts, move_originator, meter)
+    } else {
+        let assoc = meter.delivery(|| establish_association_cstore(cfg, &pairs, token))?;
+        store_and_release(assoc, sop_class, sop_inst, raw_bytes, data_ts, move_originator, meter)
+    }
+}
+
+fn store_and_release<S: Read + Write + CloseSocket>(
+    mut assoc: ClientAssociation<S>,
+    sop_class: &str,
+    sop_inst: &str,
+    raw_bytes: Bytes,
+    data_ts: &str,
+    move_originator: Option<(&str, u16)>,
+    meter: &OpMeter,
+) -> anyhow::Result<u64> {
+    let outcome = assoc.presentation_contexts().iter()
+        .find(|pc| pc.abstract_syntax == sop_class)
+        .map(|pc| (pc.id, pc.transfer_syntax.clone()))
+        .ok_or_else(|| anyhow!("destination does not accept SOP class {sop_class}"))
+        .and_then(|(pc_id, ts)| {
+            let bytes = transcode(raw_bytes, data_ts, &ts)?;
+            send_cstore(&mut assoc, pc_id, sop_class, sop_inst, bytes, 1, move_originator, meter)
+        });
+    let _ = meter.delivery(|| assoc.release());
+    outcome
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -577,6 +636,7 @@ mod tests {
             retrieve_method: RetrieveMethod::CGet,
             move_aet: None,
             move_port: None,
+            extra_sop_classes: Vec::new(),
         }
     }
 
@@ -599,59 +659,129 @@ mod tests {
         obj
     }
 
-    /// Minimal C-STORE SCP destination: accepts one association, responds to
-    /// every C-STORE-RQ with success, counts received instances.
-    fn start_cstore_dest() -> (u16, Arc<Mutex<usize>>, std::thread::JoinHandle<()>) {
+    const PRIVATE_STORAGE: &str = "1.2.826.0.1.3680043.2.1234.5.1";
+
+    fn stream_backend(rx: Option<mpsc::Receiver<anyhow::Result<InstanceData>>>) -> Backend {
+        Backend::Test {
+            echo_ok: true,
+            find_result: Arc::new(Mutex::new(vec![])),
+            find_fail: false,
+            retrieve_result: Arc::new(Mutex::new(vec![])),
+            store_calls: Arc::new(Mutex::new(vec![])),
+            retrieve_stream: Arc::new(Mutex::new(rx)),
+        }
+    }
+
+    /// Minimal C-STORE SCP destination: accepts `associations` associations,
+    /// each served on its own thread (a supplementary association opens while
+    /// the main one is still up), responds to every C-STORE-RQ with success,
+    /// counts received instances.
+    fn start_cstore_dest(associations: usize) -> (u16, Arc<Mutex<usize>>, std::thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let count = Arc::new(Mutex::new(0usize));
         let count_clone = Arc::clone(&count);
 
         let handle = std::thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
-            let mut opts = ServerAssociationOptions::new()
-                .ae_title("DEST-SCP")
-                .accept_any()
-                .promiscuous(true);
-            for &sc in STORAGE_SOP_CLASSES {
-                opts = opts.with_abstract_syntax(sc);
-            }
-            let mut assoc = opts.establish(stream).unwrap();
-            let mut pending_cmd: Vec<u8> = Vec::new();
-            loop {
-                match assoc.receive() {
-                    Ok(Pdu::PData { data }) => {
-                        for pdv in &data {
-                            if pdv.value_type == PDataValueType::Command {
-                                pending_cmd.extend_from_slice(&pdv.data);
-                                if pdv.is_last {
-                                    let pc_id = pdv.presentation_context_id;
-                                    if let Ok((sop_class, sop_instance, msg_id)) =
-                                        parse_c_store_rq_command(&pending_cmd)
-                                    {
-                                        *count_clone.lock().unwrap() += 1;
-                                        let rsp = build_c_store_rsp(&sop_class, &sop_instance, msg_id, 0x0000);
-                                        let _ = assoc.send(&Pdu::PData {
-                                            data: vec![PDataValue {
-                                                presentation_context_id: pc_id,
-                                                value_type: PDataValueType::Command,
-                                                is_last: true,
-                                                data: rsp,
-                                            }],
-                                        });
-                                    }
-                                    pending_cmd.clear();
-                                }
-                            }
-                        }
-                    }
-                    Ok(Pdu::ReleaseRQ) => { let _ = assoc.send(&Pdu::ReleaseRP); break; }
-                    _ => break,
-                }
+            let sessions: Vec<_> = (0..associations)
+                .map(|_| {
+                    let (stream, _) = listener.accept().unwrap();
+                    let count = Arc::clone(&count_clone);
+                    std::thread::spawn(move || serve_cstore_association(stream, &count))
+                })
+                .collect();
+            for session in sessions {
+                session.join().unwrap();
             }
         });
 
         (port, count, handle)
+    }
+
+    fn serve_cstore_association(stream: std::net::TcpStream, count: &Mutex<usize>) {
+        let mut opts = ServerAssociationOptions::new()
+            .ae_title("DEST-SCP")
+            .accept_any()
+            .promiscuous(true);
+        for &sc in STORAGE_SOP_CLASSES {
+            opts = opts.with_abstract_syntax(sc);
+        }
+        let mut assoc = opts.establish(stream).unwrap();
+        let mut pending_cmd: Vec<u8> = Vec::new();
+        loop {
+            match assoc.receive() {
+                Ok(Pdu::PData { data }) => {
+                    for pdv in &data {
+                        if pdv.value_type == PDataValueType::Command {
+                            pending_cmd.extend_from_slice(&pdv.data);
+                            if pdv.is_last {
+                                let pc_id = pdv.presentation_context_id;
+                                if let Ok((sop_class, sop_instance, msg_id)) =
+                                    parse_c_store_rq_command(&pending_cmd)
+                                {
+                                    *count.lock().unwrap() += 1;
+                                    let rsp = build_c_store_rsp(&sop_class, &sop_instance, msg_id, 0x0000);
+                                    let _ = assoc.send(&Pdu::PData {
+                                        data: vec![PDataValue {
+                                            presentation_context_id: pc_id,
+                                            value_type: PDataValueType::Command,
+                                            is_last: true,
+                                            data: rsp,
+                                        }],
+                                    });
+                                }
+                                pending_cmd.clear();
+                            }
+                        }
+                    }
+                }
+                Ok(Pdu::ReleaseRQ) => { let _ = assoc.send(&Pdu::ReleaseRP); break; }
+                _ => break,
+            }
+        }
+    }
+
+    /// Without a class listing from the backend the association proposes the
+    /// standard list plus the first instance's class. A later instance of a
+    /// class outside that set is delivered over an association of its own
+    /// rather than counted as failed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_instance_outside_the_negotiated_set_goes_over_a_supplementary_association() {
+        let (dest_port, dest_count, dest_handle) = start_cstore_dest(2);
+
+        let (tx, rx) = mpsc::channel::<anyhow::Result<InstanceData>>(2);
+        tx.send(Ok(ct_instance("1.2.3.4.100"))).await.unwrap();
+        tx.send(Ok(InstanceData { sop_class_uid: PRIVATE_STORAGE.to_string(), ..ct_instance("1.2.3.4.101") }))
+            .await.unwrap();
+        drop(tx);
+
+        let delivery = PushDelivery::DimseCStore {
+            cfg: dest_cfg(dest_port),
+            gateway: test_gateway(),
+            move_originator: None,
+            dest_aet: "DEST-SCP".to_string(),
+            dest_addr: format!("127.0.0.1:{dest_port}"),
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(15),
+            execute_push(&stream_backend(Some(rx)), &[study_identifier("1.2.3")], "STUDY", delivery, None, &OpMeter::start(), |_| {}),
+        )
+        .await
+        .expect("delivery hung");
+
+        assert_eq!((result.completed, result.failed), (2, 0));
+        dest_handle.join().unwrap();
+        assert_eq!(*dest_count.lock().unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn the_fallback_proposal_includes_the_configured_extra_classes() {
+        let pairs = negotiate_sop_pairs(
+            &stream_backend(None), &[study_identifier("1.2.3")], "STUDY", None,
+            &ct_instance("1.2.3.4.100"), &[format!(" {PRIVATE_STORAGE} ")],
+        ).await;
+        assert!(pairs.contains(&(PRIVATE_STORAGE.to_string(), IMPLICIT_VR_LE.to_string())), "{pairs:?}");
+        assert!(pairs.contains(&(CT_STORAGE.to_string(), IMPLICIT_VR_LE.to_string())));
     }
 
     /// Pins the streaming behaviour: the destination must receive the first
@@ -660,7 +790,7 @@ mod tests {
     /// a drain-first implementation deadlocks here and trips the timeout.
     #[tokio::test(flavor = "multi_thread")]
     async fn dimse_delivery_streams_instances_as_they_arrive() {
-        let (dest_port, dest_count, dest_handle) = start_cstore_dest();
+        let (dest_port, dest_count, dest_handle) = start_cstore_dest(1);
 
         let (tx, rx) = mpsc::channel::<anyhow::Result<InstanceData>>(1);
         let backend = Backend::Test {
