@@ -1186,3 +1186,11 @@ button.primary {
 }
 
 .breakdown-value { font-family: var(--mono); text-align: right; }
+
+/* ── SOP Classes tab ─────────────────────────────────────────────────── */
+
+.sop-table td.uid {
+  font-family: var(--mono);
+  white-space: nowrap;
+}
+.sop-table td.muted { color: var(--muted, inherit); font-style: italic; }

@@ -251,7 +251,7 @@ async fn serve(state: AdminState) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn build_router(state: AdminState) -> Router {
+pub(super) fn build_router(state: AdminState) -> Router {
     Router::new()
         .route("/", get(index))
         .route("/login", get(login_page).post(login_submit))
@@ -272,6 +272,8 @@ fn build_router(state: AdminState) -> Router {
         .route("/api/perf", get(api_perf))
         .route("/api/perf/reset", post(api_perf_reset))
         .route("/api/perf/recording", post(api_perf_recording))
+        .route("/api/sop-classes", get(super::sop_class_routes::api_sop_classes))
+        .route("/api/sop-classes/forget", post(super::sop_class_routes::api_forget))
         .layer(middleware::from_fn_with_state(state.clone(), require_session))
         .layer(middleware::from_fn(security_headers))
         .layer(TraceLayer::new_for_http())
@@ -702,15 +704,19 @@ struct SopClassAnswer {
 /// Resolve a SOP class UID to its standard name, as the TUI's detail dialog
 /// does — kept server-side so the browser needs no copy of the dictionary.
 async fn api_sop_class(Query(q): Query<SopClassQuery>) -> Json<SopClassAnswer> {
+    let name = sop_class_name(&q.uid);
+    Json(SopClassAnswer { uid: q.uid, name })
+}
+
+/// Standard name of a SOP class; empty for a private one.
+pub(super) fn sop_class_name(uid: &str) -> String {
     use dicom_core::dictionary::UidDictionary;
     use dicom_dictionary_std::StandardSopClassDictionary;
 
-    let name = StandardSopClassDictionary
-        .by_uid(&q.uid)
+    StandardSopClassDictionary
+        .by_uid(uid)
         .map(|e| e.name.to_string())
-        .unwrap_or_default();
-
-    Json(SopClassAnswer { uid: q.uid, name })
+        .unwrap_or_default()
 }
 
 // ── Performance ───────────────────────────────────────────────────────────────

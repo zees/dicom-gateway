@@ -271,6 +271,7 @@ mod tests {
             }])),
             store_calls: Arc::new(Mutex::new(Vec::new())),
             retrieve_stream: Arc::new(Mutex::new(None)),
+            retrieve_options: Default::default(),
         };
         let gateway = GatewayState::new(GatewayConfig {
             config_name: "test".to_string(),
@@ -286,6 +287,8 @@ mod tests {
             auth_enabled: false,
             fhir_frontend_path: None,
             fhir_remote_endpoint: None,
+            sop_classes_learned: false,
+            sop_classes_negotiation: false,
         });
         let recorder = Arc::clone(&gateway.perf);
         let router = build_router(Arc::new(AppState::new(backend, gateway, None, 3600)), "/dicomweb", None, None);

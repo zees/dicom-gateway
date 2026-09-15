@@ -108,7 +108,7 @@ async fn local_archive_store_then_retrieve_by_study_uid() {
     backend.store(&original, None).await.unwrap();
 
     let id = InstanceId::Study { study_uid: "1.2.3".to_string() };
-    let mut rx = backend.retrieve(&id, None).await.unwrap();
+    let mut rx = backend.retrieve(&id, None, &Default::default()).await.unwrap();
     let instance = rx.recv().await.unwrap().unwrap();
     assert_eq!(instance.sop_instance_uid, "1.2.3.4.5");
     // The archive now persists Part-10 on disk, but retrieval must hand back the
@@ -147,13 +147,13 @@ async fn local_archive_times_database_and_file_work_for_the_awaiting_operation()
         series_uid: "1.2.3.4".into(),
         sop_uid: "1.2.3.4.5".into(),
     };
-    let mut rx = retrieve.backend(backend.retrieve(&id, None)).await.unwrap();
+    let mut rx = retrieve.backend(backend.retrieve(&id, None, &Default::default())).await.unwrap();
     assert!(retrieve.backend(rx.recv()).await.unwrap().is_ok());
     assert!(retrieve.backend(rx.recv()).await.is_none());
     perf.record_op(&retrieve, done(OpKind::WadoInstance));
 
     // No meter awaiting: nothing to attribute the work to, and nothing breaks.
-    assert!(backend.retrieve(&id, None).await.unwrap().recv().await.unwrap().is_ok());
+    assert!(backend.retrieve(&id, None, &Default::default()).await.unwrap().recv().await.unwrap().is_ok());
 
     let ops = perf.report(0, 0, 0).ops;
     for op in &ops {
@@ -313,7 +313,7 @@ async fn dicomweb_backend_retrieve_instance_calls_wado() {
         series_uid: "1.2.3.4".to_string(),
         sop_uid: sop_uid.to_string(),
     };
-    let mut rx = backend.retrieve(&id, None).await.unwrap();
+    let mut rx = backend.retrieve(&id, None, &Default::default()).await.unwrap();
     let instance = rx.recv().await.unwrap().unwrap();
     assert_eq!(instance.sop_instance_uid, sop_uid);
 }
@@ -427,13 +427,14 @@ async fn dimse_backend_retrieve_streams_during_cget() {
             extra_sop_classes: Vec::new(),
         }),
         semaphore: Arc::new(Semaphore::new(1)),
+        learned: Arc::new(super::LearnedClasses::in_memory("TEST", 38)),
     };
     let id = InstanceId::Study { study_uid: "1.2.3".to_string() };
 
     // Timeout covers retrieve() too: the old code drained the whole C-GET
     // inside retrieve, before handing out the receiver.
     let (mut rx, first) = tokio::time::timeout(Duration::from_secs(10), async {
-        let mut rx = backend.retrieve(&id, None).await.unwrap();
+        let mut rx = backend.retrieve(&id, None, &Default::default()).await.unwrap();
         let first = rx.recv().await;
         (rx, first)
     })
@@ -536,6 +537,7 @@ async fn dimse_backend_store_batch_uses_one_association() {
             extra_sop_classes: Vec::new(),
         }),
         semaphore: Arc::new(Semaphore::new(1)),
+        learned: Arc::new(super::LearnedClasses::in_memory("TEST", 38)),
     };
 
     let instances: Vec<InstanceData> = (0..3)
@@ -601,11 +603,279 @@ async fn archive_store_batch_partial_failure_keeps_good_rows() {
 
     // The two good instances are retrievable; the bad one is not indexed.
     let id = InstanceId::Study { study_uid: "1.2.3".to_string() };
-    let mut rx = backend.retrieve(&id, None).await.unwrap();
+    let mut rx = backend.retrieve(&id, None, &Default::default()).await.unwrap();
     let mut uids = Vec::new();
     while let Some(item) = rx.recv().await {
         uids.push(item.unwrap().sop_instance_uid);
     }
     uids.sort();
     assert_eq!(uids, vec!["1.2.3.4.1".to_string(), "1.2.3.4.3".to_string()]);
+}
+
+// ── DIMSE backend: what a C-GET proposes, and recovery ────────────────────
+
+mod mock_pacs {
+    use std::net::{TcpListener, TcpStream};
+
+    use dicom_core::{DataElement, PrimitiveValue, Tag, VR};
+    use dicom_object::InMemDicomObject;
+    use dicom_ul::association::server::{ServerAssociation, ServerAssociationOptions};
+    use dicom_ul::pdu::{PDataValue, PDataValueType, Pdu};
+
+    use crate::dimse::scp::pdu::{decode_dataset, encode_dataset};
+    use crate::dimse::DimseCommand;
+
+    pub type Script = Box<dyn FnOnce(&mut ServerAssociation<TcpStream>) + Send>;
+    /// Yields the abstract syntaxes each association proposed, and the listener.
+    pub type Finished = std::thread::JoinHandle<(Vec<Vec<String>>, TcpListener)>;
+
+    /// Accept one association per script, recording the abstract syntaxes each
+    /// proposed. An association proposing more than `max_contexts` is aborted
+    /// and its script kept for the next. Returns the port and a handle yielding
+    /// the proposals and the still-open listener.
+    pub fn start(
+        max_contexts: usize,
+        scripts: Vec<Script>,
+    ) -> (u16, Finished) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let mut proposals = Vec::new();
+            let mut scripts = scripts.into_iter();
+            let mut next = scripts.next();
+            while let Some(script) = next.take() {
+                let (stream, _) = listener.accept().unwrap();
+                let mut assoc = ServerAssociationOptions::new()
+                    .accept_any()
+                    .promiscuous(true)
+                    .ae_title("PACS")
+                    .establish(stream)
+                    .unwrap();
+                let proposed: Vec<String> =
+                    assoc.presentation_contexts().iter().map(|pc| pc.abstract_syntax.clone()).collect();
+                let too_many = proposed.len() > max_contexts;
+                proposals.push(proposed);
+                if too_many {
+                    let _ = assoc.abort();
+                    next = Some(script);
+                    continue;
+                }
+                script(&mut assoc);
+                if let Ok(Pdu::ReleaseRQ) = assoc.receive() {
+                    let _ = assoc.send(&Pdu::ReleaseRP);
+                }
+                next = scripts.next();
+            }
+            (proposals, listener)
+        });
+        (port, handle)
+    }
+
+    fn pdv(pc_id: u8, value_type: PDataValueType, data: Vec<u8>) -> Pdu {
+        Pdu::PData { data: vec![PDataValue { presentation_context_id: pc_id, value_type, is_last: true, data }] }
+    }
+
+    pub fn pc_of(assoc: &ServerAssociation<TcpStream>, abstract_syntax: &str) -> u8 {
+        assoc.presentation_contexts().iter().find(|pc| pc.abstract_syntax == abstract_syntax).unwrap().id
+    }
+
+    /// Receive a request: command, then identifier.
+    pub fn request(assoc: &mut ServerAssociation<TcpStream>) -> (DimseCommand, InMemDicomObject) {
+        let Ok(Pdu::PData { data }) = assoc.receive() else { panic!("expected a command") };
+        let command = DimseCommand::parse(&data[0].data).unwrap();
+        let Ok(Pdu::PData { data }) = assoc.receive() else { panic!("expected an identifier") };
+        (command, decode_dataset(&data[0].data, "1.2.840.10008.1.2").unwrap())
+    }
+
+    pub fn command(assoc: &mut ServerAssociation<TcpStream>, pc_id: u8, bytes: Vec<u8>) {
+        assoc.send(&pdv(pc_id, PDataValueType::Command, bytes)).unwrap();
+    }
+
+    /// A pending C-FIND-RSP carrying `elements` as its identifier.
+    pub fn find_match(assoc: &mut ServerAssociation<TcpStream>, pc_id: u8, elements: &[(Tag, &str)]) {
+        let mut obj = InMemDicomObject::new_empty();
+        for (tag, value) in elements {
+            obj.put(DataElement::new(*tag, VR::UI, PrimitiveValue::from(*value)));
+        }
+        let ts = assoc.presentation_contexts().iter().find(|pc| pc.id == pc_id).unwrap().transfer_syntax.clone();
+        let rsp = crate::dimse::build_cfind_rsp_command(crate::dimse::STUDY_ROOT_FIND, 1, crate::dimse::STATUS_PENDING, true);
+        command(assoc, pc_id, rsp);
+        assoc.send(&pdv(pc_id, PDataValueType::Data, encode_dataset(&obj, &ts).unwrap())).unwrap();
+    }
+
+    /// Send one C-STORE sub-operation of `sop_class` and take its response.
+    pub fn sub_operation(assoc: &mut ServerAssociation<TcpStream>, sop_class: &str, sop_uid: &str) {
+        let pc_id = pc_of(assoc, sop_class);
+        command(assoc, pc_id, crate::dimse::build_cstore_rq_command(sop_class, 10, sop_uid));
+        assoc.send(&pdv(pc_id, PDataValueType::Data, vec![0u8; 4])).unwrap();
+        let _ = assoc.receive().expect("C-STORE-RSP");
+    }
+}
+
+const PRIVATE_STORAGE: &str = "1.2.826.0.1.3680043.2.1234.5.1";
+
+fn relay_cfg(port: u16) -> crate::config::DimseClientConfig {
+    crate::config::DimseClientConfig {
+        host: "127.0.0.1".to_string(),
+        port,
+        calling_ae_title: "RELAY".to_string(),
+        called_ae_title: "PACS".to_string(),
+        max_connections: 1,
+        acquire_timeout_secs: 300,
+        use_tls: Some(false),
+        tls_server_name: None,
+        tls_ca_cert: None,
+        tls_client_cert: None,
+        tls_client_key: None,
+        auth_token: None,
+        retrieve_method: crate::config::RetrieveMethod::CGet,
+        move_aet: None,
+        move_port: None,
+        extra_sop_classes: Vec::new(),
+    }
+}
+
+/// Drain a retrieve: the instance UIDs received and the errors.
+async fn drain(
+    backend: &Backend,
+    id: &InstanceId,
+    options: &super::RetrieveOptions,
+) -> (Vec<String>, Vec<anyhow::Error>) {
+    let mut rx = backend.retrieve(id, None, options).await.unwrap();
+    let (mut uids, mut errors) = (Vec::new(), Vec::new());
+    while let Some(item) = rx.recv().await {
+        match item {
+            Ok(instance) => uids.push(instance.sop_instance_uid),
+            Err(e) => errors.push(e),
+        }
+    }
+    (uids, errors)
+}
+
+fn series_scope() -> InstanceId {
+    InstanceId::Series { study_uid: "1.2.3".to_string(), series_uid: "1.2.3.4".to_string() }
+}
+
+fn assert_no_further_association(listener: std::net::TcpListener) {
+    listener.set_nonblocking(true).unwrap();
+    assert!(
+        matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "no further association may be opened",
+    );
+}
+
+/// A relay serving a DIMSE requester proposes exactly the requester's classes
+/// — well under a PACS that refuses large proposals — and runs no recovery
+/// when that PACS reports a failure.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_c_get_for_a_dimse_requester_proposes_its_classes_and_never_recovers() {
+    use crate::dimse::{build_cget_rsp_command, STUDY_ROOT_GET};
+
+    const CT: &str = "1.2.840.10008.5.1.4.1.1.2";
+    const MR: &str = "1.2.840.10008.5.1.4.1.1.4";
+    const RT_DOSE: &str = "1.2.840.10008.5.1.4.1.1.481.2";
+
+    let (port, pacs) = mock_pacs::start(10, vec![Box::new(|assoc| {
+        let (command, _) = mock_pacs::request(assoc);
+        mock_pacs::sub_operation(assoc, CT, "1.2.3.4.1");
+        let get_pc = mock_pacs::pc_of(assoc, STUDY_ROOT_GET);
+        mock_pacs::command(assoc, get_pc, build_cget_rsp_command(STUDY_ROOT_GET, command.message_id, 0xB000, 0, 1, 1, 0));
+    })]);
+
+    let relay = Backend::dimse(relay_cfg(port), None);
+    let options = super::RetrieveOptions { storage_classes: Some([CT, MR, RT_DOSE].map(String::from).to_vec()) };
+    let (uids, errors) = drain(&relay, &series_scope(), &options).await;
+
+    let (proposals, listener) = pacs.join().unwrap();
+    assert_eq!(uids, ["1.2.3.4.1"]);
+    assert_eq!(errors.len(), 1);
+    assert_eq!(crate::error::GatewayError::failed_instances(&errors[0]), 1);
+    assert_eq!(proposals.len(), 1, "accepted at the first attempt");
+    assert_eq!(proposals[0], [STUDY_ROOT_GET, CT, MR, RT_DOSE]);
+    assert_no_further_association(listener);
+}
+
+/// Without SOPClassUID in the inventory there is nothing to build a second
+/// association from: the failure is reported as it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_inventory_without_sop_classes_reports_the_failure_unrecovered() {
+    use crate::dimse::{build_cfind_rsp_command, build_cget_rsp_command, STATUS_SUCCESS, STUDY_ROOT_FIND, STUDY_ROOT_GET};
+
+    let (port, pacs) = mock_pacs::start(128, vec![
+        Box::new(|assoc| {
+            let (command, _) = mock_pacs::request(assoc);
+            let pc = mock_pacs::pc_of(assoc, STUDY_ROOT_GET);
+            mock_pacs::command(assoc, pc, build_cget_rsp_command(STUDY_ROOT_GET, command.message_id, 0xC000, 0, 0, 1, 0));
+        }),
+        Box::new(|assoc| {
+            let _ = mock_pacs::request(assoc);
+            let pc = mock_pacs::pc_of(assoc, STUDY_ROOT_FIND);
+            mock_pacs::find_match(assoc, pc, &[(Tag(0x0008, 0x0018), "1.2.3.4.5"), (Tag(0x0020, 0x000E), "1.2.3.4")]);
+            mock_pacs::command(assoc, pc, build_cfind_rsp_command(STUDY_ROOT_FIND, 1, STATUS_SUCCESS, false));
+        }),
+    ]);
+
+    let relay = Backend::dimse(relay_cfg(port), None);
+    let (uids, errors) = drain(&relay, &series_scope(), &Default::default()).await;
+
+    let (_, listener) = pacs.join().unwrap();
+    assert!(uids.is_empty());
+    assert_eq!(errors.len(), 1);
+    assert_eq!(crate::error::GatewayError::failed_instances(&errors[0]), 1);
+    assert!(relay.learned_sop_classes().is_empty());
+    assert_no_further_association(listener);
+}
+
+/// A PACS that refuses a list of SOP Instance UIDs outright gets asked for
+/// each instance on the same association.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_uid_list_is_asked_for_one_instance_at_a_time() {
+    use crate::dimse::{build_cfind_rsp_command, build_cget_rsp_command, STATUS_SUCCESS, STUDY_ROOT_FIND, STUDY_ROOT_GET};
+
+    let (port, pacs) = mock_pacs::start(128, vec![
+        Box::new(|assoc| {
+            let (command, _) = mock_pacs::request(assoc);
+            assert!(!assoc.presentation_contexts().iter().any(|pc| pc.abstract_syntax == PRIVATE_STORAGE));
+            let pc = mock_pacs::pc_of(assoc, STUDY_ROOT_GET);
+            mock_pacs::command(assoc, pc, build_cget_rsp_command(STUDY_ROOT_GET, command.message_id, 0xC000, 0, 0, 2, 0));
+        }),
+        Box::new(|assoc| {
+            let _ = mock_pacs::request(assoc);
+            let pc = mock_pacs::pc_of(assoc, STUDY_ROOT_FIND);
+            for uid in ["1.2.3.4.5", "1.2.3.4.6"] {
+                mock_pacs::find_match(assoc, pc, &[
+                    (Tag(0x0008, 0x0016), PRIVATE_STORAGE),
+                    (Tag(0x0008, 0x0018), uid),
+                    (Tag(0x0020, 0x000E), "1.2.3.4"),
+                ]);
+            }
+            mock_pacs::command(assoc, pc, build_cfind_rsp_command(STUDY_ROOT_FIND, 1, STATUS_SUCCESS, false));
+        }),
+        Box::new(|assoc| {
+            let get_pc = mock_pacs::pc_of(assoc, STUDY_ROOT_GET);
+            let (command, identifier) = mock_pacs::request(assoc);
+            let list = identifier.element(Tag(0x0008, 0x0018)).unwrap().to_str().unwrap().to_string();
+            assert!(list.contains('\\'), "the first request names both instances: {list}");
+            mock_pacs::command(assoc, get_pc, build_cget_rsp_command(STUDY_ROOT_GET, command.message_id, 0xC000, 0, 0, 0, 0));
+            for _ in 0..2 {
+                let (command, identifier) = mock_pacs::request(assoc);
+                let uid = identifier.element(Tag(0x0008, 0x0018)).unwrap().to_str().unwrap().trim_end_matches('\0').to_string();
+                mock_pacs::sub_operation(assoc, PRIVATE_STORAGE, &uid);
+                mock_pacs::command(assoc, get_pc, build_cget_rsp_command(STUDY_ROOT_GET, command.message_id, STATUS_SUCCESS, 0, 1, 0, 0));
+            }
+        }),
+    ]);
+
+    let relay = Backend::dimse(relay_cfg(port), None);
+    let (mut uids, errors) = drain(&relay, &series_scope(), &Default::default()).await;
+    uids.sort();
+
+    let (proposals, listener) = pacs.join().unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(uids, ["1.2.3.4.5", "1.2.3.4.6"]);
+    assert_eq!(proposals[2], [crate::dimse::STUDY_ROOT_GET, PRIVATE_STORAGE], "the recovery proposes only the missing class");
+    assert_eq!(relay.learned_sop_classes(), [PRIVATE_STORAGE]);
+    let learned = match &relay { Backend::Dimse { learned, .. } => learned.entries(), _ => unreachable!() };
+    assert_eq!((learned[0].recoveries, learned[0].instances), (1, 2));
+    assert_no_further_association(listener);
 }

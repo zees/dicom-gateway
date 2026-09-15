@@ -12,6 +12,8 @@
  */
 //! DIMSE SCU backend: reach a PACS via C-ECHO / C-FIND / C-GET / C-MOVE / C-STORE.
 
+use std::cell::RefCell;
+use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::sync::Arc;
 
@@ -21,12 +23,13 @@ use dicom_transfer_syntax_registry::entries::IMPLICIT_VR_LITTLE_ENDIAN;
 use dicom_ul::association::{CloseSocket, SyncAssociation};
 use dicom_ul::ClientAssociation;
 use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
+use tracing::{debug, info, warn};
 
 use crate::config::{aet_implied_port, DimseClientConfig, RetrieveMethod};
 use crate::error::GatewayError;
 use crate::dimse::scu::{
     cfind::{execute_cfind, find_study_root_pc},
-    cget::{execute_cget_with, find_study_root_get_pc, CGetResult},
+    cget::{execute_cget_with, find_study_root_get_pc, CGetOutcome, CGetResult},
     client::{
         establish_association, establish_association_cget, establish_association_cget_tls,
         establish_association_cmove, establish_association_cmove_tls,
@@ -34,12 +37,15 @@ use crate::dimse::scu::{
         establish_association_echo, establish_association_echo_tls, establish_association_tls,
     },
     cmove::{execute_cmove_with, find_study_root_move_pc},
+    contexts::{StorageContexts, MAX_PRESENTATION_CONTEXTS},
     cstore::{execute_cstore, find_pc_for_abstract_syntax},
     echo::execute_cecho,
-    encode::{encode_identifier_dataset, encode_str, encode_uid},
+    encode::{encode_empty, encode_identifier_dataset, encode_str, encode_uid},
 };
+use crate::dimse::STORAGE_SOP_CLASSES;
 
-use super::{FindQuery, InstanceData, InstanceId};
+use super::learned::{LearnedClasses, RecoveryRecord};
+use super::{FindQuery, InstanceData, InstanceId, RetrieveOptions};
 
 impl From<CGetResult> for InstanceData {
     fn from(r: CGetResult) -> Self {
@@ -127,16 +133,52 @@ pub(super) async fn find(
     .await?
 }
 
+/// Places the learned classes have: what the base list — Study Root GET, the
+/// built-in storage classes and `extra_sop_classes` — leaves of the
+/// association.
+pub(super) fn learned_capacity(config: &DimseClientConfig) -> usize {
+    base_contexts(config, &[]).remaining()
+}
+
+/// What a C-GET proposes when the requester did not say what it can receive:
+/// the built-in storage classes, the configured extras, then the learned
+/// classes, most recently needed first, until the association is full.
+fn base_contexts(config: &DimseClientConfig, learned: &[String]) -> StorageContexts {
+    let mut contexts = StorageContexts::new(1);
+    for class in STORAGE_SOP_CLASSES {
+        contexts.add_class(class);
+    }
+    for class in config.extra_sop_classes.iter().chain(learned) {
+        contexts.add_class(class);
+    }
+    contexts
+}
+
+/// What a C-GET proposes for a requester that named its classes. It was held
+/// to 128 contexts with at least one Q/R context of its own, so its classes
+/// and Study Root GET always fit.
+fn requester_contexts(classes: &[String]) -> StorageContexts {
+    let mut contexts = StorageContexts::new(1);
+    for class in classes {
+        contexts.add_class(class);
+    }
+    contexts
+}
+
 pub(super) async fn retrieve(
     config: &Arc<DimseClientConfig>,
     semaphore: &Arc<Semaphore>,
+    learned: &Arc<LearnedClasses>,
     id: &InstanceId,
     token: Option<&str>,
+    options: &RetrieveOptions,
 ) -> Result<mpsc::Receiver<Result<InstanceData>>> {
     let permit = acquire_permit(config, semaphore).await?;
     let cfg = Arc::clone(config);
+    let learned = Arc::clone(learned);
     let tok = token.map(String::from);
-    let id_bytes = instance_id_to_bytes(id);
+    let id = id.clone();
+    let requester = options.storage_classes.clone();
     // Bounded channel: each instance is forwarded as its C-STORE sub-operation
     // arrives, and its acknowledgement waits for the send — a slow consumer
     // throttles the PACS via DIMSE flow control. Errors (association setup,
@@ -146,7 +188,8 @@ pub(super) async fn retrieve(
     // a series of large RT Doses is not held four deep.
     let budget = super::ReadAheadBudget::new();
     tokio::task::spawn_blocking(move || {
-        let _permit = permit; // connection cap held for the whole transfer
+        // Connection cap held for the whole transfer, recovery included.
+        let _permit = permit;
         let mut forward = |r: CGetResult| {
             let CGetResult { sop_class_uid, sop_instance_uid, transfer_syntax_uid, dataset_bytes } = r;
             let dataset = budget.admit_blocking(dataset_bytes.into());
@@ -160,13 +203,9 @@ pub(super) async fn retrieve(
         };
         let outcome: Result<()> = (|| {
             match &cfg.retrieve_method {
-                RetrieveMethod::CGet => {
-                    if cfg.use_tls_enabled() {
-                        do_cget_streaming(establish_association_cget_tls(&cfg, tok.as_deref())?, id_bytes, &mut forward)
-                    } else {
-                        do_cget_streaming(establish_association_cget(&cfg, tok.as_deref())?, id_bytes, &mut forward)
-                    }
-                }
+                RetrieveMethod::CGet => cget_retrieve(
+                    &cfg, &learned, &id, tok.as_deref(), requester.as_deref(), &mut forward,
+                ),
                 RetrieveMethod::CMove => {
                     let move_aet = cfg.move_aet.clone().ok_or_else(|| {
                         anyhow!("retrieve_method = \"c_move\" requires move_aet")
@@ -176,6 +215,7 @@ pub(super) async fn retrieve(
                         .ok_or_else(|| anyhow!(
                             "C-MOVE: move_port not set and move_aet does not encode a port"
                         ))?;
+                    let id_bytes = instance_id_to_bytes(&id);
                     if cfg.use_tls_enabled() {
                         do_cmove_streaming(establish_association_cmove_tls(&cfg, tok.as_deref())?, id_bytes, &move_aet, move_port, forward)
                     } else {
@@ -334,17 +374,344 @@ where S: Read + Write + CloseSocket, ClientAssociation<S>: SyncAssociation<S>
     Ok(results)
 }
 
-fn do_cget_streaming<S>(
-    mut assoc: ClientAssociation<S>,
-    id_bytes: Vec<u8>,
+// ── C-GET with recovery ─────────────────────────────────────────────────────────
+
+/// Retrieve `id` by C-GET, proposing the requester's classes when it named
+/// them and the base list otherwise.
+///
+/// A base-list C-GET the PACS finishes with failed sub-operations may have
+/// lost instances of classes the list lacks: [`recover`] fetches those. A
+/// requester's own list needs no recovery — an instance of any other class
+/// could not be delivered to it anyway.
+fn cget_retrieve(
+    cfg: &DimseClientConfig,
+    learned: &LearnedClasses,
+    id: &InstanceId,
+    token: Option<&str>,
+    requester: Option<&[String]>,
+    forward: &mut dyn FnMut(CGetResult) -> bool,
+) -> Result<()> {
+    let contexts = match requester {
+        Some(classes) => {
+            let contexts = requester_contexts(classes);
+            info!(contexts = contexts.total(), source = "requester", "C-GET storage negotiation");
+            contexts
+        }
+        None => {
+            let learned_classes = learned.classes();
+            let contexts = base_contexts(cfg, &learned_classes);
+            info!(contexts = contexts.total(), source = "base", learned = learned_classes.len(),
+                  "C-GET storage negotiation");
+            contexts
+        }
+    };
+    debug!(classes = %contexts.classes().join(", "), "C-GET proposed storage classes");
+
+    let delivered: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+    let mut tracking = |r: CGetResult| {
+        if requester.is_none() {
+            learned.needed(&r.sop_class_uid);
+        }
+        delivered.borrow_mut().insert(r.sop_instance_uid.clone());
+        forward(r)
+    };
+
+    let request = CGetRequest { identifier: instance_id_to_bytes(id), per_instance: Vec::new() };
+    let first = run_cget(cfg, &contexts, token, std::slice::from_ref(&request), &mut tracking)?[0];
+    if first.failed == 0 {
+        return if first.completed() {
+            Ok(())
+        } else {
+            Err(GatewayError::DimseStatus(first.status).into())
+        };
+    }
+    if requester.is_some() {
+        return failed_subops(first.failed);
+    }
+    recover(cfg, learned, id, token, &contexts, first.failed, &delivered, &mut tracking)
+}
+
+/// One C-GET-RQ identifier, and what to ask instead when the PACS refuses it
+/// outright.
+struct CGetRequest {
+    identifier: Vec<u8>,
+    /// One identifier per instance, for a PACS that answers a UID list with a
+    /// failure and no sub-operations. Empty when there is no alternative.
+    per_instance: Vec<Vec<u8>>,
+}
+
+/// Issue `requests` in turn on one C-GET association proposing `contexts`.
+fn run_cget(
+    cfg: &DimseClientConfig,
+    contexts: &StorageContexts,
+    token: Option<&str>,
+    requests: &[CGetRequest],
     on_instance: &mut dyn FnMut(CGetResult) -> bool,
-) -> Result<()>
+) -> Result<Vec<CGetOutcome>> {
+    if cfg.use_tls_enabled() {
+        do_cget_requests(establish_association_cget_tls(cfg, contexts, token)?, requests, on_instance)
+    } else {
+        do_cget_requests(establish_association_cget(cfg, contexts, token)?, requests, on_instance)
+    }
+}
+
+fn do_cget_requests<S>(
+    mut assoc: ClientAssociation<S>,
+    requests: &[CGetRequest],
+    on_instance: &mut dyn FnMut(CGetResult) -> bool,
+) -> Result<Vec<CGetOutcome>>
 where S: Read + Write + CloseSocket, ClientAssociation<S>: SyncAssociation<S>
 {
     let pc_id = find_study_root_get_pc(&assoc)?;
-    let failed = execute_cget_with(&mut assoc, pc_id, 1, id_bytes, on_instance)?;
+    let mut message_id: u16 = 0;
+    let mut outcomes = Vec::with_capacity(requests.len());
+    for request in requests {
+        message_id = message_id.wrapping_add(1);
+        let outcome = execute_cget_with(&mut assoc, pc_id, message_id, request.identifier.clone(), on_instance)?;
+        let refused = !outcome.completed() && outcome.received == 0 && outcome.failed == 0;
+        if refused && !request.per_instance.is_empty() {
+            info!(status = format!("0x{:04X}", outcome.status), instances = request.per_instance.len(),
+                  "PACS refused a C-GET for a list of instances; asking for each one");
+            for single in &request.per_instance {
+                message_id = message_id.wrapping_add(1);
+                outcomes.push(execute_cget_with(&mut assoc, pc_id, message_id, single.clone(), on_instance)?);
+            }
+        } else {
+            outcomes.push(outcome);
+        }
+    }
     let _ = assoc.release();
-    failed_subops(failed)
+    Ok(outcomes)
+}
+
+/// An instance the PACS holds for a retrieve's scope, from the inventory.
+#[derive(Debug, Clone)]
+struct InventoryItem {
+    series_uid: String,
+    sop_instance_uid: String,
+    sop_class_uid: Option<String>,
+}
+
+/// After a base-list C-GET reported `failed` sub-operations: find what did not
+/// arrive, and fetch the instances of classes the first association had not
+/// proposed on an association proposing exactly those classes.
+///
+/// Instances already delivered are never asked for again. When the missing
+/// instances' classes were all proposed, the failures are the PACS's own and
+/// are reported as they are. Returns the failures still left.
+#[allow(clippy::too_many_arguments)]
+fn recover(
+    cfg: &DimseClientConfig,
+    learned: &LearnedClasses,
+    id: &InstanceId,
+    token: Option<&str>,
+    proposed: &StorageContexts,
+    failed: u16,
+    delivered: &RefCell<HashSet<String>>,
+    on_instance: &mut dyn FnMut(CGetResult) -> bool,
+) -> Result<()> {
+    let inventory = match inventory(cfg, id, token) {
+        Ok(items) => items,
+        Err(e) => {
+            warn!(failed, error = %e,
+                  "C-GET failed sub-operations; recovery not possible, the inventory C-FIND failed");
+            return failed_subops(failed);
+        }
+    };
+
+    let missing: Vec<InventoryItem> = {
+        let delivered = delivered.borrow();
+        let mut seen = HashSet::new();
+        inventory
+            .into_iter()
+            .filter(|i| !delivered.contains(&i.sop_instance_uid) && seen.insert(i.sop_instance_uid.clone()))
+            .collect()
+    };
+    if missing.iter().any(|i| i.sop_class_uid.is_none()) {
+        warn!(failed, missing = missing.len(),
+              "C-GET failed sub-operations; recovery not possible, the PACS returned no SOPClassUID");
+        return failed_subops(failed);
+    }
+
+    let class_of = |i: &InventoryItem| i.sop_class_uid.clone().unwrap_or_default();
+    let unproposed: Vec<&InventoryItem> = missing.iter().filter(|i| !proposed.contains(&class_of(i))).collect();
+    if unproposed.is_empty() {
+        info!(failed, missing = missing.len(),
+              "C-GET failed sub-operations of proposed SOP classes; nothing to recover");
+        return failed_subops(failed);
+    }
+
+    let mut classes: Vec<String> = Vec::new();
+    for item in &unproposed {
+        let class = class_of(item);
+        if !classes.contains(&class) {
+            classes.push(class);
+        }
+    }
+
+    let study_uid = scope_study_uid(id);
+    for chunk in classes.chunks(MAX_PRESENTATION_CONTEXTS - 1) {
+        let mut contexts = StorageContexts::new(1);
+        for class in chunk {
+            contexts.add_class(class);
+        }
+        let items: Vec<&InventoryItem> =
+            unproposed.iter().copied().filter(|i| chunk.contains(&class_of(i))).collect();
+        let requests = recovery_requests(study_uid, &items);
+        if let Err(e) = run_cget(cfg, &contexts, token, &requests, on_instance) {
+            warn!(error = %e, "Recovery C-GET failed");
+            break;
+        }
+    }
+
+    let delivered = delivered.borrow();
+    let mut recovered_per_class: Vec<(&str, u64)> = Vec::new();
+    for item in &unproposed {
+        if delivered.contains(&item.sop_instance_uid) {
+            let class = item.sop_class_uid.as_deref().unwrap_or_default();
+            match recovered_per_class.iter_mut().find(|(c, _)| *c == class) {
+                Some((_, n)) => *n += 1,
+                None => recovered_per_class.push((class, 1)),
+            }
+        }
+    }
+    let recovered: u64 = recovered_per_class.iter().map(|(_, n)| n).sum();
+    let still_failed = (failed as u64).max(missing.len() as u64).saturating_sub(recovered);
+    for (class, instances) in &recovered_per_class {
+        learned.learn(class, *instances);
+    }
+
+    info!(missing = missing.len(), unproposed_classes = %classes.join(", "), recovered, still_failed,
+          "C-GET recovery of instances whose SOP class was not proposed");
+    learned.record_recovery(RecoveryRecord {
+        unix_ms: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0),
+        scope_uid: scope_uid(id).to_string(),
+        missing: missing.len() as u64,
+        unproposed_classes: classes,
+        recovered,
+        still_failed,
+    });
+
+    failed_subops(u16::try_from(still_failed).unwrap_or(u16::MAX))
+}
+
+/// IMAGE-level C-GET identifiers for `items`, one per series, naming the
+/// instances as a UID list (PS3.4 C.4.2.2.1) — with one identifier per
+/// instance as the fallback.
+fn recovery_requests(study_uid: &str, items: &[&InventoryItem]) -> Vec<CGetRequest> {
+    let mut series: Vec<(&str, Vec<&str>)> = Vec::new();
+    for item in items {
+        match series.iter_mut().find(|(s, _)| *s == item.series_uid) {
+            Some((_, uids)) => uids.push(&item.sop_instance_uid),
+            None => series.push((&item.series_uid, vec![&item.sop_instance_uid])),
+        }
+    }
+    series
+        .into_iter()
+        .map(|(series_uid, uids)| {
+            let identifier = |uid_list: &str| encode_identifier_dataset(&[
+                (0x0008, 0x0052, encode_str("IMAGE")),
+                (0x0020, 0x000D, encode_uid(study_uid)),
+                (0x0020, 0x000E, encode_uid(series_uid)),
+                (0x0008, 0x0018, encode_uid(uid_list)),
+            ]);
+            CGetRequest {
+                identifier: identifier(&uids.join("\\")),
+                per_instance: if uids.len() > 1 { uids.iter().map(|uid| identifier(uid)).collect() } else { Vec::new() },
+            }
+        })
+        .collect()
+}
+
+/// The instances the PACS holds for `id`, with their SOP classes: IMAGE level
+/// for an instance or a series; SERIES level, then IMAGE level per series, for
+/// a study — the Study Root model needs the series UID below study level.
+fn inventory(cfg: &DimseClientConfig, id: &InstanceId, token: Option<&str>) -> Result<Vec<InventoryItem>> {
+    if cfg.use_tls_enabled() {
+        do_inventory(establish_association_tls(cfg, token)?, id)
+    } else {
+        do_inventory(establish_association(cfg, token)?, id)
+    }
+}
+
+fn do_inventory<S>(mut assoc: ClientAssociation<S>, id: &InstanceId) -> Result<Vec<InventoryItem>>
+where S: Read + Write + CloseSocket, ClientAssociation<S>: SyncAssociation<S>
+{
+    const SERIES_UID: dicom_core::Tag = dicom_core::Tag(0x0020, 0x000E);
+    const SOP_INSTANCE_UID: dicom_core::Tag = dicom_core::Tag(0x0008, 0x0018);
+    const SOP_CLASS_UID: dicom_core::Tag = dicom_core::Tag(0x0008, 0x0016);
+
+    let pc_id = find_study_root_pc(&assoc)?;
+    let mut message_id: u16 = 0;
+    let mut query = |assoc: &mut ClientAssociation<S>, identifier: Vec<u8>| {
+        message_id = message_id.wrapping_add(1);
+        execute_cfind(assoc, pc_id, message_id, identifier)
+    };
+
+    let (study_uid, series, sop_uid) = match id {
+        InstanceId::Study { study_uid } => {
+            let found = query(&mut assoc, encode_identifier_dataset(&[
+                (0x0008, 0x0052, encode_str("SERIES")),
+                (0x0020, 0x000D, encode_uid(study_uid)),
+                (0x0020, 0x000E, encode_empty()),
+            ]))?;
+            let series: Vec<String> = found.iter().filter_map(|o| uid_of(o, SERIES_UID)).collect();
+            (study_uid, series, None)
+        }
+        InstanceId::Series { study_uid, series_uid } => (study_uid, vec![series_uid.clone()], None),
+        InstanceId::Instance { study_uid, series_uid, sop_uid } =>
+            (study_uid, vec![series_uid.clone()], Some(sop_uid.as_str())),
+    };
+
+    let mut items = Vec::new();
+    for series_uid in &series {
+        let found = query(&mut assoc, encode_identifier_dataset(&[
+            (0x0008, 0x0016, encode_empty()),
+            (0x0008, 0x0018, sop_uid.map(encode_uid).unwrap_or_default()),
+            (0x0008, 0x0052, encode_str("IMAGE")),
+            (0x0020, 0x000D, encode_uid(study_uid)),
+            (0x0020, 0x000E, encode_uid(series_uid)),
+        ]))?;
+        for obj in &found {
+            let Some(sop_instance_uid) = uid_of(obj, SOP_INSTANCE_UID) else { continue };
+            items.push(InventoryItem {
+                series_uid: uid_of(obj, SERIES_UID).unwrap_or_else(|| series_uid.clone()),
+                sop_instance_uid,
+                sop_class_uid: uid_of(obj, SOP_CLASS_UID),
+            });
+        }
+    }
+    let _ = assoc.release();
+    debug!(series = series.len(), instances = items.len(), "C-FIND inventory for recovery");
+    Ok(items)
+}
+
+fn uid_of(obj: &InMemDicomObject, tag: dicom_core::Tag) -> Option<String> {
+    obj.element_opt(tag)
+        .ok()
+        .flatten()
+        .and_then(|e| e.to_str().ok().map(|s| s.trim_end_matches('\0').trim().to_string()))
+        .filter(|s| !s.is_empty())
+}
+
+fn scope_study_uid(id: &InstanceId) -> &str {
+    match id {
+        InstanceId::Study { study_uid }
+        | InstanceId::Series { study_uid, .. }
+        | InstanceId::Instance { study_uid, .. } => study_uid,
+    }
+}
+
+/// The most specific UID naming the scope.
+fn scope_uid(id: &InstanceId) -> &str {
+    match id {
+        InstanceId::Study { study_uid } => study_uid,
+        InstanceId::Series { series_uid, .. } => series_uid,
+        InstanceId::Instance { sop_uid, .. } => sop_uid,
+    }
 }
 
 /// A retrieve the PACS finished with failed sub-operations ends in an error

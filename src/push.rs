@@ -32,7 +32,7 @@ use tokio::sync::mpsc;
 use tracing::{info, warn};
 
 use crate::{
-    backend::{Backend, BackendTrait, InstanceData, InstanceId, SendResult, SendStatus},
+    backend::{Backend, BackendTrait, InstanceData, InstanceId, RetrieveOptions, SendResult, SendStatus},
     config::DimseClientConfig,
     dicomweb::client::stow::StowClient,
     dimse::scp::pdu::{decode_dataset, encode_dataset, extract_transfer_uids},
@@ -160,7 +160,7 @@ async fn push_stow(
             }
         };
 
-        let mut rx = match meter.backend(backend.retrieve(&scope, token)).await {
+        let mut rx = match meter.backend(backend.retrieve(&scope, token, &RetrieveOptions::default())).await {
             Ok(rx) => rx,
             Err(e) => {
                 warn!(error = %e, "execute_push: retrieve failed");
@@ -251,7 +251,7 @@ impl<'a> InstanceStream<'a> {
                     warn!("execute_push: match missing UIDs, skipping");
                     *failed += 1;
                 }
-                Some(scope) => match meter.backend(self.backend.retrieve(&scope, self.token)).await {
+                Some(scope) => match meter.backend(self.backend.retrieve(&scope, self.token, &RetrieveOptions::default())).await {
                     Ok(rx) => self.rx = Some(rx),
                     Err(e) => {
                         warn!(error = %e, "execute_push: retrieve failed");
@@ -269,10 +269,12 @@ impl<'a> InstanceStream<'a> {
 /// (`list_sop_classes`, one QIDO-RS query for the DICOMweb backend), each
 /// proposed with the first instance's transfer syntax (every proposed context
 /// also offers Explicit VR LE as an alternative). Fallback when the backend
-/// has no cheap listing: the standard storage SOP-class list plus the
-/// operator's `extra_sop_classes`. The first instance's own (class, TS) pair
-/// is always included. An instance whose class still has no accepted context
-/// is delivered over a supplementary association (see `push_dimse_one`).
+/// has no cheap listing: the base list — the standard storage SOP-class list,
+/// the operator's `extra_sop_classes`, and the classes the DIMSE backend
+/// learned. The first instance's own class comes first, so the association's
+/// context limit never leaves it out. An instance whose class still has no
+/// accepted context is delivered over a supplementary association (see
+/// `push_dimse_one`).
 async fn negotiate_sop_pairs(
     backend: &Backend,
     matches: &[InMemDicomObject],
@@ -296,18 +298,23 @@ async fn negotiate_sop_pairs(
         }
     }
 
-    let ts = first.transfer_syntax.clone();
-    let mut pairs: Vec<(String, String)> = if listed && !classes.is_empty() {
-        classes.into_iter().map(|c| (c, ts.clone())).collect()
+    let listed = listed && !classes.is_empty();
+    let mut ordered = vec![first.sop_class_uid.clone()];
+    if listed {
+        ordered.extend(classes);
     } else {
-        STORAGE_SOP_CLASSES.iter().map(|c| c.to_string())
-            .chain(extra_sop_classes.iter().map(|c| c.trim().to_string()))
-            .map(|c| (c, ts.clone()))
-            .collect()
-    };
-    pairs.push((first.sop_class_uid.clone(), ts));
-    pairs.sort();
-    pairs.dedup();
+        ordered.extend(STORAGE_SOP_CLASSES.iter().map(|c| c.to_string()));
+        ordered.extend(extra_sop_classes.iter().map(|c| c.trim().to_string()));
+        ordered.extend(backend.learned_sop_classes());
+    }
+    let mut seen = std::collections::HashSet::new();
+    let pairs: Vec<(String, String)> = ordered
+        .into_iter()
+        .filter(|c| !c.is_empty() && seen.insert(c.clone()))
+        .map(|c| (c, first.transfer_syntax.clone()))
+        .collect();
+    info!(contexts = pairs.len(), source = if listed { "listed" } else { "base" },
+          "execute_push: C-STORE storage negotiation");
     pairs
 }
 
@@ -616,6 +623,8 @@ mod tests {
             auth_enabled: false,
             fhir_frontend_path: None,
             fhir_remote_endpoint: None,
+            sop_classes_learned: false,
+            sop_classes_negotiation: false,
         })
     }
 
@@ -669,6 +678,7 @@ mod tests {
             retrieve_result: Arc::new(Mutex::new(vec![])),
             store_calls: Arc::new(Mutex::new(vec![])),
             retrieve_stream: Arc::new(Mutex::new(rx)),
+            retrieve_options: Default::default(),
         }
     }
 
@@ -800,6 +810,7 @@ mod tests {
             retrieve_result: Arc::new(Mutex::new(vec![])),
             store_calls: Arc::new(Mutex::new(vec![])),
             retrieve_stream: Arc::new(Mutex::new(Some(rx))),
+            retrieve_options: Default::default(),
         };
 
         let count_for_feeder = Arc::clone(&dest_count);
@@ -847,6 +858,7 @@ mod tests {
             retrieve_result: Arc::new(Mutex::new(vec![])),
             store_calls: Arc::new(Mutex::new(vec![])),
             retrieve_stream: Arc::new(Mutex::new(None)),
+            retrieve_options: Default::default(),
         };
         let delivery = PushDelivery::DimseCStore {
             cfg: dest_cfg(1), // port 1 — a connection attempt would fail loudly

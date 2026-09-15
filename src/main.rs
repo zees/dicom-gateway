@@ -264,7 +264,7 @@ fn main() -> Result<()> {
                     admin::spawn(opts, Arc::clone(&gateway), stop_rx.clone());
                 }
 
-                run_frontend(config, stop_rx, gateway).await
+                run_frontend(config, config::base_dir(&config_path), stop_rx, gateway).await
             });
 
             // Wait for the TUI thread to finish terminal cleanup before exiting.
@@ -317,12 +317,13 @@ enum AdminCommand {
 
 pub async fn run_frontend(
     config: config::Config,
+    instance_dir: PathBuf,
     stop_rx: tokio::sync::watch::Receiver<bool>,
     gateway: Arc<GatewayState>,
 ) -> Result<()> {
     let result = match config.frontend.mode {
         FrontendMode::Dimse => {
-            let backend = Arc::new(build_scp_backend(&config, &gateway)?);
+            let backend = Arc::new(build_scp_backend(&config, &instance_dir, &gateway)?);
             info!("Frontend: DIMSE SCP");
             dimse::scp::run(config, backend, stop_rx, Arc::clone(&gateway)).await
         }
@@ -333,15 +334,13 @@ pub async fn run_frontend(
                 BackendMode::Dimse => {
                     let dimse_cfg = config.dimse_client.clone()
                         .ok_or_else(|| anyhow!("[dimse_client] section missing"))?;
-                    let max_conn = dimse_cfg.max_connections;
                     info!(host = %dimse_cfg.host, port = dimse_cfg.port,
                           max_connections = dimse_cfg.max_connections,
                           acquire_timeout_secs = dimse_cfg.acquire_timeout_secs,
                           "Backend: DIMSE SCU");
-                    Backend::Dimse {
-                        config: Arc::new(dimse_cfg),
-                        semaphore: Arc::new(tokio::sync::Semaphore::new(max_conn)),
-                    }
+                    let backend = Backend::dimse(dimse_cfg, Some(&instance_dir));
+                    share_learned_sop_classes(&backend, &gateway);
+                    backend
                 }
                 BackendMode::Archive => {
                     let arc_cfg = config.archive.as_ref()
@@ -559,8 +558,22 @@ fn start_change_recorder(
     archive::start_change_recorder_task(Arc::clone(store), rx, retain);
 }
 
+/// Hand the admin UI a DIMSE backend's learned SOP classes, when it retrieves
+/// by C-GET — the only retrieve that learns them.
+fn share_learned_sop_classes(backend: &Backend, gateway: &GatewayState) {
+    if let Backend::Dimse { config, learned, .. } = backend
+        && matches!(config.retrieve_method, config::RetrieveMethod::CGet)
+    {
+        gateway.set_learned_sop_classes(Arc::clone(learned));
+    }
+}
+
 /// Build the backend for the DIMSE SCP frontend from config.
-fn build_scp_backend(config: &config::Config, gateway: &Arc<GatewayState>) -> Result<Backend> {
+fn build_scp_backend(
+    config: &config::Config,
+    instance_dir: &Path,
+    gateway: &Arc<GatewayState>,
+) -> Result<Backend> {
     match config.backend.mode {
         BackendMode::DicomWeb => {
             let dw = config.dicomweb.as_ref()
@@ -594,10 +607,9 @@ fn build_scp_backend(config: &config::Config, gateway: &Arc<GatewayState>) -> Re
                   max_connections = dmc.max_connections,
                   acquire_timeout_secs = dmc.acquire_timeout_secs,
                   "Backend: DIMSE SCU");
-            Ok(Backend::Dimse {
-                config: Arc::new(dmc.clone()),
-                semaphore: Arc::new(tokio::sync::Semaphore::new(dmc.max_connections)),
-            })
+            let backend = Backend::dimse(dmc.clone(), Some(instance_dir));
+            share_learned_sop_classes(&backend, gateway);
+            Ok(backend)
         }
         BackendMode::Archive => {
             let arc_cfg = config.archive.as_ref()
@@ -671,6 +683,8 @@ fn build_gateway_config(config: &config::Config, config_path: &Path) -> GatewayC
     let dicomweb_tls = has_tls_material && config.frontend.dicomweb_tls_enabled();
     let frontend_tls_cert = build_frontend_tls_cert_info(config);
 
+    let sop_classes_negotiation = dimse_scp.is_some();
+
     GatewayConfig {
         config_name,
         dimse_scp,
@@ -685,6 +699,10 @@ fn build_gateway_config(config: &config::Config, config_path: &Path) -> GatewayC
         dicomweb_backend,
         archive,
         auth_enabled: config.auth.is_some() && config.backend.mode == BackendMode::Archive,
+        sop_classes_learned: config.backend.mode == BackendMode::Dimse
+            && config.dimse_client.as_ref()
+                .is_some_and(|c| matches!(c.retrieve_method, config::RetrieveMethod::CGet)),
+        sop_classes_negotiation,
     }
 }
 

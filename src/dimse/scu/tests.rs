@@ -24,6 +24,7 @@ use super::client::{
     establish_association, establish_association_cget, establish_association_cstore,
     establish_association_echo, EXPLICIT_VR_LE, IMPLICIT_VR_LE, STUDY_ROOT_FIND, STUDY_ROOT_GET,
 };
+use super::contexts::StorageContexts;
 use super::cstore::{execute_cstore, find_pc_for_abstract_syntax};
 use super::echo::execute_cecho;
 
@@ -330,7 +331,7 @@ fn cget_receives_cstore_sub_operations() {
         let _ = assoc.send(&Pdu::ReleaseRP);
     });
 
-    let mut assoc = establish_association_cget(&mock_cfg(addr.port()), None).expect("SCU cget assoc");
+    let mut assoc = establish_association_cget(&mock_cfg(addr.port()), &StorageContexts::built_in(), None).expect("SCU cget assoc");
     let pc_id = find_study_root_get_pc(&assoc).expect("C-GET PC");
     let results = execute_cget(&mut assoc, pc_id, 1, vec![]).expect("C-GET");
     assert_eq!(results.len(), 2);
@@ -363,7 +364,7 @@ fn cget_association_offers_every_storage_class_the_gateway_accepts() {
         let _ = assoc.send(&Pdu::ReleaseRP);
     });
 
-    let assoc = establish_association_cget(&mock_cfg(addr.port()), None).expect("SCU cget assoc");
+    let assoc = establish_association_cget(&mock_cfg(addr.port()), &StorageContexts::built_in(), None).expect("SCU cget assoc");
     for class in [KO, RAW, REG] {
         assert!(
             assoc.presentation_contexts().iter().any(|pc| pc.abstract_syntax == class),
@@ -405,14 +406,15 @@ fn cget_returns_the_sub_operations_the_pacs_failed() {
         let _ = assoc.send(&Pdu::ReleaseRP);
     });
 
-    let mut assoc = establish_association_cget(&mock_cfg(addr.port()), None).expect("SCU cget assoc");
+    let mut assoc = establish_association_cget(&mock_cfg(addr.port()), &StorageContexts::built_in(), None).expect("SCU cget assoc");
     let pc_id = find_study_root_get_pc(&assoc).expect("C-GET PC");
     let mut received = 0;
     let failed = super::cget::execute_cget_with(&mut assoc, pc_id, 1, vec![], &mut |_| {
         received += 1;
         true
     })
-    .expect("C-GET");
+    .expect("C-GET")
+    .failed;
     assert_eq!((received, failed), (1, 2));
     let _ = assoc.release();
     scp.join().expect("SCP panic");
@@ -442,7 +444,7 @@ fn cget_association_negotiates_rt_implicit_and_images_explicit() {
         let _ = assoc.send(&Pdu::ReleaseRP);
     });
 
-    let assoc = establish_association_cget(&mock_cfg(addr.port()), None).expect("SCU cget assoc");
+    let assoc = establish_association_cget(&mock_cfg(addr.port()), &StorageContexts::built_in(), None).expect("SCU cget assoc");
     let negotiated = |sop_class: &str| {
         assoc.presentation_contexts()
             .iter()
@@ -525,7 +527,7 @@ fn cget_mixed_pdv_pdata_produces_correct_data() {
         let _ = assoc.send(&Pdu::ReleaseRP);
     });
 
-    let mut assoc = establish_association_cget(&mock_cfg(addr.port()), None).expect("SCU cget assoc");
+    let mut assoc = establish_association_cget(&mock_cfg(addr.port()), &StorageContexts::built_in(), None).expect("SCU cget assoc");
     let pc_id = find_study_root_get_pc(&assoc).expect("C-GET PC");
     let results = execute_cget(&mut assoc, pc_id, 1, vec![]).expect("C-GET");
     assert_eq!(results.len(), 1, "Expected 1 instance");
@@ -584,4 +586,79 @@ fn cstore_succeeds() {
         .expect("C-STORE");
     assoc.release().expect("release");
     scp.join().expect("SCP panic");
+}
+
+// ── C-GET final status ───────────────────────────────────────────────────────
+
+/// Serve one C-GET that ends with `status` and `failed`, optionally followed
+/// by an identifier naming the failed instance; returns the SCU's outcome.
+/// The release afterwards only succeeds if the identifier was read.
+fn cget_final_status(status: u16, failed: u16, with_identifier: bool) -> super::cget::CGetOutcome {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let scp = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut assoc = ServerAssociationOptions::new()
+            .accept_called_ae_title()
+            .ae_title("TEST-SCP")
+            .with_abstract_syntax(STUDY_ROOT_GET)
+            .with_abstract_syntax(CT_STORAGE)
+            .establish(stream)
+            .expect("SCP establish");
+        let get_pc = assoc.presentation_contexts().iter()
+            .find(|pc| pc.abstract_syntax == STUDY_ROOT_GET).unwrap().id;
+        let _ = assoc.receive().expect("C-GET-RQ cmd");
+        let _ = assoc.receive().expect("C-GET-RQ identifier");
+        let mut rsp = build_cget_rsp_command(STUDY_ROOT_GET, 1, status, 0, 0, failed, 0);
+        if with_identifier {
+            // CommandDataSetType (0000,0800): 0101H → 0000H, a dataset follows.
+            let marker = [0x00, 0x00, 0x00, 0x08, 0x02, 0x00, 0x00, 0x00, 0x01, 0x01];
+            let at = rsp.windows(marker.len()).position(|w| w == marker).expect("CommandDataSetType");
+            rsp[at + 8] = 0x00;
+            rsp[at + 9] = 0x00;
+        }
+        assoc.send(&cmd_pdu(get_pc, rsp)).expect("C-GET-RSP");
+        if with_identifier {
+            let identifier = super::encode::encode_identifier_dataset(&[
+                (0x0008, 0x0058, super::encode::encode_uid("1.2.3.4.5")),
+            ]);
+            assoc.send(&data_pdu(get_pc, identifier)).expect("identifier");
+        }
+        match assoc.receive() {
+            Ok(Pdu::ReleaseRQ) => { let _ = assoc.send(&Pdu::ReleaseRP); }
+            other => panic!("expected A-RELEASE-RQ, got {other:?}"),
+        }
+    });
+
+    let mut assoc = establish_association_cget(&mock_cfg(addr.port()), &StorageContexts::built_in(), None)
+        .expect("SCU cget assoc");
+    let pc_id = find_study_root_get_pc(&assoc).expect("C-GET PC");
+    let outcome = super::cget::execute_cget_with(&mut assoc, pc_id, 1, vec![], &mut |_| true)
+        .expect("a failure status is an outcome, not an error");
+    assoc.release().expect("release: nothing left unread");
+    scp.join().expect("SCP panic");
+    outcome
+}
+
+#[test]
+fn the_failed_count_is_read_from_every_final_status() {
+    for status in [0xB000, 0xA702, 0xC000] {
+        for with_identifier in [false, true] {
+            let outcome = cget_final_status(status, 3, with_identifier);
+            assert_eq!((outcome.status, outcome.failed, outcome.received), (status, 3, 0),
+                       "status {status:04X}, identifier {with_identifier}");
+            assert_eq!(outcome.completed(), status == 0xB000);
+        }
+    }
+}
+
+#[test]
+fn cget_contexts_never_exceed_the_association_limit() {
+    let mut contexts = StorageContexts::built_in();
+    for i in 0..100 {
+        contexts.add_class(&format!("1.2.826.0.1.3680043.2.1234.9.{i}"));
+    }
+    assert_eq!(contexts.total(), super::contexts::MAX_PRESENTATION_CONTEXTS);
+    assert!(!contexts.left_out().is_empty());
 }

@@ -11,7 +11,8 @@ A configurable DICOM gateway written in Rust that bridges DIMSE and DICOMWeb tra
 5. [TLS](05_tls.md) — certificate setup for DIMSE-TLS and HTTPS
 6. [Operations](06_operations.md) — logging, monitoring TUI, service management
 7. [Performance Tab](07_performance_tab.md) — every column of the browser UI's performance tables explained
-8. [Use Cases](use_cases/index.md) — six annotated deployment scenarios with full configs
+8. [SOP Classes Tab](08_sop_classes_tab.md) — learned classes, recoveries, and classes peers could not use
+9. [Use Cases](use_cases/index.md) — six annotated deployment scenarios with full configs
 
 ---
 

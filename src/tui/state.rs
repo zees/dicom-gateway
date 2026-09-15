@@ -19,7 +19,9 @@ use std::{
     time::{Instant, SystemTime},
 };
 
-use crate::{archive::ArchiveStore, perf::PerfRecorder};
+use crate::{archive::ArchiveStore, backend::LearnedClasses, perf::PerfRecorder};
+
+use super::sop_classes::SopClassCounters;
 
 // ── DIMSE SCP per-association state ───────────────────────────────────────────
 
@@ -156,6 +158,11 @@ pub struct GatewayConfig {
     pub archive: Option<String>,
     /// True when `[auth]` is configured (JWT authentication enforced).
     pub auth_enabled: bool,
+    /// The SOP Classes tab's learned-class sections apply: a DIMSE backend
+    /// retrieving by C-GET.
+    pub sop_classes_learned: bool,
+    /// Its negotiation sections apply: a DIMSE frontend.
+    pub sop_classes_negotiation: bool,
 }
 
 // ── FHIR subscription event ───────────────────────────────────────────────────
@@ -192,6 +199,10 @@ pub struct GatewayState {
     pub archive_store:     OnceLock<Arc<ArchiveStore>>,
     /// Operation and association timings for the admin Performance tab.
     pub perf:              Arc<PerfRecorder>,
+    /// Storage classes the DIMSE frontend refused or could not send back.
+    pub sop_classes:       SopClassCounters,
+    /// Set once at startup when the backend is DIMSE retrieving by C-GET.
+    pub learned_sop_classes: OnceLock<Arc<LearnedClasses>>,
 }
 
 impl GatewayState {
@@ -211,12 +222,19 @@ impl GatewayState {
             subscription_tx:   std::sync::OnceLock::new(),
             archive_store:     OnceLock::new(),
             perf:              Arc::new(PerfRecorder::new()),
+            sop_classes:       SopClassCounters::default(),
+            learned_sop_classes: OnceLock::new(),
         })
     }
 
     /// Register the archive store with the gateway state. No-op on second call.
     pub fn set_archive_store(&self, store: Arc<ArchiveStore>) {
         let _ = self.archive_store.set(store);
+    }
+
+    /// Register the DIMSE backend's learned SOP classes. No-op on second call.
+    pub fn set_learned_sop_classes(&self, learned: Arc<LearnedClasses>) {
+        let _ = self.learned_sop_classes.set(learned);
     }
 
     /// Send a subscription event to all registered listeners.

@@ -31,7 +31,9 @@ use tracing::{debug, info, warn};
 use crate::backend::tls::{self, OutboundTlsPaths};
 use crate::config::DimseClientConfig;
 use crate::error::{GatewayError, Result};
-use crate::dimse::{RT_SOP_CLASSES, STORAGE_SOP_CLASSES, VERIFICATION_SOP_CLASS};
+use crate::dimse::VERIFICATION_SOP_CLASS;
+
+use super::contexts::StorageContexts;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
@@ -53,21 +55,17 @@ pub const STUDY_ROOT_GET: &str = "1.2.840.10008.5.1.4.1.2.2.3";
 /// Study Root Query/Retrieve — MOVE (used by C-MOVE SCU)
 pub const STUDY_ROOT_MOVE: &str = "1.2.840.10008.5.1.4.1.2.2.2";
 
+// ─── Storage contexts ─────────────────────────────────────────────────────────
 
-/// Transfer syntaxes to offer for receiving `sop_class` as a C-GET sub-operation.
-///
-/// The SCP takes the first offered syntax it supports, so the order decides
-/// what arrives. RT objects are offered Implicit VR LE only: attributes such as
-/// DVH Data can exceed Explicit VR's 16-bit length limit, and RT objects are
-/// commonly stored implicit, so asking for explicit would make the PACS
-/// transcode — slowly, and not always successfully. DICOM Browser negotiates
-/// the same way.
-fn cget_storage_transfer_syntaxes(sop_class: &str) -> Vec<&'static str> {
-    if RT_SOP_CLASSES.contains(&sop_class) {
-        vec![IMPLICIT_VR_LE]
-    } else {
-        vec![EXPLICIT_VR_LE, IMPLICIT_VR_LE]
+/// The contexts of an outbound C-STORE association: one per distinct
+/// `(SOP class, transfer syntax)` pair, each also offering Explicit VR LE,
+/// capped at the association's limit.
+pub fn cstore_contexts(sop_classes: &[(String, String)]) -> StorageContexts {
+    let mut contexts = StorageContexts::new(0);
+    for (abs_syn, ts) in sop_classes {
+        contexts.add_distinct(abs_syn, &[ts.as_str(), EXPLICIT_VR_LE]);
     }
+    contexts
 }
 
 // ─── Association establishment ────────────────────────────────────────────────
@@ -239,13 +237,15 @@ pub fn establish_association(
     establish_retrying(opts, addr)
 }
 
-/// Open a DIMSE association negotiating Study Root C-GET plus a broad set of
-/// storage SOP classes so the PACS can send C-STORE sub-operations back on the
-/// same association (PS3.4 §C.4.3).
+/// Open a DIMSE association negotiating Study Root C-GET plus `storage`, the
+/// classes the PACS may send C-STORE sub-operations back for on the same
+/// association (PS3.4 §C.4.3). `storage` must have been built with room for
+/// the one Study Root GET context.
 ///
 /// **This function blocks.**
 pub fn establish_association_cget(
     cfg: &DimseClientConfig,
+    storage: &StorageContexts,
     token: Option<&str>,
 ) -> Result<dicom_ul::ClientAssociation<TcpStream>> {
     let addr = format!("{}:{}", cfg.host, cfg.port);
@@ -253,6 +253,7 @@ pub fn establish_association_cget(
         calling = %cfg.calling_ae_title,
         called  = %cfg.called_ae_title,
         addr    = %addr,
+        contexts = storage.total(),
         "Opening DIMSE association (C-GET)"
     );
 
@@ -262,15 +263,7 @@ pub fn establish_association_cget(
         .connection_timeout(CONNECT_TIMEOUT)
         .read_timeout(READ_TIMEOUT)
         .with_presentation_context(STUDY_ROOT_GET, vec![IMPLICIT_VR_LE, EXPLICIT_VR_LE]);
-
-    // Every storage class the gateway itself accepts: a class left out here
-    // is an instance the PACS has no context to send back on.
-    for sop_class in STORAGE_SOP_CLASSES {
-        options = options.with_presentation_context(
-            *sop_class,
-            cget_storage_transfer_syntaxes(sop_class),
-        );
-    }
+    options = storage.apply(options);
 
     if let Some(tok) = token { options = options.jwt(tok); }
     establish_retrying(options, addr)
@@ -365,11 +358,12 @@ pub fn establish_association_cmove_tls(
     establish_tls_retrying(opts, addr)
 }
 
-/// Open a DIMSE-TLS association negotiating Study Root C-GET plus storage SOP classes.
+/// Open a DIMSE-TLS association negotiating Study Root C-GET plus `storage`.
 ///
 /// **This function blocks.**
 pub fn establish_association_cget_tls(
     cfg: &DimseClientConfig,
+    storage: &StorageContexts,
     token: Option<&str>,
 ) -> Result<dicom_ul::ClientAssociation<TlsStream>> {
     let addr = format!("{}:{}", cfg.host, cfg.port);
@@ -380,6 +374,7 @@ pub fn establish_association_cget_tls(
         called  = %cfg.called_ae_title,
         addr    = %addr,
         sni     = %server_name,
+        contexts = storage.total(),
         "Opening DIMSE-TLS association (C-GET)"
     );
     let mut options = ClientAssociationOptions::new()
@@ -390,14 +385,7 @@ pub fn establish_association_cget_tls(
         .with_presentation_context(STUDY_ROOT_GET, vec![IMPLICIT_VR_LE, EXPLICIT_VR_LE])
         .tls_config(tls)
         .server_name(server_name);
-    // Every storage class the gateway itself accepts: a class left out here
-    // is an instance the PACS has no context to send back on.
-    for sop_class in STORAGE_SOP_CLASSES {
-        options = options.with_presentation_context(
-            *sop_class,
-            cget_storage_transfer_syntaxes(sop_class),
-        );
-    }
+    options = storage.apply(options);
     if let Some(tok) = token { options = options.jwt(tok); }
     establish_tls_retrying(options, addr)
 }
@@ -428,12 +416,7 @@ pub fn establish_association_cstore_tls(
         .read_timeout(READ_TIMEOUT)
         .tls_config(tls)
         .server_name(server_name);
-    for (abs_syn, ts) in sop_classes {
-        options = options.with_presentation_context(
-            abs_syn.as_str(),
-            vec![ts.as_str(), EXPLICIT_VR_LE],
-        );
-    }
+    options = cstore_contexts(sop_classes).apply(options);
     if let Some(tok) = token { options = options.jwt(tok); }
     establish_tls_retrying(options, addr)
 }
@@ -528,13 +511,7 @@ pub fn establish_association_cstore(
         .called_ae_title(&cfg.called_ae_title)
         .connection_timeout(CONNECT_TIMEOUT)
         .read_timeout(READ_TIMEOUT);
-
-    for (abs_syn, ts) in sop_classes {
-        options = options.with_presentation_context(
-            abs_syn.as_str(),
-            vec![ts.as_str(), EXPLICIT_VR_LE],
-        );
-    }
+    options = cstore_contexts(sop_classes).apply(options);
 
     if let Some(tok) = token { options = options.jwt(tok); }
     establish_retrying(options, addr)

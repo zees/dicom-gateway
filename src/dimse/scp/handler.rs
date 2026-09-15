@@ -256,6 +256,11 @@ where
                        transfer_syntax = %pc.transfer_syntax, "Presentation context accepted");
             }
         } else {
+            if pc.reason == PresentationContextResultReason::AbstractSyntaxNotSupported {
+                guard.gateway_state().sop_classes.record_refused(
+                    assoc.peer_ae_title().trim(), &peer_ip, &pc.abstract_syntax,
+                );
+            }
             debug!(ctx_id = pc.id, abstract_syntax = %pc.abstract_syntax,
                    reason = ?pc.reason, "Presentation context rejected");
         }
@@ -598,7 +603,8 @@ mod tests {
         STUDY_ROOT_FIND, STUDY_ROOT_GET, VERIFICATION_SOP_CLASS,
     };
     use crate::dimse::scu::cfind::{execute_cfind, find_study_root_pc};
-    use crate::dimse::scu::cget::{execute_cget, execute_cget_with, find_study_root_get_pc};
+    use crate::dimse::scu::cget::{execute_cget, execute_cget_with, find_study_root_get_pc, CGetOutcome};
+    use crate::dimse::scu::contexts::StorageContexts;
     use crate::dimse::scu::client::{
         establish_association, establish_association_cget, establish_association_echo,
         establish_association_cstore, IMPLICIT_VR_LE, STUDY_ROOT_MOVE,
@@ -631,6 +637,7 @@ mod tests {
             retrieve_result: Arc::new(Mutex::new(retrieve_result)),
             store_calls: Arc::clone(&store_calls),
             retrieve_stream: Arc::new(Mutex::new(None)),
+            retrieve_options: Default::default(),
         };
         (backend, store_calls)
     }
@@ -654,6 +661,8 @@ mod tests {
             auth_enabled: false,
             fhir_frontend_path: None,
             fhir_remote_endpoint: None,
+            sop_classes_learned: false,
+            sop_classes_negotiation: false,
         })
     }
 
@@ -1184,7 +1193,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
 
         let scu = std::thread::spawn(move || {
-            let mut assoc = establish_association_cget(&scu_cfg(addr.port()), None).unwrap();
+            let mut assoc = establish_association_cget(&scu_cfg(addr.port()), &StorageContexts::built_in(), None).unwrap();
             let pc_id = find_study_root_get_pc(&assoc).unwrap();
             // Identifier: STUDY level with a StudyInstanceUID
             let id = crate::dimse::scu::encode::encode_identifier_dataset(&[
@@ -1227,7 +1236,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
 
         let scu = std::thread::spawn(move || {
-            let mut assoc = establish_association_cget(&scu_cfg(addr.port()), None).unwrap();
+            let mut assoc = establish_association_cget(&scu_cfg(addr.port()), &StorageContexts::built_in(), None).unwrap();
             let pc_id = find_study_root_get_pc(&assoc).unwrap();
             let id = crate::dimse::scu::encode::encode_identifier_dataset(&[
                 (0x0008, 0x0052, crate::dimse::scu::encode::encode_str("STUDY")),
@@ -1238,7 +1247,8 @@ mod tests {
                 received += 1;
                 true
             })
-            .unwrap();
+            .unwrap()
+            .failed;
             let _ = assoc.release();
             (received, failed)
         });
@@ -1261,6 +1271,7 @@ mod tests {
             retrieve_result: Arc::new(Mutex::new(vec![])),
             store_calls: Arc::new(Mutex::new(vec![])),
             retrieve_stream: Arc::new(Mutex::new(Some(rx))),
+            retrieve_options: Default::default(),
         };
         let gateway = test_gateway();
         let guard = gateway.register_scp_assoc("127.0.0.1:0".to_string());
@@ -1294,7 +1305,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let expected = dataset.clone();
         let scu = std::thread::spawn(move || {
-            let mut assoc = establish_association_cget(&scu_cfg(addr.port()), None).unwrap();
+            let mut assoc = establish_association_cget(&scu_cfg(addr.port()), &StorageContexts::built_in(), None).unwrap();
             let pc_id = find_study_root_get_pc(&assoc).unwrap();
             let id = crate::dimse::scu::encode::encode_identifier_dataset(&[
                 (0x0008, 0x0052, crate::dimse::scu::encode::encode_str("STUDY")),
@@ -1496,7 +1507,7 @@ mod tests {
 
     /// C-GET study 1.2.3, proposing the private class with the SCP role.
     /// Returns the instances received and the operation's outcome.
-    fn cget_private_study(port: u16) -> (usize, crate::error::Result<u16>) {
+    fn cget_private_study(port: u16) -> (usize, crate::error::Result<CGetOutcome>) {
         let mut assoc = ClientAssociationOptions::new()
             .calling_ae_title("TEST-SCU")
             .called_ae_title("GATEWAY")
@@ -1548,10 +1559,11 @@ mod tests {
         serve_one(listener, &listed, &backend).await;
         let (received, outcome) = scu.join().unwrap();
         assert_eq!(received, 1);
-        assert!(matches!(outcome, Ok(0)), "{outcome:?}");
+        assert!(matches!(outcome, Ok(CGetOutcome { status: 0x0000, failed: 0, .. })), "{outcome:?}");
 
         // Not listed: the requester's storage context is refused, so the one
-        // sub-operation fails and the C-GET as a whole does.
+        // sub-operation fails and the C-GET as a whole does — counted, and
+        // shown as not offered by the requester.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let scu = std::thread::spawn(move || cget_private_study(port));
@@ -1559,7 +1571,7 @@ mod tests {
         let (received, outcome) = scu.join().unwrap();
         assert_eq!(received, 0);
         assert!(
-            matches!(outcome, Err(crate::error::GatewayError::DimseStatus(0xC000))),
+            matches!(outcome, Ok(CGetOutcome { status: 0xC000, failed: 1, received: 0 })),
             "{outcome:?}",
         );
     }
@@ -1680,4 +1692,219 @@ mod tests {
         serve_one(listener, &config_accepting(&[PRIVATE_STORAGE], false), &backend).await;
         assert!(scu.join().unwrap(), "the Storage SCP role must be confirmed for a private class");
     }
+
+    // ── Plan 21: what a C-GET requester can receive ─────────────────────────────
+
+    use crate::backend::{BackendTrait, InstanceId};
+
+    const MR_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.4";
+    const RT_DOSE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.481.2";
+
+    fn cget_study_identifier() -> Vec<u8> {
+        encode_identifier_dataset(&[
+            (0x0008, 0x0052, encode_str("STUDY")),
+            (0x0020, 0x000D, encode_uid("1.2.3")),
+        ])
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_backend_is_told_the_storage_classes_the_requester_accepted() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let scu = std::thread::spawn(move || {
+            let mut assoc = ClientAssociationOptions::new()
+                .calling_ae_title("TEST-SCU")
+                .called_ae_title("GATEWAY")
+                .with_presentation_context(STUDY_ROOT_GET, vec![IMPLICIT_VR_LE])
+                .with_presentation_context(crate::dimse::VERIFICATION_SOP_CLASS, vec![IMPLICIT_VR_LE])
+                .with_presentation_context(CT_STORAGE, vec![IMPLICIT_VR_LE])
+                .with_presentation_context(PRIVATE_STORAGE, vec![IMPLICIT_VR_LE])
+                .with_presentation_context(MR_STORAGE, vec![IMPLICIT_VR_LE])
+                .with_presentation_context(RT_DOSE_STORAGE, vec![IMPLICIT_VR_LE])
+                .establish(format!("127.0.0.1:{port}"))
+                .unwrap();
+            let pc_id = find_study_root_get_pc(&assoc).unwrap();
+            execute_cget_with(&mut assoc, pc_id, 1, cget_study_identifier(), &mut |_| true).unwrap();
+            let _ = assoc.release();
+        });
+
+        let stream = tokio::task::spawn_blocking(move || listener.accept().unwrap().0).await.unwrap();
+        let (backend, _) = test_backend(true, vec![], false, vec![]);
+        let gateway = test_gateway();
+        let guard = gateway.register_scp_assoc("127.0.0.1:0".to_string());
+        handle_connection(stream, &test_config(), &backend, None, guard, Admission::default()).await.unwrap();
+        scu.join().unwrap();
+
+        let Backend::Test { retrieve_options, .. } = &backend else { unreachable!() };
+        let expected = [CT_STORAGE, MR_STORAGE, RT_DOSE_STORAGE].map(String::from).to_vec();
+        assert_eq!(
+            *retrieve_options.lock().unwrap(),
+            [crate::backend::RetrieveOptions { storage_classes: Some(expected) }],
+            "verification, Q/R and the refused private context are not storage classes it can receive",
+        );
+        let refused = gateway.sop_classes.refused();
+        assert_eq!(refused.len(), 1);
+        assert_eq!((refused[0].peer_aet.as_str(), refused[0].sop_class_uid.as_str()), ("TEST-SCU", PRIVATE_STORAGE));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_instance_the_requester_proposed_no_context_for_is_counted_as_not_offered() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let scu = std::thread::spawn(move || {
+            let mut assoc = ClientAssociationOptions::new()
+                .calling_ae_title("ARCHIVE2")
+                .called_ae_title("GATEWAY")
+                .with_presentation_context(STUDY_ROOT_GET, vec![IMPLICIT_VR_LE])
+                .with_presentation_context(MR_STORAGE, vec![IMPLICIT_VR_LE])
+                .establish(format!("127.0.0.1:{port}"))
+                .unwrap();
+            let pc_id = find_study_root_get_pc(&assoc).unwrap();
+            let outcome = execute_cget_with(&mut assoc, pc_id, 1, cget_study_identifier(), &mut |_| true).unwrap();
+            let _ = assoc.release();
+            outcome
+        });
+
+        let stream = tokio::task::spawn_blocking(move || listener.accept().unwrap().0).await.unwrap();
+        let ct = InstanceData {
+            sop_class_uid: CT_STORAGE.to_string(),
+            sop_instance_uid: "1.2.3.4.100".to_string(),
+            transfer_syntax: IMPLICIT_VR_LE.to_string(),
+            payload: Default::default(),
+        };
+        let (backend, _) = test_backend(true, vec![], false, vec![ct.clone(), InstanceData {
+            sop_instance_uid: "1.2.3.4.101".to_string(), ..ct
+        }]);
+        let gateway = test_gateway();
+        let guard = gateway.register_scp_assoc("127.0.0.1:0".to_string());
+        guard.set_aet("ARCHIVE2");
+        handle_connection(stream, &test_config(), &backend, None, guard, Admission::default()).await.unwrap();
+
+        let outcome = scu.join().unwrap();
+        assert_eq!((outcome.status, outcome.failed), (0xC000, 2));
+        let not_offered = gateway.sop_classes.not_offered();
+        assert_eq!(not_offered.len(), 1);
+        assert_eq!(
+            (not_offered[0].peer_aet.as_str(), not_offered[0].sop_class_uid.as_str(), not_offered[0].instances),
+            ("ARCHIVE2", CT_STORAGE, 2),
+        );
+    }
+
+    // ── Plan 21: recovery against the gateway's own archive SCP ─────────────────
+
+    fn instance_in_series(sop_class: &str, sop_uid: &str) -> InstanceData {
+        use dicom_core::{DataElement, PrimitiveValue, Tag, VR};
+        use dicom_transfer_syntax_registry::entries::IMPLICIT_VR_LITTLE_ENDIAN;
+
+        let mut obj = InMemDicomObject::new_empty();
+        for (tag, value) in [
+            (Tag(0x0008, 0x0016), sop_class),
+            (Tag(0x0008, 0x0018), sop_uid),
+            (Tag(0x0020, 0x000D), "1.2.3"),
+            (Tag(0x0020, 0x000E), "1.2.3.4"),
+        ] {
+            obj.put(DataElement::new(tag, VR::UI, PrimitiveValue::from(value)));
+        }
+        let mut bytes = Vec::new();
+        obj.write_dataset_with_ts(&mut bytes, &IMPLICIT_VR_LITTLE_ENDIAN.erased()).unwrap();
+        InstanceData {
+            sop_class_uid: sop_class.to_string(),
+            sop_instance_uid: sop_uid.to_string(),
+            transfer_syntax: IMPLICIT_VR_LE.to_string(),
+            payload: bytes.into(),
+        }
+    }
+
+    /// The gateway SCP over an archive holding one CT and one private-class
+    /// instance in series 1.2.3.4, accepting `extra` classes. Serves every
+    /// connection until the test ends; returns its port and a connection count.
+    async fn archive_pacs(
+        dir: &std::path::Path,
+        extra: &[&str],
+    ) -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let path = dir.to_path_buf();
+        let store = tokio::task::spawn_blocking(move || crate::archive::ArchiveStore::open(path))
+            .await.unwrap().unwrap();
+        let backend = Arc::new(Backend::LocalArchive(Arc::new(store)));
+        backend.store(&instance_in_series(CT_STORAGE, "1.2.3.4.1"), None).await.unwrap();
+        backend.store(&instance_in_series(PRIVATE_STORAGE, "1.2.3.4.5"), None).await.unwrap();
+
+        let cfg = Arc::new(config_accepting(extra, false));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&connections);
+        tokio::spawn(async move {
+            let gateway = test_gateway();
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                count.fetch_add(1, Ordering::SeqCst);
+                let stream = stream.into_std().unwrap();
+                stream.set_nonblocking(false).unwrap();
+                let (cfg, backend, gateway) = (Arc::clone(&cfg), Arc::clone(&backend), Arc::clone(&gateway));
+                tokio::spawn(async move {
+                    let guard = gateway.register_scp_assoc("127.0.0.1:0".to_string());
+                    let _ = handle_connection(stream, &cfg, &backend, None, guard, Admission::default()).await;
+                });
+            }
+        });
+        (port, connections)
+    }
+
+    /// Retrieve series 1.2.3.4 through `relay`; returns the instance UIDs
+    /// received, sorted, and the errors.
+    async fn retrieve_series(relay: &Backend) -> (Vec<String>, Vec<String>) {
+        let id = InstanceId::Series { study_uid: "1.2.3".to_string(), series_uid: "1.2.3.4".to_string() };
+        let mut rx = relay.retrieve(&id, None, &Default::default()).await.unwrap();
+        let (mut uids, mut errors) = (Vec::new(), Vec::new());
+        while let Some(item) = rx.recv().await {
+            match item {
+                Ok(instance) => uids.push(instance.sop_instance_uid),
+                Err(e) => errors.push(format!("{e:#}")),
+            }
+        }
+        uids.sort();
+        (uids, errors)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_instance_of_an_unproposed_class_is_recovered_and_its_class_learned() {
+        use std::sync::atomic::Ordering;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (port, connections) = archive_pacs(dir.path(), &[PRIVATE_STORAGE]).await;
+        let relay = Backend::dimse(scu_cfg(port), None);
+
+        let (uids, errors) = retrieve_series(&relay).await;
+        assert_eq!(uids, ["1.2.3.4.1", "1.2.3.4.5"], "{errors:?}");
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(connections.load(Ordering::SeqCst), 3, "C-GET, inventory C-FIND, recovery C-GET");
+        assert_eq!(relay.learned_sop_classes(), [PRIVATE_STORAGE]);
+
+        let (uids, errors) = retrieve_series(&relay).await;
+        assert_eq!(uids, ["1.2.3.4.1", "1.2.3.4.5"], "{errors:?}");
+        assert_eq!(connections.load(Ordering::SeqCst), 4, "the learned class is proposed up front");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failure_of_a_proposed_class_is_reported_without_a_second_c_get() {
+        use std::sync::atomic::Ordering;
+
+        let dir = tempfile::tempdir().unwrap();
+        // The PACS refuses the private class the relay proposes.
+        let (port, connections) = archive_pacs(dir.path(), &[]).await;
+        let mut cfg = scu_cfg(port);
+        cfg.extra_sop_classes = vec![PRIVATE_STORAGE.to_string()];
+        let relay = Backend::dimse(cfg, None);
+
+        let (uids, errors) = retrieve_series(&relay).await;
+        assert_eq!(uids, ["1.2.3.4.1"]);
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("failed 1 sub-operation"), "{errors:?}");
+        assert_eq!(connections.load(Ordering::SeqCst), 2, "C-GET and inventory only");
+        assert!(relay.learned_sop_classes().is_empty());
+    }
 }
+

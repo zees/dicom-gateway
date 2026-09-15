@@ -172,6 +172,8 @@ pub fn config_to_dto(c: &GatewayConfig) -> ConfigDto {
         dicomweb_backend: c.dicomweb_backend.clone(),
         archive: c.archive.clone(),
         auth_enabled: c.auth_enabled,
+        sop_classes_learned: c.sop_classes_learned,
+        sop_classes_negotiation: c.sop_classes_negotiation,
     }
 }
 
@@ -190,6 +192,8 @@ pub fn config_from_dto(d: &ConfigDto) -> GatewayConfig {
         dicomweb_backend: d.dicomweb_backend.clone(),
         archive: d.archive.clone(),
         auth_enabled: d.auth_enabled,
+        sop_classes_learned: d.sop_classes_learned,
+        sop_classes_negotiation: d.sop_classes_negotiation,
     }
 }
 
@@ -315,6 +319,8 @@ mod tests {
             dicomweb_frontend_path: Some("/dicomweb".into()),
             fhir_frontend_path: None,
             fhir_remote_endpoint: None,
+            sop_classes_learned: false,
+            sop_classes_negotiation: false,
             dimse_tls: false,
             dicomweb_tls: false,
             frontend_tls_cert: None,

@@ -37,6 +37,7 @@ The page is organised in tabs:
 | Transfers | The last 200 instances in each direction, merged into one list newest-first, filterable to one direction. Click a row for the UIDs and peer. Drag a column edge in the heading to resize it; double-click the edge to reset. |
 | Associations | Open DIMSE associations with their current command and age. |
 | Performance | Timings of recent operations and associations: summaries, a latency chart and per-request breakdowns. Every column is explained in [Performance Tab](07_performance_tab.md). |
+| SOP Classes | Storage SOP classes the DIMSE backend learned and the recoveries behind them, classes the DIMSE frontend refused, and classes C-GET requesters did not propose — greyed out without a DIMSE frontend or a DIMSE backend retrieving by C-GET. See [SOP Classes Tab](08_sop_classes_tab.md). |
 | Log | The in-memory log ring, filterable by level. |
 | TLS | The frontend certificate — greyed out when none is configured. |
 | Subscriptions | FHIR subscriptions — greyed out without the archive backend. |
@@ -149,6 +150,24 @@ The same data is available without a browser: `GET /api/snapshot` returns the sn
 | `error` | Fatal or near-fatal errors only |
 
 Log entries include timestamp, level, AE title, peer address, DIMSE command, and relevant UIDs.
+
+### Presentation contexts and recovery
+
+With a DIMSE backend, these lines show what the gateway proposed to the PACS and what it had to fetch again:
+
+| Level | Message | Means |
+|---|---|---|
+| `info` | `C-GET storage negotiation` `contexts=15 source=requester` | A C-GET for a DIMSE requester proposes that requester's own storage classes. |
+| `info` | `C-GET storage negotiation` `contexts=90 source=base learned=1` | Any other C-GET proposes the built-in list, `extra_sop_classes` and the learned classes. |
+| `info` | `execute_push: C-STORE storage negotiation` `source=listed` or `base` | A C-MOVE or SEND-RS delivery proposes the classes the backend listed, or the base list. |
+| `warn` | `Presentation context limit reached; SOP classes not proposed` | An association would have needed more than 128 contexts; the classes named were left out. |
+| `info` | `C-GET recovery of instances whose SOP class was not proposed` | The PACS failed sub-operations for classes the gateway had not proposed; `missing`, `recovered` and `still_failed` say how that ended. |
+| `info` | `Learned SOP class; proposed up front from now on` | A recovered class joins the base list for this PACS. |
+| `info` | `C-GET failed sub-operations of proposed SOP classes; nothing to recover` | The PACS failed instances of classes that were proposed: its own failures, reported as they are. |
+| `warn` | `C-GET failed sub-operations; recovery not possible, …` | The inventory C-FIND failed, or the PACS returned no SOP Class UID. |
+| `info` | `PACS refused a C-GET for a list of instances; asking for each one` | The PACS does not support UID lists; the recovery asks per instance. |
+| `error` | `No presentation context for SOP class …; the requester did not propose it` | A C-GET requester to this gateway cannot receive that class. |
+| `warn` | `Learned SOP classes file is unreadable; starting empty` | `learned-sop-classes.json` is damaged; it is rewritten on the next change. |
 
 ### Log to file
 

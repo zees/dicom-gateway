@@ -13,6 +13,7 @@
 pub mod attach;
 pub mod log_layer;
 pub mod render;
+pub mod sop_classes;
 pub mod wire;
 pub mod state;
 

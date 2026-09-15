@@ -128,6 +128,14 @@ pub struct ConfigDto {
     pub dicomweb_backend: Option<String>,
     pub archive: Option<String>,
     pub auth_enabled: bool,
+    /// The admin UI's SOP Classes tab shows learned classes and recoveries:
+    /// a DIMSE backend retrieving by C-GET. Defaulted, so an older peer's
+    /// hello still reads.
+    #[serde(default)]
+    pub sop_classes_learned: bool,
+    /// It shows the DIMSE frontend's refused and not-offered classes.
+    #[serde(default)]
+    pub sop_classes_negotiation: bool,
 }
 
 // ── Snapshot ──────────────────────────────────────────────────────────────────

@@ -17,13 +17,14 @@ use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
 use dicom_ul::association::{server::ServerAssociation, CloseSocket, SyncAssociation};
+use dicom_ul::pdu::PresentationContextResultReason;
 use tracing::{debug, error, info};
 
-use crate::backend::{Backend, BackendTrait, InstanceData, InstanceId};
+use crate::backend::{Backend, BackendTrait, InstanceData, InstanceId, RetrieveOptions};
 use crate::dimse::{
     build_cget_rsp_command, build_cstore_rq_command, DimseCommand,
     STATUS_FAILURE_CANNOT_UNDERSTAND, STATUS_PENDING, STATUS_SUCCESS,
-    STATUS_WARNING_SUBOP_INCOMPLETE,
+    STATUS_WARNING_SUBOP_INCOMPLETE, VERIFICATION_SOP_CLASS,
 };
 use crate::perf::OpMeter;
 use crate::tui::GatewayState;
@@ -80,7 +81,10 @@ where
     };
 
     meter.scope_id(&id);
-    let mut rx = meter.backend(backend.retrieve(&id, token)).await
+    // What the requester can receive is what its association accepted; a
+    // DIMSE backend proposes exactly that to the PACS.
+    let options = RetrieveOptions { storage_classes: Some(requester_storage_classes(assoc)) };
+    let mut rx = meter.backend(backend.retrieve(&id, token, &options)).await
         .map_err(|e| anyhow!("C-GET backend retrieve error: {e}"))?;
 
     let mut completed: u16 = 0;
@@ -98,6 +102,18 @@ where
             }
         };
         let InstanceData { sop_class_uid, sop_instance_uid, transfer_syntax, payload } = instance;
+        if find_presentation_context(assoc, &sop_class_uid).is_none() {
+            error!(sop_class = %sop_class_uid, sop_instance = %sop_instance_uid,
+                   "No presentation context for SOP class {}; the requester did not propose it", sop_class_uid);
+            gateway.sop_classes.record_not_offered(dest_aet, &sop_class_uid);
+            failed = failed.saturating_add(1);
+            let rsp = build_cget_rsp_command(
+                &cmd.affected_sop_class, cmd.message_id, STATUS_PENDING,
+                0, completed, failed, warnings,
+            );
+            tokio::task::block_in_place(|| meter.delivery(|| send_command(assoc, ctx_id, rsp)))?;
+            continue;
+        }
         let (study_uid, series_uid) = match &payload {
             crate::backend::Payload::Memory(bytes) => extract_transfer_uids(bytes, &transfer_syntax),
             // Peeking at a file-backed dataset reads from disk.
@@ -165,6 +181,28 @@ where
     );
     tokio::task::block_in_place(|| meter.delivery(|| send_command(assoc, ctx_id, rsp)))?;
     Ok(final_status)
+}
+
+/// Storage classes the requester accepted contexts for: everything accepted
+/// but Verification and the query/retrieve and worklist models.
+fn requester_storage_classes<S>(assoc: &ServerAssociation<S>) -> Vec<String>
+where
+    S: Read + Write + CloseSocket,
+{
+    let mut classes: Vec<String> = Vec::new();
+    for pc in assoc.presentation_contexts() {
+        let uid = pc.abstract_syntax.trim_end_matches('\0').trim();
+        let service = uid == VERIFICATION_SOP_CLASS
+            || uid.starts_with("1.2.840.10008.5.1.4.1.2.")
+            || uid.starts_with("1.2.840.10008.5.1.4.31");
+        if pc.reason == PresentationContextResultReason::Acceptance
+            && !service
+            && !classes.iter().any(|c| c == uid)
+        {
+            classes.push(uid.to_string());
+        }
+    }
+    classes
 }
 
 /// Send one C-STORE sub-op, transcoding only if the stored transfer syntax

@@ -182,7 +182,7 @@ fn run_service(_arguments: Vec<OsString>) -> Result<()> {
         if let Some(opts) = admin_opts {
             crate::admin::spawn(opts, std::sync::Arc::clone(&gateway), stop_rx.clone());
         }
-        crate::run_frontend(config, stop_rx, gateway).await
+        crate::run_frontend(config, crate::config::base_dir(&config_path), stop_rx, gateway).await
     });
 
     // Flush the archive WAL before the process exits, matching the foreground path.

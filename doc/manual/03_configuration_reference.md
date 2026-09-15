@@ -100,7 +100,7 @@ Required when `backend.mode = "dimse"`.
 | `retrieve_method` | string | `"c_get"` | `"c_get"` or `"c_move"` |
 | `move_aet` | string | — | Local AE title for the C-MOVE listener; required when `retrieve_method = "c_move"`. Accepts `RET<port>` convention. |
 | `move_port` | integer | — | TCP port for the local C-MOVE listener; optional when encoded in `move_aet` via `RET<port>` |
-| `extra_sop_classes` | array of strings | `[]` | Private (vendor) storage SOP Class UIDs to propose on outbound associations to the PACS, on top of the built-in set. Also added to the classes proposed when forwarding PACS instances to a C-MOVE destination. |
+| `extra_sop_classes` | array of strings | `[]` | Private (vendor) storage SOP Class UIDs to propose on outbound associations to the PACS, on top of the built-in set. Also added to the classes proposed when forwarding PACS instances to a C-MOVE destination. A C-GET that is missing a class not listed here recovers the instances and learns the class on its own (see [SOP Classes Tab](08_sop_classes_tab.md)); listing a class here keeps it proposed for good. The built-in list, these classes and learned classes share the 127 places an association has beside Study Root GET. |
 
 When the PACS turns an association away as transient — typically because it is at its association limit — the gateway retries after 10, 50, 200, 500 and 1000 ms before failing the C-FIND, C-GET, C-MOVE or C-STORE. The operation keeps its connection permit while it waits. A permanent rejection or a failed connection is reported at once, and C-ECHO is never retried.
 

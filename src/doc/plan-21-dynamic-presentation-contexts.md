@@ -2,9 +2,26 @@
 
 > *Status: proposed 2026-09-14, revised 2026-09-15 to a hybrid (built-in list
 > plus recovery) instead of discovering classes before every retrieve; open
-> questions 1, 2 and 4 answered the same day (see *Decisions taken*). Not
-> implemented. Depends on plan 15 (private SOP Classes) for the acceptor side
-> and the `[dimse_client] extra_sop_classes` key, and replaces its §4.*
+> questions 1, 2 and 4 answered the same day (see *Decisions taken*).
+> Implemented 2026-09-15 on `improve-gateway-performance` (uncommitted), steps
+> 1–11; not yet verified against the relays of 2026-09-13 (see
+> *Verification*). The open question on requester transfer syntaxes stays a
+> follow-up. Where the code differs from the text below:*
+>
+> * *C-STORE associations keep one context per (class, transfer syntax), as
+>   before (`StorageContexts::add_distinct`); only C-GET collapses a class to
+>   one context.*
+> * *A delivery of a learned class refreshes its `last_needed` in the file at
+>   most once an hour, so ordinary retrieves do not rewrite it.*
+> * *The per-instance fallback applies when a UID-list C-GET ends with a
+>   failure status, no instances and a failed count of 0.*
+> * *Recent recoveries lists passes that issued a second C-GET; genuine
+>   failures and impossible recoveries are logged only.*
+> * *`ConfigDto` gains the two flags with `#[serde(default)]`;
+>   `PROTOCOL_VERSION` is unchanged. The frontend counters live in
+>   src/tui/sop_classes.rs, the tab's routes in src/admin/sop_class_routes.rs.*
+> * *The DCS gains §5.2.7.6 (C-GET SCU) for the proposal and recovery; §5.2.5.1
+>   describes C-STORE proposals.*
 
 ## Motivation
 

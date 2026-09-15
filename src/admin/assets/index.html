@@ -36,6 +36,8 @@
     <button type="button" class="tab" role="tab" data-tab="Transfers" aria-selected="false">Transfers</button>
     <button type="button" class="tab" role="tab" data-tab="Associations" aria-selected="false">Associations</button>
     <button type="button" class="tab" role="tab" data-tab="Performance" aria-selected="false">Performance</button>
+    <button type="button" class="tab" role="tab" data-tab="SOP Classes" aria-selected="false"
+            data-reason="Only with a DIMSE frontend, or a DIMSE backend retrieving by C-GET">SOP Classes</button>
     <button type="button" class="tab" role="tab" data-tab="Log" aria-selected="false">Log</button>
     <button type="button" class="tab" role="tab" data-tab="TLS" aria-selected="false"
             data-reason="Only when the frontend has a certificate configured">TLS</button>
@@ -209,6 +211,82 @@
       </thead>
       <tbody><tr class="empty"><td colspan="9">no associations measured yet</td></tr></tbody>
     </table>
+    </div>
+  </section>
+
+  <!-- ── SOP Classes ──────────────────────────────────────────────────── -->
+  <section class="panel" role="tabpanel" data-panel="SOP Classes" hidden>
+    <h2>
+      SOP Classes
+      <span class="controls"><button type="button" id="sop-reload">reload</button></span>
+    </h2>
+    <p class="perf-note" id="sop-note">loading…</p>
+
+    <div id="sop-backend">
+      <h3 class="perf-heading">Learned classes <span class="count" id="sop-learned-count">0</span></h3>
+      <p class="perf-note">Storage classes a C-GET to the PACS had to recover because the list it
+        proposes lacked them. They are proposed up front from then on, and kept across restarts.
+        To keep one for good, copy its UID into <code>[dimse_client] extra_sop_classes</code> on the
+        configuration page, then forget it here.</p>
+      <div class="table-scroll">
+      <table class="grid perf-table sop-table" id="sop-learned">
+        <thead>
+          <tr>
+            <th>SOP class UID</th><th>Name</th><th>First learned</th><th>Last needed</th>
+            <th class="num" title="Recoveries that fetched instances of this class">Recoveries</th>
+            <th class="num" title="Instances those recoveries fetched">Instances</th><th></th>
+          </tr>
+        </thead>
+        <tbody><tr class="empty"><td colspan="7">none learned</td></tr></tbody>
+      </table>
+      </div>
+
+      <h3 class="perf-heading">Recent recoveries <span class="count" id="sop-recovery-count">0</span></h3>
+      <div class="table-scroll">
+      <table class="grid perf-table sop-table" id="sop-recoveries">
+        <thead>
+          <tr>
+            <th>Time</th><th>Scope UID</th>
+            <th class="num" title="Instances the PACS holds for the scope that did not arrive">Missing</th>
+            <th>Unproposed classes</th><th class="num">Recovered</th><th class="num">Still failed</th>
+          </tr>
+        </thead>
+        <tbody><tr class="empty"><td colspan="6">no recoveries since start</td></tr></tbody>
+      </table>
+      </div>
+    </div>
+
+    <div id="sop-frontend">
+      <h3 class="perf-heading">Refused at negotiation <span class="count" id="sop-refused-count">0</span></h3>
+      <p class="perf-note">Abstract syntaxes peers proposed that the DIMSE frontend does not accept.
+        To accept a storage class, copy its UID into <code>[frontend.scp] extra_sop_classes</code>.</p>
+      <div class="table-scroll">
+      <table class="grid perf-table sop-table" id="sop-refused">
+        <thead>
+          <tr>
+            <th>Peer AE</th><th>Address</th><th>SOP class UID</th><th>Name</th>
+            <th class="num">Times</th><th>Last seen</th>
+          </tr>
+        </thead>
+        <tbody><tr class="empty"><td colspan="6">none refused since start</td></tr></tbody>
+      </table>
+      </div>
+
+      <h3 class="perf-heading">Not offered by the requester <span class="count" id="sop-not-offered-count">0</span></h3>
+      <p class="perf-note">Instances a C-GET requester could not be sent because it proposed no
+        presentation context for their class. No gateway setting fixes this: the requester has to
+        propose the class.</p>
+      <div class="table-scroll">
+      <table class="grid perf-table sop-table" id="sop-not-offered">
+        <thead>
+          <tr>
+            <th>Peer AE</th><th>SOP class UID</th><th>Name</th>
+            <th class="num" title="Instances that could not be sent">Instances</th><th>Last seen</th>
+          </tr>
+        </thead>
+        <tbody><tr class="empty"><td colspan="5">none since start</td></tr></tbody>
+      </table>
+      </div>
     </div>
   </section>
 

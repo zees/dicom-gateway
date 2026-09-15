@@ -25,6 +25,7 @@ async fn start_test_server(
         retrieve_result: Arc::new(Mutex::new(retrieve_result)),
         store_calls: Arc::clone(&store_calls),
         retrieve_stream: Arc::new(Mutex::new(None)),
+        retrieve_options: Default::default(),
     };
     let (base_url, handle) = start_server_with(backend).await;
     (base_url, handle, store_calls)
@@ -44,6 +45,7 @@ fn failing_backend(first: Option<anyhow::Result<InstanceData>>) -> Backend {
         retrieve_result: Arc::new(Mutex::new(vec![])),
         store_calls: Arc::new(Mutex::new(vec![])),
         retrieve_stream: Arc::new(Mutex::new(stream)),
+        retrieve_options: Default::default(),
     }
 }
 
@@ -62,6 +64,8 @@ async fn start_server_with(backend: Backend) -> (String, tokio::task::JoinHandle
         auth_enabled: false,
         fhir_frontend_path: None,
         fhir_remote_endpoint: None,
+        sop_classes_learned: false,
+        sop_classes_negotiation: false,
     });
     let state = Arc::new(AppState::new(backend, gateway, None, 3600));
     let router = build_router(state, "/dicomweb", None, None);
@@ -650,6 +654,7 @@ async fn wado_streams_first_part_before_backend_completes() {
         retrieve_result: Arc::new(Mutex::new(vec![])),
         store_calls,
         retrieve_stream: Arc::new(Mutex::new(Some(rx))),
+        retrieve_options: Default::default(),
     };
     let gateway = GatewayState::new(GatewayConfig {
         config_name: "test".to_string(),
@@ -665,6 +670,8 @@ async fn wado_streams_first_part_before_backend_completes() {
         auth_enabled: false,
         fhir_frontend_path: None,
         fhir_remote_endpoint: None,
+        sop_classes_learned: false,
+        sop_classes_negotiation: false,
     });
     let state = Arc::new(AppState::new(backend, gateway, None, 3600));
     let router = build_router(state, "/dicomweb", None, None);
@@ -753,6 +760,8 @@ async fn start_archive_server(
         auth_enabled: false,
         fhir_frontend_path: None,
         fhir_remote_endpoint: None,
+        sop_classes_learned: false,
+        sop_classes_negotiation: false,
     });
     if changes {
         let (tx, rx) = tokio::sync::broadcast::channel(256);
@@ -945,6 +954,8 @@ async fn start_fhir_test_server(
         auth_enabled: false,
         fhir_frontend_path: Some(fhir_mount.to_string()),
         fhir_remote_endpoint: None,
+        sop_classes_learned: false,
+        sop_classes_negotiation: false,
     });
     let state = Arc::new(AppState::new(backend, gateway, None, 3600));
     let router = build_router(state, "/dicomweb", Some(fhir_mount), None);
@@ -1197,6 +1208,7 @@ async fn start_limited_server(
         retrieve_result: Arc::new(Mutex::new(Vec::new())),
         store_calls: Arc::new(Mutex::new(Vec::new())),
         retrieve_stream: Arc::new(Mutex::new(None)),
+        retrieve_options: Default::default(),
     };
     let gateway = GatewayState::new(GatewayConfig {
         config_name: "test".to_string(),
@@ -1212,6 +1224,8 @@ async fn start_limited_server(
         auth_enabled: false,
         fhir_frontend_path: None,
         fhir_remote_endpoint: None,
+        sop_classes_learned: false,
+        sop_classes_negotiation: false,
     });
     let state = Arc::new(AppState::new(backend, gateway, None, 3600));
     let router = build_router(state, "/dicomweb", None, Some(limits));

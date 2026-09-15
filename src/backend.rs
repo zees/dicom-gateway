@@ -25,9 +25,11 @@ pub mod tls;
 mod archive;
 mod dicomweb;
 mod dimse;
+pub mod learned;
 mod payload;
 mod readahead;
 
+pub use learned::LearnedClasses;
 pub use payload::{FileSlice, Payload, FILE_CHUNK};
 pub(crate) use readahead::ReadAheadBudget;
 
@@ -52,6 +54,14 @@ pub enum InstanceId {
     Study   { study_uid: String },
     Series  { study_uid: String, series_uid: String },
     Instance { study_uid: String, series_uid: String, sop_uid: String },
+}
+
+/// What the requester of a retrieve said about itself.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RetrieveOptions {
+    /// Storage classes the requester can receive, when it said so: the
+    /// storage contexts accepted on a DIMSE C-GET requester's association.
+    pub storage_classes: Option<Vec<String>>,
 }
 
 /// A single DICOM instance with its key identifiers.
@@ -115,6 +125,9 @@ pub enum Backend {
     Dimse {
         config: Arc<DimseClientConfig>,
         semaphore: Arc<Semaphore>,
+        /// Storage classes a C-GET recovered that the base list lacks; see
+        /// [`LearnedClasses`].
+        learned: Arc<LearnedClasses>,
     },
     /// Local file archive backed by SQLite (used by both frontends).
     LocalArchive(Arc<ArchiveStore>),
@@ -130,6 +143,8 @@ pub enum Backend {
         /// of the pre-collected `retrieve_result` — lets tests drive a live,
         /// gated instance stream.
         retrieve_stream: Arc<std::sync::Mutex<Option<mpsc::Receiver<Result<InstanceData>>>>>,
+        /// The options of every `retrieve` call, in order.
+        retrieve_options: Arc<std::sync::Mutex<Vec<RetrieveOptions>>>,
     },
 }
 
@@ -138,7 +153,14 @@ pub enum Backend {
 pub trait BackendTrait: Send + Sync {
     async fn echo(&self) -> Result<()>;
     async fn find(&self, query: &FindQuery, token: Option<&str>) -> Result<Vec<InMemDicomObject>>;
-    async fn retrieve(&self, id: &InstanceId, token: Option<&str>) -> Result<mpsc::Receiver<Result<InstanceData>>>;
+    /// `options` is a hint: only the DIMSE backend uses it, to propose what the
+    /// requester can receive.
+    async fn retrieve(
+        &self,
+        id: &InstanceId,
+        token: Option<&str>,
+        options: &RetrieveOptions,
+    ) -> Result<mpsc::Receiver<Result<InstanceData>>>;
     async fn store(&self, instance: &InstanceData, token: Option<&str>) -> Result<()>;
     /// Distinct SOP Class UIDs within a retrieve scope, answered from cheap
     /// metadata (e.g. one QIDO-RS query) without fetching any instance.
@@ -163,6 +185,22 @@ pub trait BackendTrait: Send + Sync {
 // stays inline — it is trivial and only exists under `cfg(test)`.
 
 impl Backend {
+    /// A DIMSE backend. Its learned SOP classes are kept in `instance_dir`,
+    /// or only in memory without one.
+    pub fn dimse(config: DimseClientConfig, instance_dir: Option<&std::path::Path>) -> Self {
+        let identity = LearnedClasses::identity(&config);
+        let capacity = dimse::learned_capacity(&config);
+        let learned = match instance_dir {
+            Some(dir) => LearnedClasses::load(LearnedClasses::path_in(dir), identity, capacity),
+            None => LearnedClasses::in_memory(identity, capacity),
+        };
+        Backend::Dimse {
+            semaphore: Arc::new(Semaphore::new(config.max_connections)),
+            config: Arc::new(config),
+            learned: Arc::new(learned),
+        }
+    }
+
     /// Short name of the backend kind, as the Performance tab shows it.
     pub fn label(&self) -> &'static str {
         match self {
@@ -191,6 +229,15 @@ impl Backend {
     /// A client that authenticated for itself keeps its own identity: its token
     /// is relayed unchanged. The configured `auth_token` is only a fallback, for
     /// clients (typically legacy DIMSE SCUs) that cannot present one at all.
+    /// Classes the DIMSE backend learned its PACS holds beyond the base list,
+    /// most recently needed first; empty for every other backend.
+    pub fn learned_sop_classes(&self) -> Vec<String> {
+        match self {
+            Backend::Dimse { learned, .. } => learned.classes(),
+            _ => Vec::new(),
+        }
+    }
+
     fn effective_token<'a>(&'a self, client_token: Option<&'a str>) -> Option<&'a str> {
         match self {
             Backend::DicomWeb { config, .. } => client_token.or(config.auth_token.as_deref()),
@@ -204,7 +251,7 @@ impl BackendTrait for Backend {
     async fn echo(&self) -> Result<()> {
         match self {
             Backend::DicomWeb { config, http, .. } => dicomweb::echo(config, http).await,
-            Backend::Dimse { config, semaphore } => dimse::echo(config, semaphore).await,
+            Backend::Dimse { config, semaphore, .. } => dimse::echo(config, semaphore).await,
             Backend::LocalArchive(store) => archive::echo(store).await,
             #[cfg(test)]
             Backend::Test { echo_ok, .. } => {
@@ -217,7 +264,7 @@ impl BackendTrait for Backend {
         let token = self.effective_token(token);
         match self {
             Backend::DicomWeb { qido, .. } => dicomweb::find(qido, query, token).await,
-            Backend::Dimse { config, semaphore } => dimse::find(config, semaphore, query, token).await,
+            Backend::Dimse { config, semaphore, .. } => dimse::find(config, semaphore, query, token).await,
             Backend::LocalArchive(store) => archive::find(store, query).await,
             #[cfg(test)]
             Backend::Test { find_result, find_fail, .. } => {
@@ -230,15 +277,22 @@ impl BackendTrait for Backend {
         }
     }
 
-    async fn retrieve(&self, id: &InstanceId, token: Option<&str>) -> Result<mpsc::Receiver<Result<InstanceData>>> {
+    async fn retrieve(
+        &self,
+        id: &InstanceId,
+        token: Option<&str>,
+        options: &RetrieveOptions,
+    ) -> Result<mpsc::Receiver<Result<InstanceData>>> {
         let token = self.effective_token(token);
         match self {
             Backend::DicomWeb { config, qido, wado, retrieve_pool, .. } =>
                 dicomweb::retrieve(config, qido, wado, retrieve_pool, id, token).await,
-            Backend::Dimse { config, semaphore } => dimse::retrieve(config, semaphore, id, token).await,
+            Backend::Dimse { config, semaphore, learned } =>
+                dimse::retrieve(config, semaphore, learned, id, token, options).await,
             Backend::LocalArchive(store) => archive::retrieve(store, id).await,
             #[cfg(test)]
-            Backend::Test { retrieve_result, retrieve_stream, .. } => {
+            Backend::Test { retrieve_result, retrieve_stream, retrieve_options, .. } => {
+                retrieve_options.lock().unwrap().push(options.clone());
                 if let Some(rx) = retrieve_stream.lock().unwrap().take() {
                     return Ok(rx);
                 }
@@ -251,7 +305,7 @@ impl BackendTrait for Backend {
         let token = self.effective_token(token);
         match self {
             Backend::DicomWeb { stow, .. } => dicomweb::store(stow, instance, token).await,
-            Backend::Dimse { config, semaphore } => dimse::store(config, semaphore, instance, token).await,
+            Backend::Dimse { config, semaphore, .. } => dimse::store(config, semaphore, instance, token).await,
             Backend::LocalArchive(store) => archive::store(store, instance).await,
             #[cfg(test)]
             Backend::Test { store_calls, .. } => {
@@ -279,7 +333,7 @@ impl BackendTrait for Backend {
     async fn store_batch(&self, instances: &[InstanceData], token: Option<&str>) -> Vec<Result<()>> {
         let token = self.effective_token(token);
         match self {
-            Backend::Dimse { config, semaphore } =>
+            Backend::Dimse { config, semaphore, .. } =>
                 dimse::store_batch(config, semaphore, instances, token).await,
             Backend::LocalArchive(store) => archive::store_batch(store, instances).await,
             // Sequential per-instance stores; the DICOMweb client reuses its

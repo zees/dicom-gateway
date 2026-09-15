@@ -887,6 +887,8 @@ mod tests {
             auth_enabled: false,
             fhir_frontend_path: None,
             fhir_remote_endpoint: None,
+            sop_classes_learned: false,
+            sop_classes_negotiation: false,
         });
         let state = Arc::new(AppState::new(backend, gateway, None, 3600));
         (state, dir)
