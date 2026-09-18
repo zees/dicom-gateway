@@ -11,6 +11,7 @@
  * for more details (https://www.gnu.org/licenses/).
  */
 pub mod attach;
+pub mod http_requests;
 pub mod log_layer;
 pub mod render;
 pub mod sop_classes;

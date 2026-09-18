@@ -241,6 +241,7 @@ function renderConfig() {
     cfg.dicomweb_tls ? [{ kind: 'tls', text: 'TLS' }] : [],
     [orDash(cfg.dicomweb_frontend), orDash(cfg.dicomweb_frontend_path)]);
   counters.http = dw.counter;
+  document.getElementById('http-requests').hidden = !cfg.dicomweb_frontend;
   frontend.appendChild(dw.node);
 
   const fhir = box('fhir', 'frontend', 'FHIR R4', fhirActive,
@@ -573,6 +574,206 @@ function showDetailMessage(title, text) {
   fields.appendChild(el('dt', null, 'Details'));
   fields.appendChild(el('dd', null, text));
   document.getElementById('detail').hidden = false;
+}
+
+// ── HTTP requests ───────────────────────────────────────────────────────────
+//
+// From /api/http-requests, polled only while the Associations tab is open: a
+// viewer opening a study sends hundreds of requests, too many to ride the live
+// feed that every open page receives.
+
+const HTTP_POLL_MS = 1000;
+
+const httpRequests = { timer: null, loading: false };
+
+/** Only a gateway with a DICOMweb frontend has requests to list. */
+function httpRequestsShown() {
+  return !document.getElementById('http-requests').hidden;
+}
+
+function setHttpRequestsPolling(on) {
+  clearInterval(httpRequests.timer);
+  httpRequests.timer = null;
+  if (!on) return;
+  loadHttpRequests();
+  httpRequests.timer = setInterval(loadHttpRequests, HTTP_POLL_MS);
+}
+
+async function loadHttpRequests() {
+  if (httpRequests.loading || document.hidden || !httpRequestsShown()) return;
+  httpRequests.loading = true;
+  try {
+    const res = await api('/api/http-requests');
+    if (!res || !res.ok) return;
+    renderHttpRequests(await res.json());
+  } catch (_) {
+    // the live feed already shows that the gateway is unreachable
+  } finally {
+    httpRequests.loading = false;
+  }
+}
+
+function renderHttpRequests(list) {
+  const table = document.getElementById('http-table');
+  document.getElementById('http-count').textContent =
+    list.finished ? `${list.open} open · ${list.finished} finished` : list.open;
+
+  if (!list.requests.length) {
+    emptyRow(table, 7, 'no requests in the last 5 minutes');
+    return;
+  }
+
+  const body = table.tBodies[0];
+  clear(body);
+  for (const r of list.requests) body.appendChild(httpRow(r));
+}
+
+function httpRow(r) {
+  const tr = el('tr', r.ended_ago_ms === null ? null : 'closed');
+  tr.dataset.id = r.id;
+  tr.appendChild(el('td', null, r.kind));
+  const request = el('td', null, `${r.method} ${r.path}`);
+  request.title = `${r.method} ${r.path}${r.user_agent ? `\n${r.user_agent}` : ''}`;
+  tr.appendChild(request);
+  tr.appendChild(el('td', null, orDash(r.peer_addr)));
+  tr.appendChild(httpStatusCell(r.status));
+  tr.appendChild(el('td', 'num', fmtMs(r.duration_ms)));
+  tr.appendChild(el('td', 'num', fmtBytes(r.bytes)));
+  const failed = r.state === 'aborted' || r.state === 'failed';
+  tr.appendChild(el('td', failed ? 'status-warn' : null, httpStateText(r)));
+  return tr;
+}
+
+function httpStatusCell(status) {
+  let className = 'num';
+  if (status >= 500 || status === 401 || status === 403) className += ' status-error';
+  else if (status >= 400) className += ' status-warn';
+  return el('td', className, status === null ? '—' : status);
+}
+
+function httpStateText(r) {
+  switch (r.state) {
+    case 'handling': return 'handling';
+    case 'sending': return 'sending response';
+    case 'complete': return `done ${formatAgo(r.ended_ago_ms)} ago`;
+    case 'aborted': return `client left ${formatAgo(r.ended_ago_ms)} ago`;
+    case 'failed': return `failed ${formatAgo(r.ended_ago_ms)} ago`;
+    default: return r.state;
+  }
+}
+
+function fmtMs(ms) {
+  return ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(1)} s`;
+}
+
+const EXPLICIT_VR_LE = '1.2.840.10008.1.2.1';
+
+/** Fetched on demand, like an association's negotiation. */
+async function showHttpRequestDetail(id) {
+  let r;
+  try {
+    const res = await api(`/api/http-requests/${encodeURIComponent(id)}`);
+    if (!res) return;
+    if (!res.ok) {
+      showDetailMessage('HTTP request', 'This request is no longer listed.');
+      return;
+    }
+    r = await res.json();
+  } catch (_) {
+    showDetailMessage('HTTP request', 'Could not load the request.');
+    return;
+  }
+
+  const fields = resetDetailModal(`HTTP request · ${r.kind}`, true);
+  const rows = [
+    ['State', httpStateText(r)],
+    ['Request', `${r.method} ${r.path}`],
+    ['Address', orDash(r.peer_addr)],
+    ['Protocol', r.version],
+    ['User agent', orDash(r.user_agent)],
+    ['Authorization', r.authorization ? `${r.authorization} (credential not kept)` : 'none'],
+    ['Status', r.status === null ? '— (handler still running)' : r.status],
+    ['Headers after', r.headers_ms === null ? '—' : fmtMs(r.headers_ms)],
+    [r.ended_ago_ms === null ? 'Open for' : 'Duration', fmtMs(r.duration_ms)],
+    ['Body sent', fmtBytes(r.bytes)],
+  ];
+  for (const [label, value] of rows) {
+    fields.appendChild(el('dt', null, label));
+    fields.appendChild(el('dd', null, value));
+  }
+
+  const box = document.getElementById('detail-contexts');
+  box.appendChild(r.accept.length
+    ? mediaTable(`Asked for · Accept (${r.accept.length})`, r.accept, true)
+    : captionNote('Asked for · Accept', 'No Accept header: the client takes what the gateway sends by default.'));
+  if (r.request_content) {
+    box.appendChild(mediaTable('Sent · request Content-Type', [r.request_content], false));
+  }
+  if (r.response_content) {
+    box.appendChild(mediaTable('Answered with · response Content-Type', [r.response_content], false));
+  }
+  if (r.query.length) {
+    box.appendChild(pairTable(`Query parameters (${r.query.length})`, ['Name', 'Value'],
+      r.query.map((p) => [p.name, p.value === null ? '(withheld: may identify a patient)' : p.value])));
+  }
+  box.appendChild(headerTable('Request headers', r.request_headers));
+  if (r.status !== null) box.appendChild(headerTable('Response headers', r.response_headers));
+  box.hidden = false;
+  document.getElementById('detail').hidden = false;
+}
+
+/** `accept` marks the client's proposals, which carry q-values and defaults. */
+function mediaTable(caption, ranges, accept) {
+  const headings = ['Media type', 'Part type', 'Transfer syntax'];
+  if (accept) headings.push('q');
+  return pairTable(caption, headings, ranges.map((m) => {
+    const row = [m.media_type, orDash(m.part_type), transferSyntaxCell(m, accept)];
+    if (accept) row.push(m.q || '1');
+    return row;
+  }));
+}
+
+/**
+ * In `Accept`, PS3.18 defaults an unqualified `application/dicom` to Explicit
+ * VR Little Endian. Elsewhere an absent parameter says nothing: each part
+ * carries its own transfer syntax.
+ */
+function transferSyntaxCell(m, accept) {
+  if (m.transfer_syntax === '*') return 'any';
+  if (m.transfer_syntax) return uidCell(m.transfer_syntax_name, m.transfer_syntax);
+  const dicom = m.media_type === 'application/dicom' || m.part_type === 'application/dicom';
+  if (!dicom) return '—';
+  return accept ? uidCell('not given: Explicit VR Little Endian', EXPLICIT_VR_LE) : 'not stated: per part';
+}
+
+function headerTable(caption, headers) {
+  if (!headers.length) return captionNote(caption, 'none of the headers this view keeps');
+  return pairTable(caption, ['Header', 'Value'], headers.map((h) => [h.name, h.value]));
+}
+
+/** A captioned table whose cells are strings or ready-made `td`s. */
+function pairTable(caption, headings, rows) {
+  const wrap = el('div');
+  wrap.appendChild(el('h4', null, caption));
+  const table = el('table', 'ctx-table pairs');
+  const head = el('tr');
+  for (const h of headings) head.appendChild(el('th', null, h));
+  table.appendChild(el('thead')).appendChild(head);
+  const body = table.appendChild(el('tbody'));
+  for (const cells of rows) {
+    const tr = el('tr');
+    for (const cell of cells) tr.appendChild(cell instanceof Node ? cell : el('td', null, cell));
+    body.appendChild(tr);
+  }
+  wrap.appendChild(table);
+  return wrap;
+}
+
+function captionNote(caption, text) {
+  const wrap = el('div');
+  wrap.appendChild(el('h4', null, caption));
+  wrap.appendChild(el('p', 'note', text));
+  return wrap;
 }
 
 function opLabel(op) {
@@ -1801,6 +2002,7 @@ function selectTab(name) {
   if (name === 'Overview') drawTopology();
   setPerfPolling(name === 'Performance');
   setSopClassesPolling(name === 'SOP Classes');
+  setHttpRequestsPolling(name === 'Associations');
 }
 
 function setTabAvailable(name, available) {
@@ -2007,6 +2209,10 @@ function init() {
     const row = ev.target.closest('tr[data-id]');
     if (row) showAssocDetail(row.dataset.id);
   });
+  document.getElementById('http-table').addEventListener('click', (ev) => {
+    const row = ev.target.closest('tr[data-id]');
+    if (row) showHttpRequestDetail(row.dataset.id);
+  });
   document.getElementById('perf-ops').addEventListener('click', (ev) => {
     const row = ev.target.closest('tr[data-seq]');
     if (row) showPerfDetail(Number(row.dataset.seq));
@@ -2018,6 +2224,7 @@ function init() {
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden && perf.timer) loadPerf();
     if (!document.hidden && sopClasses.timer) loadSopClasses();
+    if (!document.hidden && httpRequests.timer) loadHttpRequests();
   });
 
   setInterval(updateUptime, 1000);

@@ -21,7 +21,7 @@ use std::{
 
 use crate::{archive::ArchiveStore, backend::LearnedClasses, perf::PerfRecorder};
 
-use super::sop_classes::SopClassCounters;
+use super::{http_requests::HttpRequestLog, sop_classes::SopClassCounters};
 
 // ── DIMSE SCP per-association state ───────────────────────────────────────────
 
@@ -245,6 +245,8 @@ pub struct GatewayState {
     /// Recently closed inbound associations, oldest first, kept for
     /// [`CLOSED_ASSOC_RETENTION`].
     pub closed_scp_assocs: Mutex<VecDeque<ClosedScpAssoc>>,
+    /// Inbound DICOMweb and FHIR requests, for the Associations tab.
+    pub http_requests:     HttpRequestLog,
     pub http_active:       AtomicU32,
     pub scu_active:        AtomicU32,
     pub dw_backend_active: AtomicU32,
@@ -275,6 +277,7 @@ impl GatewayState {
             cfg,
             scp_assocs:        Mutex::new(Vec::new()),
             closed_scp_assocs: Mutex::new(VecDeque::new()),
+            http_requests:     HttpRequestLog::default(),
             http_active:       AtomicU32::new(0),
             scu_active:        AtomicU32::new(0),
             dw_backend_active: AtomicU32::new(0),

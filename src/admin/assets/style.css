@@ -270,6 +270,19 @@ button:hover { border-color: var(--accent); }
 #assoc-table tbody tr[data-id] { cursor: pointer; }
 #assoc-table tr.closed td { color: var(--muted); }
 
+#http-requests h2 { margin-top: 24px; }
+#http-table { table-layout: fixed; }
+#http-table col[data-col="kind"]     { width: 150px; }
+#http-table col[data-col="peer"]     { width: 170px; }
+#http-table col[data-col="status"]   { width: 64px; }
+#http-table col[data-col="duration"] { width: 84px; }
+#http-table col[data-col="bytes"]    { width: 84px; }
+#http-table col[data-col="state"]    { width: 150px; }
+#http-table tbody tr[data-id] { cursor: pointer; }
+#http-table tr.closed td { color: var(--muted); }
+#http-table tr td.status-error { color: var(--error); }
+#http-table tr td.status-warn { color: var(--warn); }
+
 .grid td.empty, .grid tr.empty td {
   color: var(--muted);
   font-family: inherit;
@@ -457,6 +470,7 @@ button:hover { border-color: var(--accent); }
   overflow-wrap: anywhere;
 }
 .ctx-table .num { text-align: right; width: 3em; font-family: var(--mono); }
+.ctx-table.pairs td:first-child { white-space: nowrap; }
 .ctx-table .sop-uid { display: block; font-family: var(--mono); font-size: 11px; color: var(--muted); }
 .modal-box button { align-self: flex-end; }
 

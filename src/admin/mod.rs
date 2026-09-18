@@ -28,6 +28,7 @@ pub mod auth;
 mod config_page;
 mod config_routes;
 mod form;
+mod http_request_routes;
 pub mod passwd;
 mod server;
 mod assoc_routes;

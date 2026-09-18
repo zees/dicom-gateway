@@ -18,6 +18,7 @@ pub mod delete;
 pub mod http;
 pub mod perf;
 pub mod qido;
+mod request_log;
 pub mod send;
 pub mod stow;
 pub mod wado;
@@ -267,6 +268,13 @@ pub fn build_router(
         Some(limits) => router.layer(middleware::from_fn_with_state(limits, limit_concurrency)),
         None => router,
     };
+
+    // Outside the limits, so the Associations tab also lists shed requests.
+    let request_log = Arc::new(request_log::RequestLog {
+        gateway: Arc::clone(&state.gateway),
+        fhir_mount: fhir_path.map(normalize_fhir_path),
+    });
+    let router = router.layer(middleware::from_fn_with_state(request_log, request_log::record_request));
 
     router
         .layer(TraceLayer::new_for_http())

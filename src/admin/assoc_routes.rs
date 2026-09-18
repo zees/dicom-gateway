@@ -163,7 +163,7 @@ fn negotiation_dto(d: &AssocDetails) -> NegotiationDto {
 }
 
 /// Standard name of a transfer syntax; empty when the registry does not know it.
-fn transfer_syntax_name(uid: &str) -> String {
+pub(super) fn transfer_syntax_name(uid: &str) -> String {
     TransferSyntaxRegistry
         .get(uid)
         .map(|ts| ts.name().to_string())

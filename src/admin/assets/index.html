@@ -97,6 +97,29 @@
       </thead>
       <tbody><tr class="empty"><td colspan="5">no associations in the last 5 minutes</td></tr></tbody>
     </table>
+
+    <div id="http-requests" hidden>
+      <h2>HTTP requests <span class="count" id="http-count">0</span></h2>
+      <p class="note">Inbound DICOMweb and FHIR requests. HTTP negotiates per request, in its headers:
+        select one to see what the client asked for and what it got. Finished ones stay listed for
+        5 minutes; the newest 200 are shown.</p>
+      <table class="grid" id="http-table">
+        <colgroup>
+          <col data-col="kind">
+          <col data-col="path">
+          <col data-col="peer">
+          <col data-col="status">
+          <col data-col="duration">
+          <col data-col="bytes">
+          <col data-col="state">
+        </colgroup>
+        <thead>
+          <tr><th>Operation</th><th>Request</th><th>Address</th><th class="num">Status</th>
+            <th class="num">Duration</th><th class="num">Bytes</th><th>State</th></tr>
+        </thead>
+        <tbody><tr class="empty"><td colspan="7">no requests in the last 5 minutes</td></tr></tbody>
+      </table>
+    </div>
   </section>
 
   <!-- ── Performance ──────────────────────────────────────────────────── -->
