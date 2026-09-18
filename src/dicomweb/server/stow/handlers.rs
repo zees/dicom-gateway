@@ -163,7 +163,7 @@ pub async fn store_instances(
                     sop_uid:    data.sop_instance_uid.clone(),
                 });
                 state.gateway.push_incoming(TransferEntry {
-                    seq: state.gateway.next_seq(),
+                    seq: 0, // numbered on push
                     sop_instance_uid: data.sop_instance_uid.clone(),
                     sop_class_uid: data.sop_class_uid,
                     study_instance_uid,

@@ -738,7 +738,7 @@ fn push_dimse_one<S: Read + Write + CloseSocket>(
             meter.bytes(size);
             meter.first();
             gateway.push_outgoing(TransferEntry {
-                seq: gateway.next_seq(),
+                seq: 0, // numbered on push
                 sop_instance_uid: sop_inst,
                 sop_class_uid: sop_class,
                 study_instance_uid: study_uid,

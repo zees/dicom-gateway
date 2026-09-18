@@ -466,7 +466,7 @@ where
                             sop_uid:    sop_instance_uid.clone(),
                         });
                         bs.push_incoming(TransferEntry {
-                            seq: bs.next_seq(),
+                            seq: 0, // numbered on push
                             sop_instance_uid,
                             sop_class_uid,
                             study_instance_uid: final_study,

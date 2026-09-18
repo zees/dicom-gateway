@@ -233,8 +233,12 @@ pub fn capture(state: &GatewayState, since_log_seq: u64, since_xfer_seq: u64) ->
         (lines, highest)
     };
 
-    let take_transfers = |q: &std::sync::Mutex<std::collections::VecDeque<TransferEntry>>| {
-        let guard = q.lock().unwrap_or_else(|e| e.into_inner());
+    // Both queues share one sequence and one cursor, so they are read under
+    // both locks: with either one read alone, the other could gain a newer
+    // entry in between and move the cursor past an older one not yet seen.
+    let incoming_q = state.incoming.lock().unwrap_or_else(|e| e.into_inner());
+    let outgoing_q = state.outgoing.lock().unwrap_or_else(|e| e.into_inner());
+    let take_transfers = |guard: &std::collections::VecDeque<TransferEntry>| {
         let highest = guard.iter().map(|e| e.seq).max().unwrap_or(0);
         let entries: Vec<TransferDto> = guard
             .iter()
@@ -244,8 +248,9 @@ pub fn capture(state: &GatewayState, since_log_seq: u64, since_xfer_seq: u64) ->
         (entries, highest)
     };
 
-    let (incoming, in_seq) = take_transfers(&state.incoming);
-    let (outgoing, out_seq) = take_transfers(&state.outgoing);
+    let (incoming, in_seq) = take_transfers(&incoming_q);
+    let (outgoing, out_seq) = take_transfers(&outgoing_q);
+    drop((incoming_q, outgoing_q));
 
     Snapshot {
         scp_assocs,
@@ -322,16 +327,18 @@ pub fn apply(snapshot: &Snapshot, state: &GatewayState) {
     }
 
     for entry in &snapshot.incoming {
-        state.push_incoming(transfer_from_dto(entry));
+        state.push_incoming_with_seq(transfer_from_dto(entry));
     }
     for entry in &snapshot.outgoing {
-        state.push_outgoing(transfer_from_dto(entry));
+        state.push_outgoing_with_seq(transfer_from_dto(entry));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+
     use crate::tui::state::CLOSED_ASSOC_RETENTION;
 
     fn empty_cfg() -> GatewayConfig {
@@ -401,6 +408,57 @@ mod tests {
         assert_eq!(snap.logs.len(), 1);
         assert_eq!(snap.logs[0].message, "three");
         assert_eq!(snap.log_seq, 3);
+    }
+
+    /// A client following the cursors sees every transfer and log line, however
+    /// the threads recording them interleave with its snapshots.
+    #[test]
+    fn a_cursor_never_passes_an_entry_recorded_concurrently() {
+        const THREADS: usize = 8;
+        const EACH: usize = 20;
+
+        let src = Arc::new(GatewayState::new(empty_cfg()));
+        let entry = |incoming: bool| TransferEntry {
+            seq: 0,
+            sop_instance_uid: "1.2.3".into(),
+            study_instance_uid: String::new(),
+            series_instance_uid: String::new(),
+            sop_class_uid: String::new(),
+            peer_aet: String::new(),
+            peer_addr: String::new(),
+            incoming,
+            protocol: TransferProtocol::Dimse,
+            time: SystemTime::now(),
+        };
+        let writers: Vec<_> = (0..THREADS)
+            .map(|t| {
+                let src = Arc::clone(&src);
+                std::thread::spawn(move || {
+                    for _ in 0..EACH {
+                        if t % 2 == 0 { src.push_incoming(entry(true)) } else { src.push_outgoing(entry(false)) }
+                        src.push_log(LogLevel::Info, String::new());
+                    }
+                })
+            })
+            .collect();
+
+        let (mut xfer_seq, mut log_seq, mut transfers, mut logs) = (0, 0, 0, 0);
+        let mut poll = || {
+            let snap = capture(&src, log_seq, xfer_seq);
+            transfers += snap.incoming.len() + snap.outgoing.len();
+            logs += snap.logs.len();
+            (xfer_seq, log_seq) = (snap.xfer_seq, snap.log_seq);
+        };
+        while writers.iter().any(|w| !w.is_finished()) {
+            poll();
+        }
+        for w in writers {
+            w.join().unwrap();
+        }
+        poll();
+
+        assert_eq!(transfers, THREADS * EACH, "every transfer reaches the client");
+        assert_eq!(logs, THREADS * EACH, "every log line reaches the client");
     }
 
     #[test]

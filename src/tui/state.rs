@@ -270,8 +270,10 @@ impl GatewayState {
     }
 
     pub fn push_log(&self, level: LogLevel, message: String) {
-        let seq = self.next_log_seq.fetch_add(1, Ordering::Relaxed);
         let mut logs = self.logs.lock().unwrap_or_else(|e| e.into_inner());
+        // Numbered under the lock, so lines enter the ring in sequence order: a
+        // snapshot's cursor never passes a line that is not in the ring yet.
+        let seq = self.next_log_seq.fetch_add(1, Ordering::Relaxed);
         if logs.len() >= 1000 {
             logs.pop_front();
         }
@@ -289,15 +291,34 @@ impl GatewayState {
     }
 
     pub fn push_incoming(&self, entry: TransferEntry) {
-        let mut q = self.incoming.lock().unwrap_or_else(|e| e.into_inner());
-        if q.len() >= 200 {
-            q.pop_front();
-        }
-        q.push_back(entry);
+        self.push_transfer(&self.incoming, entry, true);
     }
 
+    /// Record an outgoing transfer, numbering it — whatever `entry.seq` says.
     pub fn push_outgoing(&self, entry: TransferEntry) {
-        let mut q = self.outgoing.lock().unwrap_or_else(|e| e.into_inner());
+        self.push_transfer(&self.outgoing, entry, true);
+    }
+
+    /// Append an incoming transfer that originated in another process (the
+    /// `attach` client replaying a snapshot), preserving its sequence.
+    pub fn push_incoming_with_seq(&self, entry: TransferEntry) {
+        self.push_transfer(&self.incoming, entry, false);
+    }
+
+    /// Outgoing counterpart of [`Self::push_incoming_with_seq`].
+    pub fn push_outgoing_with_seq(&self, entry: TransferEntry) {
+        self.push_transfer(&self.outgoing, entry, false);
+    }
+
+    /// Numbered under the queue's lock, so entries enter it in sequence order.
+    /// Together with the snapshot reading both queues under both locks, a
+    /// client's cursor never passes an entry it has not been sent — as it
+    /// could when parallel C-STORE workers numbered first and pushed later.
+    fn push_transfer(&self, queue: &Mutex<VecDeque<TransferEntry>>, mut entry: TransferEntry, number: bool) {
+        let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+        if number {
+            entry.seq = self.next_seq();
+        }
         if q.len() >= 200 {
             q.pop_front();
         }

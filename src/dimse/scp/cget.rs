@@ -143,7 +143,7 @@ where
                     meter.bytes(size);
                     meter.first();
                     gateway.push_outgoing(TransferEntry {
-                        seq: gateway.next_seq(),
+                        seq: 0, // numbered on push
                         sop_instance_uid,
                         sop_class_uid,
                         study_instance_uid: study_uid,

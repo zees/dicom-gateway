@@ -179,7 +179,7 @@ fn record_wado_outgoing(
     peer_addr: &str,
 ) {
     state.gateway.push_outgoing(TransferEntry {
-        seq: state.gateway.next_seq(),
+        seq: 0, // numbered on push
         sop_instance_uid: result.sop_instance_uid.clone(),
         sop_class_uid: result.sop_class_uid.clone(),
         study_instance_uid: study_uid.to_string(),
