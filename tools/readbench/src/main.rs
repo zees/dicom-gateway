@@ -20,8 +20,11 @@
 //!
 //!   * per-OPEN cost (AV minifilter scanning on IRP_MJ_CREATE, filter stack) --
 //!     shows up in P1/P4a and in the gap between P3 and P6.
-//!   * per-BYTE cost (raw throughput) -- shows up in P6, and would make P5
-//!     roughly as slow as P3.
+//!   * per-BYTE cost -- P6 against P9, a bare memcpy of the same volume, which
+//!     separates the read path from the machine's memory speed.
+//!
+//! Plus two costs neither explanation covered: serialisation of concurrent
+//! reads (P7 against P9b), and the per-instance buffer allocation (P8).
 //!
 //! No dependencies, std only: build and run the identical source on both boxes.
 //! See README.md for the measurements this was written to explain.
@@ -416,6 +419,94 @@ fn p7_parallel(files: &[PathBuf], threads: usize) -> Stats {
     st
 }
 
+/// P8: allocate a buffer the size of each file, touch every page, free it -- no
+/// I/O at all. P3 and P4c/P4d/P5 all read into a fresh `vec![0u8; len]`; above
+/// the allocator's mmap / VirtualAlloc threshold that hands back demand-zero
+/// pages, so they pay page faults on first touch inside their read timers. This
+/// phase prices that part alone, so it can be kept apart from the filter stack.
+fn p8_alloc_touch(files: &[PathBuf]) -> Stats {
+    const PAGE: usize = 4096;
+    let mut st = Stats::new("P8 alloc+touch, no I/O");
+    let lens: Vec<usize> = files.iter().filter_map(|p| p.metadata().ok()).map(|m| m.len() as usize).collect();
+    let start = Instant::now();
+    for &len in &lens {
+        let t = Instant::now();
+        {
+            let mut buf = vec![0u8; len];
+            let mut i = 0;
+            while i < len {
+                buf[i] = 1;
+                i += PAGE;
+            }
+            std::hint::black_box(&buf[..1.min(len)]);
+        }
+        st.samples.push(t.elapsed().as_micros() as u64);
+        st.bytes += len as u64;
+        st.n += 1;
+    }
+    st.wall = start.elapsed();
+    st
+}
+
+/// P9: stream `total` bytes through memcpy in FILE_CHUNK pieces, no I/O --
+/// P6's copy out of the page cache, minus the page cache; P9b is the same
+/// spread over `threads`, P7's counterpart. The source is as large as the
+/// corpus so it streams from DRAM, as P6 does, rather than from a CPU cache. If
+/// P6/P7 land near these, per-byte cost is the machine's memory bandwidth and
+/// no filter or policy change will move it.
+fn p9_memcpy(total: usize, threads: usize) -> (Stats, Stats) {
+    let src = vec![1u8; total];
+
+    let mut single = Stats::new("P9 memcpy, 1 MiB");
+    let mut dst = vec![1u8; FILE_CHUNK];
+    let start = Instant::now();
+    for part in src.chunks(FILE_CHUNK) {
+        let t = Instant::now();
+        dst[..part.len()].copy_from_slice(part);
+        std::hint::black_box(&dst[0]);
+        single.samples.push(t.elapsed().as_micros() as u64);
+        single.bytes += part.len() as u64;
+        single.n += 1;
+    }
+    single.wall = start.elapsed();
+
+    let mut par = Stats::new("P9b memcpy (--threads)");
+    let per = total.div_ceil(threads.max(1)).max(1);
+    let start = Instant::now();
+    let results: Vec<(usize, u64, Vec<u64>)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = src
+            .chunks(per)
+            .map(|slab| {
+                scope.spawn(move || {
+                    let mut dst = vec![1u8; FILE_CHUNK];
+                    let mut samples = Vec::new();
+                    let mut bytes = 0u64;
+                    for part in slab.chunks(FILE_CHUNK) {
+                        let t = Instant::now();
+                        dst[..part.len()].copy_from_slice(part);
+                        std::hint::black_box(&dst[0]);
+                        samples.push(t.elapsed().as_micros() as u64);
+                        bytes += part.len() as u64;
+                    }
+                    (samples.len(), bytes, samples)
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    par.wall = start.elapsed();
+    for (n, bytes, samples) in results {
+        par.n += n;
+        par.bytes += bytes;
+        par.samples.extend(samples);
+    }
+    (single, par)
+}
+
+fn mib_per_s(s: &Stats) -> f64 {
+    (s.bytes as f64 / MIB as f64) / s.wall.as_secs_f64().max(f64::MIN_POSITIVE)
+}
+
 // ---------------------------------------------------------------- main
 
 struct Args {
@@ -568,6 +659,13 @@ fn main() {
     let p3_wall = p3.wall.as_secs_f64();
     rows.push(p7.row());
 
+    let p8 = p8_alloc_touch(&files);
+    rows.push(p8.row());
+
+    let (p9, p9b) = p9_memcpy(total as usize, args.threads);
+    rows.push(p9.row());
+    rows.push(p9b.row());
+
     for r in rows {
         println!("{r}");
     }
@@ -588,11 +686,31 @@ fn main() {
         println!("  {mbs:.0} MiB/s from one file vs {per_file:.0} MiB/s file-by-file ({:.1}x)", mbs / per_file.max(0.001));
     }
     println!(
+        "  alloc + page faults alone: {} us of the {p3_mean} us gateway read ({:.0}%)",
+        p8.mean(),
+        if p3_mean > 0 { 100.0 * p8.mean() as f64 / p3_mean as f64 } else { 0.0 }
+    );
+    println!(
         "  {} threads gave {:.1}x the single-threaded file rate",
         args.threads,
         p3_wall / p7_wall.max(f64::MIN_POSITIVE)
     );
+    if let Some(mbs) = concat_mbs {
+        println!(
+            "  page cache -> user, one handle: {mbs:.0} MiB/s vs bare memcpy {:.0} MiB/s ({:.0}% of memory speed)",
+            mib_per_s(&p9),
+            100.0 * mbs / mib_per_s(&p9).max(0.001)
+        );
+    }
+    println!(
+        "  {} threads: files {:.0} MiB/s vs bare memcpy {:.0} MiB/s ({:.0}% of memory speed)",
+        args.threads,
+        mib_per_s(&p7),
+        mib_per_s(&p9b),
+        100.0 * mib_per_s(&p7) / mib_per_s(&p9b).max(0.001)
+    );
     println!();
-    println!("  per-open cost dominates  -> P1/P4a large, P5 and P6 fast, P7 scales poorly");
-    println!("  per-byte cost dominates  -> P1/P4a small, P5 as slow as P3, P6 near device speed");
+    println!("  per-open cost    -> P1/P4a large next to P4c/P4d");
+    println!("  per-byte cost    -> P6 well below P9: the read path, not memory, limits throughput");
+    println!("  serialisation    -> P7 well below P9b: threads wait on each other, not on memory");
 }
