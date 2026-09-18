@@ -39,6 +39,7 @@ fn dicomweb_backend(cfg: &DicomWebConfig) -> Backend {
         stow: Arc::new(StowClient::with_client(cfg, http.clone())),
         http,
         retrieve_pool: FairPool::new(cfg.max_parallel_connections, cfg.acquire_timeout()),
+        listings: Default::default(),
     }
 }
 

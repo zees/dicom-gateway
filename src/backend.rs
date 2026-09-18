@@ -49,7 +49,7 @@ pub struct FindQuery {
 }
 
 /// Hierarchical scope for a retrieve operation.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub enum InstanceId {
     Study   { study_uid: String },
     Series  { study_uid: String, series_uid: String },
@@ -128,6 +128,9 @@ pub enum Backend {
         /// N x max_parallel_connections in-flight requests. Shares itself
         /// between concurrent retrieves so a large one cannot monopolise it.
         retrieve_pool: Arc<FairPool>,
+        /// Instance-level QIDO-RS queries in flight, shared by concurrent
+        /// callers asking the same.
+        listings: Arc<dicomweb::InstanceListings>,
     },
     /// Reach a PACS via DIMSE SCU (used by DICOMWeb HTTP frontend or DIMSE SCP proxy).
     Dimse {
@@ -296,8 +299,8 @@ impl BackendTrait for Backend {
     ) -> Result<mpsc::Receiver<Result<InstanceData>>> {
         let token = self.effective_token(token);
         match self {
-            Backend::DicomWeb { config, qido, wado, retrieve_pool, .. } =>
-                dicomweb::retrieve(config, qido, wado, retrieve_pool, id, token).await,
+            Backend::DicomWeb { config, qido, wado, retrieve_pool, listings, .. } =>
+                dicomweb::retrieve(config, qido, wado, retrieve_pool, listings, id, token).await,
             Backend::Dimse { config, semaphore, learned } =>
                 dimse::retrieve(config, semaphore, learned, id, token, options).await,
             Backend::LocalArchive(store) => archive::retrieve(store, id).await,
@@ -329,8 +332,8 @@ impl BackendTrait for Backend {
     async fn list_sop_classes(&self, id: &InstanceId, token: Option<&str>) -> Result<Option<ScopeInventory>> {
         let token = self.effective_token(token);
         match self {
-            Backend::DicomWeb { qido, .. } =>
-                dicomweb::list_sop_classes(qido, id, token).await.map(Some),
+            Backend::DicomWeb { qido, listings, .. } =>
+                dicomweb::list_sop_classes(qido, listings, id, token).await.map(Some),
             Backend::LocalArchive(store) =>
                 archive::list_sop_classes(store, id).await.map(Some),
             // No metadata-only listing for the DIMSE backend; callers fall

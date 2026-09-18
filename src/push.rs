@@ -20,7 +20,9 @@
 
 use std::cell::Cell;
 use std::collections::HashSet;
+use std::future::{poll_fn, Future};
 use std::io::{Read, Write};
+use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, PoisonError};
 use std::time::SystemTime;
@@ -31,17 +33,18 @@ use dicom_core::Tag;
 use dicom_object::InMemDicomObject;
 use dicom_ul::association::CloseSocket;
 use dicom_ul::ClientAssociation;
+use futures_util::future::maybe_done;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
 use crate::{
-    backend::{Backend, BackendTrait, InstanceData, InstanceId, RetrieveOptions, SendResult, SendStatus},
+    backend::{Backend, BackendTrait, InstanceData, InstanceId, RetrieveOptions, ScopeInventory, SendResult, SendStatus},
     config::DimseClientConfig,
     dicomweb::client::stow::StowClient,
     error::GatewayError,
     dimse::scp::pdu::{decode_dataset, encode_dataset, extract_transfer_uids},
     dimse::scu::{
-        client::{establish_association_cstore, establish_association_cstore_tls},
+        client::{establish_association_cstore, establish_association_cstore_tls, TRANSCODING_ALTERNATIVES},
         cstore::execute_cstore,
     },
     dimse::STORAGE_SOP_CLASSES,
@@ -271,64 +274,75 @@ impl<'a> InstanceStream<'a> {
     }
 }
 
-/// SOP-class / transfer-syntax pairs to propose for the outbound association,
-/// and the number of instances in scope when the backend could count them.
-///
-/// Preferred: the distinct SOP classes reported by the backend's metadata
-/// (`list_sop_classes`, one QIDO-RS query for the DICOMweb backend), each
-/// proposed with the first instance's transfer syntax (every proposed context
-/// also offers Explicit VR LE as an alternative). Fallback when the backend
-/// has no cheap listing: the base list — the standard storage SOP-class list,
-/// the operator's `extra_sop_classes`, and the classes the DIMSE backend
-/// learned. The first instance's own class comes first, so the association's
-/// context limit never leaves it out. An instance whose class still has no
-/// accepted context is delivered over a supplementary association (see
-/// `push_dimse_one`).
-async fn negotiate_sop_pairs(
+/// The distinct SOP classes and the instance count of every scope in
+/// `matches`, from backend metadata (`list_sop_classes`, one QIDO-RS query per
+/// scope for the DICOMweb backend). `None` when the backend has no cheap
+/// listing for one of them, or it failed.
+async fn list_scopes(
     backend: &Backend,
     matches: &[InMemDicomObject],
     level: &str,
     token: Option<&str>,
-    first: &InstanceData,
-    extra_sop_classes: &[String],
-) -> (Vec<(String, String)>, Option<usize>) {
-    let mut classes: Vec<String> = Vec::new();
-    let mut instances = 0usize;
-    let mut listed = true;
+) -> Option<ScopeInventory> {
+    let mut listed = ScopeInventory::default();
     for obj in matches {
         let Some(scope) = extract_scope(obj, level) else { continue };
         match backend.list_sop_classes(&scope, token).await {
             Ok(Some(mut inventory)) => {
-                classes.append(&mut inventory.sop_classes);
-                instances += inventory.instances;
+                listed.sop_classes.append(&mut inventory.sop_classes);
+                listed.instances += inventory.instances;
             }
-            Ok(None) => { listed = false; break; }
+            Ok(None) => return None,
             Err(e) => {
                 warn!(error = %e, "execute_push: SOP-class listing failed; proposing standard storage classes");
-                listed = false;
-                break;
+                return None;
             }
         }
     }
+    Some(listed)
+}
 
-    let listed = listed && !classes.is_empty();
+/// SOP-class / transfer-syntax pairs to propose for the outbound association,
+/// and the number of instances in scope when the backend could count them.
+///
+/// Preferred: the distinct SOP classes `listed` from backend metadata, each
+/// proposed with the first instance's transfer syntax (every proposed context
+/// also offers Explicit and Implicit VR LE as alternatives). Fallback when the
+/// backend has no cheap listing: the base list — the standard storage
+/// SOP-class list, the operator's `extra_sop_classes`, and the classes the
+/// DIMSE backend learned. The first instance's own class comes first, so the
+/// association's context limit never leaves it out. An instance whose class
+/// still has no accepted context is delivered over a supplementary
+/// association (see `push_dimse_one`).
+fn negotiate_sop_pairs(
+    backend: &Backend,
+    listed: Option<ScopeInventory>,
+    first: &InstanceData,
+    extra_sop_classes: &[String],
+) -> (Vec<(String, String)>, Option<usize>) {
+    let listed = listed.filter(|l| !l.sop_classes.is_empty());
     let mut ordered = vec![first.sop_class_uid.clone()];
-    if listed {
-        ordered.extend(classes);
-    } else {
-        ordered.extend(STORAGE_SOP_CLASSES.iter().map(|c| c.to_string()));
-        ordered.extend(extra_sop_classes.iter().map(|c| c.trim().to_string()));
-        ordered.extend(backend.learned_sop_classes());
-    }
+    let total = match listed {
+        Some(listed) => {
+            ordered.extend(listed.sop_classes);
+            Some(listed.instances)
+        }
+        None => {
+            ordered.extend(STORAGE_SOP_CLASSES.iter().map(|c| c.to_string()));
+            ordered.extend(extra_sop_classes.iter().map(|c| c.trim().to_string()));
+            ordered.extend(backend.learned_sop_classes());
+            None
+        }
+    };
     let mut seen = std::collections::HashSet::new();
     let pairs: Vec<(String, String)> = ordered
         .into_iter()
         .filter(|c| !c.is_empty() && seen.insert(c.clone()))
         .map(|c| (c, first.transfer_syntax.clone()))
         .collect();
-    info!(contexts = pairs.len(), source = if listed { "listed" } else { "base" },
+    info!(contexts = pairs.len(), source = if total.is_some() { "listed" } else { "base" },
           "execute_push: C-STORE storage negotiation");
-    (pairs, listed.then_some(instances))
+    (pairs, total)
 }
 
 /// Where the C-STORE sub-operations go.
@@ -444,8 +458,9 @@ fn spawn_worker(shared: &Arc<Shared>, primary: bool) {
 ///
 /// The first instance is awaited *before* connecting, so an empty retrieve
 /// never opens a connection. Association negotiation uses backend metadata
-/// instead of the (not yet retrieved) instances; each subsequent instance is
-/// delivered as it arrives, overlapping the backend download.
+/// instead of the (not yet retrieved) instances, listed while the first
+/// instance downloads; each subsequent instance is delivered as it arrives,
+/// overlapping the backend download.
 ///
 /// Instances go through a bounded queue to worker threads, each owning one
 /// association. The first worker starts with the first instance; another
@@ -468,14 +483,27 @@ async fn push_dimse_streaming(
 ) {
     let mut stream = InstanceStream::new(backend, matches, level, token, meter);
 
-    let Some(first) = stream.next(&mut result.failed).await else {
+    // The listing does not need the first instance, so it runs while that
+    // downloads rather than after it. Only the first instance is waited for
+    // here — as the metered backend wait; the listing's remainder, if any,
+    // is waited for below. An empty retrieve drops the listing unfinished.
+    let mut listing = pin!(maybe_done(list_scopes(backend, matches, level, token)));
+    let first = {
+        let mut first = pin!(stream.next(&mut result.failed));
+        poll_fn(|cx| {
+            let _ = listing.as_mut().poll(cx);
+            first.as_mut().poll(cx)
+        })
+        .await
+    };
+    let Some(first) = first else {
         on_progress(result.clone());
         return;
     };
+    meter.backend(listing.as_mut()).await;
+    let listed = listing.as_mut().take_output().flatten();
 
-    let (sop_pairs, total) = meter.backend(negotiate_sop_pairs(
-        backend, matches, level, token, &first, &target.cfg.extra_sop_classes,
-    )).await;
+    let (sop_pairs, total) = negotiate_sop_pairs(backend, listed, &first, &target.cfg.extra_sop_classes);
     if let Some(total) = total {
         result.remaining = u16::try_from(total).unwrap_or(u16::MAX);
     }
@@ -566,12 +594,12 @@ fn run_worker(shared: &Shared, primary: bool) {
     // TLS and plain associations carry different socket types, hence the two
     // arms; both feed the same generic delivery loop.
     let refused = if cfg.use_tls_enabled() {
-        match meter.delivery(|| establish_association_cstore_tls(cfg, &shared.sop_pairs, token)) {
+        match meter.delivery(|| establish_association_cstore_tls(cfg, &shared.sop_pairs, TRANSCODING_ALTERNATIVES, token)) {
             Ok(assoc) => return deliver_queue(assoc, &exit, assoc_meter),
             Err(e) => e,
         }
     } else {
-        match meter.delivery(|| establish_association_cstore(cfg, &shared.sop_pairs, token)) {
+        match meter.delivery(|| establish_association_cstore(cfg, &shared.sop_pairs, TRANSCODING_ALTERNATIVES, token)) {
             Ok(assoc) => return deliver_queue(assoc, &exit, assoc_meter),
             Err(e) => e,
         }
@@ -814,11 +842,11 @@ fn store_supplementary(
     let pairs = [(sop_class.to_string(), data_ts.to_string())];
     let mut assoc_meter = target.assoc_meter();
     if cfg.use_tls_enabled() {
-        let assoc = meter.delivery(|| establish_association_cstore_tls(cfg, &pairs, token));
+        let assoc = meter.delivery(|| establish_association_cstore_tls(cfg, &pairs, TRANSCODING_ALTERNATIVES, token));
         let assoc = note_established(assoc, &mut assoc_meter, &target.dest_aet)?;
         store_and_release(assoc, &mut assoc_meter, sop_class, sop_inst, raw_bytes, data_ts, move_originator, meter)
     } else {
-        let assoc = meter.delivery(|| establish_association_cstore(cfg, &pairs, token));
+        let assoc = meter.delivery(|| establish_association_cstore(cfg, &pairs, TRANSCODING_ALTERNATIVES, token));
         let assoc = note_established(assoc, &mut assoc_meter, &target.dest_aet)?;
         store_and_release(assoc, &mut assoc_meter, sop_class, sop_inst, raw_bytes, data_ts, move_originator, meter)
     }
@@ -907,10 +935,10 @@ mod tests {
         PDataValue, PDataValueType, Pdu,
     };
 
-    use crate::backend::ScopeInventory;
+    use crate::backend::{Payload, ScopeInventory};
     use crate::config::{DimseClientConfig, RetrieveMethod};
     use crate::dimse::scu::encode::{build_c_store_rsp, parse_c_store_rq_command};
-    use crate::dimse::{IMPLICIT_VR_LE, STORAGE_SOP_CLASSES};
+    use crate::dimse::{EXPLICIT_VR_LE, IMPLICIT_VR_LE, STORAGE_SOP_CLASSES};
     use crate::tui::state::{GatewayConfig, GatewayState};
 
     use super::*;
@@ -1109,9 +1137,8 @@ mod tests {
     #[tokio::test]
     async fn the_fallback_proposal_includes_the_configured_extra_classes() {
         let (pairs, _) = negotiate_sop_pairs(
-            &stream_backend(None), &[study_identifier("1.2.3")], "STUDY", None,
-            &ct_instance("1.2.3.4.100"), &[format!(" {PRIVATE_STORAGE} ")],
-        ).await;
+            &stream_backend(None), None, &ct_instance("1.2.3.4.100"), &[format!(" {PRIVATE_STORAGE} ")],
+        );
         assert!(pairs.contains(&(PRIVATE_STORAGE.to_string(), IMPLICIT_VR_LE.to_string())), "{pairs:?}");
         assert!(pairs.contains(&(CT_STORAGE.to_string(), IMPLICIT_VR_LE.to_string())));
     }
@@ -1414,5 +1441,163 @@ mod tests {
 
         assert_eq!((result.completed, result.failed, result.remaining), (4, 0, 0));
         assert_eq!(seen, vec![(3, 1, 0), (2, 2, 0), (1, 3, 0), (0, 4, 0)]);
+    }
+
+    // ── Transfer syntaxes ────────────────────────────────────────────────────
+
+    /// A destination accepting only Implicit VR LE — the one syntax every
+    /// storage SCP must support — still gets an instance the backend holds in
+    /// Explicit VR LE: Implicit VR LE is proposed as an alternative and the
+    /// instance transcoded to it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_implicit_only_destination_gets_the_instance_transcoded() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let received = Arc::new(Mutex::new(0usize));
+        let count = Arc::clone(&received);
+        let dest = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut assoc = ServerAssociationOptions::new()
+                .ae_title("DEST-SCP")
+                .accept_any()
+                .with_abstract_syntax(CT_STORAGE)
+                .with_transfer_syntax(IMPLICIT_VR_LE)
+                .establish(stream)
+                .unwrap();
+            answer_cstores(&mut assoc, &count, Duration::ZERO);
+        });
+
+        let mut obj = InMemDicomObject::new_empty();
+        obj.put(DataElement::new(Tag(0x0008, 0x0016), VR::UI, PrimitiveValue::from(CT_STORAGE)));
+        obj.put(DataElement::new(SOP_UID_TAG, VR::UI, PrimitiveValue::from("1.2.3.4.100")));
+        let explicit = InstanceData {
+            transfer_syntax: EXPLICIT_VR_LE.to_string(),
+            payload: Payload::Memory(encode_dataset(&obj, EXPLICIT_VR_LE).unwrap().into()),
+            ..ct_instance("1.2.3.4.100")
+        };
+        let (tx, rx) = mpsc::channel::<anyhow::Result<InstanceData>>(1);
+        tx.send(Ok(explicit)).await.unwrap();
+        drop(tx);
+
+        let delivery = PushDelivery::DimseCStore {
+            cfg: dest_cfg(port),
+            gateway: test_gateway(),
+            move_originator: None,
+            dest_aet: "DEST-SCP".to_string(),
+            dest_addr: format!("127.0.0.1:{port}"),
+            associations: 1,
+        };
+        let result = push(&stream_backend(Some(rx)), delivery, |_| {}).await;
+
+        assert_eq!((result.completed, result.failed), (1, 0));
+        dest.join().unwrap();
+        assert_eq!(*received.lock().unwrap(), 1);
+    }
+
+    // ── SOP-class listing ────────────────────────────────────────────────────
+
+    /// The SOP-class listing runs while the first instance downloads, not
+    /// after it: this DICOMweb server holds back its WADO-RS response until
+    /// the QIDO-RS listing request has arrived, so a listing that waited for
+    /// the first instance would never be sent and the move would hang.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_sop_class_listing_runs_while_the_first_instance_downloads() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const BOUNDARY: &str = "listing_gate";
+        let meta = dicom_object::FileMetaTableBuilder::new()
+            .media_storage_sop_class_uid(CT_STORAGE)
+            .media_storage_sop_instance_uid("1.2.3.4.100")
+            .transfer_syntax(EXPLICIT_VR_LE)
+            .build()
+            .unwrap();
+        let mut part = Vec::new();
+        dicom_object::FileDicomObject::new_empty_with_meta(meta).write_all(&mut part).unwrap();
+        let mut wado_body = format!("--{BOUNDARY}\r\nContent-Type: application/dicom\r\n\r\n").into_bytes();
+        wado_body.extend_from_slice(&part);
+        wado_body.extend_from_slice(format!("\r\n--{BOUNDARY}--\r\n").as_bytes());
+        let qido_body = format!(
+            r#"[{{"00080016":{{"vr":"UI","Value":["{CT_STORAGE}"]}},"00080018":{{"vr":"UI","Value":["1.2.3.4.100"]}}}}]"#
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let listed = Arc::new(tokio::sync::Notify::new());
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let (listed, qido_body, wado_body) = (Arc::clone(&listed), qido_body.clone(), wado_body.clone());
+                tokio::spawn(async move {
+                    let mut head = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    loop {
+                        head.clear();
+                        while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                            match sock.read(&mut buf).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => head.extend_from_slice(&buf[..n]),
+                            }
+                        }
+                        let path = String::from_utf8_lossy(&head).split(' ').nth(1).unwrap_or("").to_string();
+                        let (content_type, body) = if path.split('?').next().unwrap().ends_with("/instances") {
+                            listed.notify_one();
+                            ("application/dicom+json".to_string(), qido_body.clone().into_bytes())
+                        } else {
+                            listed.notified().await;
+                            (format!("multipart/related; type=\"application/dicom\"; boundary={BOUNDARY}"), wado_body.clone())
+                        };
+                        let rsp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\r\n",
+                            body.len()
+                        );
+                        sock.write_all(rsp.as_bytes()).await.unwrap();
+                        sock.write_all(&body).await.unwrap();
+                    }
+                });
+            }
+        });
+
+        let cfg = crate::config::DicomWebConfig {
+            base_url: format!("http://{addr}"),
+            use_tls: Some(false),
+            tls_server_name: None,
+            tls_ca_cert: None,
+            tls_client_cert: None,
+            tls_client_key: None,
+            auth_token: None,
+            parallel_retrieve_threshold: None,
+            max_parallel_connections: 4,
+            acquire_timeout_secs: 300,
+        };
+        let http = crate::dicomweb::client::build_http_client(&cfg).unwrap();
+        let backend = Backend::DicomWeb {
+            qido: Arc::new(crate::dicomweb::client::qido::QidoClient::with_client(&cfg, http.clone())),
+            wado: Arc::new(crate::dicomweb::client::wado::WadoClient::with_client(&cfg, http.clone())),
+            stow: Arc::new(StowClient::with_client(&cfg, http.clone())),
+            http,
+            retrieve_pool: crate::limits::FairPool::new(cfg.max_parallel_connections, cfg.acquire_timeout()),
+            listings: Default::default(),
+            config: Arc::new(cfg),
+        };
+
+        let (dest_port, dest_count, dest_handle) = start_cstore_dest(1);
+        let delivery = PushDelivery::DimseCStore {
+            cfg: dest_cfg(dest_port),
+            gateway: test_gateway(),
+            move_originator: None,
+            dest_aet: "DEST-SCP".to_string(),
+            dest_addr: format!("127.0.0.1:{dest_port}"),
+            associations: 1,
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(15),
+            execute_push(&backend, &[study_identifier("1.2.3")], "STUDY", delivery, None, &OpMeter::start(), |_| {}),
+        )
+        .await
+        .expect("the listing waited for the first instance");
+
+        assert_eq!((result.completed, result.failed), (1, 0));
+        dest_handle.join().unwrap();
+        assert_eq!(*dest_count.lock().unwrap(), 1);
     }
 }

@@ -33,7 +33,7 @@ use crate::dimse::scu::{
     client::{
         establish_association, establish_association_cget, establish_association_cget_tls,
         establish_association_cmove, establish_association_cmove_tls,
-        establish_association_cstore, establish_association_cstore_tls,
+        establish_association_cstore, establish_association_cstore_tls, VERBATIM_ALTERNATIVES,
         establish_association_echo, establish_association_echo_tls, establish_association_tls,
     },
     cmove::{execute_cmove_with, find_study_root_move_pc},
@@ -271,12 +271,12 @@ pub(super) async fn store_batch(
         // TLS and plain associations carry different socket types, hence the
         // two arms; both feed the same generic delivery loop.
         if cfg.use_tls_enabled() {
-            match establish_association_cstore_tls(&cfg, &sop_pairs, tok.as_deref()) {
+            match establish_association_cstore_tls(&cfg, &sop_pairs, VERBATIM_ALTERNATIVES, tok.as_deref()) {
                 Ok(assoc) => deliver_batch(assoc, items),
                 Err(e) => (0..n).map(|_| Err(anyhow!("C-STORE TLS association failed: {e}"))).collect(),
             }
         } else {
-            match establish_association_cstore(&cfg, &sop_pairs, tok.as_deref()) {
+            match establish_association_cstore(&cfg, &sop_pairs, VERBATIM_ALTERNATIVES, tok.as_deref()) {
                 Ok(assoc) => deliver_batch(assoc, items),
                 Err(e) => (0..n).map(|_| Err(anyhow!("C-STORE association failed: {e}"))).collect(),
             }
@@ -346,9 +346,9 @@ pub(super) async fn store(
     tokio::task::spawn_blocking(move || -> Result<()> {
         let bytes = payload.bytes()?;
         if cfg.use_tls_enabled() {
-            do_cstore_single(establish_association_cstore_tls(&cfg, &sop_classes, tok.as_deref())?, &sop_class, &sop_instance, bytes)
+            do_cstore_single(establish_association_cstore_tls(&cfg, &sop_classes, VERBATIM_ALTERNATIVES, tok.as_deref())?, &sop_class, &sop_instance, bytes)
         } else {
-            do_cstore_single(establish_association_cstore(&cfg, &sop_classes, tok.as_deref())?, &sop_class, &sop_instance, bytes)
+            do_cstore_single(establish_association_cstore(&cfg, &sop_classes, VERBATIM_ALTERNATIVES, tok.as_deref())?, &sop_class, &sop_instance, bytes)
         }
     })
     .await??;

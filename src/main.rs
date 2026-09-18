@@ -598,6 +598,7 @@ fn build_scp_backend(
                     dw.max_parallel_connections,
                     dw.acquire_timeout(),
                 ),
+                listings: Default::default(),
             })
         }
         BackendMode::Dimse => {

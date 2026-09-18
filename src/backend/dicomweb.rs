@@ -12,11 +12,13 @@
  */
 //! DICOMWeb backend: forward to a DICOMWeb server via QIDO-RS / WADO-RS / STOW-RS.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::{anyhow, Result};
 use dicom_core::Tag;
 use dicom_object::InMemDicomObject;
+use futures_util::future::{BoxFuture, FutureExt, Shared};
 use tokio::sync::mpsc;
 use tracing::warn;
 
@@ -66,6 +68,63 @@ async fn qido_instances_for(
     qido.query_instances(&filters, &[], token).await
 }
 
+/// One instance-level QIDO-RS answer, shareable between callers.
+type Listing = Result<Arc<Vec<InMemDicomObject>>, Arc<anyhow::Error>>;
+type ListingKey = (InstanceId, Option<String>);
+
+/// Instance-level QIDO-RS queries in flight, so concurrent callers asking for
+/// the same scope with the same credential share one request. A C-MOVE's
+/// parallel-retrieve pre-fetch and its SOP-class listing run at the same time
+/// and ask the same question.
+///
+/// Only callers that overlap share: the query is dropped from the map as soon
+/// as a caller of it is done, so a later caller always queries afresh.
+#[derive(Default)]
+pub struct InstanceListings(Mutex<HashMap<ListingKey, Shared<BoxFuture<'static, Listing>>>>);
+
+impl InstanceListings {
+    async fn get(
+        &self,
+        qido: &Arc<QidoClient>,
+        id: &InstanceId,
+        token: Option<&str>,
+    ) -> Result<Arc<Vec<InMemDicomObject>>> {
+        let key = (id.clone(), token.map(String::from));
+        let query = self.lock().entry(key.clone()).or_insert_with(|| {
+            let (qido, id, token) = (Arc::clone(qido), id.clone(), token.map(String::from));
+            async move {
+                qido_instances_for(&qido, &id, token.as_deref()).await.map(Arc::new).map_err(Arc::new)
+            }
+            .boxed()
+            .shared()
+        }).clone();
+        // Also on cancellation: no finished or orphaned query stays behind.
+        let _done = ListingDone { listings: self, key, query: query.clone() };
+        query.await.map_err(|e| anyhow!("{e:#}"))
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<ListingKey, Shared<BoxFuture<'static, Listing>>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Drops a caller's query from [`InstanceListings`] unless it has been
+/// replaced by a newer one.
+struct ListingDone<'a> {
+    listings: &'a InstanceListings,
+    key: ListingKey,
+    query: Shared<BoxFuture<'static, Listing>>,
+}
+
+impl Drop for ListingDone<'_> {
+    fn drop(&mut self) {
+        let mut map = self.listings.lock();
+        if map.get(&self.key).is_some_and(|q| q.ptr_eq(&self.query)) {
+            map.remove(&self.key);
+        }
+    }
+}
+
 fn uid_values(instances: &[InMemDicomObject], tag: Tag) -> Vec<String> {
     instances
         .iter()
@@ -80,10 +139,11 @@ fn uid_values(instances: &[InMemDicomObject], tag: Tag) -> Vec<String> {
 /// instance-level result set).
 pub(super) async fn list_sop_classes(
     qido: &Arc<QidoClient>,
+    listings: &InstanceListings,
     id: &InstanceId,
     token: Option<&str>,
 ) -> Result<ScopeInventory> {
-    let instances = qido_instances_for(qido, id, token).await?;
+    let instances = listings.get(qido, id, token).await?;
     let mut classes = uid_values(&instances, SOP_CLASS_UID_TAG);
     classes.sort();
     classes.dedup();
@@ -125,6 +185,7 @@ pub(super) async fn retrieve(
     qido: &Arc<QidoClient>,
     wado: &Arc<WadoClient>,
     retrieve_pool: &Arc<FairPool>,
+    listings: &InstanceListings,
     id: &InstanceId,
     token: Option<&str>,
 ) -> Result<mpsc::Receiver<Result<InstanceData>>> {
@@ -133,7 +194,7 @@ pub(super) async fn retrieve(
     if let InstanceId::Series { study_uid, series_uid } = id
         && let Some(threshold) = config.parallel_retrieve_threshold {
             let buffer = config.max_parallel_connections;
-            match qido_instances_for(qido, id, token).await {
+            match listings.get(qido, id, token).await {
                 Err(e) => warn!(
                     error = %e,
                     "QIDO-RS instance pre-fetch failed, falling back to serial WADO-RS"
@@ -352,7 +413,7 @@ mod tests {
         // The timeout covers `retrieve` as well: the pre-streaming code drained
         // the full response inside `retrieve`, before handing out the receiver.
         let (mut rx, first) = tokio::time::timeout(Duration::from_secs(5), async {
-            let mut rx = retrieve(&config, &qido, &wado, &pool, &id, None).await.unwrap();
+            let mut rx = retrieve(&config, &qido, &wado, &pool, &InstanceListings::default(), &id, None).await.unwrap();
             let first = rx.recv().await;
             (rx, first)
         })
@@ -404,7 +465,7 @@ mod tests {
             study_uid: "S1".to_string(),
             series_uid: "SE1".to_string(),
         };
-        let mut rx = retrieve(&config, &qido, &wado, &pool, &id, None).await.unwrap();
+        let mut rx = retrieve(&config, &qido, &wado, &pool, &InstanceListings::default(), &id, None).await.unwrap();
 
         let mut uids = Vec::new();
         while let Some(item) = rx.recv().await {
@@ -479,7 +540,7 @@ mod tests {
             series_uid: "SMALL".to_string(),
         };
 
-        let mut big_rx = retrieve(&config, &qido, &wado, &pool, &big_id, None).await.unwrap();
+        let mut big_rx = retrieve(&config, &qido, &wado, &pool, &InstanceListings::default(), &big_id, None).await.unwrap();
         let big_task = tokio::spawn(async move {
             let mut n = 0;
             while let Some(item) = big_rx.recv().await {
@@ -491,7 +552,7 @@ mod tests {
         // Let the big retrieve claim the pool before the small one starts.
         tokio::time::sleep(Duration::from_millis(30)).await;
 
-        let mut small_rx = retrieve(&config, &qido, &wado, &pool, &small_id, None).await.unwrap();
+        let mut small_rx = retrieve(&config, &qido, &wado, &pool, &InstanceListings::default(), &small_id, None).await.unwrap();
         let mut got = Vec::new();
         while let Some(item) = small_rx.recv().await {
             got.push(item.unwrap().sop_instance_uid);
@@ -508,5 +569,87 @@ mod tests {
         got.sort();
         assert_eq!(got, small_uids);
         assert_eq!(big_task.await.unwrap(), 40, "the big retrieve still completes in full");
+    }
+
+    fn qido_listing() -> ResponseTemplate {
+        ResponseTemplate::new(200)
+            // Long enough for the second caller to arrive while it is in flight.
+            .set_delay(Duration::from_millis(200))
+            .set_body_json(json!([
+                {"00080016": {"vr": "UI", "Value": ["1.2.840.10008.5.1.4.1.1.2"]},
+                 "00080018": {"vr": "UI", "Value": ["1.2.3.1"]}},
+            ]))
+    }
+
+    /// A parallel retrieve's pre-fetch and a SOP-class listing of the same
+    /// series, running at once, share one QIDO-RS query.
+    #[tokio::test]
+    async fn an_overlapping_retrieve_and_listing_share_one_query() {
+        let server = MockServer::start().await;
+        let boundary = "shared_boundary";
+        Mock::given(method("GET"))
+            .and(path("/studies/S1/series/SE1/instances"))
+            .respond_with(qido_listing())
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut body = format!("--{boundary}\r\nContent-Type: application/dicom\r\n\r\n").into_bytes();
+        body.extend_from_slice(&make_dicom_part("1.2.3.1"));
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        Mock::given(method("GET"))
+            .and(path("/studies/S1/series/SE1/instances/1.2.3.1"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                body,
+                &format!("multipart/related; type=\"application/dicom\"; boundary={boundary}"),
+            ))
+            .mount(&server)
+            .await;
+
+        let config = Arc::new(test_cfg(server.uri(), Some(1)));
+        let qido = Arc::new(QidoClient::new(&config));
+        let wado = Arc::new(WadoClient::new(&config));
+        let pool = FairPool::new(config.max_parallel_connections, config.acquire_timeout());
+        let listings = InstanceListings::default();
+        let id = InstanceId::Series { study_uid: "S1".to_string(), series_uid: "SE1".to_string() };
+
+        let (rx, inventory) = tokio::join!(
+            retrieve(&config, &qido, &wado, &pool, &listings, &id, None),
+            list_sop_classes(&qido, &listings, &id, None),
+        );
+        let inventory = inventory.unwrap();
+        assert_eq!(inventory.sop_classes, ["1.2.840.10008.5.1.4.1.1.2"]);
+        assert_eq!(inventory.instances, 1);
+        let mut rx = rx.unwrap();
+        assert_eq!(rx.recv().await.unwrap().unwrap().sop_instance_uid, "1.2.3.1");
+        assert!(rx.recv().await.is_none());
+        assert!(listings.lock().is_empty(), "a finished query stays behind");
+        // Dropping the server verifies the single QIDO-RS request.
+    }
+
+    /// Only overlapping callers share: a listing asked for after the last one
+    /// finished queries afresh, and different credentials never share.
+    #[tokio::test]
+    async fn listings_are_not_reused_after_they_finish_or_across_tokens() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/studies/S1/series/SE1/instances"))
+            .respond_with(qido_listing())
+            .expect(4)
+            .mount(&server)
+            .await;
+
+        let config = Arc::new(test_cfg(server.uri(), None));
+        let qido = Arc::new(QidoClient::new(&config));
+        let listings = InstanceListings::default();
+        let id = InstanceId::Series { study_uid: "S1".to_string(), series_uid: "SE1".to_string() };
+
+        list_sop_classes(&qido, &listings, &id, None).await.unwrap();
+        list_sop_classes(&qido, &listings, &id, None).await.unwrap();
+        let (a, b) = tokio::join!(
+            list_sop_classes(&qido, &listings, &id, Some("alice")),
+            list_sop_classes(&qido, &listings, &id, Some("bob")),
+        );
+        a.unwrap();
+        b.unwrap();
     }
 }
