@@ -25,7 +25,7 @@ use dicom_ul::{
     pdu::{
         writer::write_pdu,
         AssociationRJ, AssociationRJResult, AssociationRJServiceProviderPresentationReason,
-        AssociationRJSource, Pdu, RequestorRoles, UserIdentity, UserIdentityType,
+        AssociationRJSource, Pdu, RequestorRoles, UserIdentityType,
         UserVariableItem,
     },
 };
@@ -35,11 +35,14 @@ use tracing::{debug, error, info, warn};
 use crate::{
     backend::Backend,
     config::{BackendMode, Config, ScpConfig},
-    dimse::auth::GatewayAccessControl,
+    dimse::auth::{GatewayAccessControl, PresentedIdentity},
     limits::PeerSlot,
     perf::{AssocMeter, AssocOutcome, OpKind, OpMeter},
     tui::{ScpAssocGuard, ScpOp},
-    tui::state::{SubscriptionEvent, TransferEntry, TransferProtocol},
+    tui::state::{
+        AssocDetails, NegotiatedContext, RoleSelection, SubscriptionEvent, TransferEntry,
+        TransferProtocol,
+    },
 };
 use crate::dimse::{
     build_cfind_rsp_command, build_cget_rsp_command, build_cmove_rsp_command,
@@ -115,12 +118,13 @@ pub async fn handle_connection(
 
     // Only the archive backend validates the presented JWT. In gateway mode the
     // token belongs to the backend target, so the association is accepted here
-    // and the token relayed onward by `extract_jwt_from_assoc` below.
+    // and the token relayed onward from what the access check recorded.
     let access_ctrl = GatewayAccessControl::new(
         config.auth.as_ref()
             .filter(|_| config.backend.mode == BackendMode::Archive)
             .map(|a| Arc::new(a.clone()))
     );
+    let presented = access_ctrl.presented_identity();
 
     let mut opts = ServerAssociationOptions::new()
         .ae_access_control(access_ctrl)
@@ -154,7 +158,8 @@ pub async fn handle_connection(
                 .establish_tls(socket)
                 .map_err(|e| anyhow!("TLS association negotiation failed: {}", e))
         })?;
-        let token = extract_jwt_from_assoc(&assoc);
+        guard.set_details(association_details(&assoc, true, &presented));
+        let token = presented.jwt();
         return run_association(assoc, peer, peer_ip, config, backend, guard, admission, token, &mut assoc_meter).await;
     }
 
@@ -162,7 +167,8 @@ pub async fn handle_connection(
         opts.establish(socket)
             .map_err(|e| anyhow!("Association negotiation failed: {}", e))
     })?;
-    let token = extract_jwt_from_assoc(&assoc);
+    guard.set_details(association_details(&assoc, false, &presented));
+    let token = presented.jwt();
     run_association(assoc, peer, peer_ip, config, backend, guard, admission, token, &mut assoc_meter).await
 }
 
@@ -190,30 +196,68 @@ impl Negotiation for GatewayRoleNegotiation {
     }
 }
 
-/// Return the peer's negotiated User Identity sub-item, if any.
+/// What the association negotiated, for the admin UI's association detail.
 ///
-/// Reads it from the public `Association::user_variables()` accessor (dicom-ul >= 0.10),
-/// replacing the `user_identity()` getter the former `dicom-ul-patched` fork added.
-fn user_identity_from<S>(assoc: &ServerAssociation<S>) -> Option<&UserIdentity>
+/// The peer's implementation class UID and version name are not among it:
+/// dicom-ul keeps only the gateway's own A-ASSOCIATE-AC items, so the role
+/// selections below are the ones the gateway confirmed — all it was offered.
+fn association_details<S>(
+    assoc: &ServerAssociation<S>,
+    tls: bool,
+    presented: &PresentedIdentity,
+) -> AssocDetails
 where
     S: Read + Write + CloseSocket,
 {
-    assoc.user_variables().iter().find_map(|v| match v {
-        UserVariableItem::UserIdentityItem(id) => Some(id),
-        _ => None,
-    })
-}
+    use dicom_ul::pdu::PresentationContextResultReason as Reason;
 
-fn extract_jwt_from_assoc<S>(assoc: &ServerAssociation<S>) -> Option<String>
-where
-    S: Read + Write + CloseSocket,
-{
-    user_identity_from(assoc)
-        .filter(|id| id.identity_type() == UserIdentityType::Jwt)
-        .and_then(|id| {
-            let bytes = id.primary_field();
-            std::str::from_utf8(&bytes).ok().map(String::from)
+    let contexts = assoc
+        .presentation_contexts()
+        .iter()
+        .map(|pc| NegotiatedContext {
+            id: pc.id,
+            abstract_syntax: pc.abstract_syntax.trim_end_matches('\0').to_string(),
+            transfer_syntax: (pc.reason == Reason::Acceptance)
+                .then(|| pc.transfer_syntax.trim_end_matches('\0').to_string()),
+            result: match pc.reason {
+                Reason::Acceptance => "accepted",
+                Reason::UserRejection => "user_rejection",
+                Reason::NoReason => "no_reason",
+                Reason::AbstractSyntaxNotSupported => "abstract_syntax_not_supported",
+                Reason::TransferSyntaxesNotSupported => "transfer_syntaxes_not_supported",
+            },
         })
+        .collect();
+    let roles = assoc
+        .user_variables()
+        .iter()
+        .filter_map(|item| match item {
+            UserVariableItem::ScuScpRoleSelectionSubItem(uid, roles) => Some(RoleSelection {
+                sop_class_uid: uid.trim_end_matches('\0').to_string(),
+                scu: roles.scu,
+                scp: roles.scp,
+            }),
+            _ => None,
+        })
+        .collect();
+    let user_identity = presented.get().map(|id| match id.identity_type() {
+        UserIdentityType::Username => "username",
+        UserIdentityType::UsernamePassword => "username and passcode",
+        UserIdentityType::KerberosServiceTicket => "Kerberos service ticket",
+        UserIdentityType::SamlAssertion => "SAML assertion",
+        UserIdentityType::Jwt => "JWT",
+        _ => "other",
+    });
+
+    AssocDetails {
+        called_aet: assoc.called_ae_title().trim().to_string(),
+        tls,
+        requestor_max_pdu: assoc.requestor_max_pdu_length(),
+        acceptor_max_pdu: assoc.acceptor_max_pdu_length(),
+        user_identity,
+        contexts,
+        roles,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -667,7 +711,7 @@ mod tests {
         })
     }
 
-    fn scu_cfg(port: u16) -> DimseClientConfig {
+    pub(super) fn scu_cfg(port: u16) -> DimseClientConfig {
         DimseClientConfig {
             host: "127.0.0.1".to_string(),
             port,
@@ -708,6 +752,20 @@ mod tests {
         let guard = gateway.register_scp_assoc("127.0.0.1:0".to_string());
         handle_connection(stream, &test_config(), &backend, None, guard, Admission::default()).await.unwrap();
         scu.join().unwrap();
+
+        // The closed association keeps what it negotiated for the admin UI.
+        let closed = gateway.closed_scp_assocs.lock().unwrap();
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].ops, 1);
+        let details = closed[0].details.as_deref().expect("negotiation recorded");
+        assert!(!details.tls);
+        let echo = details
+            .contexts
+            .iter()
+            .find(|c| c.abstract_syntax == VERIFICATION_SOP_CLASS)
+            .expect("verification context");
+        assert_eq!(echo.result, "accepted");
+        assert!(echo.transfer_syntax.is_some());
     }
 
     // ── Admission ────────────────────────────────────────────────────────────────
@@ -1976,3 +2034,42 @@ mod tests {
     }
 }
 
+
+#[cfg(test)]
+mod presented_identity_tests {
+    use std::net::TcpListener;
+
+    use dicom_ul::association::server::ServerAssociationOptions;
+
+    use crate::dimse::auth::GatewayAccessControl;
+    use crate::dimse::scu::client::establish_association_echo;
+    use crate::dimse::VERIFICATION_SOP_CLASS;
+
+    // The established association's `user_variables()` are the gateway's own
+    // A-ASSOCIATE-AC items, so a token read from there was always `None`.
+    #[test]
+    fn a_presented_jwt_is_available_after_establishment() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let scu = std::thread::spawn(move || {
+            let assoc =
+                establish_association_echo(&super::tests::scu_cfg(port), Some("aaa.bbb.ccc")).unwrap();
+            let _ = assoc.release();
+        });
+
+        let (socket, _) = listener.accept().unwrap();
+        let access = GatewayAccessControl::new(None);
+        let presented = access.presented_identity();
+        let assoc = ServerAssociationOptions::new()
+            .ae_access_control(access)
+            .with_abstract_syntax(VERIFICATION_SOP_CLASS)
+            .establish(socket)
+            .unwrap();
+
+        assert_eq!(presented.jwt().as_deref(), Some("aaa.bbb.ccc"));
+        let details = super::association_details(&assoc, false, &presented);
+        assert_eq!(details.user_identity, Some("JWT"));
+        drop(assoc);
+        let _ = scu.join();
+    }
+}

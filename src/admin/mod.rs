@@ -30,6 +30,7 @@ mod config_routes;
 mod form;
 pub mod passwd;
 mod server;
+mod assoc_routes;
 mod sop_class_routes;
 
 pub use server::{spawn, AdminOptions};

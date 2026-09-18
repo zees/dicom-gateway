@@ -300,6 +300,8 @@ pub fn apply(snapshot: &Snapshot, state: &GatewayState) {
             peer_aet: a.peer_aet.clone(),
             op: op_from_dto(a.op),
             last_op: op_from_dto(a.op),
+            ops: 0,
+            details: None,
             // Re-anchor against the client's own monotonic clock; the rendered
             // age stays correct across the process boundary.
             started: now
@@ -472,6 +474,8 @@ mod tests {
                 peer_aet: "PACS".into(),
                 op: ScpOp::CFind,
                 last_op: ScpOp::CFind,
+                ops: 1,
+                details: None,
                 started: Instant::now() - Duration::from_secs(30),
             });
         }

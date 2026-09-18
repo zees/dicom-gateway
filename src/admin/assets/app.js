@@ -431,6 +431,7 @@ function renderAssocs(open, closed) {
 
 function assocRow(a, durationMs, stateText, className) {
   const tr = el('tr', className);
+  tr.dataset.id = a.id;
   tr.appendChild(el('td', null, orDash(a.peer_aet)));
   tr.appendChild(el('td', null, a.peer_addr));
   tr.appendChild(el('td', null, opLabel(a.op)));
@@ -442,6 +443,136 @@ function assocRow(a, durationMs, stateText, className) {
 function formatAgo(ms) {
   const secs = Math.floor(ms / 1000);
   return secs < 60 ? `${secs}s` : `${Math.floor(secs / 60)}m ${secs % 60}s`;
+}
+
+const CONTEXT_RESULTS = {
+  accepted: 'accepted',
+  user_rejection: 'rejected by the gateway',
+  no_reason: 'rejected (no reason)',
+  abstract_syntax_not_supported: 'abstract syntax not supported',
+  transfer_syntaxes_not_supported: 'no transfer syntax supported',
+};
+
+/** Fetched on demand: the negotiation is too large to ride every snapshot. */
+async function showAssocDetail(id) {
+  let a;
+  try {
+    const res = await api(`/api/assocs/${encodeURIComponent(id)}`);
+    if (!res) return;
+    if (!res.ok) {
+      showDetailMessage('Association', 'This association is no longer listed.');
+      return;
+    }
+    a = await res.json();
+  } catch (_) {
+    showDetailMessage('Association', 'Could not load the association.');
+    return;
+  }
+
+  const fields = resetDetailModal(`Association · ${a.peer_aet || a.peer_addr}`, true);
+  const n = a.negotiation;
+  const rows = [
+    ['State', a.open ? 'open' : `closed ${formatAgo(a.closed_ago_ms)} ago`],
+    ['Calling AE', orDash(a.peer_aet)],
+    ['Called AE', n ? orDash(n.called_aet) : '—'],
+    ['Address', a.peer_addr],
+    [a.open ? 'Open for' : 'Duration', `${(a.duration_ms / 1000).toFixed(1)}s`],
+    ['Operations', a.ops ? `${a.ops} · ${a.open ? 'current' : 'last'}: ${opLabel(a.op)}` : '0'],
+  ];
+  if (n) {
+    rows.push(
+      ['TLS', n.tls ? 'yes' : 'no'],
+      ['Max PDU', `peer ${fmtPdu(n.requestor_max_pdu)} · gateway ${fmtPdu(n.acceptor_max_pdu)}`],
+    );
+    if (n.user_identity) rows.push(['User identity', n.user_identity]);
+  } else {
+    rows.push(['Negotiation', 'never completed']);
+  }
+  for (const [label, value] of rows) {
+    fields.appendChild(el('dt', null, label));
+    fields.appendChild(el('dd', null, value));
+  }
+
+  if (n) {
+    const box = document.getElementById('detail-contexts');
+    const accepted = n.contexts.filter((c) => c.result === 'accepted');
+    const rejected = n.contexts.filter((c) => c.result !== 'accepted');
+    box.appendChild(contextTable(`Accepted presentation contexts (${accepted.length})`, 'Transfer syntax', accepted,
+      (c) => uidCell(c.transfer_syntax_name, c.transfer_syntax)));
+    if (rejected.length) {
+      box.appendChild(contextTable(`Rejected presentation contexts (${rejected.length})`, 'Reason', rejected,
+        (c) => el('td', null, CONTEXT_RESULTS[c.result] || c.result)));
+    }
+    if (n.roles.length) box.appendChild(roleTable(n.roles));
+    box.hidden = false;
+  }
+  document.getElementById('detail').hidden = false;
+}
+
+/** 0 is the protocol's "no limit". */
+function fmtPdu(n) {
+  return n ? `${n.toLocaleString()} bytes` : 'unlimited';
+}
+
+function contextTable(caption, lastHeading, contexts, lastCell) {
+  const wrap = el('div');
+  wrap.appendChild(el('h4', null, caption));
+  const table = el('table', 'ctx-table');
+  const head = el('tr');
+  head.append(el('th', 'num', 'ID'), el('th', null, 'Abstract syntax'), el('th', null, lastHeading));
+  table.appendChild(el('thead')).appendChild(head);
+  const body = table.appendChild(el('tbody'));
+  for (const c of contexts) {
+    const tr = el('tr');
+    tr.append(el('td', 'num', c.id), uidCell(c.abstract_syntax_name, c.abstract_syntax), lastCell(c));
+    body.appendChild(tr);
+  }
+  wrap.appendChild(table);
+  return wrap;
+}
+
+function roleTable(roles) {
+  const wrap = el('div');
+  wrap.appendChild(el('h4', null, `SCP/SCU role selection, as confirmed (${roles.length})`));
+  const table = el('table', 'ctx-table');
+  const head = el('tr');
+  head.append(el('th', null, 'SOP class'), el('th', null, 'Peer as SCU'), el('th', null, 'Peer as SCP'));
+  table.appendChild(el('thead')).appendChild(head);
+  const body = table.appendChild(el('tbody'));
+  for (const r of roles) {
+    const tr = el('tr');
+    tr.append(uidCell(r.name, r.uid), el('td', null, r.scu ? 'yes' : 'no'), el('td', null, r.scp ? 'yes' : 'no'));
+    body.appendChild(tr);
+  }
+  wrap.appendChild(table);
+  return wrap;
+}
+
+/** A UID's standard name with the UID beneath it, or the bare UID. */
+function uidCell(name, uid) {
+  const td = el('td', null, name || uid || '—');
+  if (name) td.appendChild(el('span', 'sop-uid', uid));
+  return td;
+}
+
+/** Clears the detail modal for a new view and returns its field list. */
+function resetDetailModal(title, wide) {
+  document.getElementById('detail-title').textContent = title;
+  document.getElementById('detail-breakdown').hidden = true;
+  const contexts = document.getElementById('detail-contexts');
+  clear(contexts);
+  contexts.hidden = true;
+  document.querySelector('#detail .modal-box').classList.toggle('wide', wide);
+  const fields = document.getElementById('detail-fields');
+  clear(fields);
+  return fields;
+}
+
+function showDetailMessage(title, text) {
+  const fields = resetDetailModal(title, false);
+  fields.appendChild(el('dt', null, 'Details'));
+  fields.appendChild(el('dd', null, text));
+  document.getElementById('detail').hidden = false;
 }
 
 function opLabel(op) {
@@ -525,12 +656,7 @@ async function showDetail(key) {
   const entry = state.transfersBySeq.get(key);
   if (!entry) return;
 
-  const fields = document.getElementById('detail-fields');
-  clear(fields);
-
-  document.getElementById('detail-breakdown').hidden = true;
-  document.getElementById('detail-title').textContent =
-    entry.incoming ? 'Incoming transfer' : 'Outgoing transfer';
+  const fields = resetDetailModal(entry.incoming ? 'Incoming transfer' : 'Outgoing transfer', false);
 
   const rows = [
     ['SOP instance', entry.sop_instance_uid],
@@ -1381,9 +1507,7 @@ function showPerfDetail(seq) {
   const op = perf.ops.find((o) => o.seq === seq);
   if (!op) return;
 
-  const fields = document.getElementById('detail-fields');
-  clear(fields);
-  document.getElementById('detail-title').textContent = `${op.label} · ${fmtUs(op.total_us)}`;
+  const fields = resetDetailModal(`${op.label} · ${fmtUs(op.total_us)}`, false);
 
   const status = statusText(op);
   const rows = [
@@ -1878,6 +2002,10 @@ function init() {
   chart.addEventListener('click', (ev) => {
     const point = nearestPoint(ev);
     if (point) showPerfDetail(point.op.seq);
+  });
+  document.getElementById('assoc-table').addEventListener('click', (ev) => {
+    const row = ev.target.closest('tr[data-id]');
+    if (row) showAssocDetail(row.dataset.id);
   });
   document.getElementById('perf-ops').addEventListener('click', (ev) => {
     const row = ev.target.closest('tr[data-seq]');

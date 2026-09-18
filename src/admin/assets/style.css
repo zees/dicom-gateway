@@ -267,6 +267,7 @@ button:hover { border-color: var(--accent); }
 
 .grid tbody tr:last-child td { border-bottom: none; }
 
+#assoc-table tbody tr[data-id] { cursor: pointer; }
 #assoc-table tr.closed td { color: var(--muted); }
 
 .grid td.empty, .grid tr.empty td {
@@ -434,6 +435,29 @@ button:hover { border-color: var(--accent); }
 }
 
 .modal-box h3 { margin: 0; font-size: 14px; }
+.modal-box.wide { max-width: 960px; }
+
+.detail-contexts { display: flex; flex-direction: column; gap: 14px; }
+.detail-contexts[hidden] { display: none; }
+.detail-contexts h4 { margin: 0 0 6px; font-size: 12px; font-weight: 600; }
+
+.ctx-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.ctx-table th {
+  text-align: left;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+  padding: 0 8px 4px;
+  border-bottom: 1px solid var(--border);
+}
+.ctx-table td {
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+.ctx-table .num { text-align: right; width: 3em; font-family: var(--mono); }
+.ctx-table .sop-uid { display: block; font-family: var(--mono); font-size: 11px; color: var(--muted); }
 .modal-box button { align-self: flex-end; }
 
 /* ── Misc ────────────────────────────────────────────────────────────────── */

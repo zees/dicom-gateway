@@ -286,6 +286,7 @@ pub(super) fn build_router(state: AdminState) -> Router {
         .route("/api/snapshot", get(api_snapshot))
         .route("/api/events", get(api_events))
         .route("/api/sop-class", get(api_sop_class))
+        .route("/api/assocs/{id}", get(super::assoc_routes::api_assoc))
         .route("/api/subscriptions", get(api_subscriptions))
         .route("/api/subscriptions/{id}", delete(api_delete_subscription))
         .route("/api/perf", get(api_perf))

@@ -57,7 +57,46 @@ pub struct ScpAssocEntry {
     /// The most recent operation other than `Idle` — what a closed
     /// association is listed with.
     pub last_op:   ScpOp,
+    /// Operations carried so far.
+    pub ops:       u32,
+    /// What was negotiated; `None` until the association is established.
+    pub details:   Option<Arc<AssocDetails>>,
     pub started:   Instant,
+}
+
+/// What an inbound association negotiated, kept for the admin UI's
+/// association detail view.
+#[derive(Clone, Debug, Default)]
+pub struct AssocDetails {
+    pub called_aet:              String,
+    pub tls:                     bool,
+    /// Largest PDU the peer accepts.
+    pub requestor_max_pdu:       u32,
+    /// Largest PDU the gateway accepts.
+    pub acceptor_max_pdu:        u32,
+    /// e.g. `JWT`; the credential itself is never kept.
+    pub user_identity:           Option<&'static str>,
+    pub contexts:                Vec<NegotiatedContext>,
+    /// SCU/SCP role selections the peer proposed; the gateway confirms them all.
+    pub roles:                   Vec<RoleSelection>,
+}
+
+#[derive(Clone, Debug)]
+pub struct NegotiatedContext {
+    pub id:              u8,
+    pub abstract_syntax: String,
+    /// The chosen transfer syntax; `None` when the context was rejected.
+    pub transfer_syntax: Option<String>,
+    /// `accepted`, `user_rejection`, `no_reason`, `abstract_syntax_not_supported`
+    /// or `transfer_syntaxes_not_supported`.
+    pub result:          &'static str,
+}
+
+#[derive(Clone, Debug)]
+pub struct RoleSelection {
+    pub sop_class_uid: String,
+    pub scu:           bool,
+    pub scp:           bool,
 }
 
 /// How long a closed association stays listed. Most last well under a second,
@@ -73,6 +112,8 @@ pub struct ClosedScpAssoc {
     pub peer_addr: String,
     pub peer_aet:  String,
     pub last_op:   ScpOp,
+    pub ops:       u32,
+    pub details:   Option<Arc<AssocDetails>>,
     pub duration:  Duration,
     pub closed:    Instant,
 }
@@ -290,6 +331,7 @@ impl GatewayState {
         logs.push_back(LogLine { seq, level, message, time });
     }
 
+    /// Record an incoming transfer, numbering it — whatever `entry.seq` says.
     pub fn push_incoming(&self, entry: TransferEntry) {
         self.push_transfer(&self.incoming, entry, true);
     }
@@ -348,6 +390,8 @@ impl GatewayState {
                 peer_aet: String::new(),
                 op: ScpOp::Idle,
                 last_op: ScpOp::Idle,
+                ops: 0,
+                details: None,
                 started: Instant::now(),
             });
         ScpAssocGuard { state: Arc::clone(self), id }
@@ -394,11 +438,19 @@ impl ScpAssocGuard {
             }
     }
 
+    pub fn set_details(&self, details: AssocDetails) {
+        if let Ok(mut g) = self.state.scp_assocs.lock()
+            && let Some(e) = g.iter_mut().find(|e| e.id == self.id) {
+                e.details = Some(Arc::new(details));
+            }
+    }
+
     pub fn set_op(&self, op: ScpOp) {
         if let Ok(mut g) = self.state.scp_assocs.lock()
             && let Some(e) = g.iter_mut().find(|e| e.id == self.id) {
                 if op != ScpOp::Idle {
                     e.last_op = op.clone();
+                    e.ops += 1;
                 }
                 e.op = op;
             }
@@ -427,6 +479,8 @@ impl Drop for ScpAssocGuard {
             peer_addr: entry.peer_addr,
             peer_aet: entry.peer_aet,
             last_op: entry.last_op,
+            ops: entry.ops,
+            details: entry.details,
             duration: now.saturating_duration_since(entry.started),
             closed: now,
         });
