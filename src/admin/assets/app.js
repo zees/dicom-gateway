@@ -702,6 +702,7 @@ const OUTCOME_LABELS = {
   refused: 'refused',
   limit_reached: 'refused: association limit',
   negotiation_failed: 'negotiation failed',
+  peer_busy: 'rejected: peer busy',
 };
 
 // Operation kinds the viewer has hidden. Stored as the hidden set rather than
@@ -903,7 +904,7 @@ function renderPerf() {
   renderPerfSummary(report.op_summary.filter(kindShown), windowKey);
   // Associations are not filtered by operation: hiding C-ECHO does not make
   // the associations that carried one any shorter.
-  renderAssocSummary(report.assoc_summary[windowKey], shown('dimse'));
+  renderAssocSummary(report.assoc_summary[windowKey], report.out_assoc_summary[windowKey], shown('dimse'));
 
   const ops = perf.ops.filter(kindShown);
   renderPerfChart(ops);
@@ -1079,34 +1080,52 @@ function renderPerfSummary(rows, windowKey) {
   }
 }
 
-function renderAssocSummary(stats, dimseShown) {
+/**
+ * One row per direction: associations peers opened, and the C-STORE
+ * associations the gateway opened to move destinations. Kept apart because
+ * the gateway's own associations say nothing about how its peers use it.
+ */
+function renderAssocSummary(inbound, outbound, dimseShown) {
   const table = document.getElementById('perf-assoc-summary');
   if (!dimseShown) {
-    emptyRow(table, 11, 'associations are DIMSE only');
+    emptyRow(table, 12, 'associations are DIMSE only');
     return;
   }
-  if (stats.released + stats.idle_timeout + stats.aborted + stats.failed === 0) {
-    emptyRow(table, 11, 'no associations in this window');
+  const count = (s) => s.released + s.idle_timeout + s.aborted + s.failed;
+  const rows = [['in', inbound], ['out', outbound]].filter(([, stats]) => count(stats) > 0);
+  if (!rows.length) {
+    emptyRow(table, 12, 'no associations in this window');
     return;
   }
 
   const body = table.tBodies[0];
   clear(body);
-  const tr = el('tr');
-  tr.append(
-    numCell(stats.released),
-    numCell(stats.idle_timeout || '—'),
-    numCell(stats.aborted || '—'),
-    numCell(stats.failed || '—'),
-    numCell(fmtUs(stats.p50_us)),
-    numCell(fmtUs(stats.p95_us)),
-    numCell(fmtUs(stats.max_us)),
-    numCell(fmtUs(stats.mean_setup_us)),
-    numCell(stats.mean_ops === null ? '—' : stats.mean_ops.toFixed(1)),
-    numCell(stats.instances || '—'),
-    numCell(fmtBytes(stats.bytes)),
-  );
-  body.appendChild(tr);
+  for (const [direction, stats] of rows) {
+    const tr = el('tr');
+    tr.append(
+      directionCell(direction),
+      numCell(stats.released),
+      numCell(stats.idle_timeout || '—'),
+      numCell(stats.aborted || '—'),
+      numCell(stats.failed || '—'),
+      numCell(fmtUs(stats.p50_us)),
+      numCell(fmtUs(stats.p95_us)),
+      numCell(fmtUs(stats.max_us)),
+      numCell(fmtUs(stats.mean_setup_us)),
+      numCell(stats.mean_ops === null ? '—' : stats.mean_ops.toFixed(1)),
+      numCell(stats.instances || '—'),
+      numCell(fmtBytes(stats.bytes)),
+    );
+    body.appendChild(tr);
+  }
+}
+
+/** Inbound: a peer opened it. Outbound: the gateway opened it to deliver. */
+function directionCell(direction) {
+  const outbound = direction === 'out';
+  const td = el('td', `col-dir ${outbound ? 'outgoing' : 'incoming'}`, outbound ? '↑ out' : '↓ in');
+  td.title = outbound ? 'opened by the gateway to a move destination' : 'opened by the peer';
+  return td;
 }
 
 function renderPerfOps(ops) {
@@ -1150,11 +1169,11 @@ function renderPerfAssocs(assocs) {
   const table = document.getElementById('perf-assocs');
   document.getElementById('perf-assoc-count').textContent = assocs ? assocs.length : 0;
   if (!assocs) {
-    emptyRow(table, 9, 'associations are DIMSE only');
+    emptyRow(table, 10, 'associations are DIMSE only');
     return;
   }
   if (!assocs.length) {
-    emptyRow(table, 9, 'no associations measured yet');
+    emptyRow(table, 10, 'no associations measured yet');
     return;
   }
 
@@ -1166,6 +1185,7 @@ function renderPerfAssocs(assocs) {
     const tr = el('tr');
     tr.append(
       el('td', 'col-time', fmtTime(a.unix_ms)),
+      directionCell(a.direction),
       el('td', null, orDash(a.peer_aet)),
       el('td', null, a.peer_addr),
       numCell(fmtUs(a.total_us)),

@@ -198,7 +198,10 @@ pub struct PerfReportDto {
     pub ops: Vec<OpRecordDto>,
     pub assocs: Vec<AssocRecordDto>,
     pub op_summary: Vec<OpSummaryDto>,
+    /// Inbound associations only.
     pub assoc_summary: AssocSummaryDto,
+    /// The C-STORE associations the gateway opened to move destinations.
+    pub out_assoc_summary: AssocSummaryDto,
     /// Every operation kind, recorded or not — what the tab's menu offers.
     pub kinds: Vec<PerfKindDto>,
 }
@@ -325,23 +328,29 @@ pub struct OpStatsDto {
     pub busy_us: u64,
 }
 
-/// One finished inbound DIMSE association.
+/// One finished DIMSE association.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AssocRecordDto {
     pub seq: u64,
     pub assoc_id: u64,
+    /// `in` for an association a peer opened, `out` for a C-STORE association
+    /// the gateway opened to a move destination.
+    pub direction: String,
+    /// The calling AE (inbound) or the called AE (outbound).
     pub peer_aet: String,
     pub peer_addr: String,
-    /// TCP accept.
+    /// TCP accept (inbound) or the first connect attempt (outbound).
     pub unix_ms: u64,
     pub total_us: u64,
-    /// Accept → A-ASSOCIATE-AC; absent when negotiation never completed.
+    /// Until A-ASSOCIATE-AC was sent (inbound) or received (outbound);
+    /// absent when negotiation never completed.
     pub setup_us: Option<u64>,
+    /// Operations (inbound) or C-STOREs (outbound) carried.
     pub ops: u32,
     pub instances: u64,
     pub bytes: u64,
     /// `released`, `peer_aborted`, `aborted`, `idle_timeout`, `refused`,
-    /// `limit_reached` or `negotiation_failed`.
+    /// `limit_reached`, `negotiation_failed` or `peer_busy`.
     pub outcome: String,
 }
 

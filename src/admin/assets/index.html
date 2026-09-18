@@ -160,6 +160,7 @@
     <table class="grid perf-table" id="perf-assoc-summary">
       <thead>
         <tr>
+          <th title="↓ in: opened by a peer. ↑ out: C-STORE associations the gateway opened to a move destination">Dir</th>
           <th class="num">Released</th>
           <th class="num">Idle timeout</th>
           <th class="num" title="Aborted by either side">Aborted</th>
@@ -167,13 +168,13 @@
           <th class="num">p50</th>
           <th class="num">p95</th>
           <th class="num">Max</th>
-          <th class="num" title="Mean time from TCP accept to A-ASSOCIATE-AC">Setup</th>
-          <th class="num">Ops / assoc</th>
+          <th class="num" title="Mean time until A-ASSOCIATE-AC: from TCP accept (in), from the first connect attempt (out)">Setup</th>
+          <th class="num" title="Operations per association (in), C-STOREs per association (out)">Ops / assoc</th>
           <th class="num">Instances</th>
           <th class="num">Size</th>
         </tr>
       </thead>
-      <tbody><tr class="empty"><td colspan="11">no associations measured yet</td></tr></tbody>
+      <tbody><tr class="empty"><td colspan="12">no associations measured yet</td></tr></tbody>
     </table>
     </div>
 
@@ -204,12 +205,12 @@
     <table class="grid perf-table" id="perf-assocs">
       <thead>
         <tr>
-          <th>Time</th><th>Peer AE</th><th>Address</th>
+          <th>Time</th><th>Dir</th><th>Peer AE</th><th>Address</th>
           <th class="num">Duration</th><th class="num">Setup</th><th class="num">Ops</th>
           <th class="num">Inst</th><th class="num">Size</th><th>Outcome</th>
         </tr>
       </thead>
-      <tbody><tr class="empty"><td colspan="9">no associations measured yet</td></tr></tbody>
+      <tbody><tr class="empty"><td colspan="10">no associations measured yet</td></tr></tbody>
     </table>
     </div>
   </section>

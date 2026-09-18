@@ -116,19 +116,25 @@ In the summary table these are means over the operations the archive timed. For 
 
 ## DIMSE associations (summary)
 
-A single row covering the DIMSE associations that *ended* in the selected window. An association is timed from the moment its TCP connection is accepted until it ends. Connections turned away by the admission limits never become associations and are not counted; the log records those.
+Up to two rows covering the DIMSE associations that *ended* in the selected window, one per direction:
+
+- **↓ in**: associations a peer opened to the gateway. Each is timed from the moment its TCP connection is accepted until it ends. Connections turned away by the admission limits never become associations and are not counted; the log records those.
+- **↑ out**: the C-STORE associations the gateway opened to deliver a C-MOVE, or a SEND-RS to a DIMSE destination. Each is timed from the first connect attempt until it ends. These C-STOREs are sub-operations of the C-MOVE or SEND-RS that opened the association, and are counted in that operation's row. They are not operations of their own. A move spread over several associations (`cmove_associations`) shows one outbound association for each.
+
+The two rows are kept apart because the gateway's own associations tell you nothing about how peers use it. A row with no associations in the window is left out.
 
 | Column | Meaning |
 |---|---|
-| **Released** | Associations the peer closed normally with A-RELEASE. |
+| **Dir** | ↓ in or ↑ out, as above. |
+| **Released** | Associations closed normally with A-RELEASE: by the peer (in), or by the gateway once the destination answered (out). |
 | **Idle timeout** | Associations the gateway closed because nothing arrived within the idle window. |
 | **Aborted** | Associations ended by an A-ABORT, whichever side sent it. The gateway aborts after a receive error, for example when the peer drops the connection. |
-| **Failed** | Associations that never got going: negotiation failed (rejected, TLS handshake failure, unreadable data), or, with the archive backend, the association was accepted and then aborted because the caller is not in `allowed_callers`. These are only counted; they are left out of every other column. |
+| **Failed** | Associations that never got going: negotiation failed (rejected, TLS handshake failure, unreadable data, or a connection the destination refused), a destination that stayed at its association limit, or, with the archive backend, the association was accepted and then aborted because the caller is not in `allowed_callers`. These are only counted; they are left out of every other column. Outbound, the extra associations of a parallel C-MOVE that the destination refuses show up here. The move carries on over the associations it already has. |
 | **p50** | Median association duration: half of the released, idle-timed-out and aborted associations lasted at most this long. An association closed by the idle timeout includes the whole idle window, so many idle timeouts push these figures up. |
 | **p95** | 95 % of those associations lasted at most this long. |
 | **Max** | The longest of those associations, exact. |
-| **Setup** | Mean time from TCP accept to A-ASSOCIATE-AC being sent, including the TLS handshake where TLS is used. A high value with a low **p50** points at TLS or a slow network, not at the operations. |
-| **Ops / assoc** | Mean number of operations per association. A value near 1 means clients open a new association for every request; for many small requests, reusing one saves the **Setup** each time. |
+| **Setup** | Mean time from TCP accept to A-ASSOCIATE-AC being sent (in), or from the first connect attempt to A-ASSOCIATE-AC being received (out), including the TLS handshake where TLS is used. Outbound, it also includes the pauses between retries when the destination rejected the association as busy. A high value with a low **p50** points at TLS or a slow network, not at the operations. |
+| **Ops / assoc** | Mean number of operations per association (in), or of C-STOREs (out). A value near 1 inbound means clients open a new association for every request; for many small requests, reusing one saves the **Setup** each time. |
 | **Instances** | Total instances moved over those associations, summed over their operations. |
 | **Size** | Total payload bytes moved over those associations. |
 
@@ -177,21 +183,23 @@ The newest DIMSE associations first, recorded when each one ends. The number bes
 
 | Column | Meaning |
 |---|---|
-| **Time** | When the TCP connection was accepted, in this browser's local time. |
-| **Peer AE** | The calling AE title from the A-ASSOCIATE-RQ; a dash when negotiation never got that far. |
+| **Time** | When the TCP connection was accepted (in) or first attempted (out), in this browser's local time. |
+| **Dir** | ↓ in: a peer opened it. ↑ out: the gateway opened it to deliver a C-MOVE or SEND-RS. See [the summary](#dimse-associations-summary). |
+| **Peer AE** | Inbound: the calling AE title from the A-ASSOCIATE-RQ, or a dash when negotiation never got that far. Outbound: the destination's AE title. |
 | **Address** | The peer's IP address and port. |
-| **Duration** | From TCP accept until the association ended. |
-| **Setup** | From TCP accept until A-ASSOCIATE-AC was sent; a dash when the association was never accepted. |
-| **Ops** | Operations carried on this association, including kinds that are not recorded. |
+| **Duration** | From TCP accept (in) or the first connect attempt (out) until the association ended. |
+| **Setup** | Until A-ASSOCIATE-AC was sent (in) or received (out); a dash when the association was never accepted. |
+| **Ops** | Operations carried on this association, including kinds that are not recorded. Outbound: C-STOREs the destination answered, successful or not. |
 | **Inst** | Instances moved over this association, summed over all its operations. |
 | **Size** | Payload bytes moved over this association, summed over all its operations. |
 | **Outcome** | How it ended — see the table below. |
 
 | Outcome | Meaning | Counted in summary as |
 |---|---|---|
-| `released` | The peer closed it normally with A-RELEASE. | Released |
+| `released` | Closed normally with A-RELEASE: by the peer (in), or by the gateway when its C-STOREs were done (out). | Released |
 | `idle timeout` | Nothing arrived within the idle window, so the gateway closed it. | Idle timeout |
 | `aborted by peer` | The peer sent A-ABORT. | Aborted |
-| `aborted` | The gateway aborted it after a receive error, e.g. the connection dropped. | Aborted |
+| `aborted` | The gateway aborted it after a receive error, e.g. the connection dropped. Outbound: a C-STORE got no answer, or the destination did not answer the A-RELEASE. | Aborted |
 | `refused` | Accepted, then aborted because the caller is not in `allowed_callers`. Archive backend only. | Failed |
-| `negotiation failed` | A-ASSOCIATE never completed: rejected, TLS failure, or unreadable data. | Failed |
+| `negotiation failed` | A-ASSOCIATE never completed: rejected, TLS failure, or unreadable data. Outbound, also a destination that could not be reached. | Failed |
+| `rejected: peer busy` | Outbound only: the destination kept rejecting the association as transient (its association limit) until the gateway gave up. | Failed |

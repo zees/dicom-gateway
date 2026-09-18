@@ -45,7 +45,7 @@ use crate::{
         cstore::execute_cstore,
     },
     dimse::STORAGE_SOP_CLASSES,
-    perf::OpMeter,
+    perf::{AssocMeter, AssocOutcome, OpMeter},
     tui::{state::{TransferEntry, TransferProtocol}, GatewayState},
 };
 
@@ -340,6 +340,24 @@ struct CStoreTarget {
     dest_addr: String,
 }
 
+impl CStoreTarget {
+    /// Times one association to the destination for the Performance tab,
+    /// from its first connect attempt until it is dropped.
+    fn assoc_meter(&self) -> AssocMeter {
+        let gateway = &self.gateway;
+        AssocMeter::outbound(Arc::clone(&gateway.perf), gateway.next_seq(), self.dest_addr.clone(), &self.dest_aet)
+    }
+}
+
+/// How a failed association request is filed: a peer that kept rejecting it
+/// as transient is busy, anything else a failed negotiation.
+fn establish_outcome(e: &GatewayError) -> AssocOutcome {
+    match e {
+        GatewayError::BackendBusy(_) => AssocOutcome::PeerBusy,
+        _ => AssocOutcome::NegotiationFailed,
+    }
+}
+
 /// How one instance's C-STORE ended.
 enum SubOp {
     Completed,
@@ -544,19 +562,21 @@ fn run_worker(shared: &Shared, primary: bool) {
     let exit = WorkerExit { shared, connected: Cell::new(false), in_flight: Cell::new(None) };
     let (cfg, meter) = (&shared.target.cfg, &shared.meter);
     let token = shared.token.as_deref();
+    let mut assoc_meter = shared.target.assoc_meter();
     // TLS and plain associations carry different socket types, hence the two
     // arms; both feed the same generic delivery loop.
     let refused = if cfg.use_tls_enabled() {
         match meter.delivery(|| establish_association_cstore_tls(cfg, &shared.sop_pairs, token)) {
-            Ok(assoc) => return deliver_queue(assoc, &exit),
+            Ok(assoc) => return deliver_queue(assoc, &exit, assoc_meter),
             Err(e) => e,
         }
     } else {
         match meter.delivery(|| establish_association_cstore(cfg, &shared.sop_pairs, token)) {
-            Ok(assoc) => return deliver_queue(assoc, &exit),
+            Ok(assoc) => return deliver_queue(assoc, &exit, assoc_meter),
             Err(e) => e,
         }
     };
+    assoc_meter.set_outcome(establish_outcome(&refused));
 
     let dest = format!("{}@{}", shared.target.dest_aet, shared.target.dest_addr);
     if primary {
@@ -587,8 +607,13 @@ fn note_refused_extra(dest: &str, error: &dyn std::fmt::Display) {
 
 /// C-STORE instances from the queue over `assoc` until the queue ends or the
 /// association breaks, then release it.
-fn deliver_queue<S: Read + Write + CloseSocket>(mut assoc: ClientAssociation<S>, exit: &WorkerExit<'_>) {
+fn deliver_queue<S: Read + Write + CloseSocket>(
+    mut assoc: ClientAssociation<S>,
+    exit: &WorkerExit<'_>,
+    mut assoc_meter: AssocMeter,
+) {
     let shared = exit.shared;
+    assoc_meter.established(&shared.target.dest_aet);
     {
         let mut pool = shared.pool();
         pool.connecting -= 1;
@@ -601,7 +626,7 @@ fn deliver_queue<S: Read + Write + CloseSocket>(mut assoc: ClientAssociation<S>,
         let next = shared.queue.lock().unwrap_or_else(PoisonError::into_inner).blocking_recv();
         let Some(data) = next else { break };
         exit.in_flight.set(Some(data.sop_instance_uid.clone()));
-        let (outcome, usable) = push_dimse_one(&mut assoc, data, msg_id, shared);
+        let (outcome, usable) = push_dimse_one(&mut assoc, &mut assoc_meter, data, msg_id, shared);
         exit.in_flight.set(None);
         shared.send(Event::SubOp(outcome));
         msg_id = msg_id.wrapping_add(1);
@@ -611,7 +636,9 @@ fn deliver_queue<S: Read + Write + CloseSocket>(mut assoc: ClientAssociation<S>,
             return;
         }
     }
-    let _ = shared.meter.delivery(|| assoc.release());
+    if shared.meter.delivery(|| assoc.release()).is_ok() {
+        assoc_meter.set_outcome(AssocOutcome::Released);
+    }
 }
 
 /// Accounts for a worker leaving, however it leaves. The last one out closes
@@ -656,11 +683,13 @@ impl Drop for WorkerExit<'_> {
 /// a transport failure, as opposed to a failure status from the destination.
 fn push_dimse_one<S: Read + Write + CloseSocket>(
     assoc: &mut ClientAssociation<S>,
+    assoc_meter: &mut AssocMeter,
     data: InstanceData,
     msg_id: u16,
     shared: &Shared,
 ) -> (SubOp, bool) {
-    let CStoreTarget { cfg, gateway, move_originator, dest_aet, dest_addr } = &shared.target;
+    let target = &shared.target;
+    let CStoreTarget { gateway, move_originator, dest_aet, dest_addr, .. } = target;
     let move_originator = move_originator.as_ref().map(|(a, m)| (a.as_str(), *m));
     let (token, meter) = (shared.token.as_deref(), &shared.meter);
 
@@ -687,8 +716,9 @@ fn push_dimse_one<S: Read + Write + CloseSocket>(
     let outcome = match pc_info {
         Some((pc_id, negotiated_ts)) => transcode(raw_bytes, &data_ts, &negotiated_ts)
             .and_then(|bytes| {
-                send_cstore(assoc, pc_id, &sop_class, &sop_inst, bytes, msg_id, move_originator, meter)
-                    .inspect_err(|e| usable = matches!(e.downcast_ref(), Some(GatewayError::DimseStatus(_))))
+                let sent = send_cstore(assoc, pc_id, &sop_class, &sop_inst, bytes, msg_id, move_originator, meter);
+                usable = note_stored(&sent, assoc_meter);
+                sent
             }),
         // The up-front proposal did not cover this class — the backend could
         // not list its classes, or the destination refused that context.
@@ -697,7 +727,7 @@ fn push_dimse_one<S: Read + Write + CloseSocket>(
         None => {
             info!(sop_class = %sop_class, sop = %sop_inst,
                   "execute_push: no accepted PC; delivering over a supplementary association");
-            store_supplementary(cfg, token, &sop_class, &sop_inst, raw_bytes, &data_ts, move_originator, meter)
+            store_supplementary(target, token, &sop_class, &sop_inst, raw_bytes, &data_ts, move_originator, meter)
         }
     };
 
@@ -754,10 +784,24 @@ fn send_cstore<S: Read + Write + CloseSocket>(
     Ok(size)
 }
 
+/// Count a C-STORE the destination answered on `assoc_meter`. Returns whether
+/// it was answered — whether the association is still usable: a failure
+/// status is an answer, a transport failure is not.
+fn note_stored(sent: &anyhow::Result<u64>, assoc_meter: &mut AssocMeter) -> bool {
+    let answered = sent
+        .as_ref()
+        .err()
+        .is_none_or(|e| matches!(e.downcast_ref(), Some(GatewayError::DimseStatus(_))));
+    if answered {
+        assoc_meter.stored(sent.as_ref().ok().copied());
+    }
+    answered
+}
+
 /// Deliver one instance over an association proposing only its own class.
 #[allow(clippy::too_many_arguments)]
 fn store_supplementary(
-    cfg: &DimseClientConfig,
+    target: &CStoreTarget,
     token: Option<&str>,
     sop_class: &str,
     sop_inst: &str,
@@ -766,18 +810,37 @@ fn store_supplementary(
     move_originator: Option<(&str, u16)>,
     meter: &OpMeter,
 ) -> anyhow::Result<u64> {
+    let cfg = &target.cfg;
     let pairs = [(sop_class.to_string(), data_ts.to_string())];
+    let mut assoc_meter = target.assoc_meter();
     if cfg.use_tls_enabled() {
-        let assoc = meter.delivery(|| establish_association_cstore_tls(cfg, &pairs, token))?;
-        store_and_release(assoc, sop_class, sop_inst, raw_bytes, data_ts, move_originator, meter)
+        let assoc = meter.delivery(|| establish_association_cstore_tls(cfg, &pairs, token));
+        let assoc = note_established(assoc, &mut assoc_meter, &target.dest_aet)?;
+        store_and_release(assoc, &mut assoc_meter, sop_class, sop_inst, raw_bytes, data_ts, move_originator, meter)
     } else {
-        let assoc = meter.delivery(|| establish_association_cstore(cfg, &pairs, token))?;
-        store_and_release(assoc, sop_class, sop_inst, raw_bytes, data_ts, move_originator, meter)
+        let assoc = meter.delivery(|| establish_association_cstore(cfg, &pairs, token));
+        let assoc = note_established(assoc, &mut assoc_meter, &target.dest_aet)?;
+        store_and_release(assoc, &mut assoc_meter, sop_class, sop_inst, raw_bytes, data_ts, move_originator, meter)
     }
 }
 
+/// Pass an association request's result through, noting it on `assoc_meter`.
+fn note_established<T>(
+    result: Result<T, GatewayError>,
+    assoc_meter: &mut AssocMeter,
+    dest_aet: &str,
+) -> Result<T, GatewayError> {
+    match &result {
+        Ok(_) => assoc_meter.established(dest_aet),
+        Err(e) => assoc_meter.set_outcome(establish_outcome(e)),
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
 fn store_and_release<S: Read + Write + CloseSocket>(
     mut assoc: ClientAssociation<S>,
+    assoc_meter: &mut AssocMeter,
     sop_class: &str,
     sop_inst: &str,
     raw_bytes: Bytes,
@@ -791,9 +854,13 @@ fn store_and_release<S: Read + Write + CloseSocket>(
         .ok_or_else(|| anyhow!("destination does not accept SOP class {sop_class}"))
         .and_then(|(pc_id, ts)| {
             let bytes = transcode(raw_bytes, data_ts, &ts)?;
-            send_cstore(&mut assoc, pc_id, sop_class, sop_inst, bytes, 1, move_originator, meter)
+            let sent = send_cstore(&mut assoc, pc_id, sop_class, sop_inst, bytes, 1, move_originator, meter);
+            note_stored(&sent, assoc_meter);
+            sent
         });
-    let _ = meter.delivery(|| assoc.release());
+    if meter.delivery(|| assoc.release()).is_ok() {
+        assoc_meter.set_outcome(AssocOutcome::Released);
+    }
     outcome
 }
 
@@ -1192,9 +1259,13 @@ mod tests {
         }
 
         fn delivery(&self, associations: usize) -> PushDelivery {
+            self.delivery_via(associations, test_gateway())
+        }
+
+        fn delivery_via(&self, associations: usize, gateway: Arc<GatewayState>) -> PushDelivery {
             PushDelivery::DimseCStore {
                 cfg: dest_cfg(self.port),
-                gateway: test_gateway(),
+                gateway,
                 move_originator: None,
                 dest_aet: "DEST-SCP".to_string(),
                 dest_addr: format!("127.0.0.1:{}", self.port),
@@ -1283,6 +1354,31 @@ mod tests {
         let (received, opened, _, rejected) = dest.finish();
         assert_eq!((received, opened), (10, 1));
         assert!(rejected >= 1, "an extra association was never attempted");
+    }
+
+    /// Every association to the destination is timed for the Performance tab
+    /// as an outbound one — the one that carried the move and each extra one
+    /// refused — and none as an association a peer opened.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn delivery_associations_are_recorded_as_outbound() {
+        let dest = Dest::start(Duration::from_millis(20), 1);
+        let gateway = test_gateway();
+        let result = push(&backend_with(10, None), dest.delivery_via(3, Arc::clone(&gateway)), |_| {}).await;
+        assert_eq!((result.completed, result.failed), (10, 0));
+        let (_, _, _, rejected) = dest.finish();
+
+        let report = gateway.perf.report(0, 0, 0);
+        assert!(report.assocs.iter().all(|a| a.direction == "out" && a.peer_aet == "DEST-SCP"));
+        let (carried, refused): (Vec<_>, Vec<_>) = report.assocs.iter().partition(|a| a.outcome == "released");
+        assert_eq!(carried.len(), 1);
+        assert_eq!((carried[0].ops, carried[0].instances), (10, 10));
+        assert!(carried[0].setup_us.is_some());
+        assert_eq!(refused.len(), rejected);
+        assert!(refused.iter().all(|a| a.outcome == "negotiation_failed" && a.setup_us.is_none()));
+
+        let (inbound, outbound) = (&report.assoc_summary.total, &report.out_assoc_summary.total);
+        assert_eq!((inbound.released, inbound.failed), (0, 0));
+        assert_eq!((outbound.released, outbound.failed as usize), (1, rejected));
     }
 
     /// Without the first association nothing is delivered, and every instance

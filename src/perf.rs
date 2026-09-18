@@ -196,7 +196,7 @@ impl Outcome {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AssocOutcome {
-    /// A-RELEASE from the peer.
+    /// A-RELEASE from the peer — or, outbound, answered by it.
     Released,
     /// A-ABORT from the peer.
     PeerAborted,
@@ -211,6 +211,9 @@ pub enum AssocOutcome {
     LimitReached,
     /// A-ASSOCIATE never completed (rejected, TLS failure, garbage).
     NegotiationFailed,
+    /// Outbound: the peer kept answering A-ASSOCIATE-RJ (transient) — at its
+    /// association limit — until the gateway gave up.
+    PeerBusy,
 }
 
 impl AssocOutcome {
@@ -223,6 +226,7 @@ impl AssocOutcome {
             AssocOutcome::Refused => "refused",
             AssocOutcome::LimitReached => "limit_reached",
             AssocOutcome::NegotiationFailed => "negotiation_failed",
+            AssocOutcome::PeerBusy => "peer_busy",
         }
     }
 }
@@ -824,6 +828,9 @@ impl OpRecord {
 struct AssocRecord {
     seq: u64,
     assoc_id: u64,
+    /// Opened by the gateway — a C-STORE sub-operation association — rather
+    /// than accepted from a peer.
+    outbound: bool,
     peer_aet: String,
     peer_addr: String,
     started: SystemTime,
@@ -840,6 +847,7 @@ impl AssocRecord {
         AssocRecordDto {
             seq: self.seq,
             assoc_id: self.assoc_id,
+            direction: if self.outbound { "out" } else { "in" }.to_string(),
             peer_aet: self.peer_aet.clone(),
             peer_addr: self.peer_addr.clone(),
             unix_ms: unix_ms(self.started),
@@ -855,13 +863,19 @@ impl AssocRecord {
 
 // ── Association meter ─────────────────────────────────────────────────────────
 
-/// Timing for one inbound DIMSE association, recorded when it is dropped.
+/// Timing for one DIMSE association, recorded when it is dropped.
 ///
 /// Dropping is what records it, so every way out of the connection handler —
 /// an early return, a `?`, a panic unwinding — still leaves a row.
+///
+/// Inbound associations carry operations, each filed with [`Self::record`].
+/// Outbound ones — the C-STORE associations a C-MOVE or SEND-RS opens to its
+/// destination — count their C-STOREs with [`Self::stored`]; those are part of
+/// the operation that opened them, not operations of their own.
 pub struct AssocMeter {
     perf: Arc<PerfRecorder>,
     id: u64,
+    outbound: bool,
     via: &'static str,
     started: Instant,
     started_wall: SystemTime,
@@ -879,6 +893,7 @@ impl AssocMeter {
         Self {
             perf,
             id,
+            outbound: false,
             via,
             started: Instant::now(),
             started_wall: SystemTime::now(),
@@ -892,8 +907,17 @@ impl AssocMeter {
         }
     }
 
-    /// A-ASSOCIATE-AC sent. Until a clean end is reported the association
-    /// counts as aborted.
+    /// An association the gateway is about to request from `peer_aet` at
+    /// `peer_addr`; its setup runs until A-ASSOCIATE-AC is received.
+    pub fn outbound(perf: Arc<PerfRecorder>, id: u64, peer_addr: String, peer_aet: &str) -> Self {
+        let mut meter = Self::start(perf, id, peer_addr, "dimse");
+        meter.outbound = true;
+        meter.peer_aet = peer_aet.to_string();
+        meter
+    }
+
+    /// A-ASSOCIATE-AC sent (inbound) or received (outbound). Until a clean end
+    /// is reported the association counts as aborted.
     pub fn established(&mut self, peer_aet: &str) {
         self.setup = Some(self.started.elapsed());
         self.peer_aet = peer_aet.to_string();
@@ -902,6 +926,16 @@ impl AssocMeter {
 
     pub fn set_outcome(&mut self, outcome: AssocOutcome) {
         self.outcome = outcome;
+    }
+
+    /// One C-STORE answered on an outbound association, with the bytes sent
+    /// when the destination stored the instance.
+    pub fn stored(&mut self, bytes: Option<u64>) {
+        self.ops = self.ops.saturating_add(1);
+        if let Some(bytes) = bytes {
+            self.instances += 1;
+            self.bytes += bytes;
+        }
     }
 
     /// File one finished operation on this association.
@@ -928,6 +962,7 @@ impl Drop for AssocMeter {
         self.perf.record_assoc(AssocRecord {
             seq: 0,
             assoc_id: self.id,
+            outbound: self.outbound,
             peer_aet: std::mem::take(&mut self.peer_aet),
             peer_addr: std::mem::take(&mut self.peer_addr),
             started: self.started_wall,
@@ -1154,7 +1189,10 @@ impl AssocStats {
             AssocOutcome::Released => self.released += 1,
             AssocOutcome::IdleTimeout => self.idle_timeout += 1,
             AssocOutcome::PeerAborted | AssocOutcome::Aborted => self.aborted += 1,
-            AssocOutcome::Refused | AssocOutcome::LimitReached | AssocOutcome::NegotiationFailed => {
+            AssocOutcome::Refused
+            | AssocOutcome::LimitReached
+            | AssocOutcome::NegotiationFailed
+            | AssocOutcome::PeerBusy => {
                 self.failed += 1;
                 return;
             }
@@ -1255,6 +1293,9 @@ struct Inner {
     assocs: VecDeque<AssocRecord>,
     kinds: HashMap<OpKind, KindEntry>,
     assoc_stats: Windowed<AssocStats>,
+    /// Kept apart: the gateway's own C-STORE associations say nothing about
+    /// how its peers use it.
+    out_assoc_stats: Windowed<AssocStats>,
 }
 
 impl Inner {
@@ -1268,6 +1309,7 @@ impl Inner {
             assocs: VecDeque::new(),
             kinds: HashMap::new(),
             assoc_stats: Windowed::default(),
+            out_assoc_stats: Windowed::default(),
         }
     }
 }
@@ -1398,7 +1440,8 @@ impl PerfRecorder {
         let mut inner = self.lock();
         record.seq = inner.next_assoc_seq;
         inner.next_assoc_seq += 1;
-        inner.assoc_stats.record(minute, |s| s.add(&record));
+        let stats = if record.outbound { &mut inner.out_assoc_stats } else { &mut inner.assoc_stats };
+        stats.record(minute, |s| s.add(&record));
         if inner.assocs.len() >= MAX_ASSOCS {
             inner.assocs.pop_front();
         }
@@ -1456,6 +1499,10 @@ impl PerfRecorder {
             assoc_summary: AssocSummaryDto {
                 recent: inner.assoc_stats.recent(minute).to_dto(),
                 total: inner.assoc_stats.total.to_dto(),
+            },
+            out_assoc_summary: AssocSummaryDto {
+                recent: inner.out_assoc_stats.recent(minute).to_dto(),
+                total: inner.out_assoc_stats.total.to_dto(),
             },
             kinds: OpKind::ALL
                 .into_iter()
@@ -1667,6 +1714,34 @@ mod tests {
         assert_eq!(report.op_summary[0].total.ok, (MAX_OPS + 5) as u64, "aggregates are not capped");
     }
 
+    /// The gateway's own C-STORE associations count their C-STOREs, file no
+    /// operations, and stay out of the inbound summary.
+    #[test]
+    fn outbound_associations_are_kept_apart() {
+        let perf = Arc::new(PerfRecorder::new());
+        {
+            let mut assoc = AssocMeter::outbound(Arc::clone(&perf), 3, "10.0.0.1:104".into(), "DEST");
+            assoc.established("DEST");
+            assoc.stored(Some(100));
+            assoc.stored(None);
+            assoc.set_outcome(AssocOutcome::Released);
+        }
+        {
+            let mut busy = AssocMeter::outbound(Arc::clone(&perf), 4, "10.0.0.1:104".into(), "DEST");
+            busy.set_outcome(AssocOutcome::PeerBusy);
+        }
+
+        let report = perf.report(0, 0, 0);
+        assert!(report.ops.is_empty());
+        let a = &report.assocs[0];
+        assert_eq!((a.direction.as_str(), a.peer_aet.as_str()), ("out", "DEST"));
+        assert_eq!((a.ops, a.instances, a.bytes), (2, 1, 100));
+        let busy = &report.assocs[1];
+        assert_eq!((busy.outcome.as_str(), busy.peer_aet.as_str()), ("peer_busy", "DEST"));
+        assert_eq!((report.out_assoc_summary.total.released, report.out_assoc_summary.total.failed), (1, 1));
+        assert_eq!((report.assoc_summary.total.released, report.assoc_summary.total.failed), (0, 0));
+    }
+
     #[test]
     fn dropping_an_association_meter_records_it() {
         let perf = Arc::new(PerfRecorder::new());
@@ -1689,6 +1764,7 @@ mod tests {
         let a = &report.assocs[0];
         assert_eq!((a.assoc_id, a.ops, a.instances, a.bytes), (7, 2, 2, 100));
         assert_eq!(a.outcome, "released");
+        assert_eq!(a.direction, "in");
         assert_eq!(a.peer_aet, "SCU");
         assert!(a.setup_us.is_some());
         assert_eq!(report.assocs[1].outcome, "negotiation_failed");
