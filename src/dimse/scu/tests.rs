@@ -23,7 +23,6 @@ use super::cget::{execute_cget, find_study_root_get_pc};
 use super::client::{
     establish_association, establish_association_cget, establish_association_cstore,
     establish_association_echo, EXPLICIT_VR_LE, IMPLICIT_VR_LE, STUDY_ROOT_FIND, STUDY_ROOT_GET,
-    VERBATIM_ALTERNATIVES,
 };
 use super::contexts::StorageContexts;
 use super::cstore::{execute_cstore, find_pc_for_abstract_syntax};
@@ -580,7 +579,7 @@ fn cstore_succeeds() {
     let sop_class = CT_STORAGE.to_string();
     let ts = "1.2.840.10008.1.2".to_string();
     let sop_classes = vec![(sop_class.clone(), ts)];
-    let mut assoc = establish_association_cstore(&mock_cfg(addr.port()), &sop_classes, VERBATIM_ALTERNATIVES, None)
+    let mut assoc = establish_association_cstore(&mock_cfg(addr.port()), &sop_classes, None)
         .expect("SCU cstore assoc");
     let pc_id = find_pc_for_abstract_syntax(&assoc, &sop_class).expect("CT storage PC");
     execute_cstore(&mut assoc, pc_id, &sop_class, "1.2.3.4.5", vec![0u8; 4].into(), 1, None)

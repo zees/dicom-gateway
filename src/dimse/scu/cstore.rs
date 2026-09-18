@@ -33,6 +33,7 @@ use crate::error::{GatewayError, Result};
 
 /// Find the presentation-context ID accepted for `abstract_syntax`, or `None`
 /// if the PACS rejected it.
+#[cfg(test)]
 pub fn find_pc_for_abstract_syntax<S: Read + Write + CloseSocket>(
     assoc: &ClientAssociation<S>,
     abstract_syntax: &str,

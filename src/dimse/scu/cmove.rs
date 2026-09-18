@@ -432,7 +432,7 @@ mod tests {
 
     use super::*;
     use crate::config::{DimseClientConfig, RetrieveMethod};
-    use crate::dimse::scu::client::{establish_association_cstore, IMPLICIT_VR_LE, VERBATIM_ALTERNATIVES};
+    use crate::dimse::scu::client::{establish_association_cstore, IMPLICIT_VR_LE};
     use crate::dimse::scu::cstore::execute_cstore;
 
     const CT_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.2";
@@ -461,7 +461,7 @@ mod tests {
     /// Open a sub-operation association as the PACS would, and store `sop` on it.
     fn open_and_store(port: u16, sop: &str) -> ClientAssociation<TcpStream> {
         let pairs = [(CT_STORAGE.to_string(), IMPLICIT_VR_LE.to_string())];
-        let mut assoc = establish_association_cstore(&pacs_cfg(port), &pairs, VERBATIM_ALTERNATIVES, None).expect("association");
+        let mut assoc = establish_association_cstore(&pacs_cfg(port), &pairs, None).expect("association");
         let pc_id = assoc.presentation_contexts()[0].id;
         execute_cstore(&mut assoc, pc_id, CT_STORAGE, sop, bytes::Bytes::from_static(&[0; 16]), 1, None)
             .expect("C-STORE");

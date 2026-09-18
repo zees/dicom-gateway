@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, PoisonError};
 use std::time::SystemTime;
 
-use anyhow::{anyhow, Context};
+use anyhow::anyhow;
 use bytes::Bytes;
 use dicom_core::Tag;
 use dicom_object::InMemDicomObject;
@@ -42,9 +42,9 @@ use crate::{
     config::DimseClientConfig,
     dicomweb::client::stow::StowClient,
     error::GatewayError,
-    dimse::scp::pdu::{decode_dataset, encode_dataset, extract_transfer_uids},
+    dimse::scp::pdu::{extract_transfer_uids, transcode_dataset},
     dimse::scu::{
-        client::{establish_association_cstore, establish_association_cstore_tls, TRANSCODING_ALTERNATIVES},
+        client::{establish_association_cstore, establish_association_cstore_tls},
         cstore::execute_cstore,
     },
     dimse::STORAGE_SOP_CLASSES,
@@ -594,12 +594,12 @@ fn run_worker(shared: &Shared, primary: bool) {
     // TLS and plain associations carry different socket types, hence the two
     // arms; both feed the same generic delivery loop.
     let refused = if cfg.use_tls_enabled() {
-        match meter.delivery(|| establish_association_cstore_tls(cfg, &shared.sop_pairs, TRANSCODING_ALTERNATIVES, token)) {
+        match meter.delivery(|| establish_association_cstore_tls(cfg, &shared.sop_pairs, token)) {
             Ok(assoc) => return deliver_queue(assoc, &exit, assoc_meter),
             Err(e) => e,
         }
     } else {
-        match meter.delivery(|| establish_association_cstore(cfg, &shared.sop_pairs, TRANSCODING_ALTERNATIVES, token)) {
+        match meter.delivery(|| establish_association_cstore(cfg, &shared.sop_pairs, token)) {
             Ok(assoc) => return deliver_queue(assoc, &exit, assoc_meter),
             Err(e) => e,
         }
@@ -742,7 +742,7 @@ fn push_dimse_one<S: Read + Write + CloseSocket>(
 
     let mut usable = true;
     let outcome = match pc_info {
-        Some((pc_id, negotiated_ts)) => transcode(raw_bytes, &data_ts, &negotiated_ts)
+        Some((pc_id, negotiated_ts)) => transcode_dataset(raw_bytes, &data_ts, &negotiated_ts)
             .and_then(|bytes| {
                 let sent = send_cstore(assoc, pc_id, &sop_class, &sop_inst, bytes, msg_id, move_originator, meter);
                 usable = note_stored(&sent, assoc_meter);
@@ -784,15 +784,6 @@ fn push_dimse_one<S: Read + Write + CloseSocket>(
             (SubOp::Failed { sop: sop_inst }, usable)
         }
     }
-}
-
-/// Re-encode `bytes` from `from` to `to` when the two differ.
-fn transcode(bytes: Bytes, from: &str, to: &str) -> anyhow::Result<Bytes> {
-    if from == to {
-        return Ok(bytes);
-    }
-    let obj = decode_dataset(&bytes, from).context("transcode failed")?;
-    Ok(encode_dataset(&obj, to).context("transcode failed")?.into())
 }
 
 /// C-STORE one instance on `pc_id`; returns the bytes sent.
@@ -842,11 +833,11 @@ fn store_supplementary(
     let pairs = [(sop_class.to_string(), data_ts.to_string())];
     let mut assoc_meter = target.assoc_meter();
     if cfg.use_tls_enabled() {
-        let assoc = meter.delivery(|| establish_association_cstore_tls(cfg, &pairs, TRANSCODING_ALTERNATIVES, token));
+        let assoc = meter.delivery(|| establish_association_cstore_tls(cfg, &pairs, token));
         let assoc = note_established(assoc, &mut assoc_meter, &target.dest_aet)?;
         store_and_release(assoc, &mut assoc_meter, sop_class, sop_inst, raw_bytes, data_ts, move_originator, meter)
     } else {
-        let assoc = meter.delivery(|| establish_association_cstore(cfg, &pairs, TRANSCODING_ALTERNATIVES, token));
+        let assoc = meter.delivery(|| establish_association_cstore(cfg, &pairs, token));
         let assoc = note_established(assoc, &mut assoc_meter, &target.dest_aet)?;
         store_and_release(assoc, &mut assoc_meter, sop_class, sop_inst, raw_bytes, data_ts, move_originator, meter)
     }
@@ -881,7 +872,7 @@ fn store_and_release<S: Read + Write + CloseSocket>(
         .map(|pc| (pc.id, pc.transfer_syntax.clone()))
         .ok_or_else(|| anyhow!("destination does not accept SOP class {sop_class}"))
         .and_then(|(pc_id, ts)| {
-            let bytes = transcode(raw_bytes, data_ts, &ts)?;
+            let bytes = transcode_dataset(raw_bytes, data_ts, &ts)?;
             let sent = send_cstore(&mut assoc, pc_id, sop_class, sop_inst, bytes, 1, move_originator, meter);
             note_stored(&sent, assoc_meter);
             sent
@@ -937,6 +928,7 @@ mod tests {
 
     use crate::backend::{Payload, ScopeInventory};
     use crate::config::{DimseClientConfig, RetrieveMethod};
+    use crate::dimse::scp::pdu::encode_dataset;
     use crate::dimse::scu::encode::{build_c_store_rsp, parse_c_store_rq_command};
     use crate::dimse::{EXPLICIT_VR_LE, IMPLICIT_VR_LE, STORAGE_SOP_CLASSES};
     use crate::tui::state::{GatewayConfig, GatewayState};

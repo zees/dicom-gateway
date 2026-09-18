@@ -33,15 +33,16 @@ use crate::dimse::scu::{
     client::{
         establish_association, establish_association_cget, establish_association_cget_tls,
         establish_association_cmove, establish_association_cmove_tls,
-        establish_association_cstore, establish_association_cstore_tls, VERBATIM_ALTERNATIVES,
+        establish_association_cstore, establish_association_cstore_tls,
         establish_association_echo, establish_association_echo_tls, establish_association_tls,
     },
     cmove::{execute_cmove_with, find_study_root_move_pc},
     contexts::{StorageContexts, MAX_PRESENTATION_CONTEXTS},
-    cstore::{execute_cstore, find_pc_for_abstract_syntax},
+    cstore::execute_cstore,
     echo::execute_cecho,
     encode::{encode_empty, encode_identifier_dataset, encode_str, encode_uid},
 };
+use crate::dimse::scp::pdu::transcode_dataset;
 use crate::dimse::STORAGE_SOP_CLASSES;
 
 use super::learned::{LearnedClasses, RecoveryRecord};
@@ -271,12 +272,12 @@ pub(super) async fn store_batch(
         // TLS and plain associations carry different socket types, hence the
         // two arms; both feed the same generic delivery loop.
         if cfg.use_tls_enabled() {
-            match establish_association_cstore_tls(&cfg, &sop_pairs, VERBATIM_ALTERNATIVES, tok.as_deref()) {
+            match establish_association_cstore_tls(&cfg, &sop_pairs, tok.as_deref()) {
                 Ok(assoc) => deliver_batch(assoc, items),
                 Err(e) => (0..n).map(|_| Err(anyhow!("C-STORE TLS association failed: {e}"))).collect(),
             }
         } else {
-            match establish_association_cstore(&cfg, &sop_pairs, VERBATIM_ALTERNATIVES, tok.as_deref()) {
+            match establish_association_cstore(&cfg, &sop_pairs, tok.as_deref()) {
                 Ok(assoc) => deliver_batch(assoc, items),
                 Err(e) => (0..n).map(|_| Err(anyhow!("C-STORE association failed: {e}"))).collect(),
             }
@@ -296,20 +297,21 @@ where S: Read + Write + CloseSocket, ClientAssociation<S>: SyncAssociation<S>
         // Prefer the presentation context negotiated for this instance's
         // transfer syntax; distinct syntaxes of one SOP class propose
         // distinct contexts.
-        let pc_id = assoc
-            .presentation_contexts()
+        let contexts = assoc.presentation_contexts();
+        let pc = contexts
             .iter()
             .find(|pc| {
                 pc.abstract_syntax == instance.sop_class_uid
                     && pc.transfer_syntax == instance.transfer_syntax
             })
-            .map(|pc| pc.id)
-            .or_else(|| find_pc_for_abstract_syntax(&assoc, &instance.sop_class_uid));
-        let outcome = match pc_id {
+            .or_else(|| contexts.iter().find(|pc| pc.abstract_syntax == instance.sop_class_uid))
+            .map(|pc| (pc.id, pc.transfer_syntax.clone()));
+        let outcome = match pc {
             None => Err(anyhow!("No presentation context for {}", instance.sop_class_uid)),
-            Some(pc_id) => match instance.payload.bytes() {
-                Err(e) => Err(anyhow!("Cannot read instance {}: {e}", instance.sop_instance_uid)),
-                Ok(bytes) => execute_cstore(
+            Some((pc_id, accepted_ts)) => instance.payload.bytes()
+                .map_err(|e| anyhow!("Cannot read instance {}: {e}", instance.sop_instance_uid))
+                .and_then(|bytes| transcode_dataset(bytes, &instance.transfer_syntax, &accepted_ts))
+                .and_then(|bytes| execute_cstore(
                     &mut assoc,
                     pc_id,
                     &instance.sop_class_uid,
@@ -318,8 +320,7 @@ where S: Read + Write + CloseSocket, ClientAssociation<S>: SyncAssociation<S>
                     (idx as u16).wrapping_add(1),
                     None,
                 )
-                .map_err(anyhow::Error::from),
-            },
+                .map_err(anyhow::Error::from)),
         };
         outcomes.push(outcome);
     }
@@ -340,15 +341,12 @@ pub(super) async fn store(
         instance.sop_class_uid.clone(),
         instance.transfer_syntax.clone(),
     )];
-    let payload = instance.payload.clone();
-    let sop_class = instance.sop_class_uid.clone();
-    let sop_instance = instance.sop_instance_uid.clone();
+    let instance = instance.clone(); // no payload copy
     tokio::task::spawn_blocking(move || -> Result<()> {
-        let bytes = payload.bytes()?;
         if cfg.use_tls_enabled() {
-            do_cstore_single(establish_association_cstore_tls(&cfg, &sop_classes, VERBATIM_ALTERNATIVES, tok.as_deref())?, &sop_class, &sop_instance, bytes)
+            do_cstore_single(establish_association_cstore_tls(&cfg, &sop_classes, tok.as_deref())?, &instance)
         } else {
-            do_cstore_single(establish_association_cstore(&cfg, &sop_classes, VERBATIM_ALTERNATIVES, tok.as_deref())?, &sop_class, &sop_instance, bytes)
+            do_cstore_single(establish_association_cstore(&cfg, &sop_classes, tok.as_deref())?, &instance)
         }
     })
     .await??;
@@ -743,17 +741,18 @@ where
     failed_subops(failed)
 }
 
-fn do_cstore_single<S>(
-    mut assoc: ClientAssociation<S>,
-    sop_class: &str,
-    sop_instance: &str,
-    bytes: bytes::Bytes,
-) -> Result<()>
+fn do_cstore_single<S>(mut assoc: ClientAssociation<S>, instance: &InstanceData) -> Result<()>
 where S: Read + Write + CloseSocket, ClientAssociation<S>: SyncAssociation<S>
 {
-    let pc_id = find_pc_for_abstract_syntax(&assoc, sop_class)
-        .ok_or_else(|| anyhow!("No presentation context for {sop_class}"))?;
-    execute_cstore(&mut assoc, pc_id, sop_class, sop_instance, bytes, 1, None)?;
+    let InstanceData { sop_class_uid, sop_instance_uid, transfer_syntax, payload } = instance;
+    let (pc_id, accepted_ts) = assoc
+        .presentation_contexts()
+        .iter()
+        .find(|pc| pc.abstract_syntax == *sop_class_uid)
+        .map(|pc| (pc.id, pc.transfer_syntax.clone()))
+        .ok_or_else(|| anyhow!("No presentation context for {sop_class_uid}"))?;
+    let bytes = transcode_dataset(payload.bytes()?, transfer_syntax, &accepted_ts)?;
+    execute_cstore(&mut assoc, pc_id, sop_class_uid, sop_instance_uid, bytes, 1, None)?;
     let _ = assoc.release();
     Ok(())
 }

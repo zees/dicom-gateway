@@ -32,7 +32,7 @@ use crate::tui::state::{TransferEntry, TransferProtocol};
 
 use super::mapping::{cget_uids, query_level};
 use super::pdu::{
-    decode_dataset, encode_dataset, extract_transfer_uids,
+    decode_dataset, extract_transfer_uids, transcode_dataset,
     find_presentation_context, receive_cstore_rsp,
     send_command,
 };
@@ -228,8 +228,7 @@ where
     let dataset = if stored_ts == negotiated_ts {
         raw
     } else {
-        let object = decode_dataset(&raw.bytes()?, stored_ts)?;
-        crate::backend::Payload::from(encode_dataset(&object, &negotiated_ts)?)
+        crate::backend::Payload::from(transcode_dataset(raw.bytes()?, stored_ts, &negotiated_ts)?)
     };
 
     let msg_id = *next_msg_id;

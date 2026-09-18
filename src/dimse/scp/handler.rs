@@ -651,7 +651,7 @@ mod tests {
     use crate::dimse::scu::contexts::StorageContexts;
     use crate::dimse::scu::client::{
         establish_association, establish_association_cget, establish_association_echo,
-        establish_association_cstore, IMPLICIT_VR_LE, STUDY_ROOT_MOVE, VERBATIM_ALTERNATIVES,
+        establish_association_cstore, IMPLICIT_VR_LE, STUDY_ROOT_MOVE,
     };
     use crate::dimse::scu::cstore::{execute_cstore, find_pc_for_abstract_syntax};
     use crate::dimse::scu::echo::execute_cecho;
@@ -928,7 +928,6 @@ mod tests {
             let mut assoc = establish_association_cstore(
                 &scu_cfg(addr.port()),
                 &[(sop_class.clone(), ts)],
-                VERBATIM_ALTERNATIVES,
                 None,
             ).unwrap();
             let pc_id = find_pc_for_abstract_syntax(&assoc, &sop_class).unwrap();
@@ -961,7 +960,6 @@ mod tests {
             let mut assoc = establish_association_cstore(
                 &scu_cfg(addr.port()),
                 &[(sop_class.clone(), IMPLICIT_VR_LE.to_string())],
-                VERBATIM_ALTERNATIVES,
                 None,
             ).unwrap();
             let pc_id = find_pc_for_abstract_syntax(&assoc, &sop_class).unwrap();
@@ -1600,7 +1598,7 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let scu = std::thread::spawn(move || {
             let pairs = [(PRIVATE_STORAGE.to_string(), IMPLICIT_VR_LE.to_string())];
-            let mut assoc = establish_association_cstore(&scu_cfg(port), &pairs, VERBATIM_ALTERNATIVES, None).unwrap();
+            let mut assoc = establish_association_cstore(&scu_cfg(port), &pairs, None).unwrap();
             let pc_id = find_pc_for_abstract_syntax(&assoc, PRIVATE_STORAGE).expect("context accepted");
             execute_cstore(&mut assoc, pc_id, PRIVATE_STORAGE, "1.2.3.4.5", vec![0u8; 4].into(), 1, None)
                 .unwrap();
@@ -1672,7 +1670,7 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let scu = std::thread::spawn(move || {
             let pairs = [(PRIVATE_STORAGE.to_string(), IMPLICIT_VR_LE.to_string())];
-            let mut assoc = establish_association_cstore(&scu_cfg(port), &pairs, VERBATIM_ALTERNATIVES, None).unwrap();
+            let mut assoc = establish_association_cstore(&scu_cfg(port), &pairs, None).unwrap();
             let pc_id = find_pc_for_abstract_syntax(&assoc, PRIVATE_STORAGE).unwrap();
             execute_cstore(&mut assoc, pc_id, PRIVATE_STORAGE, "1.2.3.4.5", private_instance_bytes().into(), 1, None)
                 .unwrap();

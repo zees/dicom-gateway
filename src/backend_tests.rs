@@ -601,6 +601,135 @@ async fn dimse_backend_store_batch_uses_one_association() {
     assert_eq!(dest.join().unwrap(), 3, "one association must carry all three instances");
 }
 
+/// The DIMSE backend sends each instance encoded in the syntax its context was
+/// accepted with. This PACS accepts only Explicit VR LE, offered as an
+/// alternative to the instances' own Implicit VR LE: sending the Implicit
+/// bytes unchanged would label them Explicit and the PACS would store garbage.
+#[tokio::test(flavor = "multi_thread")]
+async fn dimse_backend_store_transcodes_to_the_accepted_syntax() {
+    use std::net::TcpListener;
+
+    use dicom_ul::association::server::ServerAssociationOptions;
+    use dicom_ul::pdu::{PDataValue, PDataValueType, Pdu};
+    use tokio::sync::Semaphore;
+
+    use crate::config::{DimseClientConfig, RetrieveMethod};
+    use crate::dimse::scp::pdu::{decode_dataset, encode_dataset};
+    use crate::dimse::scu::encode::{build_c_store_rsp, parse_c_store_rq_command};
+    use crate::dimse::{EXPLICIT_VR_LE, IMPLICIT_VR_LE};
+
+    const CT_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.2";
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    // Two associations: one for `store`, one for `store_batch`. Returns the
+    // datasets received, decoded with the syntax their context was accepted with.
+    let dest = std::thread::spawn(move || -> Vec<InMemDicomObject> {
+        let mut received = Vec::new();
+        for _ in 0..2 {
+            let (stream, _) = listener.accept().unwrap();
+            let mut assoc = ServerAssociationOptions::new()
+                .ae_title("DEST-SCP")
+                .accept_any()
+                .with_abstract_syntax(CT_STORAGE)
+                .with_transfer_syntax(EXPLICIT_VR_LE)
+                .establish(stream)
+                .unwrap();
+            let accepted = assoc.presentation_contexts()[0].transfer_syntax.clone();
+            assert_eq!(accepted, EXPLICIT_VR_LE);
+            let (mut cmd, mut data) = (Vec::new(), Vec::new());
+            let mut rq = None;
+            loop {
+                match assoc.receive() {
+                    Ok(Pdu::PData { data: pdvs }) => {
+                        for pdv in &pdvs {
+                            match pdv.value_type {
+                                PDataValueType::Command => {
+                                    cmd.extend_from_slice(&pdv.data);
+                                    if pdv.is_last {
+                                        rq = parse_c_store_rq_command(&cmd).ok();
+                                        cmd.clear();
+                                    }
+                                }
+                                PDataValueType::Data => {
+                                    data.extend_from_slice(&pdv.data);
+                                    if pdv.is_last {
+                                        received.push(decode_dataset(&data, &accepted).unwrap());
+                                        data.clear();
+                                        let (sop_class, sop_instance, msg_id) = rq.take().unwrap();
+                                        let _ = assoc.send(&Pdu::PData {
+                                            data: vec![PDataValue {
+                                                presentation_context_id: pdv.presentation_context_id,
+                                                value_type: PDataValueType::Command,
+                                                is_last: true,
+                                                data: build_c_store_rsp(&sop_class, &sop_instance, msg_id, 0x0000),
+                                            }],
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Ok(Pdu::ReleaseRQ) => { let _ = assoc.send(&Pdu::ReleaseRP); break; }
+                    _ => break,
+                }
+            }
+        }
+        received
+    });
+
+    let backend = Backend::Dimse {
+        config: Arc::new(DimseClientConfig {
+            host: "127.0.0.1".to_string(),
+            port,
+            calling_ae_title: "GATEWAY".to_string(),
+            called_ae_title: "DEST-SCP".to_string(),
+            max_connections: 1,
+            acquire_timeout_secs: 300,
+            use_tls: Some(false),
+            tls_server_name: None,
+            tls_ca_cert: None,
+            tls_client_cert: None,
+            tls_client_key: None,
+            auth_token: None,
+            retrieve_method: RetrieveMethod::CGet,
+            move_aet: None,
+            move_port: None,
+            extra_sop_classes: Vec::new(),
+        }),
+        semaphore: Arc::new(Semaphore::new(1)),
+        learned: Arc::new(super::LearnedClasses::in_memory("TEST", 38)),
+    };
+
+    let instance = |sop: &str| {
+        let mut obj = InMemDicomObject::new_empty();
+        obj.put(DataElement::new(Tag(0x0008, 0x0016), VR::UI, PrimitiveValue::from(CT_STORAGE)));
+        obj.put(DataElement::new(Tag(0x0008, 0x0018), VR::UI, PrimitiveValue::from(sop)));
+        obj.put(DataElement::new(Tag(0x0010, 0x0010), VR::PN, PrimitiveValue::from("Doe^Jane")));
+        InstanceData {
+            sop_class_uid: CT_STORAGE.to_string(),
+            sop_instance_uid: sop.to_string(),
+            transfer_syntax: IMPLICIT_VR_LE.to_string(),
+            payload: encode_dataset(&obj, IMPLICIT_VR_LE).unwrap().into(),
+        }
+    };
+
+    backend.store(&instance("1.2.3.4.1"), None).await.unwrap();
+    let outcomes = backend.store_batch(&[instance("1.2.3.4.2"), instance("1.2.3.4.3")], None).await;
+    assert!(outcomes.iter().all(Result::is_ok), "{:?}", outcomes.iter().filter_map(|o| o.as_ref().err()).collect::<Vec<_>>());
+
+    let received = dest.join().unwrap();
+    let sops: Vec<String> = received
+        .iter()
+        .map(|obj| obj.element(Tag(0x0008, 0x0018)).unwrap().to_str().unwrap().trim_end_matches('\0').to_string())
+        .collect();
+    assert_eq!(sops, ["1.2.3.4.1", "1.2.3.4.2", "1.2.3.4.3"]);
+    for obj in &received {
+        assert_eq!(obj.element(Tag(0x0010, 0x0010)).unwrap().to_str().unwrap().trim(), "Doe^Jane");
+    }
+}
+
 /// Archive `store_batch`: per-instance outcomes with one shared transaction —
 /// a bad instance (missing StudyInstanceUID) fails alone, the others are
 /// stored and indexed.

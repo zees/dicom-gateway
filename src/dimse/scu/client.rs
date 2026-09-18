@@ -57,24 +57,16 @@ pub const STUDY_ROOT_MOVE: &str = "1.2.840.10008.5.1.4.1.2.2.2";
 
 // ─── Storage contexts ─────────────────────────────────────────────────────────
 
-/// Transfer syntaxes a C-STORE sender that sends each instance's bytes as
-/// they are offers beside the instance's own.
-pub const VERBATIM_ALTERNATIVES: &[&str] = &[EXPLICIT_VR_LE];
-
-/// Transfer syntaxes a C-STORE sender that transcodes to the accepted syntax
-/// offers beside the instance's own. Implicit VR LE is the one syntax every
-/// storage SCP must accept; only a sender that transcodes may offer it, as
-/// the destination is then free to pick it for data encoded otherwise.
-pub const TRANSCODING_ALTERNATIVES: &[&str] = &[EXPLICIT_VR_LE, IMPLICIT_VR_LE];
-
 /// The contexts of an outbound C-STORE association: one per distinct
-/// `(SOP class, transfer syntax)` pair, each also offering `alternatives`,
-/// capped at the association's limit.
-pub fn cstore_contexts(sop_classes: &[(String, String)], alternatives: &[&str]) -> StorageContexts {
+/// `(SOP class, transfer syntax)` pair, each also offering Explicit VR LE and
+/// Implicit VR LE — the one syntax every storage SCP must accept — capped at
+/// the association's limit. Every sender transcodes an instance to the
+/// syntax its context was accepted with (`transcode_dataset`), so the
+/// destination is free to pick any of them.
+pub fn cstore_contexts(sop_classes: &[(String, String)]) -> StorageContexts {
     let mut contexts = StorageContexts::new(0);
     for (abs_syn, ts) in sop_classes {
-        let syntaxes: Vec<&str> = std::iter::once(ts.as_str()).chain(alternatives.iter().copied()).collect();
-        contexts.add_distinct(abs_syn, &syntaxes);
+        contexts.add_distinct(abs_syn, &[ts.as_str(), EXPLICIT_VR_LE, IMPLICIT_VR_LE]);
     }
     contexts
 }
@@ -407,7 +399,6 @@ pub fn establish_association_cget_tls(
 pub fn establish_association_cstore_tls(
     cfg: &DimseClientConfig,
     sop_classes: &[(String, String)],
-    alternatives: &[&str],
     token: Option<&str>,
 ) -> Result<dicom_ul::ClientAssociation<TlsStream>> {
     let addr = format!("{}:{}", cfg.host, cfg.port);
@@ -428,7 +419,7 @@ pub fn establish_association_cstore_tls(
         .read_timeout(READ_TIMEOUT)
         .tls_config(tls)
         .server_name(server_name);
-    options = cstore_contexts(sop_classes, alternatives).apply(options);
+    options = cstore_contexts(sop_classes).apply(options);
     if let Some(tok) = token { options = options.jwt(tok); }
     establish_tls_retrying(options, addr)
 }
@@ -501,14 +492,12 @@ pub fn establish_association_echo_tls(
 }
 
 /// Open a DIMSE association negotiating the given `(abstract_syntax, transfer_syntax)`
-/// pairs for outbound C-STORE operations, each context also offering
-/// `alternatives` (see [`VERBATIM_ALTERNATIVES`], [`TRANSCODING_ALTERNATIVES`]).
+/// pairs for outbound C-STORE operations (see [`cstore_contexts`]).
 ///
 /// **This function blocks.**
 pub fn establish_association_cstore(
     cfg: &DimseClientConfig,
     sop_classes: &[(String, String)],
-    alternatives: &[&str],
     token: Option<&str>,
 ) -> Result<dicom_ul::ClientAssociation<TcpStream>> {
     let addr = format!("{}:{}", cfg.host, cfg.port);
@@ -525,7 +514,7 @@ pub fn establish_association_cstore(
         .called_ae_title(&cfg.called_ae_title)
         .connection_timeout(CONNECT_TIMEOUT)
         .read_timeout(READ_TIMEOUT);
-    options = cstore_contexts(sop_classes, alternatives).apply(options);
+    options = cstore_contexts(sop_classes).apply(options);
 
     if let Some(tok) = token { options = options.jwt(tok); }
     establish_retrying(options, addr)
