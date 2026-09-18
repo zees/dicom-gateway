@@ -197,6 +197,8 @@ Each instance can serve its own live dashboard over HTTP. Several gateways in on
 | `session_ttl_minutes` | integer | `60` | How long a login stays valid |
 | `allow_config_write` | bool | `true` | Permit the UI to write the configuration file. `false` serves the form read-only |
 | `allow_restart` | bool | `true` | Permit the UI to ask the service to restart itself |
+| `allow_network_without_login` | bool | `false` | Waive the account requirement for a non-loopback `bind_addr`, so the UI is served across the network without a login. For closed test networks only. See [Reaching it across the network](#reaching-it-across-the-network) |
+| `allow_network_without_tls` | bool | `false` | Waive the TLS requirement for a non-loopback `bind_addr`, so the UI is served as plain HTTP across the network. For closed test networks only |
 
 ### `[[admin.users]]`
 
@@ -258,6 +260,31 @@ Copy that URL rather than assembling one from the port.
 ### Reaching it across the network
 
 The page carries the same transfer metadata the observe socket restricts to the owning user — study, series and SOP instance UIDs, peer AE titles. A non-loopback `bind_addr` is therefore refused unless `admin.tls_cert` and `admin.tls_key` are set and at least one `[[admin.users]]` entry carries a password hash.
+
+On a closed test network where a login is only overhead, `allow_network_without_login = true` waives the account requirement — but not TLS:
+
+```toml
+[admin]
+enabled   = true
+bind_addr = "0.0.0.0:8443"
+tls_cert  = "admin-cert.pem"
+tls_key   = "admin-key.pem"
+allow_network_without_login = true
+```
+
+Anyone who can reach the port can then view transfers and edit the configuration; the gateway logs a `WARN` at startup saying so. The setting only permits running *without* accounts — any `[[admin.users]]` entry that is present still switches the login on.
+
+`allow_network_without_tls = true` likewise waives the TLS requirement, so the UI is served as plain `http://` across the network. The two are independent; for a test network with neither:
+
+```toml
+[admin]
+enabled   = true
+bind_addr = "0.0.0.0:8443"
+allow_network_without_login = true
+allow_network_without_tls   = true
+```
+
+Pages — and a password, if accounts are configured — then travel in clear, and the gateway logs a `WARN` for that too. Neither editor changes these two keys; set them in the file.
 
 A refusal disables *the listener only*. The gateway logs the reason at `ERROR` and keeps serving DICOM: a mistake in a UI setting must never take clinical traffic off the air. The same applies to a malformed `bind_addr`.
 

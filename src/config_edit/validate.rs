@@ -150,24 +150,43 @@ pub fn admin_warnings(admin: &AdminEdit, accounts: usize) -> Vec<String> {
                 password_hash: "placeholder".to_string(),
             })
             .collect(),
+        allow_network_without_login: admin.allow_network_without_login,
+        allow_network_without_tls: admin.allow_network_without_tls,
         ..Default::default()
     };
 
     let mut warnings: Vec<String> = probe.listen_refusal().into_iter().collect();
+    let refused = !warnings.is_empty();
 
-    // Not a refusal: loopback with no account is the deliberate bootstrap mode.
-    // It is still worth saying out loud, because "only loopback" quietly stops
-    // being true the moment someone puts a port forward or an SSH tunnel in
-    // front of it.
-    if warnings.is_empty()
-        && accounts == 0
-        && probe
-            .socket_addr()
-            .is_ok_and(|addr| addr.ip().is_loopback())
+    // Not a refusal: loopback with no account is the deliberate bootstrap mode,
+    // and a waived login off loopback was asked for explicitly. Both are still
+    // worth saying out loud — "only loopback" quietly stops being true the
+    // moment someone puts a port forward or an SSH tunnel in front of it.
+    if !refused && accounts == 0 {
+        match probe.socket_addr() {
+            Ok(addr) if addr.ip().is_loopback() => warnings.push(
+                "The admin UI has no accounts, so anyone who can reach it on this \
+                 machine gets in. Add one with: dicom-gateway admin passwd <name>"
+                    .to_string(),
+            ),
+            Ok(_) => warnings.push(
+                "The admin UI is served across the network without a login \
+                 (allow_network_without_login), so anyone who can reach its port \
+                 gets in. Use this on a closed test network only."
+                    .to_string(),
+            ),
+            Err(_) => {}
+        }
+    }
+
+    if !refused
+        && probe.tls_material().is_none()
+        && probe.socket_addr().is_ok_and(|addr| !addr.ip().is_loopback())
     {
         warnings.push(
-            "The admin UI has no accounts, so anyone who can reach it on this \
-             machine gets in. Add one with: dicom-gateway admin passwd <name>"
+            "The admin UI is served across the network without TLS \
+             (allow_network_without_tls), so its pages and any login travel in \
+             clear. Use this on a closed test network only."
                 .to_string(),
         );
     }
@@ -276,6 +295,8 @@ mod tests {
             // Supplied per call: `admin_warnings` is told the count explicitly,
             // so the field carried on the draft is not what is under test here.
             accounts: 0,
+            allow_network_without_login: false,
+            allow_network_without_tls: false,
         }
     }
 
@@ -297,6 +318,41 @@ mod tests {
         let warnings = admin_warnings(&admin("10.0.0.5:8443", "/etc/gw/admin.pem", "/etc/gw/admin.key"), 0);
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("admin.users"), "got: {warnings:?}");
+    }
+
+    #[test]
+    fn a_lan_admin_ui_with_a_waived_login_is_accepted_but_said_out_loud() {
+        let edit = AdminEdit {
+            allow_network_without_login: true,
+            ..admin("10.0.0.5:8443", "/etc/gw/admin.pem", "/etc/gw/admin.key")
+        };
+        let warnings = admin_warnings(&edit, 0);
+        assert_eq!(warnings.len(), 1, "got: {warnings:?}");
+        assert!(warnings[0].contains("without a login"), "got: {warnings:?}");
+    }
+
+    #[test]
+    fn a_lan_admin_ui_with_tls_waived_is_accepted_but_said_out_loud() {
+        let edit = AdminEdit {
+            allow_network_without_tls: true,
+            ..admin("0.0.0.0:8443", "", "")
+        };
+        let warnings = admin_warnings(&edit, 1);
+        assert_eq!(warnings.len(), 1, "got: {warnings:?}");
+        assert!(warnings[0].contains("without TLS"), "got: {warnings:?}");
+    }
+
+    #[test]
+    fn both_waivers_are_each_said_out_loud() {
+        let edit = AdminEdit {
+            allow_network_without_login: true,
+            allow_network_without_tls: true,
+            ..admin("0.0.0.0:8443", "", "")
+        };
+        let warnings = admin_warnings(&edit, 0);
+        assert_eq!(warnings.len(), 2, "got: {warnings:?}");
+        assert!(warnings[0].contains("without a login"), "got: {warnings:?}");
+        assert!(warnings[1].contains("without TLS"), "got: {warnings:?}");
     }
 
     #[test]

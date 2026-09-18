@@ -59,7 +59,7 @@ The page updates about once a second over server-sent events, and reconnects on 
 Two limits are worth knowing before relying on it:
 
 - **A stopped instance serves no page.** The UI lives inside the gateway process, so first-time setup and diagnosing an instance that will not start still belong to `dicom-gateway-config` or the log files.
-- **Leaving loopback has requirements.** A non-loopback `bind_addr` needs `admin.tls_cert`/`admin.tls_key` and at least one `[[admin.users]]` account, or the listener refuses to start; see `[admin]` in the configuration reference.
+- **Leaving loopback has requirements.** A non-loopback `bind_addr` needs `admin.tls_cert`/`admin.tls_key` and at least one `[[admin.users]]` account, or the listener refuses to start; see `[admin]` in the configuration reference. On a closed test network, `allow_network_without_login = true` waives the account and `allow_network_without_tls = true` waives TLS.
 
 ### Finding an instance's UI
 
@@ -67,7 +67,7 @@ Because each instance serves its own page on its own port, something has to keep
 
 Each row shows its instance's URL beside the ports it occupies, and a **Web UI** button opens it in the browser. The button is disabled, with the reason in its tooltip, when the instance has no `[admin] enabled = true`, when it is not running, or when its `[admin]` section would be refused at startup — so a configuration that will not come up says so in the tray rather than only in that instance's log.
 
-A wildcard `bind_addr` such as `0.0.0.0:8443` is offered as `http://127.0.0.1:8443/`: a wildcard is an address to listen on, not one to browse to. Note that it still counts as leaving loopback, and so still needs TLS and an account.
+A wildcard `bind_addr` such as `0.0.0.0:8443` is offered as `http://127.0.0.1:8443/`: a wildcard is an address to listen on, not one to browse to. Note that it still counts as leaving loopback, and so still needs TLS and an account unless those are waived.
 
 ### Assigning the ports
 

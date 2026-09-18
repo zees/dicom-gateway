@@ -183,6 +183,12 @@ pub struct AdminEdit {
     /// back, but whether there are any decides whether the listener starts, so
     /// an editor needs it to warn accurately.
     pub accounts: usize,
+    /// `allow_network_without_login`. Read-only like `accounts`, and for the
+    /// same reason: it decides whether the listener starts. A save leaves the
+    /// key in the file untouched.
+    pub allow_network_without_login: bool,
+    /// `allow_network_without_tls`. Read-only, as above.
+    pub allow_network_without_tls: bool,
 }
 
 /// Which operation kinds the admin UI's Performance tab records.
@@ -562,6 +568,8 @@ impl ConfigDraft {
             .as_ref().map(|p| p.display().to_string()).unwrap_or_default();
         self.admin.accounts = cfg.admin.users
             .iter().filter(|u| !u.password_hash.trim().is_empty()).count();
+        self.admin.allow_network_without_login = cfg.admin.allow_network_without_login;
+        self.admin.allow_network_without_tls = cfg.admin.allow_network_without_tls;
 
         // Performance recording
         self.performance.exclude = cfg.performance.exclude.clone();

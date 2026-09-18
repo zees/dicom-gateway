@@ -78,14 +78,15 @@ pub struct AdminOptions {
     /// has to infer.
     pub scheme: &'static str,
     /// `None` serves plain HTTP, which the refusal rules only permit on
-    /// loopback.
+    /// loopback unless `allow_network_without_tls` waives it.
     pub tls: Option<Arc<rustls::ServerConfig>>,
     pub client_auth_required: bool,
     /// Permit state-changing commands (deleting FHIR subscriptions), from
     /// `[observe] allow_control`.
     pub allow_control: bool,
     /// Operator accounts. **Empty means no login is required** — the listener
-    /// is then loopback-only by the refusal rules, and access is decided by who
+    /// is then loopback-only by the refusal rules (unless
+    /// `allow_network_without_login` waives it), and access is decided by who
     /// can open a socket on the machine, exactly as for the observe endpoint.
     pub accounts: Vec<Account>,
     pub session_ttl: Duration,
@@ -141,11 +142,21 @@ pub fn spawn(
     let addr = opts.addr;
     let sessions = Arc::new(Sessions::new(opts.session_ttl));
     if !opts.login_required() {
-        warn!(
-            url = %format!("{}://{}/", opts.scheme, addr),
-            "Admin UI has no accounts configured and is served without a login — \
-             access is limited to this machine by the loopback binding alone"
-        );
+        let url = format!("{}://{}/", opts.scheme, addr);
+        if addr.ip().is_loopback() {
+            warn!(
+                url = %url,
+                "Admin UI has no accounts configured and is served without a login — \
+                 access is limited to this machine by the loopback binding alone"
+            );
+        } else {
+            warn!(
+                url = %url,
+                "Admin UI is served across the network WITHOUT a login \
+                 (allow_network_without_login) — anyone who can reach this port \
+                 can view transfers and edit the configuration"
+            );
+        }
     }
     let state = AdminState {
         gateway,
@@ -223,7 +234,15 @@ async fn serve(state: AdminState) -> anyhow::Result<()> {
                 .await?;
         }
         None => {
-            info!(url = %url, "Admin UI listening (no TLS — loopback only)");
+            if addr.ip().is_loopback() {
+                info!(url = %url, "Admin UI listening (no TLS — loopback only)");
+            } else {
+                warn!(
+                    url = %url,
+                    "Admin UI listening across the network WITHOUT TLS \
+                     (allow_network_without_tls) — pages and any login travel in clear"
+                );
+            }
             let listener = tokio::net::TcpListener::from_std(listener)
                 .context("cannot adopt the admin listener")?
                 .tap_io(|tcp| {

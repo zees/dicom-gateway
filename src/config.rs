@@ -813,6 +813,17 @@ pub struct AdminConfig {
     /// Permit the UI to ask the service to restart itself.
     #[serde(default = "default_true")]
     pub allow_restart: bool,
+    /// Waive the account requirement for a non-loopback `bind_addr`, so the
+    /// UI can be served across the network without a login. Meant for closed
+    /// test networks; TLS is still required. Configured accounts still demand
+    /// a login — this only permits running without any.
+    #[serde(default)]
+    pub allow_network_without_login: bool,
+    /// Waive the TLS requirement for a non-loopback `bind_addr`, so the UI can
+    /// be served across the network over plain HTTP. Meant for closed test
+    /// networks. A login, if accounts are configured, then travels in clear.
+    #[serde(default)]
+    pub allow_network_without_tls: bool,
     #[serde(default)]
     pub users: Vec<AdminUserConfig>,
 }
@@ -829,6 +840,8 @@ impl Default for AdminConfig {
             session_ttl_minutes: default_session_ttl_minutes(),
             allow_config_write: true,
             allow_restart: true,
+            allow_network_without_login: false,
+            allow_network_without_tls: false,
             users: Vec::new(),
         }
     }
@@ -908,17 +921,21 @@ impl AdminConfig {
             return None;
         }
 
-        if self.tls_material().is_none() {
+        if !self.allow_network_without_tls && self.tls_material().is_none() {
             return Some(format!(
                 "[admin] bind_addr {addr} is not loopback, which requires TLS: set \
-                 admin.tls_cert and admin.tls_key"
+                 admin.tls_cert and admin.tls_key \
+                 (or admin.allow_network_without_tls = true on a closed test network)"
             ));
         }
 
-        if self.users.iter().all(|u| u.password_hash.trim().is_empty()) {
+        if !self.allow_network_without_login
+            && self.users.iter().all(|u| u.password_hash.trim().is_empty())
+        {
             return Some(format!(
                 "[admin] bind_addr {addr} is not loopback, which requires at least one \
-                 [[admin.users]] entry carrying a password_hash"
+                 [[admin.users]] entry carrying a password_hash \
+                 (or admin.allow_network_without_login = true on a closed test network)"
             ));
         }
 
@@ -1348,6 +1365,62 @@ mod tests {
         );
         let reason = cfg.admin.listen_refusal().expect("must refuse");
         assert!(reason.contains("[[admin.users]]"), "{reason}");
+    }
+
+    /// The opt-out waives the account, not TLS: a test network gets a UI
+    /// without a login, but still not a plain-HTTP one.
+    #[test]
+    fn admin_ui_off_loopback_may_waive_the_account_but_not_tls() {
+        let without_tls = parse(
+            r#"
+            [admin]
+            enabled = true
+            bind_addr = "0.0.0.0:9000"
+            allow_network_without_login = true
+            "#,
+        );
+        let reason = without_tls.admin.listen_refusal().expect("must refuse");
+        assert!(reason.contains("requires TLS"), "{reason}");
+
+        let with_tls = parse(
+            r#"
+            [admin]
+            enabled = true
+            bind_addr = "0.0.0.0:9000"
+            tls_cert = "admin.pem"
+            tls_key  = "admin-key.pem"
+            allow_network_without_login = true
+            "#,
+        );
+        assert!(with_tls.admin.listen_refusal().is_none());
+    }
+
+    /// Each waiver lifts only its own requirement: without TLS but with the
+    /// account requirement still in force, the listener is still refused.
+    #[test]
+    fn admin_ui_off_loopback_may_waive_tls_independently_of_the_account() {
+        let tls_only = parse(
+            r#"
+            [admin]
+            enabled = true
+            bind_addr = "0.0.0.0:9000"
+            allow_network_without_tls = true
+            "#,
+        );
+        let reason = tls_only.admin.listen_refusal().expect("must refuse");
+        assert!(reason.contains("[[admin.users]]"), "{reason}");
+
+        let both = parse(
+            r#"
+            [admin]
+            enabled = true
+            bind_addr = "0.0.0.0:9000"
+            allow_network_without_tls = true
+            allow_network_without_login = true
+            "#,
+        );
+        assert!(both.admin.listen_refusal().is_none());
+        assert_eq!(both.admin.scheme(), "http");
     }
 
     /// With TLS and an account, a network-reachable admin port is allowed:
