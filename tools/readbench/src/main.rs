@@ -503,6 +503,126 @@ fn p9_memcpy(total: usize, threads: usize) -> (Stats, Stats) {
     (single, par)
 }
 
+/// P8b: P8 spread over `threads`. On Windows, threads of one process that
+/// allocate, fault and free large blocks at once can queue on the process's
+/// address-space lock and on the TLB flushes a free sends to the other cores.
+/// If this does not scale, P7 cannot either, whatever the file path does.
+fn p8b_alloc_touch_parallel(files: &[PathBuf], threads: usize) -> Stats {
+    const PAGE: usize = 4096;
+    let mut st = Stats::new("P8b alloc+touch (--threads)");
+    let lens: Vec<usize> = files.iter().filter_map(|p| p.metadata().ok()).map(|m| m.len() as usize).collect();
+    let chunk = lens.len().div_ceil(threads.max(1)).max(1);
+    let start = Instant::now();
+    let results: Vec<(u64, Vec<u64>)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = lens
+            .chunks(chunk)
+            .map(|part| {
+                scope.spawn(move || {
+                    let mut bytes = 0u64;
+                    let mut samples = Vec::with_capacity(part.len());
+                    for &len in part {
+                        let t = Instant::now();
+                        {
+                            let mut buf = vec![0u8; len];
+                            let mut i = 0;
+                            while i < len {
+                                buf[i] = 1;
+                                i += PAGE;
+                            }
+                            std::hint::black_box(&buf[..1.min(len)]);
+                        }
+                        samples.push(t.elapsed().as_micros() as u64);
+                        bytes += len as u64;
+                    }
+                    (bytes, samples)
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    st.wall = start.elapsed();
+    for (bytes, samples) in results {
+        st.n += samples.len();
+        st.bytes += bytes;
+        st.samples.extend(samples);
+    }
+    st
+}
+
+/// A buffer as large as the largest of `files`, allocated and touched up front,
+/// for the reused-buffer phases.
+fn reuse_buffer(files: &[PathBuf]) -> Vec<u8> {
+    let max = files.iter().filter_map(|p| p.metadata().ok()).map(|m| m.len() as usize).max().unwrap_or(0);
+    vec![1u8; max]
+}
+
+/// Open, stat and read one whole file into `buf`, which is large enough.
+fn read_into(p: &Path, buf: &mut [u8]) -> Option<usize> {
+    let f = File::open(p).ok()?;
+    let len = f.metadata().ok()?.len() as usize;
+    read_exact_at(&f, &mut buf[..len], 0).ok()?;
+    std::hint::black_box(&buf[..1.min(len)]);
+    Some(len)
+}
+
+/// P3r: P3 reading every file into one buffer allocated before the timers
+/// start. P3 minus P3r is what the per-read allocation costs in the read path
+/// itself, and is what buffer reuse in the gateway could save.
+fn p3r_reuse(files: &[PathBuf]) -> Stats {
+    let mut st = Stats::new("P3r gateway, reused buf");
+    let mut buf = reuse_buffer(files);
+    let start = Instant::now();
+    for p in files {
+        let t = Instant::now();
+        if let Some(len) = read_into(p, &mut buf) {
+            st.bytes += len as u64;
+            st.n += 1;
+        }
+        st.samples.push(t.elapsed().as_micros() as u64);
+    }
+    st.wall = start.elapsed();
+    st
+}
+
+/// P7r: P7 with one reused buffer per thread. Its scaling over P3r, against
+/// P7's over P3, splits P7's serialisation between the allocator and the file
+/// path: if P7r scales where P7 does not, threads were waiting on allocation.
+fn p7r_parallel_reuse(files: &[PathBuf], threads: usize) -> Stats {
+    let mut st = Stats::new("P7r parallel, reused buf");
+    let chunk = files.len().div_ceil(threads.max(1)).max(1);
+    let start = Instant::now();
+    let results: Vec<(usize, u64, Vec<u64>)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = files
+            .chunks(chunk)
+            .map(|part| {
+                scope.spawn(move || {
+                    let mut buf = reuse_buffer(part);
+                    let mut n = 0usize;
+                    let mut bytes = 0u64;
+                    let mut samples = Vec::with_capacity(part.len());
+                    for p in part {
+                        let t = Instant::now();
+                        if let Some(len) = read_into(p, &mut buf) {
+                            bytes += len as u64;
+                            n += 1;
+                        }
+                        samples.push(t.elapsed().as_micros() as u64);
+                    }
+                    (n, bytes, samples)
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    st.wall = start.elapsed();
+    for (n, bytes, samples) in results {
+        st.n += n;
+        st.bytes += bytes;
+        st.samples.extend(samples);
+    }
+    st
+}
+
 fn mib_per_s(s: &Stats) -> f64 {
     (s.bytes as f64 / MIB as f64) / s.wall.as_secs_f64().max(f64::MIN_POSITIVE)
 }
@@ -666,6 +786,15 @@ fn main() {
     rows.push(p9.row());
     rows.push(p9b.row());
 
+    // Allocator controls, run last so the phases above stay comparable with
+    // runs made before these existed.
+    let p8b = p8b_alloc_touch_parallel(&files, args.threads);
+    rows.push(p8b.row());
+    let p3r = p3r_reuse(&files);
+    rows.push(p3r.row());
+    let p7r = p7r_parallel_reuse(&files, args.threads);
+    rows.push(p7r.row());
+
     for r in rows {
         println!("{r}");
     }
@@ -709,8 +838,26 @@ fn main() {
         mib_per_s(&p9b),
         100.0 * mib_per_s(&p7) / mib_per_s(&p9b).max(0.001)
     );
+    let scaling = |single: &Stats, par: &Stats| single.wall.as_secs_f64() / par.wall.as_secs_f64().max(f64::MIN_POSITIVE);
+    println!(
+        "  alloc+touch, {} threads: {:.1}x the single-threaded rate",
+        args.threads,
+        scaling(&p8, &p8b)
+    );
+    println!(
+        "  reused buffer: {} us vs {p3_mean} us per read ({:.0}% saved)",
+        p3r.mean(),
+        if p3_mean > 0 { 100.0 * (p3_mean as f64 - p3r.mean() as f64) / p3_mean as f64 } else { 0.0 }
+    );
+    println!(
+        "  {} threads over one: {:.1}x with a fresh buffer per read, {:.1}x with a reused one",
+        args.threads,
+        scaling(&p3, &p7),
+        scaling(&p3r, &p7r)
+    );
     println!();
     println!("  per-open cost    -> P1/P4a large next to P4c/P4d");
     println!("  per-byte cost    -> P6 well below P9: the read path, not memory, limits throughput");
     println!("  serialisation    -> P7 well below P9b: threads wait on each other, not on memory");
+    println!("  allocator        -> P7r scales where P7 does not, and P8b barely scales: the wait is allocation");
 }

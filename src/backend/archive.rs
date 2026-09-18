@@ -20,10 +20,14 @@ use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
 use dicom_object::InMemDicomObject;
+use futures_util::StreamExt;
 use tokio::sync::mpsc;
 use tracing::info;
 
-use crate::{archive::ArchiveStore, perf::ArchivePhases};
+use crate::{
+    archive::{ArchiveStore, StoredInstance},
+    perf::ArchivePhases,
+};
 
 use super::{FindQuery, InstanceData, InstanceId};
 
@@ -94,37 +98,56 @@ pub(super) async fn retrieve(
             })
         })
         .await??;
-    // Phase 2: Stream file reads over a bounded channel. The sender
-    // pauses when the receiver is not consuming, bounding peak memory
-    // to a small number of in-flight instances regardless of study size.
-    // Large files are only opened here; their bytes are read while they are
-    // sent. The payload carries these phases along, so those reads still count
-    // as this operation's file work and backend time, not as delivery.
+    // Phase 2: Read the files several at a time, handed on in index order over
+    // a bounded channel. Reading stops while the receiver is not consuming, so
+    // at most READS_IN_FLIGHT reads plus the channel's capacity are held,
+    // regardless of study size. Large files are only opened here; their bytes
+    // are read while they are sent. The payload carries these phases along, so
+    // those reads still count as this operation's file work and backend time,
+    // not as delivery.
     let (tx, rx) = mpsc::channel(4);
     let timing = phases.clone();
-    phases.spawn_detached(move || {
-        for si in stored {
-            // Files are stored as Part-10; return the bare dataset
-            // bytes the message paths expect (legacy bare files pass
-            // through unchanged).
-            let result = timing
-                .file(|| crate::archive::open_instance_payload(&si.file_path))
-                .map(|payload| InstanceData {
-                    sop_class_uid: si.sop_class_uid,
-                    sop_instance_uid: si.sop_instance_uid,
-                    transfer_syntax: si.transfer_syntax,
-                    payload: payload.timed_by(timing.clone()),
-                });
+    let reads = futures_util::stream::iter(stored)
+        .map(move |si| {
+            let timing = phases.clone();
+            phases.spawn_detached(move || read_instance(si, &timing))
+        })
+        .buffered(READS_IN_FLIGHT);
+    tokio::spawn(async move {
+        let mut reads = std::pin::pin!(reads);
+        while let Some(read) = reads.next().await {
+            let result = read.unwrap_or_else(|e| Err(anyhow!("Archive read task failed: {e}")));
             timing.handoff();
-            if tx.blocking_send(result).is_err() {
+            if tx.send(result).await.is_err() {
                 break; // receiver dropped; stop reading
             }
         }
         // Closing the channel is a handoff too: the stream's last wait ends here.
         timing.handoff();
-        drop(tx);
     });
     Ok(rx)
+}
+
+/// Instance files one retrieve reads at the same time. Opening a file is slow
+/// where an on-access scanner inspects it — ~60 µs on Windows with Defender
+/// against ~1 µs on Linux (see `tools/readbench`) — and one file at a time
+/// lines those opens up end to end; so does an archive too large for the page
+/// cache, with its device reads. Each read in flight holds one instance below
+/// `STREAM_FROM_FILE_MIN` in memory, or one open file above it.
+const READS_IN_FLIGHT: usize = 4;
+
+/// Open one stored instance. Files are stored as Part-10; the payload is the
+/// bare dataset the message paths expect (legacy bare files pass through
+/// unchanged).
+fn read_instance(si: StoredInstance, timing: &ArchivePhases) -> Result<InstanceData> {
+    timing
+        .file(|| crate::archive::open_instance_payload(&si.file_path))
+        .map(|payload| InstanceData {
+            sop_class_uid: si.sop_class_uid,
+            sop_instance_uid: si.sop_instance_uid,
+            transfer_syntax: si.transfer_syntax,
+            payload: payload.timed_by(timing.clone()),
+        })
 }
 
 /// Distinct SOP Class UIDs within a retrieve scope, answered from the

@@ -119,6 +119,49 @@ async fn local_archive_store_then_retrieve_by_study_uid() {
     assert!(rx.recv().await.is_none());
 }
 
+/// `minimal_instance()` with SOP Instance UID `1.2.3.4.5.<n>`.
+fn numbered_instance(n: usize) -> InstanceData {
+    let uid = format!("1.2.3.4.5.{n}");
+    let mut obj = minimal_obj();
+    obj.put(DataElement::new(Tag(0x0008, 0x0018), VR::UI, PrimitiveValue::Str(uid.clone())));
+    let mut bytes = Vec::new();
+    obj.write_dataset_with_ts(&mut bytes, &IMPLICIT_VR_LITTLE_ENDIAN.erased()).unwrap();
+    InstanceData { sop_instance_uid: uid, payload: bytes.into(), ..minimal_instance() }
+}
+
+/// Files are read several at a time, but a retrieve still hands its instances
+/// on in the order the index lists them, each with its own bytes.
+#[tokio::test]
+async fn local_archive_retrieve_reads_in_parallel_but_delivers_in_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = archive_backend(dir.path()).await;
+    let originals: Vec<InstanceData> = (0..25).map(numbered_instance).collect();
+    for instance in &originals {
+        backend.store(instance, None).await.unwrap();
+    }
+    let Backend::LocalArchive(store) = &backend else { unreachable!() };
+    let store = Arc::clone(store);
+    let indexed: Vec<String> = tokio::task::spawn_blocking(move || store.get_instances_for_study("1.2.3"))
+        .await
+        .unwrap()
+        .unwrap()
+        .into_iter()
+        .map(|si| si.sop_instance_uid)
+        .collect();
+    assert_eq!(indexed.len(), originals.len());
+
+    let id = InstanceId::Study { study_uid: "1.2.3".to_string() };
+    let mut rx = backend.retrieve(&id, None, &Default::default()).await.unwrap();
+    let mut delivered = Vec::new();
+    while let Some(instance) = rx.recv().await {
+        let instance = instance.unwrap();
+        let original = originals.iter().find(|o| o.sop_instance_uid == instance.sop_instance_uid).unwrap();
+        assert_eq!(instance.payload.bytes().unwrap(), original.payload.bytes().unwrap());
+        delivered.push(instance.sop_instance_uid);
+    }
+    assert_eq!(delivered, indexed);
+}
+
 /// The archive splits its backend time into database and file work for the
 /// operation awaiting it — and without one, stores and retrieves as before.
 #[tokio::test]

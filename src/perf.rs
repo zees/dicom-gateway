@@ -26,7 +26,7 @@ use std::{
     future::Future,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, PoisonError,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -262,6 +262,11 @@ struct MeterInner {
     file_us: AtomicU64,
     queue_us: AtomicU64,
     resume_us: AtomicU64,
+    /// Spans of the three phases above that the archive may run several of at
+    /// once — see [`OpMeter::open_span`].
+    db_open: OpenSpans,
+    file_open: OpenSpans,
+    queue_open: OpenSpans,
     /// Reads of file-backed instances made while they were being sent — also
     /// in `file_us` and `backend_us`, and taken out of the delivery around them.
     streamed_us: AtomicU64,
@@ -338,6 +343,9 @@ impl OpMeter {
             file_us: AtomicU64::new(0),
             queue_us: AtomicU64::new(0),
             resume_us: AtomicU64::new(0),
+            db_open: OpenSpans::default(),
+            file_open: OpenSpans::default(),
+            queue_open: OpenSpans::default(),
             streamed_us: AtomicU64::new(0),
             handoff_at: AtomicU64::new(UNSET),
             resumed_at: AtomicU64::new(0),
@@ -382,6 +390,39 @@ impl OpMeter {
         }
         self.add_backend(t.elapsed());
         out
+    }
+
+    /// Start a span of `phase` work; dropping the returned [`Span`] ends it.
+    ///
+    /// Only the time during which at least one span of the phase is open is
+    /// counted, so work running several at once — a retrieve reads a few files
+    /// in parallel — adds up to the wall time it covers, not to the sum of its
+    /// durations, and stays part of the backend wait it overlaps.
+    fn open_span(&self, phase: Phase) -> Span {
+        let (spans, _) = self.phase(phase);
+        let mut spans = spans.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if spans.0 == 0 {
+            spans.1 = micros(self.elapsed());
+        }
+        spans.0 += 1;
+        Span { meter: self.clone(), phase }
+    }
+
+    fn close_span(&self, phase: Phase) {
+        let (spans, total) = self.phase(phase);
+        let mut spans = spans.0.lock().unwrap_or_else(PoisonError::into_inner);
+        spans.0 -= 1;
+        if spans.0 == 0 {
+            total.fetch_add(micros(self.elapsed()).saturating_sub(spans.1), Ordering::Relaxed);
+        }
+    }
+
+    fn phase(&self, phase: Phase) -> (&OpenSpans, &AtomicU64) {
+        match phase {
+            Phase::Db => (&self.0.db_open, &self.0.db_us),
+            Phase::File => (&self.0.file_open, &self.0.file_us),
+            Phase::Queue => (&self.0.queue_open, &self.0.queue_us),
+        }
     }
 
     /// Count the time from `since_us` (on this meter's clock) until now as the
@@ -512,6 +553,25 @@ tokio::task_local! {
 enum Phase {
     Db,
     File,
+    /// A blocking task waiting for a worker thread.
+    Queue,
+}
+
+/// Spans of one phase open right now, and when the first of them opened (in
+/// microseconds on the meter's clock).
+#[derive(Default)]
+struct OpenSpans(Mutex<(u32, u64)>);
+
+/// An open span of phase work — see [`OpMeter::open_span`].
+struct Span {
+    meter: OpMeter,
+    phase: Phase,
+}
+
+impl Drop for Span {
+    fn drop(&mut self) {
+        self.meter.close_span(self.phase);
+    }
 }
 
 /// The local archive's timing of its own work for one operation: database,
@@ -520,6 +580,9 @@ enum Phase {
 ///
 /// The last two are both waits for a CPU: a thread wait on the archive's side,
 /// a pickup (resume) on the gateway's async side.
+///
+/// Each phase is the wall time during which at least one piece of its work
+/// was under way, so work the archive runs in parallel is not counted twice.
 ///
 /// Taken from the backend call the operation is awaiting, so no meter has to
 /// be threaded through the backend interface. Outside such a call — the
@@ -574,12 +637,9 @@ impl ArchivePhases {
         F: FnOnce() -> T + Send + 'static,
         T: Send + 'static,
     {
-        let meter = self.0.clone();
-        let queued = Instant::now();
+        let queued = self.0.as_ref().map(|meter| meter.open_span(Phase::Queue));
         tokio::task::spawn_blocking(move || {
-            if let Some(meter) = &meter {
-                meter.0.queue_us.fetch_add(micros(queued.elapsed()), Ordering::Relaxed);
-            }
+            drop(queued);
             f()
         })
     }
@@ -618,9 +678,13 @@ impl ArchivePhases {
     pub fn streamed_read<T>(&self, f: impl FnOnce() -> T) -> T {
         let Some(meter) = &self.0 else { return f() };
         let t = Instant::now();
-        let out = f();
+        let out = {
+            let _span = meter.open_span(Phase::File);
+            f()
+        };
+        // The delivery this read is taken out of waited for all of it.
         let us = micros(t.elapsed());
-        for counter in [&meter.0.file_us, &meter.0.backend_us, &meter.0.streamed_us] {
+        for counter in [&meter.0.backend_us, &meter.0.streamed_us] {
             counter.fetch_add(us, Ordering::Relaxed);
         }
         out
@@ -628,14 +692,8 @@ impl ArchivePhases {
 
     fn timed<T>(&self, phase: Phase, f: impl FnOnce() -> T) -> T {
         let Some(meter) = &self.0 else { return f() };
-        let t = Instant::now();
-        let out = f();
-        let counter = match phase {
-            Phase::Db => &meter.0.db_us,
-            Phase::File => &meter.0.file_us,
-        };
-        counter.fetch_add(micros(t.elapsed()), Ordering::Relaxed);
-        out
+        let _span = meter.open_span(phase);
+        f()
     }
 }
 
@@ -1404,6 +1462,34 @@ mod tests {
         let delivery = meter.0.delivery_us.load(Relaxed);
         assert!(file >= 30_000 && backend >= 30_000, "file {file} µs, backend {backend} µs");
         assert!((10_000..25_000).contains(&delivery), "delivery {delivery} µs must leave the read out");
+    }
+
+    /// File work running several at once counts the wall time it covers, not
+    /// the sum of its durations — or parallel reads would outgrow the backend
+    /// wait they are part of. Work one after the other still adds up.
+    #[tokio::test]
+    async fn overlapping_file_work_counts_the_wall_time_it_covers() {
+        use std::sync::atomic::Ordering::Relaxed;
+        use std::time::Duration;
+
+        let meter = super::OpMeter::start();
+        let phases = meter.backend(async { super::ArchivePhases::current() }).await;
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                let phases = phases.clone();
+                s.spawn(move || phases.file(|| std::thread::sleep(Duration::from_millis(40))));
+            }
+        });
+        let overlapped = meter.0.file_us.load(Relaxed);
+        assert!(
+            (40_000..120_000).contains(&overlapped),
+            "four overlapping 40 ms reads cover ~40 ms, not 160: {overlapped} µs"
+        );
+
+        phases.file(|| std::thread::sleep(Duration::from_millis(40)));
+        phases.file(|| std::thread::sleep(Duration::from_millis(40)));
+        let sequential = meter.0.file_us.load(Relaxed) - overlapped;
+        assert!(sequential >= 80_000, "reads one after the other add up: {sequential} µs");
     }
 
     use super::*;

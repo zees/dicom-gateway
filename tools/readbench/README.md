@@ -12,19 +12,23 @@ path and splits it into phases. It exists to answer one question:
 ## Status
 
 Measured so far: Windows twice (09-16, and an A/B of two AV-policy locations on
-09-18), and Linux once. Two new no-I/O control phases (P8, P9) were added for
-the A/B and **have not yet been run on Linux**. That is the next step. See
-[Still open](#still-open).
+09-18), and Linux twice (09-18, the second run with P8/P9). Three allocator
+controls (P8b, P3r, P7r) were added after that and **have run on Linux only**.
+The next step is a Windows run of them. See [Still open](#still-open).
 
 Where it stands — detail in [What the numbers say](#what-the-numbers-say):
 
 - **Opening a file is ~30× slower on Windows** (29 µs vs 1 µs). This is the only
   cost a different AV path policy moved, and it moved it by a quarter.
 - **Reading bytes out of the page cache runs at 38 % of the Windows box's own
-  memory speed.** That rules out hardware; the Windows box has the faster memory.
+  memory speed, against 81–93 % on Linux.** Single-threaded memcpy is the same
+  speed on both boxes (~15 000 MiB/s), so this is the Windows read path, not
+  hardware.
 - **Concurrent reads don't scale on Windows.** 8 threads read files at ~1× the
   single-thread rate, using 21 % of the bandwidth those same 8 threads get from a
-  plain memcpy. This is the largest multiplier measured.
+  plain memcpy. This is the largest multiplier measured. Whether the threads
+  wait on the file path or on **allocating their buffers** is not yet known —
+  P7r answers it.
 - **Neither of the last two changed between the two AV-policy locations.**
 - **The platform gap depends on the Windows machine's state.** Single-threaded,
   it measured 4.9× on 09-16 and 2.4× on 09-18. With 8 concurrent readers it is
@@ -78,7 +82,13 @@ of concurrent reads, and the allocator.
 | P7 | P3 across N threads — does per-file cost parallelise? |
 | P8 | allocate a file-sized buffer, touch every page, free it — **no I/O**; the allocator and page-fault share of P3 |
 | P9 | memcpy the corpus's volume in 1 MiB chunks — **no I/O**; the memory-speed ceiling P6 should approach |
-| P9b | P9 across N threads — the ceiling P7 should approach |
+| P9b | P9 across N threads — the ceiling P7 should approach (not a reliable one; see Notes) |
+| P8b | P8 across N threads — **no I/O**; does allocating in parallel scale at all? |
+| P3r | P3 into one buffer allocated before the timers — what buffer reuse saves |
+| P7r | P7 with one reused buffer per thread — its scaling over P3r, against P7's over P3, separates allocator waits from file-path waits |
+
+P8b, P3r and P7r run last, after P9b, so every earlier phase stays comparable
+with runs made before they existed.
 
 Decision rule, printed by the tool itself:
 
@@ -86,6 +96,7 @@ Decision rule, printed by the tool itself:
 per-open cost    -> P1/P4a large next to P4c/P4d
 per-byte cost    -> P6 well below P9: the read path, not memory, limits throughput
 serialisation    -> P7 well below P9b: threads wait on each other, not on memory
+allocator        -> P7r scales where P7 does not, and P8b barely scales: the wait is allocation
 ```
 
 The tool printed a different rule before 09-18. Its "P7 scales poorly → per-open
@@ -212,6 +223,46 @@ It also means the Windows `%TEMP%` numbers and any future real-archive Windows
 run are comparable only if both are cache-resident. Size the measured set
 against what is *free*, not against total RAM.
 
+### Linux, with the controls (2026-09-18, later)
+
+The same box and corpus, the rebuilt tool, the machine idle (load 0.1). Three
+runs with P8/P9, then three more with P8b/P3r/P7r as well; the ranges cover all
+of them:
+
+| phase | Linux | Windows 09-18 (`C:\dev\tmp`) |
+|---|---|---|
+| P3 gateway read, µs | 46–52 | 101–124 |
+| P6 one handle, MiB/s | 13130–14186 | 5482–5647 |
+| P7 8 threads, MiB/s | 20293–25890 | 4533–4900 |
+| P8 alloc + touch, µs | **8–11** | **31–32** |
+| P9 memcpy, MiB/s | **14375–16157** | **14719–14892** |
+| P9b memcpy 8 threads, MiB/s | 14155–15901 | 23632–24092 |
+| P6 / P9 | **81–93 %** | **37–38 %** |
+| P8b 8 threads over P8 | 2.9–3.4× | *not run* |
+| P3r reused buffer, µs | 39–44 | *not run* |
+| P7r over P3r | 1.9–2.2× | *not run* |
+| P7 over P3 | 2.3–2.5× | 0.9–1.5× |
+
+What this settles:
+
+- **Memory speed is equal.** P9 is ~15 000 MiB/s on both machines, so the
+  earlier claim that the Windows box has the faster memory was wrong. It is
+  also not needed: finding 2 rests on each machine's P6 against its own P9, and
+  Linux reads from its page cache at 81–93 % of memcpy speed where Windows
+  manages 37–38 %.
+- **Allocation is ~3.5× dearer on Windows** (P8 32 µs vs 9 µs), and on Linux it
+  is the zeroing of a recycled heap block (see Notes). Reusing the buffer saves
+  15–20 % of a Linux read (P3 → P3r, 8–10 µs), which matches P8, so P8 is a fair
+  price for what reuse would save.
+- **On Linux, threads do not wait on allocation.** P8b scales 2.9–3.4× on 4
+  physical cores, and P7r scales no better than P7 (1.9–2.2× against 2.3–2.5×).
+  This is the expected Linux answer, and the baseline for the Windows run.
+- **P9b is not a ceiling on this box.** It does not scale at all
+  (~15 000 MiB/s with 8 threads, the same as with one), and P7 beats it by up to
+  77 %. See Notes. The Windows P9b did scale (1.6×), so finding 1's contrast on
+  Windows stands, but "21 % of the bandwidth that is there" should be read as
+  an order of magnitude, not a measurement of a true ceiling.
+
 ### How the Linux numbers were produced
 
 ```bash
@@ -305,26 +356,42 @@ Windows locations). The 09-16 column is shown to make the drift visible.
 | P6 one handle, MiB/s | 13552 | 3186 | 5647 | 2.4× slower |
 | **P7 per file, 8 threads, µs** | **147** | 824 | **788** | **5.4×** |
 | P7 aggregate, MiB/s | 25792 | 4644 | 4900 | 5.3× slower |
-| P8 alloc + touch, µs | *not run* | — | 32 | ? |
-| P9 memcpy, MiB/s | *not run* | — | 14892 | ? |
-| P9b memcpy 8 threads, MiB/s | *not run* | — | 23632 | ? |
+| P8 alloc + touch, µs | 9 | — | 32 | 3.5× |
+| P9 memcpy, MiB/s | 15400 | — | 14892 | ≈ equal |
+| P9b memcpy 8 threads, MiB/s | 15000 | — | 23632 | not comparable: no ceiling on Linux |
+
+Linux P8/P9/P9b are the medians of the later runs in
+[Linux, with the controls](#linux-with-the-controls-2026-09-18-later); the rest
+of the Linux column is the first run, unchanged.
 
 Five findings, in order of size:
 
 1. **Concurrent reads serialise on Windows — the largest multiplier.** Eight
    threads reading different files get 0.9–1.5× the single-thread rate and
    reach 4.9 GiB/s. The same eight threads memcpy at 23.6 GiB/s, so file reads
-   use **21 % of the bandwidth that is there**. Linux's P7 runs at 25.8 GiB/s on
-   weaker hardware. The earlier conclusion that "poor P7 scaling is evidence of
-   nothing, page-cache reads are memory-bound" holds for Linux (to be confirmed
-   by its P9b). It does **not** hold for Windows, which is nowhere near its
-   memory ceiling. Something below user mode makes concurrent cached reads of
-   *different files* wait on each other.
+   use **21 % of the bandwidth that is there**. Linux's P7 runs at 20 000–26 000
+   MiB/s on memory of the same single-thread speed. The earlier conclusion that
+   "poor P7 scaling is evidence of nothing, page-cache reads are memory-bound"
+   is not confirmed for Linux either — its P9b turned out not to be a ceiling —
+   and it does **not** hold for Windows, which is nowhere near its memory
+   ceiling. Something makes concurrent cached reads of *different files* wait on
+   each other.
 
-2. **Per-byte cost is the Windows read path, not the hardware.** The Windows box
-   memcpys at 14.9 GiB/s single-threaded, faster than Linux reads from its page
-   cache (13.5 GiB/s). Yet Windows reads from its own page cache at 5.6 GiB/s,
-   **38 % of its memory speed**. The earlier README could not separate "AV
+   Two candidates, not yet separated. One is the file path below user mode: a
+   filter, or the cache manager. The other is the **allocator**: every P7 read
+   allocates, faults and frees a fresh 512 KiB buffer, and threads of one
+   Windows process doing that at once can queue on the process's address-space
+   lock and on the TLB flushes each free sends to the other cores. P9b reuses
+   its buffers, so it cannot see this. The arithmetic leaves room for it:
+   8 threads at 788 µs per file is ~98 µs per file of throughput, the same as
+   one thread doing everything, so nearly the *whole* per-file cost is
+   serialised. The open alone (29 µs) would still allow ~3.5×. P7r and P8b
+   decide it.
+
+2. **Per-byte cost is the Windows read path, not the hardware.** Both boxes
+   memcpy at ~15 000 MiB/s single-threaded. Linux reads from its page cache at
+   81–93 % of that; Windows reads from its own at ~5 600 MiB/s, **38 % of its
+   memory speed**. The earlier README could not separate "AV
    scanning read data / another filter / memory bandwidth"; P9 removes memory
    bandwidth. What is left is either a filter that sits on the cached-read path
    or the cache manager itself. User mode cannot tell those two apart; see Still
@@ -343,10 +410,13 @@ Five findings, in order of size:
    P3, identical in both locations. It is bimodal (p50 10 µs, p95 ~80 µs). This
    cost is in the gateway's own code — `FileSlice::read_vec` allocates a fresh
    buffer per instance — so it is the one lever that does not depend on IT
-   policy. Whether it is *Windows-specific* is unknown until Linux runs P8.
-   glibc adapts its mmap threshold after the first free and then recycles such
-   buffers from the heap; Windows' heap hands blocks this size to `VirtualAlloc`
-   every time. So a gap is plausible, but it has not been measured.
+   policy. **It is largely Windows-specific: Linux's P8 is 8–11 µs**, ~3.5×
+   less. glibc adapts its mmap threshold after the first free and then recycles
+   such buffers from the heap, zeroing them. Why Windows pays more is not
+   established: the bimodal P8 (p50 10 µs, p95 ~80 µs) says its heap does *not*
+   hand out fresh `VirtualAlloc` pages every time, since 128 fresh page faults
+   cannot fit in 10 µs. The slow mode looks like fresh pages, the fast one like
+   a recycled block being zeroed.
 
 ### Which multiplier applies in the field
 
@@ -372,23 +442,38 @@ gave no sign of.
 
 In rough order of value:
 
+- **Windows: run P8b, P3r, P7r.** Rebuild (the source changed) and run the
+  same command as the 09-18 A/B, a few times:
+
+  ```powershell
+  .\target\release\readbench.exe --dir C:\dev\tmp\readbench-corpus --threads 8
+  ```
+
+  The last lines of the interpretation answer it. If P7r scales well past P7's
+  0.9–1.5× and P8b barely scales, finding 1 is the allocator — a gateway-side
+  fix, no IT involved, and it would also make parallel reads within one
+  retrieve pay off on Windows. If P7r is as flat as P7, the wait is in the file
+  path and the `wpr` trace below is the next step. P3r against P3 prices what
+  buffer reuse would save a single retrieve.
+
 - **Does Windows read cost grow with uptime?** P3 halved between 09-16 and a
   fresh boot on 09-18, with directory, engine and hardware held constant. For a
   gateway that runs as a service for weeks, a doubling with uptime would matter
-  more than any path policy. Test: run the command below daily on the same
-  corpus *without rebooting*, and log uptime and free memory with each run:
+  more than any path policy. But every phase moved by a similar factor between
+  those dates, including P6, which involves no open and no per-file allocation
+  (3186 → 5913 MiB/s). That fits a change in CPU clocks or power state (battery,
+  power plan, thermals) at least as well as it fits anything building up in a
+  filter. So the test must log power state too, and use P9 as its control: if
+  memcpy slows along with the reads, it is the machine, not the file path. Run
+  daily on the same corpus *without rebooting*:
 
   ```powershell
   .\target\release\readbench.exe --dir C:\dev\tmp\readbench-corpus --threads 8
   (Get-Date) - (Get-CimInstance Win32_OperatingSystem).LastBootUpTime
   [math]::Round((Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory/1MB,1)
+  (Get-CimInstance Win32_Battery).BatteryStatus   # 2 = on AC
+  powercfg /getactivescheme
   ```
-
-- **Linux: run P8, P9, P9b.** Rebuild (the source changed) and repeat the same
-  two commands as before. Three questions: does Linux's P6 reach its P9 (page
-  cache at memory speed)? Does its P7 reach its P9b (it is memory-bound, which
-  finding 1 assumes)? Is its P8 much below Windows' 32 µs (finding 5 is
-  Windows-specific)?
 - **Windows, elevated: which driver is it?** Both of these need admin:
 
   ```powershell
@@ -418,14 +503,16 @@ In rough order of value:
 
 ## If exclusions turn out not to be obtainable
 
-Two code-side levers, neither of which should be started before the Linux P8/P9
-numbers are in:
+Two code-side levers:
 
-- **Buffer reuse.** P8 is 32 µs of every Windows read and lives entirely in
-  `FileSlice::read_vec`'s per-instance allocation. Reusing buffers, or an
-  allocator that retains large blocks, targets it directly. Worth a spike if
-  Linux's P8 turns out much lower, since that would mean it is a Windows cost
-  the gateway can remove on its own.
+- **Buffer reuse.** P8 is 32 µs of every Windows read against 9 µs on Linux, and
+  it lives in `FileSlice::read_vec`, which allocates a fresh buffer per
+  instance — and per 1 MiB chunk when a large instance is streamed, so for big
+  RT Doses the cost scales with bytes. Reusing buffers, or an allocator that
+  retains large blocks, targets it directly. On Linux, reuse saved 15–20 % of a
+  read. Wait for the Windows P3r/P7r before starting: they price the
+  single-retrieve saving and say whether it also removes finding 1, which would
+  make this the largest lever available.
 - **Container packing.** Storing a series in one file cuts the open count by the
   series size. It addresses finding 3 only: ~29 µs of ~108 µs per instance on
   Windows, nearly nothing on Linux, where cache residency is worth 160×. It does
@@ -452,13 +539,23 @@ numbers are in:
   it against an existing corpus is cheap.
 - The first P3 pass is run and discarded as a warm-up; steady-state cost is the
   question, and the first touch carries the page-cache fill on both platforms.
-- **P4a–d do not sum to P3, and it is not buffer zeroing.** At 512 KiB,
-  `vec![0u8; len]` is served as fresh demand-zero pages — `VirtualAlloc` on
-  Windows, `mmap` in glibc until its threshold adapts — so nothing is zeroed up
-  front. The page faults land on first touch, which falls *inside* the P4c/P4d
-  read timers too. What P3 alone pays for is the allocation and free
-  themselves: its buffer is dropped inside the timed block, and P4's are
-  dropped after their timers stop. P8 prices allocate + fault + free on its own.
+- **P4a–d do not sum to P3.** P3 drops its buffer inside the timed block, P4
+  after its timers stop, and P4 allocates before them. What that allocation
+  costs depends on the allocator's state. `vec![0u8; len]` asks for zeroed
+  memory: served as fresh pages (`VirtualAlloc`, or glibc `mmap` before its
+  threshold adapts) nothing is zeroed up front and the page faults land on first
+  touch, *inside* the P4c/P4d read timers. Served from a recycled heap block,
+  the allocator zeroes it explicitly (`HEAP_ZERO_MEMORY` on Windows, `calloc`'s
+  memset in glibc). Linux's 8–11 µs P8 is that memset; Windows' bimodal P8
+  suggests it takes both paths. P8 prices allocate + zero-or-fault + free on
+  its own either way.
+- **P9b is not a reliable ceiling.** On the Linux box it does not scale at all
+  (~15 000 MiB/s with 8 threads, as with one) while P7 reaches 20 000–26 000.
+  glibc's non-temporal stores are not the cause: its threshold is 4 MiB, above
+  P9's 1 MiB copies, and raising it to 1 GiB changed nothing. An unconfirmed
+  suspect is the 1 MiB destination per thread, the size of that CPU's L2, where
+  P7's 512 KiB buffers fit. Until explained, compare P7 against P3 (scaling)
+  rather than against P9b (a ceiling).
 - **P5 is not a clean per-byte number.** Its first repetition faults in a fresh
   buffer, and repetitions 2–3 re-read 512 KiB that is now resident in the CPU's
   L3 cache, far faster than DRAM. Use P6 against P9 for per-byte cost.
