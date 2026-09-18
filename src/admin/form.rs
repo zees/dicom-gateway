@@ -25,7 +25,7 @@ use std::collections::HashMap;
 
 use crate::config::PERF_OPERATIONS;
 use dicom_gateway::config_edit::draft::{
-    ClientAuthEdit, ConfigDraft, AUTH_MODES, BACKEND_MODES, FHIR_MODES, FRONTEND_CLIENT_AUTH_MODES, FRONTEND_MODES,
+    ClientAuthEdit, ConfigDraft, MoveDestEdit, AUTH_MODES, BACKEND_MODES, FHIR_MODES, FRONTEND_CLIENT_AUTH_MODES, FRONTEND_MODES,
     FRONTEND_TLS_VERSION_MODE_LABELS, LOG_LEVELS, RETRIEVE_METHODS,
 };
 
@@ -616,42 +616,97 @@ pub fn apply(d: &mut ConfigDraft, form: &HashMap<String, String>) {
     }
 
     apply_clients(d, form);
+    apply_move_destinations(d, form);
 }
 
 /// Prefix of the repeating JWT client fields: `auth.client.<row>.<field>`.
 pub const CLIENT_PREFIX: &str = "auth.client";
 
-/// Rebuild the JWT client list from the submitted rows.
+/// Prefix of the repeating C-MOVE destination fields: `move_dest.<row>.<field>`.
+pub const MOVE_DEST_PREFIX: &str = "move_dest";
+
+/// Hidden field rendered with every repeating list, rows or not.
 ///
-/// The rows are read by position until one is missing, so the list the operator
-/// sees is the list that is saved — including the removal of a row, which
-/// simply stops being submitted.
-fn apply_clients(d: &mut ConfigDraft, form: &HashMap<String, String>) {
-    // A form that carries no client rows at all is one that was not rendered
-    // with them (a probe post, say), and must not be read as "delete them".
-    if !form.keys().any(|k| k.starts_with(CLIENT_PREFIX)) {
-        return;
+/// Without it, a list emptied on screen posts nothing at all, which reads
+/// exactly like a form that was never rendered with the list — so removing the
+/// last entry and saving would quietly bring it back from the file.
+pub fn list_marker(prefix: &str) -> String {
+    format!("{prefix}.listed")
+}
+
+/// The submitted rows of one repeating list, each as its fields in order.
+///
+/// `None` when the form carries neither the list's marker nor any of its rows:
+/// that form was not rendered with the list (a probe post, say), and must not
+/// be read as "delete them all". The rows are read by position until one is
+/// missing, so the list the operator sees is the list that is saved —
+/// including the removal of a row, which simply stops being submitted.
+fn submitted_rows<const N: usize>(
+    form: &HashMap<String, String>,
+    prefix: &str,
+    fields: [&str; N],
+) -> Option<Vec<[String; N]>> {
+    let row_start = format!("{prefix}.");
+    if !form.keys().any(|k| k.starts_with(&row_start)) {
+        return None;
     }
 
-    let mut clients = Vec::new();
+    let mut rows = Vec::new();
     for row in 0.. {
-        let field = |name: &str| form.get(&format!("{CLIENT_PREFIX}.{row}.{name}"));
-        let (ae_title, description, token_hash) = (
-            field("ae_title"),
-            field("description"),
-            field("token_hash"),
-        );
-        if ae_title.is_none() && description.is_none() && token_hash.is_none() {
+        let values = fields.map(|name| form.get(&format!("{prefix}.{row}.{name}")).cloned());
+        if values.iter().all(Option::is_none) {
             break;
         }
-        clients.push(ClientAuthEdit {
-            ae_title: ae_title.cloned().unwrap_or_default(),
-            description: description.cloned().unwrap_or_default(),
-            token_hash: token_hash.cloned().unwrap_or_default(),
-        });
+        rows.push(values.map(Option::unwrap_or_default));
     }
+    Some(rows)
+}
 
-    d.auth.clients = clients;
+/// Rebuild the JWT client list from the submitted rows.
+fn apply_clients(d: &mut ConfigDraft, form: &HashMap<String, String>) {
+    let Some(rows) = submitted_rows(form, CLIENT_PREFIX, ["ae_title", "description", "token_hash"])
+    else {
+        return;
+    };
+    d.auth.clients = rows
+        .into_iter()
+        .map(|[ae_title, description, token_hash]| ClientAuthEdit { ae_title, description, token_hash })
+        .collect();
+}
+
+/// Rebuild the C-MOVE destination list from the submitted rows.
+fn apply_move_destinations(d: &mut ConfigDraft, form: &HashMap<String, String>) {
+    let Some(rows) = submitted_rows(
+        form,
+        MOVE_DEST_PREFIX,
+        [
+            "ae_title",
+            "host",
+            "port",
+            "tls_server_name",
+            "tls_ca_cert",
+            "tls_client_cert",
+            "tls_client_key",
+        ],
+    ) else {
+        return;
+    };
+    d.move_destinations = rows
+        .into_iter()
+        .map(
+            |[ae_title, host, port, tls_server_name, tls_ca_cert, tls_client_cert, tls_client_key]| {
+                MoveDestEdit {
+                    ae_title,
+                    host,
+                    port,
+                    tls_server_name,
+                    tls_ca_cert,
+                    tls_client_cert,
+                    tls_client_key,
+                }
+            },
+        )
+        .collect();
 }
 
 #[cfg(test)]
@@ -1117,5 +1172,74 @@ mod client_tests {
 
         assert_eq!(d.auth.clients.len(), 2);
         assert!(d.auth.clients.iter().all(|c| c.ae_title != "STRAY"));
+    }
+
+    /// Removing the last client leaves no rows to post, only the marker — and
+    /// that has to save as an empty list, not bring the client back.
+    #[test]
+    fn the_marker_alone_empties_the_list() {
+        let mut d = ConfigDraft::new();
+        apply(&mut d, &form_with(&[("GONE", "", "hash")]));
+
+        let mut form = HashMap::new();
+        form.insert(list_marker(CLIENT_PREFIX), "1".to_string());
+        apply(&mut d, &form);
+
+        assert!(d.auth.clients.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod move_dest_tests {
+    use super::*;
+
+    fn row(i: usize, field: &str) -> String {
+        format!("{MOVE_DEST_PREFIX}.{i}.{field}")
+    }
+
+    #[test]
+    fn destination_rows_round_trip() {
+        let mut form = HashMap::new();
+        form.insert(list_marker(MOVE_DEST_PREFIX), "1".to_string());
+        form.insert(row(0, "ae_title"), "WORKSTATION".to_string());
+        form.insert(row(0, "host"), "10.0.0.5".to_string());
+        form.insert(row(0, "port"), "11112".to_string());
+        form.insert(row(0, "tls_ca_cert"), "/etc/gw/ca.pem".to_string());
+        form.insert(row(1, "ae_title"), "VIEWER".to_string());
+
+        let mut d = ConfigDraft::new();
+        apply(&mut d, &form);
+
+        assert_eq!(d.move_destinations.len(), 2);
+        let first = &d.move_destinations[0];
+        assert_eq!(first.ae_title, "WORKSTATION");
+        assert_eq!(first.host, "10.0.0.5");
+        assert_eq!(first.port, "11112");
+        assert_eq!(first.tls_ca_cert, "/etc/gw/ca.pem");
+        assert_eq!(first.tls_client_key, "");
+        assert_eq!(d.move_destinations[1].ae_title, "VIEWER");
+    }
+
+    #[test]
+    fn a_form_without_the_list_leaves_it_alone() {
+        let mut d = ConfigDraft::new();
+        d.move_destinations.push(MoveDestEdit { ae_title: "KEEP".into(), ..Default::default() });
+
+        apply(&mut d, &HashMap::new());
+
+        assert_eq!(d.move_destinations.len(), 1);
+        assert_eq!(d.move_destinations[0].ae_title, "KEEP");
+    }
+
+    #[test]
+    fn the_marker_alone_empties_the_list() {
+        let mut d = ConfigDraft::new();
+        d.move_destinations.push(MoveDestEdit { ae_title: "GONE".into(), ..Default::default() });
+
+        let mut form = HashMap::new();
+        form.insert(list_marker(MOVE_DEST_PREFIX), "1".to_string());
+        apply(&mut d, &form);
+
+        assert!(d.move_destinations.is_empty());
     }
 }

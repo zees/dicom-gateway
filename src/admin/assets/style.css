@@ -859,6 +859,48 @@ button.primary {
 
 .clients .add { margin-top: 10px; }
 
+/* ── C-MOVE destinations ─────────────────────────────────────────────────── */
+
+.move-dests {
+  margin-top: 18px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+}
+
+.move-dests h3 {
+  margin: 0 0 4px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.move-dest {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 10px 12px 12px;
+  margin-top: 10px;
+}
+
+.move-dest-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.move-dest-head h4 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  font-family: var(--mono);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.move-dests .add { margin-top: 10px; }
+
 /* A token is shown once; make it unmistakable and easy to select. */
 .banner.token {
   border: 1px solid var(--ok);

@@ -115,7 +115,7 @@ A save:
 
 The gateway watches its own configuration file, so **saving restarts the instance**. Sessions do not survive that, so you sign in again; the page says so before you press Save.
 
-Repeating entries — allowed callers, C-MOVE destinations — are shown but not editable here, under **Backend → Lists**, and are preserved verbatim by a save. Edit those in `dicom-gateway-config` or in the file. JWT clients are the exception: they are added, removed and issued tokens under **Frontend → Authentication**.
+JWT clients are added, removed and issued tokens under **Frontend → Authentication**, and C-MOVE destinations are added, edited and removed under **Frontend → DIMSE Frontend**. None of those buttons writes to the file; only Save does. The archive's allowed callers are shown but not editable here, under **Backend → Lists**, and are preserved verbatim by a save; edit those in `dicom-gateway-config` or in the file.
 
 Set `[admin] allow_config_write = false` to serve the form read-only.
 

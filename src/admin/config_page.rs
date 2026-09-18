@@ -29,6 +29,7 @@ use super::form::{self, sections, Field, Group, Kind, Section};
 /// were reworded, because a `match` arm that matches nothing is not an error.
 const AUTH_KEY: &str = "frontend.auth";
 const FHIR_KEY: &str = "frontend.fhir";
+const DIMSE_FRONTEND_KEY: &str = "frontend.dimse";
 const DIMSE_BACKEND_KEY: &str = "backend.dimse";
 const DICOMWEB_BACKEND_KEY: &str = "backend.dicomweb";
 const LISTS_KEY: &str = "backend.lists";
@@ -150,9 +151,9 @@ pub fn render(
 
     // Every tab, in bar order, as (key, group, title, rule, reason, available).
     //
-    // The repeating lists join the Backend group rather than standing alone:
-    // allowed callers belong to the archive and C-MOVE destinations to the DIMSE
-    // backend, so that is where an operator goes looking for them.
+    // The read-only lists join the Backend group rather than standing alone:
+    // allowed callers belong to the archive, so that is where an operator goes
+    // looking for them.
     let available = |section: &Section| form::holds(section.when, &values);
     let mut tabs: Vec<Tab> = all
         .iter()
@@ -305,6 +306,9 @@ pub fn render(
         if section.key == AUTH_KEY {
             render_clients(&mut body, draft, read_only);
         }
+        if section.key == DIMSE_FRONTEND_KEY {
+            render_move_destinations(&mut body, draft, read_only);
+        }
         render_probe(&mut body, section.key, read_only);
         body.push_str("</section>");
     }
@@ -431,6 +435,11 @@ fn render_clients(body: &mut String, draft: &ConfigDraft, read_only: bool) {
         stored, so a token is shown once when it is issued and cannot be
         recovered afterwards — issue a new one instead.</p>"#,
     );
+    let _ = write!(
+        body,
+        r#"<input type="hidden" name="{}" value="1">"#,
+        form::list_marker(form::CLIENT_PREFIX)
+    );
 
     if draft.auth.clients.is_empty() {
         body.push_str(r#"<p class="note">No clients yet.</p>"#);
@@ -475,6 +484,85 @@ fn render_clients(body: &mut String, draft: &ConfigDraft, read_only: bool) {
     );
 }
 
+/// The named C-MOVE destinations: one card per entry, plus add and remove.
+///
+/// They sit with the DIMSE Frontend because it is the SCP that answers a
+/// C-MOVE and looks the destination up here. Cards rather than table rows:
+/// seven fields, three of them paths with a Browse button, do not fit a line.
+/// Add and Remove work like the client buttons — a whole-form post that
+/// re-renders from the values on screen and writes nothing.
+fn render_move_destinations(body: &mut String, draft: &ConfigDraft, read_only: bool) {
+    let disabled = if read_only { " disabled" } else { "" };
+    let prefix = form::MOVE_DEST_PREFIX;
+
+    let _ = write!(
+        body,
+        r#"<div class="move-dests"><h3>C-MOVE destinations</h3>
+        <p class="note">Where a C-MOVE sends its results, by the AE title the
+        requester names as its Move Destination.</p>
+        <input type="hidden" name="{marker}" value="1">"#,
+        marker = form::list_marker(prefix)
+    );
+
+    if draft.move_destinations.is_empty() {
+        body.push_str(r#"<p class="note">No destinations yet.</p>"#);
+    }
+
+    for (row, dest) in draft.move_destinations.iter().enumerate() {
+        let _ = write!(
+            body,
+            r#"<div class="move-dest"><div class="move-dest-head"><h4>{title}</h4>
+            <button type="submit" name="action" value="remove-move-dest:{row}"{disabled}>Remove</button></div>
+            <div class="fields-grid">"#,
+            title = if dest.ae_title.trim().is_empty() {
+                format!("Destination {}", row + 1)
+            } else {
+                escape(dest.ae_title.trim())
+            }
+        );
+        let fields: [(&str, &str, &str, bool, &str); 7] = [
+            ("ae_title", "AE title", &dest.ae_title, false, ""),
+            ("host", "Host", &dest.host, false, ""),
+            ("port", "Port", &dest.port, false, ""),
+            ("tls_server_name", "TLS server name", &dest.tls_server_name, false,
+                "set to connect with TLS; blank connects in the clear"),
+            ("tls_ca_cert", "TLS CA certificate", &dest.tls_ca_cert, true, ""),
+            ("tls_client_cert", "TLS client certificate", &dest.tls_client_cert, true, ""),
+            ("tls_client_key", "TLS client key", &dest.tls_client_key, true, ""),
+        ];
+        for (field, label, value, is_path, hint) in fields {
+            let name = format!("{prefix}.{row}.{field}");
+            let id = format!("f-{name}");
+            let input = format!(
+                r#"<input type="text" id="{id}" name="{name}" value="{value}"{disabled}>"#,
+                value = escape(value)
+            );
+            let input = if is_path {
+                format!(
+                    r#"<span class="with-button">{input}<button type="button" class="browse" data-for="{id}"{disabled}>Browse</button></span>"#
+                )
+            } else {
+                input
+            };
+            let hint = if hint.is_empty() {
+                String::new()
+            } else {
+                format!(r#"<span class="hint">{}</span>"#, escape(hint))
+            };
+            let _ = write!(
+                body,
+                r#"<div class="field"><label for="{id}">{label}</label>{input}{hint}</div>"#
+            );
+        }
+        body.push_str("</div></div>");
+    }
+
+    let _ = write!(
+        body,
+        r#"<button type="submit" name="action" value="add-move-dest" class="add"{disabled}>Add destination</button></div>"#
+    );
+}
+
 /// The connectivity check that belongs to a section, where there is one.
 fn render_probe(body: &mut String, section: &str, read_only: bool) {
     let probe = match section {
@@ -493,17 +581,16 @@ fn render_probe(body: &mut String, section: &str, read_only: bool) {
     );
 }
 
-/// The repeating entries, shown but not editable here.
-///
-/// They are kept verbatim through a save, so an operator is never silently
-/// relieved of an allowed caller or a C-MOVE destination by visiting this page —
-/// but editing a list in a form needs its own design, and the desktop editor
-/// already has one.
-/// Whether this configuration has any repeating entries to show.
+/// Whether this configuration has any read-only entries to show.
 fn has_lists(draft: &ConfigDraft) -> bool {
-    !draft.archive.allowed_callers.is_empty() || !draft.move_destinations.is_empty()
+    !draft.archive.allowed_callers.is_empty()
 }
 
+/// The repeating entries still shown but not editable here: the archive's
+/// allowed callers.
+///
+/// They are kept verbatim through a save, so an operator is never silently
+/// relieved of an allowed caller by visiting this page.
 fn render_lists(body: &mut String, draft: &ConfigDraft, active: &str) {
     let mut rows = String::new();
 
@@ -513,15 +600,6 @@ fn render_lists(body: &mut String, draft: &ConfigDraft, active: &str) {
             "<tr><td>Allowed caller</td><td>{}</td><td>{}</td></tr>",
             escape(&caller.aet),
             escape(&caller.ip)
-        );
-    }
-    for dest in &draft.move_destinations {
-        let _ = write!(
-            rows,
-            "<tr><td>C-MOVE destination</td><td>{}</td><td>{}:{}</td></tr>",
-            escape(&dest.ae_title),
-            escape(&dest.host),
-            escape(&dest.port)
         );
     }
     if rows.is_empty() {
@@ -662,6 +740,43 @@ mod tests {
         let html = page(&draft, Some(LISTS_KEY));
 
         assert_eq!(open_panels(&html), vec![LISTS_KEY.to_string()]);
+    }
+
+    /// C-MOVE destinations are edited in the DIMSE Frontend panel, as inputs
+    /// the form posts back, not listed read-only elsewhere.
+    #[test]
+    fn move_destinations_are_editable_in_the_dimse_frontend() {
+        let mut draft = ConfigDraft::new();
+        draft.move_destinations.push(dicom_gateway::config_edit::draft::MoveDestEdit {
+            ae_title: "WS<1>".into(),
+            host: "10.0.0.5".into(),
+            port: "11112".into(),
+            ..Default::default()
+        });
+        let html = page(&draft, None);
+
+        let panel = html.find(r#"data-panel="frontend.dimse""#).expect("no DIMSE panel");
+        let panel_end = panel + html[panel..].find("</section>").unwrap();
+        let inside = &html[panel..panel_end];
+
+        assert!(inside.contains(r#"name="move_dest.listed""#), "no list marker");
+        assert!(inside.contains(r#"name="move_dest.0.host" value="10.0.0.5""#));
+        assert!(inside.contains(r#"name="move_dest.0.ae_title" value="WS&lt;1&gt;""#));
+        assert!(inside.contains(r#"value="remove-move-dest:0""#));
+        assert!(inside.contains(r#"value="add-move-dest""#));
+        assert!(inside.contains(r#"data-for="f-move_dest.0.tls_ca_cert""#), "no Browse");
+
+        // ...and no longer only as a read-only Lists tab.
+        assert!(!html.contains(r#"data-panel="backend.lists""#));
+    }
+
+    /// An empty list still posts its marker, or removing the last entry and
+    /// saving would bring it back from the file.
+    #[test]
+    fn empty_lists_still_carry_their_marker() {
+        let html = page(&ConfigDraft::new(), None);
+        assert!(html.contains(r#"name="move_dest.listed""#));
+        assert!(html.contains(r#"name="auth.client.listed""#));
     }
 
     /// The sub-tabs and the panel they switch live in one card, so the group

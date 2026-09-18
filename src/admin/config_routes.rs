@@ -213,6 +213,21 @@ fn apply_action(action: &str, draft: &mut ConfigDraft, user: &str) -> Option<Ban
             None
         }
 
+        "add-move-dest" => {
+            draft.move_destinations.push(Default::default());
+            None
+        }
+
+        "remove-move-dest" => {
+            if let Some(row) = row
+                && row < draft.move_destinations.len()
+            {
+                let removed = draft.move_destinations.remove(row);
+                info!(user = %user, destination = %removed.ae_title, "C-MOVE destination removed in the editor");
+            }
+            None
+        }
+
         "generate-token" => {
             let Some(row) = row.filter(|row| *row < draft.auth.clients.len()) else {
                 return Some(Banner { kind: "error", text: "No such client.".to_string() });
