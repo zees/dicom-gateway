@@ -828,7 +828,7 @@ fn sanitize_uid_removes_special_chars() {
 // ── list_sop_classes ──────────────────────────────────────────────────────
 
 #[test]
-fn list_sop_classes_distinct_per_scope() {
+fn list_sop_classes_distinct_and_counted_per_scope() {
     let (store, _dir) = open_temp();
     // Two SOP classes in study.1: CT in series.A, RTDOSE in series.B.
     store.store_instance(b"x", "1.2.840.10008.1.2.1",
@@ -841,15 +841,15 @@ fn list_sop_classes_distinct_per_scope() {
     let mut study_classes = store.list_sop_classes(ScopeColumn::Study, "study.1").unwrap();
     study_classes.sort();
     assert_eq!(study_classes, vec![
-        "1.2.840.10008.5.1.4.1.1.2".to_string(),
-        "1.2.840.10008.5.1.4.1.1.481.2".to_string(),
+        ("1.2.840.10008.5.1.4.1.1.2".to_string(), 2),
+        ("1.2.840.10008.5.1.4.1.1.481.2".to_string(), 1),
     ]);
 
     let series_classes = store.list_sop_classes(ScopeColumn::Series, "series.A").unwrap();
-    assert_eq!(series_classes, vec!["1.2.840.10008.5.1.4.1.1.2".to_string()]);
+    assert_eq!(series_classes, vec![("1.2.840.10008.5.1.4.1.1.2".to_string(), 2)]);
 
     let instance_classes = store.list_sop_classes(ScopeColumn::Instance, "sop.dose").unwrap();
-    assert_eq!(instance_classes, vec!["1.2.840.10008.5.1.4.1.1.481.2".to_string()]);
+    assert_eq!(instance_classes, vec![("1.2.840.10008.5.1.4.1.1.481.2".to_string(), 1)]);
 
     assert!(store.list_sop_classes(ScopeColumn::Study, "no.such.study").unwrap().is_empty());
 }

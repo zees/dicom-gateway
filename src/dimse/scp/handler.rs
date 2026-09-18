@@ -594,7 +594,7 @@ mod tests {
     use dicom_ul::ClientAssociationOptions;
     use dicom_ul::pdu::{PDataValue, PDataValueType, Pdu};
 
-    use crate::backend::{Backend, InstanceData};
+    use crate::backend::{Backend, InstanceData, ScopeInventory};
     use crate::config::Config;
     use crate::dimse::{
         DimseCommand,
@@ -638,6 +638,7 @@ mod tests {
             store_calls: Arc::clone(&store_calls),
             retrieve_stream: Arc::new(Mutex::new(None)),
             retrieve_options: Default::default(),
+            inventory: None,
         };
         (backend, store_calls)
     }
@@ -948,6 +949,7 @@ mod tests {
             tls_ca_cert: None,
             tls_client_cert: None,
             tls_client_key: None,
+            max_associations: None,
         }];
         cfg
     }
@@ -956,6 +958,32 @@ mod tests {
     /// `study_uid` targeting `dest_aet`, then drain all C-MOVE-RSP responses and
     /// return the terminal status.
     fn run_cmove_scu(scp_port: u16, dest_aet: &str, study_uid: &str) -> u16 {
+        run_cmove_scu_collecting(scp_port, dest_aet, study_uid).0
+    }
+
+    /// Sub-operation counters of a C-MOVE-RSP: remaining, completed, failed.
+    fn subop_counts(cmd: &[u8]) -> (u16, u16, u16) {
+        let mut counts = (0, 0, 0);
+        let mut pos = 0;
+        while pos + 8 <= cmd.len() {
+            let elem = u16::from_le_bytes([cmd[pos + 2], cmd[pos + 3]]);
+            let len = u32::from_le_bytes(cmd[pos + 4..pos + 8].try_into().unwrap()) as usize;
+            let value = &cmd[pos + 8..pos + 8 + len];
+            let us = || u16::from_le_bytes([value[0], value[1]]);
+            match elem {
+                0x1020 => counts.0 = us(),
+                0x1021 => counts.1 = us(),
+                0x1022 => counts.2 = us(),
+                _ => {}
+            }
+            pos += 8 + len;
+        }
+        counts
+    }
+
+    /// [`run_cmove_scu`], also returning the counters of every pending response.
+    fn run_cmove_scu_collecting(scp_port: u16, dest_aet: &str, study_uid: &str) -> (u16, Vec<(u16, u16, u16)>) {
+        let mut pending = Vec::new();
         let mut assoc = ClientAssociationOptions::new()
             .calling_ae_title("TEST-SCU")
             .called_ae_title("GATEWAY")
@@ -987,13 +1015,16 @@ mod tests {
                 Ok(Pdu::PData { data }) => {
                     if let Some(pdv) = data.into_iter().find(|p| p.value_type == PDataValueType::Command && p.is_last)
                         && let Ok(cmd) = DimseCommand::parse(&pdv.data)
-                        && cmd.status != 0xFF00 && cmd.status != 0xFF01
                     {
+                        if cmd.status == 0xFF00 || cmd.status == 0xFF01 {
+                            pending.push(subop_counts(&pdv.data));
+                            continue;
+                        }
                         let _ = assoc.release();
-                        return cmd.status;
+                        return (cmd.status, pending);
                     }
                 }
-                Ok(Pdu::AbortRQ { .. }) | Err(_) => return 0xC000,
+                Ok(Pdu::AbortRQ { .. }) | Err(_) => return (0xC000, pending),
                 _ => {}
             }
         }
@@ -1126,6 +1157,41 @@ mod tests {
         assert_eq!(*dest_count.lock().unwrap(), 2, "destination must receive both instances");
     }
 
+    /// Every finished sub-operation is reported with a pending C-MOVE-RSP,
+    /// counting the remaining ones down from what the backend listed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cmove_handler_reports_progress_with_pending_responses() {
+        let (dest_port, dest_count, dest_handle) = start_cstore_dest();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let scp_port = listener.local_addr().unwrap().port();
+
+        let scu = std::thread::spawn(move || run_cmove_scu_collecting(scp_port, "DEST-SCP", "1.2.3.study"));
+
+        let stream = tokio::task::spawn_blocking(move || listener.accept().unwrap().0).await.unwrap();
+        let instances = (0..3)
+            .map(|i| InstanceData {
+                sop_class_uid: CT_STORAGE.to_string(),
+                sop_instance_uid: format!("1.2.3.4.30{i}"),
+                transfer_syntax: IMPLICIT_VR_LE.to_string(),
+                payload: Default::default(),
+            })
+            .collect();
+        let (mut backend, _) = test_backend(true, vec![], false, instances);
+        let Backend::Test { inventory, .. } = &mut backend else { unreachable!() };
+        *inventory = Some(ScopeInventory { sop_classes: vec![CT_STORAGE.to_string()], instances: 3 });
+        let gateway = test_gateway();
+        let guard = gateway.register_scp_assoc("127.0.0.1:0".to_string());
+        let cfg = config_with_dest("DEST-SCP", "127.0.0.1", dest_port);
+        handle_connection(stream, &cfg, &backend, None, guard, Admission::default()).await.unwrap();
+
+        let (status, pending) = scu.join().unwrap();
+        dest_handle.join().unwrap();
+        assert_eq!(*dest_count.lock().unwrap(), 3);
+        assert_eq!(status, STATUS_SUCCESS);
+        assert_eq!(pending, vec![(2, 1, 0), (1, 2, 0), (0, 3, 0)]);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn cmove_handler_ret_routing_forwards_to_peer() {
         let (dest_port, dest_count, dest_handle) = start_cstore_dest();
@@ -1180,6 +1246,7 @@ mod tests {
             tls_ca_cert: None,
             tls_client_cert: None,
             tls_client_key: None,
+            max_associations: None,
         }];
         handle_connection(stream, &cfg, &backend, None, guard, Admission::default()).await.unwrap();
         scu.join().unwrap();
@@ -1272,6 +1339,7 @@ mod tests {
             store_calls: Arc::new(Mutex::new(vec![])),
             retrieve_stream: Arc::new(Mutex::new(Some(rx))),
             retrieve_options: Default::default(),
+            inventory: None,
         };
         let gateway = test_gateway();
         let guard = gateway.register_scp_assoc("127.0.0.1:0".to_string());

@@ -488,7 +488,7 @@ fn render_clients(body: &mut String, draft: &ConfigDraft, read_only: bool) {
 ///
 /// They sit with the DIMSE Frontend because it is the SCP that answers a
 /// C-MOVE and looks the destination up here. Cards rather than table rows:
-/// seven fields, three of them paths with a Browse button, do not fit a line.
+/// eight fields, three of them paths with a Browse button, do not fit a line.
 /// Add and Remove work like the client buttons — a whole-form post that
 /// re-renders from the values on screen and writes nothing.
 fn render_move_destinations(body: &mut String, draft: &ConfigDraft, read_only: bool) {
@@ -520,7 +520,7 @@ fn render_move_destinations(body: &mut String, draft: &ConfigDraft, read_only: b
                 escape(dest.ae_title.trim())
             }
         );
-        let fields: [(&str, &str, &str, bool, &str); 7] = [
+        let fields: [(&str, &str, &str, bool, &str); 8] = [
             ("ae_title", "AE title", &dest.ae_title, false, ""),
             ("host", "Host", &dest.host, false, ""),
             ("port", "Port", &dest.port, false, ""),
@@ -529,6 +529,8 @@ fn render_move_destinations(body: &mut String, draft: &ConfigDraft, read_only: b
             ("tls_ca_cert", "TLS CA certificate", &dest.tls_ca_cert, true, ""),
             ("tls_client_cert", "TLS client certificate", &dest.tls_client_cert, true, ""),
             ("tls_client_key", "TLS client key", &dest.tls_client_key, true, ""),
+            ("max_associations", "C-MOVE associations", &dest.max_associations, false,
+                "blank uses the DIMSE frontend's C-MOVE associations"),
         ];
         for (field, label, value, is_path, hint) in fields {
             let name = format!("{prefix}.{row}.{field}");

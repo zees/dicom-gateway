@@ -364,6 +364,12 @@ pub struct ScpConfig {
     /// of at negotiation. Default: false.
     #[serde(default)]
     pub accept_unknown_sop_classes: bool,
+    /// Parallel C-STORE associations a C-MOVE opens to its destination.
+    /// Extra associations open only while instances queue up, so a small move
+    /// still uses one. `[[move_destinations]] max_associations` overrides it
+    /// per destination. `0` behaves as `1`. Default: 5.
+    #[serde(default = "default_cmove_associations")]
+    pub cmove_associations: usize,
 }
 
 impl Default for ScpConfig {
@@ -378,6 +384,7 @@ impl Default for ScpConfig {
             idle_timeout_secs: default_scp_idle_timeout_secs(),
             extra_sop_classes: Vec::new(),
             accept_unknown_sop_classes: false,
+            cmove_associations: default_cmove_associations(),
         }
     }
 }
@@ -520,6 +527,16 @@ pub struct MoveDestinationConfig {
     pub tls_client_cert: Option<PathBuf>,
     /// Private key (PEM) for the client certificate.
     pub tls_client_key: Option<PathBuf>,
+    /// Parallel C-STORE associations to this destination, overriding
+    /// `[frontend.scp] cmove_associations`.
+    #[serde(default)]
+    pub max_associations: Option<usize>,
+}
+
+/// Parallel C-STORE associations a C-MOVE may open to `dest`: its own
+/// `max_associations`, else the SCP-wide `cmove_associations`, at least 1.
+pub fn cmove_associations(scp: &ScpConfig, dest: &MoveDestinationConfig) -> usize {
+    dest.max_associations.unwrap_or(scp.cmove_associations).max(1)
 }
 
 /// Retrieval method used by the DIMSE SCU backend.
@@ -1004,6 +1021,7 @@ fn default_host() -> String { "0.0.0.0".to_string() }
 fn default_port() -> u16 { 11112 }
 fn default_max_pdu() -> u32 { 262_144 }
 fn default_max_associations() -> usize { 10 }
+fn default_cmove_associations() -> usize { 5 }
 fn default_scp_idle_timeout_secs() -> u64 { 300 }
 fn default_acquire_timeout_secs() -> u64 { 300 }
 fn default_log_level() -> String { "info".to_string() }
@@ -1671,6 +1689,55 @@ accept_unknown_sop_classes = true
         for bad in ["", "1..2", ".1.2", "1.2.", "1.2.x", "1.2 3", "1".repeat(65).as_str()] {
             assert!(!is_valid_uid(bad), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn cmove_associations_default_to_five_and_a_destination_overrides_them() {
+        let cfg = parse("[[move_destinations]]
+ae_title = \"WS\"
+host = \"h\"
+port = 104
+");
+        assert_eq!(cfg.frontend.scp.cmove_associations, 5);
+        assert_eq!(cfg.move_destinations[0].max_associations, None);
+        assert_eq!(cmove_associations(&cfg.frontend.scp, &cfg.move_destinations[0]), 5);
+
+        let cfg = parse("[frontend.scp]
+cmove_associations = 3
+
+[[move_destinations]]
+ae_title = \"WS\"
+host = \"h\"
+port = 104
+max_associations = 8
+
+[[move_destinations]]
+ae_title = \"OTHER\"
+host = \"h\"
+port = 105
+");
+        assert_eq!(cmove_associations(&cfg.frontend.scp, &cfg.move_destinations[0]), 8);
+        assert_eq!(cmove_associations(&cfg.frontend.scp, &cfg.move_destinations[1]), 3);
+    }
+
+    #[test]
+    fn zero_cmove_associations_behave_as_one() {
+        let cfg = parse("[frontend.scp]
+cmove_associations = 0
+
+[[move_destinations]]
+ae_title = \"WS\"
+host = \"h\"
+port = 104
+
+[[move_destinations]]
+ae_title = \"OTHER\"
+host = \"h\"
+port = 105
+max_associations = 0
+");
+        assert_eq!(cmove_associations(&cfg.frontend.scp, &cfg.move_destinations[0]), 1);
+        assert_eq!(cmove_associations(&cfg.frontend.scp, &cfg.move_destinations[1]), 1);
     }
 
     #[test]

@@ -18,8 +18,11 @@
 //! is the single identifier dataset from the C-MOVE-RQ acting as a synthetic
 //! one-element scope list.
 
+use std::cell::Cell;
+use std::collections::HashSet;
 use std::io::{Read, Write};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock, PoisonError};
 use std::time::SystemTime;
 
 use anyhow::{anyhow, Context};
@@ -29,12 +32,13 @@ use dicom_object::InMemDicomObject;
 use dicom_ul::association::CloseSocket;
 use dicom_ul::ClientAssociation;
 use tokio::sync::mpsc;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::{
     backend::{Backend, BackendTrait, InstanceData, InstanceId, RetrieveOptions, SendResult, SendStatus},
     config::DimseClientConfig,
     dicomweb::client::stow::StowClient,
+    error::GatewayError,
     dimse::scp::pdu::{decode_dataset, encode_dataset, extract_transfer_uids},
     dimse::scu::{
         client::{establish_association_cstore, establish_association_cstore_tls},
@@ -67,6 +71,8 @@ pub enum PushDelivery {
         move_originator: Option<(String, u16)>,
         dest_aet: String,
         dest_addr: String,
+        /// Most C-STORE associations to open at once (at least 1).
+        associations: usize,
     },
 }
 
@@ -87,11 +93,13 @@ pub enum PushDelivery {
 /// negotiation come from backend metadata (`list_sop_classes`), falling back
 /// to the standard storage SOP-class list; the outbound connection is opened
 /// only after the first instance arrives (an empty retrieve never opens a
-/// connection).
+/// connection). Up to `associations` C-STORE associations deliver in
+/// parallel; extra ones open only while instances queue up.
 ///
 /// `on_progress` is called after every delivered (or failed) instance with the
-/// current running counters. `meter` collects the backend wait, the delivery
-/// time and the delivered instances for the Performance tab.
+/// current running counters, on the task awaiting this call. `meter` collects
+/// the backend wait, the delivery time and the delivered instances for the
+/// Performance tab.
 pub async fn execute_push(
     backend: &Backend,
     matches: &[InMemDicomObject],
@@ -114,10 +122,10 @@ pub async fn execute_push(
             push_stow(backend, matches, level, &client, token, meter, &mut result, &mut on_progress).await;
         }
 
-        PushDelivery::DimseCStore { cfg, gateway, move_originator, dest_aet, dest_addr } => {
+        PushDelivery::DimseCStore { cfg, gateway, move_originator, dest_aet, dest_addr, associations } => {
+            let target = CStoreTarget { cfg, gateway, move_originator, dest_aet, dest_addr };
             push_dimse_streaming(
-                backend, matches, level, &cfg, &gateway, move_originator,
-                &dest_aet, &dest_addr, token, meter, &mut result, &mut on_progress,
+                backend, matches, level, target, associations.max(1), token, meter, &mut result, &mut on_progress,
             ).await;
         }
     }
@@ -263,7 +271,8 @@ impl<'a> InstanceStream<'a> {
     }
 }
 
-/// SOP-class / transfer-syntax pairs to propose for the outbound association.
+/// SOP-class / transfer-syntax pairs to propose for the outbound association,
+/// and the number of instances in scope when the backend could count them.
 ///
 /// Preferred: the distinct SOP classes reported by the backend's metadata
 /// (`list_sop_classes`, one QIDO-RS query for the DICOMweb backend), each
@@ -282,13 +291,17 @@ async fn negotiate_sop_pairs(
     token: Option<&str>,
     first: &InstanceData,
     extra_sop_classes: &[String],
-) -> Vec<(String, String)> {
+) -> (Vec<(String, String)>, Option<usize>) {
     let mut classes: Vec<String> = Vec::new();
+    let mut instances = 0usize;
     let mut listed = true;
     for obj in matches {
         let Some(scope) = extract_scope(obj, level) else { continue };
         match backend.list_sop_classes(&scope, token).await {
-            Ok(Some(mut c)) => classes.append(&mut c),
+            Ok(Some(mut inventory)) => {
+                classes.append(&mut inventory.sop_classes);
+                instances += inventory.instances;
+            }
             Ok(None) => { listed = false; break; }
             Err(e) => {
                 warn!(error = %e, "execute_push: SOP-class listing failed; proposing standard storage classes");
@@ -315,25 +328,121 @@ async fn negotiate_sop_pairs(
         .collect();
     info!(contexts = pairs.len(), source = if listed { "listed" } else { "base" },
           "execute_push: C-STORE storage negotiation");
-    pairs
+    (pairs, listed.then_some(instances))
 }
 
-/// Stream instances from the backend to a DIMSE destination.
+/// Where the C-STORE sub-operations go.
+struct CStoreTarget {
+    cfg: DimseClientConfig,
+    gateway: Arc<GatewayState>,
+    move_originator: Option<(String, u16)>,
+    dest_aet: String,
+    dest_addr: String,
+}
+
+/// How one instance's C-STORE ended.
+enum SubOp {
+    Completed,
+    Failed { sop: String },
+}
+
+/// What the delivery workers and the stream feeder tell the driver.
+enum Event {
+    SubOp(SubOp),
+    /// The retrieve lost this many instances before they reached a worker.
+    RetrieveFailed(u16),
+    /// The stream is exhausted: this many instances will each report a `SubOp`.
+    StreamEnd { dispatched: usize },
+    /// A worker exited.
+    Exited,
+}
+
+/// The workers of one delivery, for deciding when to start another and for
+/// noticing that none is left.
+#[derive(Default)]
+struct PoolState {
+    /// Started and not yet exited.
+    live: usize,
+    /// Still establishing their association.
+    connecting: usize,
+    /// Holding an established association.
+    connected: usize,
+    /// Every worker has exited and the queue is closed.
+    closed: bool,
+}
+
+/// State the driver shares with the worker threads.
+struct Shared {
+    target: CStoreTarget,
+    token: Option<String>,
+    meter: OpMeter,
+    sop_pairs: Vec<(String, String)>,
+    /// The work queue. Only workers lock it, so an idle worker blocking on it
+    /// never holds up the driver.
+    queue: std::sync::Mutex<mpsc::Receiver<InstanceData>>,
+    events: mpsc::UnboundedSender<Event>,
+    pool: std::sync::Mutex<PoolState>,
+    /// An extra association was refused during this delivery: open no more.
+    extras_off: AtomicBool,
+}
+
+impl Shared {
+    fn pool(&self) -> std::sync::MutexGuard<'_, PoolState> {
+        self.pool.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn send(&self, event: Event) {
+        let _ = self.events.send(event);
+    }
+
+    /// Whether the feeder should open another association now: instances are
+    /// queuing up, no association is still being set up, fewer than `max`
+    /// are open, and none was refused during this delivery.
+    fn wants_extra(&self, queue_full: bool, max: usize) -> bool {
+        if !queue_full || self.extras_off.load(Ordering::Relaxed) {
+            return false;
+        }
+        let pool = self.pool();
+        !pool.closed && pool.connecting == 0 && pool.live < max
+    }
+}
+
+/// Start a worker unless every earlier one has already exited.
+fn spawn_worker(shared: &Arc<Shared>, primary: bool) {
+    {
+        let mut pool = shared.pool();
+        if pool.closed {
+            return;
+        }
+        pool.live += 1;
+        pool.connecting += 1;
+    }
+    let shared = Arc::clone(shared);
+    tokio::task::spawn_blocking(move || run_worker(&shared, primary));
+}
+
+/// Stream instances from the backend to a DIMSE destination over up to
+/// `associations` parallel C-STORE associations.
 ///
 /// The first instance is awaited *before* connecting, so an empty retrieve
 /// never opens a connection. Association negotiation uses backend metadata
 /// instead of the (not yet retrieved) instances; each subsequent instance is
 /// delivered as it arrives, overlapping the backend download.
+///
+/// Instances go through a bounded queue to worker threads, each owning one
+/// association. The first worker starts with the first instance; another
+/// starts only when the queue is full, so a small move still opens exactly one
+/// association. Each worker connects before it takes an instance, so a slow or
+/// refused extra association never holds one. The driver applies the workers'
+/// outcomes to `result` and reports progress; it returns once every instance
+/// has an outcome and every established association is released.
 #[allow(clippy::too_many_arguments)]
 async fn push_dimse_streaming(
     backend: &Backend,
     matches: &[InMemDicomObject],
     level: &str,
-    cfg: &DimseClientConfig,
-    gateway: &Arc<GatewayState>,
-    move_originator: Option<(String, u16)>,
-    dest_aet: &str,
-    dest_addr: &str,
+    target: CStoreTarget,
+    associations: usize,
     token: Option<&str>,
     meter: &OpMeter,
     result: &mut SendResult,
@@ -346,84 +455,215 @@ async fn push_dimse_streaming(
         return;
     };
 
-    let sop_pairs = meter.backend(negotiate_sop_pairs(
-        backend, matches, level, token, &first, &cfg.extra_sop_classes,
+    let (sop_pairs, total) = meter.backend(negotiate_sop_pairs(
+        backend, matches, level, token, &first, &target.cfg.extra_sop_classes,
     )).await;
-    let tok = token.map(String::from);
-    let orig = move_originator.as_ref().map(|(a, m)| (a.as_str(), *m));
+    if let Some(total) = total {
+        result.remaining = u16::try_from(total).unwrap_or(u16::MAX);
+    }
 
+    let (queue_tx, queue_rx) = mpsc::channel::<InstanceData>(associations);
+    let (events_tx, mut events_rx) = mpsc::unbounded_channel::<Event>();
+    let shared = Arc::new(Shared {
+        target,
+        token: token.map(String::from),
+        meter: meter.clone(),
+        sop_pairs,
+        queue: std::sync::Mutex::new(queue_rx),
+        events: events_tx,
+        pool: Default::default(),
+        extras_off: AtomicBool::new(false),
+    });
+
+    // Feeds the queue. A separate future rather than a `select!` arm: a
+    // retrieve call cancelled half-way would lose its scope.
+    let feeder = async {
+        spawn_worker(&shared, true);
+        let mut dispatched = 0usize;
+        let mut next = Some(first);
+        while let Some(data) = next.take() {
+            dispatched += 1;
+            if shared.wants_extra(queue_tx.capacity() == 0, associations) {
+                spawn_worker(&shared, false);
+            }
+            // Fails only once every worker has exited: nothing is left to
+            // deliver over, as when the one association failed.
+            if let Err(mpsc::error::SendError(data)) = queue_tx.send(data).await {
+                shared.send(Event::SubOp(SubOp::Failed { sop: data.sop_instance_uid }));
+            }
+            let mut lost = 0u16;
+            next = stream.next(&mut lost).await;
+            if lost > 0 {
+                shared.send(Event::RetrieveFailed(lost));
+            }
+        }
+        // Idle workers see the queue end and release their associations.
+        drop(queue_tx);
+        shared.send(Event::StreamEnd { dispatched });
+    };
+
+    let driver = async {
+        let mut expected = None;
+        let mut finished = 0usize;
+        // Workers still setting up an association are not waited for: they
+        // find the queue closed and release on their own.
+        while expected != Some(finished) || shared.pool().connected > 0 {
+            let Some(event) = events_rx.recv().await else { break };
+            match event {
+                Event::SubOp(SubOp::Completed) => {
+                    finished += 1;
+                    result.completed += 1;
+                    result.remaining = result.remaining.saturating_sub(1);
+                }
+                Event::SubOp(SubOp::Failed { sop }) => {
+                    finished += 1;
+                    result.failed += 1;
+                    result.failed_uids.push(sop);
+                    result.remaining = result.remaining.saturating_sub(1);
+                }
+                Event::RetrieveFailed(n) => {
+                    result.failed = result.failed.saturating_add(n);
+                    result.remaining = result.remaining.saturating_sub(n);
+                }
+                Event::StreamEnd { dispatched } => {
+                    expected = Some(dispatched);
+                    continue;
+                }
+                Event::Exited => continue,
+            }
+            on_progress(result.clone());
+        }
+    };
+
+    tokio::join!(feeder, driver);
+}
+
+/// One delivery worker, on a blocking thread: establish an association, then
+/// C-STORE instances from the queue until it ends.
+fn run_worker(shared: &Shared, primary: bool) {
+    let exit = WorkerExit { shared, connected: Cell::new(false), in_flight: Cell::new(None) };
+    let (cfg, meter) = (&shared.target.cfg, &shared.meter);
+    let token = shared.token.as_deref();
     // TLS and plain associations carry different socket types, hence the two
     // arms; both feed the same generic delivery loop.
-    if cfg.use_tls_enabled() {
-        match tokio::task::block_in_place(|| meter.delivery(|| establish_association_cstore_tls(cfg, &sop_pairs, tok.as_deref()))) {
-            Ok(assoc) => return deliver_stream(
-                assoc, first, &mut stream, cfg, tok.as_deref(), gateway, orig, dest_aet, dest_addr, meter, result, on_progress,
-            ).await,
-            Err(e) => warn!(error = %e, "execute_push: C-STORE TLS association failed"),
+    let refused = if cfg.use_tls_enabled() {
+        match meter.delivery(|| establish_association_cstore_tls(cfg, &shared.sop_pairs, token)) {
+            Ok(assoc) => return deliver_queue(assoc, &exit),
+            Err(e) => e,
         }
     } else {
-        match tokio::task::block_in_place(|| meter.delivery(|| establish_association_cstore(cfg, &sop_pairs, tok.as_deref()))) {
-            Ok(assoc) => return deliver_stream(
-                assoc, first, &mut stream, cfg, tok.as_deref(), gateway, orig, dest_aet, dest_addr, meter, result, on_progress,
-            ).await,
-            Err(e) => warn!(error = %e, "execute_push: C-STORE association failed"),
+        match meter.delivery(|| establish_association_cstore(cfg, &shared.sop_pairs, token)) {
+            Ok(assoc) => return deliver_queue(assoc, &exit),
+            Err(e) => e,
+        }
+    };
+
+    let dest = format!("{}@{}", shared.target.dest_aet, shared.target.dest_addr);
+    if primary {
+        warn!(destination = %dest, error = %refused, "execute_push: C-STORE association failed");
+    } else {
+        shared.extras_off.store(true, Ordering::Relaxed);
+        note_refused_extra(&dest, &refused);
+    }
+}
+
+/// Log a refused extra association at `info` the first time per destination
+/// in this process, at `debug` after that. Later moves still try: a
+/// destination that was only busy is not locked out for good.
+fn note_refused_extra(dest: &str, error: &dyn std::fmt::Display) {
+    static SEEN: OnceLock<std::sync::Mutex<HashSet<String>>> = OnceLock::new();
+    let first = SEEN
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(dest.to_string());
+    if first {
+        info!(destination = %dest, error = %error,
+              "destination does not accept additional associations; continuing with fewer");
+    } else {
+        debug!(destination = %dest, error = %error, "additional C-STORE association refused");
+    }
+}
+
+/// C-STORE instances from the queue over `assoc` until the queue ends or the
+/// association breaks, then release it.
+fn deliver_queue<S: Read + Write + CloseSocket>(mut assoc: ClientAssociation<S>, exit: &WorkerExit<'_>) {
+    let shared = exit.shared;
+    {
+        let mut pool = shared.pool();
+        pool.connecting -= 1;
+        pool.connected += 1;
+    }
+    exit.connected.set(true);
+
+    let mut msg_id: u16 = 1;
+    loop {
+        let next = shared.queue.lock().unwrap_or_else(PoisonError::into_inner).blocking_recv();
+        let Some(data) = next else { break };
+        exit.in_flight.set(Some(data.sop_instance_uid.clone()));
+        let (outcome, usable) = push_dimse_one(&mut assoc, data, msg_id, shared);
+        exit.in_flight.set(None);
+        shared.send(Event::SubOp(outcome));
+        msg_id = msg_id.wrapping_add(1);
+        if !usable {
+            // The other workers carry on with the rest.
+            let _ = assoc.abort();
+            return;
         }
     }
-
-    // Association failed: count the peeked instance and drain the rest.
-    result.failed += 1;
-    while stream.next(&mut result.failed).await.is_some() {
-        result.failed += 1;
-    }
-    on_progress(result.clone());
+    let _ = shared.meter.delivery(|| assoc.release());
 }
 
-/// Deliver the peeked first instance and everything the stream still yields.
-#[allow(clippy::too_many_arguments)]
-async fn deliver_stream<S: Read + Write + CloseSocket>(
-    mut assoc: ClientAssociation<S>,
-    first: InstanceData,
-    stream: &mut InstanceStream<'_>,
-    cfg: &DimseClientConfig,
-    token: Option<&str>,
-    gateway: &Arc<GatewayState>,
-    move_originator: Option<(&str, u16)>,
-    dest_aet: &str,
-    dest_addr: &str,
-    meter: &OpMeter,
-    result: &mut SendResult,
-    on_progress: &mut impl FnMut(SendResult),
-) {
-    let mut msg_id: u16 = 1;
-    let mut next = Some(first);
-    while let Some(data) = next.take() {
-        tokio::task::block_in_place(|| push_dimse_one(
-            &mut assoc, data, msg_id, cfg, token, gateway, move_originator, dest_aet, dest_addr, meter,
-            result, on_progress,
-        ));
-        msg_id = msg_id.wrapping_add(1);
-        next = stream.next(&mut result.failed).await;
-    }
-    let _ = tokio::task::block_in_place(|| meter.delivery(|| assoc.release()));
+/// Accounts for a worker leaving, however it leaves. The last one out closes
+/// the queue and fails what is still in it — nothing else would deliver it.
+struct WorkerExit<'a> {
+    shared: &'a Shared,
+    connected: Cell<bool>,
+    /// The instance taken from the queue and not yet reported.
+    in_flight: Cell<Option<String>>,
 }
 
-/// Deliver one instance via C-STORE on an established association.
-/// Runs inside `tokio::task::block_in_place` so it may call synchronous I/O.
-#[allow(clippy::too_many_arguments)]
+impl Drop for WorkerExit<'_> {
+    fn drop(&mut self) {
+        let shared = self.shared;
+        if let Some(sop) = self.in_flight.take() {
+            shared.send(Event::SubOp(SubOp::Failed { sop }));
+        }
+        let last = {
+            let mut pool = shared.pool();
+            if self.connected.get() {
+                pool.connected -= 1;
+            } else {
+                pool.connecting -= 1;
+            }
+            pool.live -= 1;
+            pool.closed |= pool.live == 0;
+            pool.live == 0
+        };
+        if last {
+            let mut queue = shared.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            queue.close();
+            while let Ok(data) = queue.try_recv() {
+                shared.send(Event::SubOp(SubOp::Failed { sop: data.sop_instance_uid }));
+            }
+        }
+        shared.send(Event::Exited);
+    }
+}
+
+/// Deliver one instance via C-STORE on an established association. Returns
+/// the outcome and whether the association is still usable — it is not after
+/// a transport failure, as opposed to a failure status from the destination.
 fn push_dimse_one<S: Read + Write + CloseSocket>(
     assoc: &mut ClientAssociation<S>,
     data: InstanceData,
     msg_id: u16,
-    cfg: &DimseClientConfig,
-    token: Option<&str>,
-    gateway: &Arc<GatewayState>,
-    move_originator: Option<(&str, u16)>,
-    dest_aet: &str,
-    dest_addr: &str,
-    meter: &OpMeter,
-    result: &mut SendResult,
-    on_progress: &mut impl FnMut(SendResult),
-) {
+    shared: &Shared,
+) -> (SubOp, bool) {
+    let CStoreTarget { cfg, gateway, move_originator, dest_aet, dest_addr } = &shared.target;
+    let move_originator = move_originator.as_ref().map(|(a, m)| (a.as_str(), *m));
+    let (token, meter) = (shared.token.as_deref(), &shared.meter);
+
     let sop_class = data.sop_class_uid;
     let sop_inst  = data.sop_instance_uid.clone();
     let data_ts   = data.transfer_syntax;
@@ -431,11 +671,7 @@ fn push_dimse_one<S: Read + Write + CloseSocket>(
         Ok(bytes) => bytes,
         Err(e) => {
             warn!(error = %e, sop = %sop_inst, "execute_push: cannot read instance");
-            result.failed += 1;
-            result.failed_uids.push(sop_inst);
-            result.remaining = result.remaining.saturating_sub(1);
-            on_progress(result.clone());
-            return;
+            return (SubOp::Failed { sop: sop_inst }, true);
         }
     };
 
@@ -447,9 +683,13 @@ fn push_dimse_one<S: Read + Write + CloseSocket>(
         .find(|pc| pc.abstract_syntax == sop_class)
         .map(|pc| (pc.id, pc.transfer_syntax.clone()));
 
+    let mut usable = true;
     let outcome = match pc_info {
         Some((pc_id, negotiated_ts)) => transcode(raw_bytes, &data_ts, &negotiated_ts)
-            .and_then(|bytes| send_cstore(assoc, pc_id, &sop_class, &sop_inst, bytes, msg_id, move_originator, meter)),
+            .and_then(|bytes| {
+                send_cstore(assoc, pc_id, &sop_class, &sop_inst, bytes, msg_id, move_originator, meter)
+                    .inspect_err(|e| usable = matches!(e.downcast_ref(), Some(GatewayError::DimseStatus(_))))
+            }),
         // The up-front proposal did not cover this class — the backend could
         // not list its classes, or the destination refused that context.
         // Propose exactly this instance's class on an association of its own
@@ -464,7 +704,6 @@ fn push_dimse_one<S: Read + Write + CloseSocket>(
     match outcome {
         Ok(size) => {
             info!(sop = %sop_inst, "execute_push: delivered via C-STORE");
-            result.completed += 1;
             meter.instance(&sop_class, &sop_inst);
             meter.bytes(size);
             meter.first();
@@ -474,22 +713,19 @@ fn push_dimse_one<S: Read + Write + CloseSocket>(
                 sop_class_uid: sop_class,
                 study_instance_uid: study_uid,
                 series_instance_uid: series_uid,
-                peer_aet: dest_aet.to_string(),
-                peer_addr: dest_addr.to_string(),
+                peer_aet: dest_aet.clone(),
+                peer_addr: dest_addr.clone(),
                 incoming: false,
                 protocol: TransferProtocol::Dimse,
                 time: SystemTime::now(),
             });
+            (SubOp::Completed, true)
         }
         Err(e) => {
             warn!(sop = %sop_inst, error = %e, "execute_push: C-STORE failed");
-            result.failed += 1;
-            result.failed_uids.push(sop_inst);
+            (SubOp::Failed { sop: sop_inst }, usable)
         }
     }
-
-    result.remaining = result.remaining.saturating_sub(1);
-    on_progress(result.clone());
 }
 
 /// Re-encode `bytes` from `from` to `to` when the two differ.
@@ -592,13 +828,19 @@ fn extract_uid(obj: &InMemDicomObject, tag: Tag) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use std::net::TcpListener;
+    use std::sync::atomic::AtomicUsize;
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
     use dicom_core::{DataElement, PrimitiveValue, VR};
-    use dicom_ul::association::server::ServerAssociationOptions;
-    use dicom_ul::pdu::{PDataValue, PDataValueType, Pdu};
+    use dicom_ul::association::server::{ServerAssociation, ServerAssociationOptions};
+    use dicom_ul::pdu::writer::write_pdu;
+    use dicom_ul::pdu::{
+        AssociationRJ, AssociationRJResult, AssociationRJServiceUserReason, AssociationRJSource,
+        PDataValue, PDataValueType, Pdu,
+    };
 
+    use crate::backend::ScopeInventory;
     use crate::config::{DimseClientConfig, RetrieveMethod};
     use crate::dimse::scu::encode::{build_c_store_rsp, parse_c_store_rq_command};
     use crate::dimse::{IMPLICIT_VR_LE, STORAGE_SOP_CLASSES};
@@ -679,6 +921,7 @@ mod tests {
             store_calls: Arc::new(Mutex::new(vec![])),
             retrieve_stream: Arc::new(Mutex::new(rx)),
             retrieve_options: Default::default(),
+            inventory: None,
         }
     }
 
@@ -709,6 +952,11 @@ mod tests {
     }
 
     fn serve_cstore_association(stream: std::net::TcpStream, count: &Mutex<usize>) {
+        let mut assoc = establish_dest(stream);
+        answer_cstores(&mut assoc, count, Duration::ZERO);
+    }
+
+    fn establish_dest(stream: std::net::TcpStream) -> ServerAssociation<std::net::TcpStream> {
         let mut opts = ServerAssociationOptions::new()
             .ae_title("DEST-SCP")
             .accept_any()
@@ -716,7 +964,12 @@ mod tests {
         for &sc in STORAGE_SOP_CLASSES {
             opts = opts.with_abstract_syntax(sc);
         }
-        let mut assoc = opts.establish(stream).unwrap();
+        opts.establish(stream).unwrap()
+    }
+
+    /// Answer every C-STORE-RQ with success, `delay` after it arrived, until
+    /// the association is released or lost.
+    fn answer_cstores(assoc: &mut ServerAssociation<std::net::TcpStream>, count: &Mutex<usize>, delay: Duration) {
         let mut pending_cmd: Vec<u8> = Vec::new();
         loop {
             match assoc.receive() {
@@ -729,6 +982,7 @@ mod tests {
                                 if let Ok((sop_class, sop_instance, msg_id)) =
                                     parse_c_store_rq_command(&pending_cmd)
                                 {
+                                    std::thread::sleep(delay);
                                     *count.lock().unwrap() += 1;
                                     let rsp = build_c_store_rsp(&sop_class, &sop_instance, msg_id, 0x0000);
                                     let _ = assoc.send(&Pdu::PData {
@@ -771,6 +1025,7 @@ mod tests {
             move_originator: None,
             dest_aet: "DEST-SCP".to_string(),
             dest_addr: format!("127.0.0.1:{dest_port}"),
+            associations: 1,
         };
         let result = tokio::time::timeout(
             Duration::from_secs(15),
@@ -786,7 +1041,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_fallback_proposal_includes_the_configured_extra_classes() {
-        let pairs = negotiate_sop_pairs(
+        let (pairs, _) = negotiate_sop_pairs(
             &stream_backend(None), &[study_identifier("1.2.3")], "STUDY", None,
             &ct_instance("1.2.3.4.100"), &[format!(" {PRIVATE_STORAGE} ")],
         ).await;
@@ -811,6 +1066,7 @@ mod tests {
             store_calls: Arc::new(Mutex::new(vec![])),
             retrieve_stream: Arc::new(Mutex::new(Some(rx))),
             retrieve_options: Default::default(),
+            inventory: None,
         };
 
         let count_for_feeder = Arc::clone(&dest_count);
@@ -831,6 +1087,7 @@ mod tests {
             move_originator: None,
             dest_aet: "DEST-SCP".to_string(),
             dest_addr: format!("127.0.0.1:{dest_port}"),
+            associations: 1,
         };
 
         let result = tokio::time::timeout(
@@ -859,6 +1116,7 @@ mod tests {
             store_calls: Arc::new(Mutex::new(vec![])),
             retrieve_stream: Arc::new(Mutex::new(None)),
             retrieve_options: Default::default(),
+            inventory: None,
         };
         let delivery = PushDelivery::DimseCStore {
             cfg: dest_cfg(1), // port 1 — a connection attempt would fail loudly
@@ -866,11 +1124,199 @@ mod tests {
             move_originator: None,
             dest_aet: "DEST-SCP".to_string(),
             dest_addr: "127.0.0.1:1".to_string(),
+            associations: 1,
         };
         let result = execute_push(
             &backend, &[study_identifier("1.2.3")], "STUDY", delivery, None, &OpMeter::start(), |_| {},
         ).await;
         assert_eq!(result.completed, 0);
         assert_eq!(result.failed, 0, "no connection may be attempted for an empty retrieve");
+    }
+
+    // ── Parallel associations ────────────────────────────────────────────────
+
+    /// A C-STORE SCP destination for the parallel-delivery tests. Serves every
+    /// association on a thread of its own, answering each C-STORE-RQ after
+    /// `delay`, and records how many associations were open at once. Rejects
+    /// every association after the first `accept` of them.
+    struct Dest {
+        port: u16,
+        received: Arc<Mutex<usize>>,
+        opened: Arc<AtomicUsize>,
+        max_open: Arc<AtomicUsize>,
+        rejected: Arc<AtomicUsize>,
+        stop: Arc<AtomicBool>,
+        handle: std::thread::JoinHandle<()>,
+    }
+
+    impl Dest {
+        fn start(delay: Duration, accept: usize) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let received = Arc::new(Mutex::new(0usize));
+            let opened = Arc::new(AtomicUsize::new(0));
+            let max_open = Arc::new(AtomicUsize::new(0));
+            let rejected = Arc::new(AtomicUsize::new(0));
+            let stop = Arc::new(AtomicBool::new(false));
+
+            let (r, o, m, rj, s) = (received.clone(), opened.clone(), max_open.clone(), rejected.clone(), stop.clone());
+            let handle = std::thread::spawn(move || {
+                let open = Arc::new(AtomicUsize::new(0));
+                let mut sessions = Vec::new();
+                while !s.load(Ordering::Relaxed) {
+                    let Ok((stream, _)) = listener.accept() else {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    };
+                    stream.set_nonblocking(false).unwrap();
+                    if o.load(Ordering::SeqCst) >= accept {
+                        rj.fetch_add(1, Ordering::SeqCst);
+                        reject_association(stream);
+                        continue;
+                    }
+                    o.fetch_add(1, Ordering::SeqCst);
+                    let (r, m, open) = (r.clone(), m.clone(), open.clone());
+                    sessions.push(std::thread::spawn(move || {
+                        let mut assoc = establish_dest(stream);
+                        m.fetch_max(open.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                        answer_cstores(&mut assoc, &r, delay);
+                        open.fetch_sub(1, Ordering::SeqCst);
+                    }));
+                }
+                for session in sessions {
+                    session.join().unwrap();
+                }
+            });
+            Self { port, received, opened, max_open, rejected, stop, handle }
+        }
+
+        fn delivery(&self, associations: usize) -> PushDelivery {
+            PushDelivery::DimseCStore {
+                cfg: dest_cfg(self.port),
+                gateway: test_gateway(),
+                move_originator: None,
+                dest_aet: "DEST-SCP".to_string(),
+                dest_addr: format!("127.0.0.1:{}", self.port),
+                associations,
+            }
+        }
+
+        /// Stop accepting and wait for every session to end.
+        fn finish(self) -> (usize, usize, usize, usize) {
+            self.stop.store(true, Ordering::Relaxed);
+            self.handle.join().unwrap();
+            (
+                *self.received.lock().unwrap(),
+                self.opened.load(Ordering::SeqCst),
+                self.max_open.load(Ordering::SeqCst),
+                self.rejected.load(Ordering::SeqCst),
+            )
+        }
+    }
+
+    /// Answer the A-ASSOCIATE-RQ with a permanent A-ASSOCIATE-RJ.
+    fn reject_association(mut stream: std::net::TcpStream) {
+        let mut rq = [0u8; 16384];
+        let _ = stream.read(&mut rq);
+        let rj = AssociationRJ {
+            result: AssociationRJResult::Permanent,
+            source: AssociationRJSource::ServiceUser(AssociationRJServiceUserReason::NoReasonGiven),
+        };
+        write_pdu(&mut stream, &Pdu::AssociationRJ(rj)).unwrap();
+    }
+
+    /// A backend whose retrieve yields `n` CT instances at once.
+    fn backend_with(n: usize, inventory: Option<ScopeInventory>) -> Backend {
+        let (tx, rx) = mpsc::channel::<anyhow::Result<InstanceData>>(n.max(1));
+        for i in 0..n {
+            tx.try_send(Ok(ct_instance(&format!("1.2.3.4.{i}")))).unwrap();
+        }
+        let backend = stream_backend(Some(rx));
+        match backend {
+            Backend::Test { echo_ok, find_result, find_fail, retrieve_result, store_calls, retrieve_stream, retrieve_options, .. } =>
+                Backend::Test { echo_ok, find_result, find_fail, retrieve_result, store_calls, retrieve_stream, retrieve_options, inventory },
+            _ => unreachable!(),
+        }
+    }
+
+    async fn push(backend: &Backend, delivery: PushDelivery, on_progress: impl FnMut(SendResult) + Send) -> SendResult {
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            execute_push(backend, &[study_identifier("1.2.3")], "STUDY", delivery, None, &OpMeter::start(), on_progress),
+        )
+        .await
+        .expect("delivery hung")
+    }
+
+    /// Instances queuing up open more associations, never more than allowed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_busy_move_delivers_over_parallel_associations() {
+        let dest = Dest::start(Duration::from_millis(50), usize::MAX);
+        let result = push(&backend_with(12, None), dest.delivery(3), |_| {}).await;
+
+        assert_eq!((result.completed, result.failed), (12, 0));
+        let (received, _, max_open, _) = dest.finish();
+        assert_eq!(received, 12);
+        assert!((2..=3).contains(&max_open), "{max_open} associations were open at once");
+    }
+
+    /// Extra associations open only while instances queue up.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_one_instance_move_opens_one_association() {
+        let dest = Dest::start(Duration::ZERO, usize::MAX);
+        let result = push(&backend_with(1, None), dest.delivery(5), |_| {}).await;
+
+        assert_eq!((result.completed, result.failed), (1, 0));
+        let (received, opened, _, _) = dest.finish();
+        assert_eq!((received, opened), (1, 1));
+    }
+
+    /// A destination that takes one association only still gets every
+    /// instance, over that one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_extra_association_leaves_the_move_on_the_first() {
+        let dest = Dest::start(Duration::from_millis(20), 1);
+        let result = push(&backend_with(10, None), dest.delivery(3), |_| {}).await;
+
+        assert_eq!((result.completed, result.failed), (10, 0));
+        let (received, opened, _, rejected) = dest.finish();
+        assert_eq!((received, opened), (10, 1));
+        assert!(rejected >= 1, "an extra association was never attempted");
+    }
+
+    /// Without the first association nothing is delivered, and every instance
+    /// counts as failed — those queued as well as those still to come.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_first_association_fails_every_instance() {
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let delivery = PushDelivery::DimseCStore {
+            cfg: dest_cfg(port),
+            gateway: test_gateway(),
+            move_originator: None,
+            dest_aet: "DEST-SCP".to_string(),
+            dest_addr: format!("127.0.0.1:{port}"),
+            associations: 2,
+        };
+        let result = push(&backend_with(6, None), delivery, |_| {}).await;
+
+        assert_eq!((result.completed, result.failed), (0, 6));
+        assert_eq!(result.failed_uids.len(), 6);
+    }
+
+    /// Progress reaches the caller once per instance, and counts the
+    /// remaining sub-operations down from the total the backend listed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn progress_counts_down_from_the_listed_total() {
+        let dest = Dest::start(Duration::from_millis(10), usize::MAX);
+        let inventory = ScopeInventory { sop_classes: vec![CT_STORAGE.to_string()], instances: 4 };
+        let mut seen = Vec::new();
+        let result = push(&backend_with(4, Some(inventory)), dest.delivery(2), |r| {
+            seen.push((r.remaining, r.completed, r.failed));
+        }).await;
+        dest.finish();
+
+        assert_eq!((result.completed, result.failed, result.remaining), (4, 0, 0));
+        assert_eq!(seen, vec![(3, 1, 0), (2, 2, 0), (1, 3, 0), (0, 4, 0)]);
     }
 }

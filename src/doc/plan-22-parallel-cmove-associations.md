@@ -4,7 +4,16 @@
 > a global default plus an optional per-destination override; a default of 5
 > associations; a destination that refuses extra associations is logged once at
 > info and the move continues over the first association; the gateway's own
-> C-MOVE C-STORE listener is made concurrent in the same change.*
+> C-MOVE C-STORE listener is made concurrent in the same change.
+> Implemented 2026-09-18 on `improve-gateway-performance` (uncommitted),
+> sections 1–5 and the tests; `cargo test` green, clippy adds no warnings.
+> Verification steps 2–4 (dcmtk end-to-end, Performance tab, throughput) not
+> yet run. Deviations: the last worker to exit closes the queue and fails what
+> is still in it (dropping the receiver alone would lose queued instances and
+> leave the driver waiting); the feeder and the driver are two futures under
+> `join!` instead of one `select!`, because `InstanceStream::next` is not
+> cancel-safe; the archive answers classes and count with one `GROUP BY`
+> query; the driver also waits for established associations to be released.*
 
 ## Motivation
 

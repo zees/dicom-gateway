@@ -23,7 +23,7 @@ Not implemented.
 The gateway acts as Storage SCU in two situations:
 
 1. **C-GET sub-operations:** after the SCP retrieves instances from the backend, it sends each instance back to the requesting SCU on the same association as C-STORE-RQ sub-operations.
-2. **C-MOVE forwarding:** the gateway opens a new outbound association to the C-MOVE destination AE and sends each retrieved instance as a C-STORE-RQ.
+2. **C-MOVE forwarding:** the gateway opens new outbound associations to the C-MOVE destination AE and sends each retrieved instance as a C-STORE-RQ. Up to `[frontend.scp] cmove_associations` associations (default 5, overridable per destination with `[[move_destinations]] max_associations`) carry the sub-operations in parallel. The first opens with the first instance; another opens only while instances wait for a free association. If the destination refuses an additional association, the remaining sub-operations continue over the associations already open.
 3. **DIMSE SCU backend (direct store):** when `backend.mode = "dimse"`, the gateway forwards incoming C-STORE or STOW-RS instances to the upstream PACS via C-STORE-RQ.
 
 **Proposed SOP Classes:** An outbound C-STORE association proposes the SOP Classes of the instances it forwards:
@@ -113,7 +113,7 @@ The gateway accepts C-MOVE-RQ with QueryRetrieveLevel = STUDY, SERIES, or IMAGE.
 1. If MoveDestination matches the pattern `RET<port>` (e.g., `RET11113`): the gateway connects to the requesting peer's IP address on the specified port without TLS.
 2. Otherwise: the gateway looks up the AE title in the `move_destinations` list in `config.toml`. If not found, C-MOVE-RSP (Failure, 0xC000) is returned.
 
-For each retrieved instance the gateway sends a C-STORE-RQ sub-operation to the destination, then sends a C-MOVE-RSP (Pending) to the requesting SCU. A final C-MOVE-RSP with appropriate status is sent when all sub-operations complete.
+For each retrieved instance the gateway sends a C-STORE-RQ sub-operation to the destination, over up to `cmove_associations` parallel associations (see 5.2.5.1). As each sub-operation completes, the gateway sends a C-MOVE-RSP (Pending) to the requesting SCU with the Number of Completed, Failed and Warning Sub-operations so far. The Number of Remaining Sub-operations is counted down from the instance total when the backend can list the scope from metadata (the local archive and the DICOMweb backend); with the DIMSE backend it is 0, except at IMAGE level. A final C-MOVE-RSP with appropriate status is sent when all sub-operations complete.
 
 ### 5.2.7.8 SCP of the Patient Root Q/R Information Model – MOVE SOP Class
 

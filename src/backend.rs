@@ -78,6 +78,14 @@ pub struct InstanceData {
     pub payload: Payload,
 }
 
+/// What a retrieve scope holds, from metadata alone: its distinct SOP Class
+/// UIDs and how many instances there are.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ScopeInventory {
+    pub sop_classes: Vec<String>,
+    pub instances: usize,
+}
+
 // ── SEND-RS types ──────────────────────────────────────────────────────────────
 
 /// Terminal / intermediate status of a SEND-RS transaction (mirrors C-MOVE status codes).
@@ -145,6 +153,8 @@ pub enum Backend {
         retrieve_stream: Arc<std::sync::Mutex<Option<mpsc::Receiver<Result<InstanceData>>>>>,
         /// The options of every `retrieve` call, in order.
         retrieve_options: Arc<std::sync::Mutex<Vec<RetrieveOptions>>>,
+        /// What `list_sop_classes` answers; `None` has no cheap listing.
+        inventory: Option<ScopeInventory>,
     },
 }
 
@@ -162,11 +172,12 @@ pub trait BackendTrait: Send + Sync {
         options: &RetrieveOptions,
     ) -> Result<mpsc::Receiver<Result<InstanceData>>>;
     async fn store(&self, instance: &InstanceData, token: Option<&str>) -> Result<()>;
-    /// Distinct SOP Class UIDs within a retrieve scope, answered from cheap
-    /// metadata (e.g. one QIDO-RS query) without fetching any instance.
-    /// `Ok(None)` means the backend has no cheap answer and the caller should
-    /// fall back to a generic SOP-class list for association negotiation.
-    async fn list_sop_classes(&self, id: &InstanceId, token: Option<&str>) -> Result<Option<Vec<String>>>;
+    /// Distinct SOP Class UIDs and the instance count within a retrieve
+    /// scope, answered from cheap metadata (e.g. one QIDO-RS query) without
+    /// fetching any instance. `Ok(None)` means the backend has no cheap
+    /// answer and the caller should fall back to a generic SOP-class list for
+    /// association negotiation.
+    async fn list_sop_classes(&self, id: &InstanceId, token: Option<&str>) -> Result<Option<ScopeInventory>>;
     /// Store several instances as one logical operation, returning one
     /// outcome per instance, in order. The DIMSE backend delivers the whole
     /// batch over a **single** association (instead of one per instance);
@@ -315,7 +326,7 @@ impl BackendTrait for Backend {
         }
     }
 
-    async fn list_sop_classes(&self, id: &InstanceId, token: Option<&str>) -> Result<Option<Vec<String>>> {
+    async fn list_sop_classes(&self, id: &InstanceId, token: Option<&str>) -> Result<Option<ScopeInventory>> {
         let token = self.effective_token(token);
         match self {
             Backend::DicomWeb { qido, .. } =>
@@ -326,7 +337,7 @@ impl BackendTrait for Backend {
             // back to proposing the standard storage SOP classes.
             Backend::Dimse { .. } => Ok(None),
             #[cfg(test)]
-            Backend::Test { .. } => Ok(None),
+            Backend::Test { inventory, .. } => Ok(inventory.clone()),
         }
     }
 

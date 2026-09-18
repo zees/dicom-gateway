@@ -53,21 +53,24 @@ impl ArchiveStore {
         )
     }
 
-    /// Distinct SOP Class UIDs within a retrieve scope — one indexed query,
-    /// used for outbound association negotiation (exact presentation
-    /// contexts instead of the generic storage-class fallback).
-    pub fn list_sop_classes(&self, scope_column: ScopeColumn, uid: &str) -> Result<Vec<String>> {
+    /// Distinct SOP Class UIDs within a retrieve scope, each with its instance
+    /// count — one indexed query, used for outbound association negotiation
+    /// (exact presentation contexts instead of the generic storage-class
+    /// fallback) and for the sub-operations remaining in a C-MOVE.
+    pub fn list_sop_classes(&self, scope_column: ScopeColumn, uid: &str) -> Result<Vec<(String, usize)>> {
         let sql = match scope_column {
             ScopeColumn::Study =>
-                "SELECT DISTINCT sop_class_uid FROM instances WHERE study_instance_uid = ?",
+                "SELECT sop_class_uid, COUNT(*) FROM instances WHERE study_instance_uid = ? GROUP BY sop_class_uid",
             ScopeColumn::Series =>
-                "SELECT DISTINCT sop_class_uid FROM instances WHERE series_instance_uid = ?",
+                "SELECT sop_class_uid, COUNT(*) FROM instances WHERE series_instance_uid = ? GROUP BY sop_class_uid",
             ScopeColumn::Instance =>
-                "SELECT DISTINCT sop_class_uid FROM instances WHERE sop_instance_uid = ?",
+                "SELECT sop_class_uid, COUNT(*) FROM instances WHERE sop_instance_uid = ? GROUP BY sop_class_uid",
         };
         let conn = self.db.get()?;
         let mut stmt = conn.prepare(sql)?;
-        let rows = stmt.query_map(rusqlite::params![uid], |row| row.get::<_, String>(0))?;
+        let rows = stmt.query_map(rusqlite::params![uid], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as usize))
+        })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 

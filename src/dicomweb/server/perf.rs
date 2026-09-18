@@ -272,6 +272,7 @@ mod tests {
             store_calls: Arc::new(Mutex::new(Vec::new())),
             retrieve_stream: Arc::new(Mutex::new(None)),
             retrieve_options: Default::default(),
+            inventory: None,
         };
         let gateway = GatewayState::new(GatewayConfig {
             config_name: "test".to_string(),

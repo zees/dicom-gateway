@@ -30,7 +30,7 @@ use crate::dimse::scp::mapping::{
     cfind_to_qido_include_fields, cfind_to_qido_params, qido_match_to_cfind_dataset,
 };
 
-use super::{FindQuery, InstanceData, InstanceId};
+use super::{FindQuery, InstanceData, InstanceId, ScopeInventory};
 
 const STUDY_UID_TAG: Tag = Tag(0x0020, 0x000D);
 const SERIES_UID_TAG: Tag = Tag(0x0020, 0x000E);
@@ -75,18 +75,19 @@ fn uid_values(instances: &[InMemDicomObject], tag: Tag) -> Vec<String> {
         .collect()
 }
 
-/// Distinct SOP Class UIDs within a retrieve scope, via one QIDO-RS metadata
-/// query (SOP Class UID is part of the mandatory instance-level result set).
+/// Distinct SOP Class UIDs and the instance count within a retrieve scope,
+/// via one QIDO-RS metadata query (SOP Class UID is part of the mandatory
+/// instance-level result set).
 pub(super) async fn list_sop_classes(
     qido: &Arc<QidoClient>,
     id: &InstanceId,
     token: Option<&str>,
-) -> Result<Vec<String>> {
+) -> Result<ScopeInventory> {
     let instances = qido_instances_for(qido, id, token).await?;
     let mut classes = uid_values(&instances, SOP_CLASS_UID_TAG);
     classes.sort();
     classes.dedup();
-    Ok(classes)
+    Ok(ScopeInventory { sop_classes: classes, instances: instances.len() })
 }
 
 pub(super) async fn find(

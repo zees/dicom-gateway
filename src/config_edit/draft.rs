@@ -54,6 +54,8 @@ pub struct ScpEdit {
     /// One UID per line (commas and spaces also separate); empty = key absent.
     pub extra_sop_classes: String,
     pub accept_unknown_sop_classes: bool,
+    /// Parallel C-STORE associations per C-MOVE (`cmove_associations`).
+    pub cmove_associations: String,
 }
 
 #[derive(Default)]
@@ -166,6 +168,8 @@ pub struct MoveDestEdit {
     pub tls_ca_cert: String,
     pub tls_client_cert: String,
     pub tls_client_key: String,
+    /// Parallel C-STORE associations; empty = key absent, i.e. `cmove_associations`.
+    pub max_associations: String,
 }
 
 /// The browser administration UI.
@@ -360,6 +364,7 @@ impl ConfigDraft {
         self.scp.idle_timeout_secs = cfg.frontend.scp.idle_timeout_secs.to_string();
         self.scp.extra_sop_classes = cfg.frontend.scp.extra_sop_classes.join("\n");
         self.scp.accept_unknown_sop_classes = cfg.frontend.scp.accept_unknown_sop_classes;
+        self.scp.cmove_associations = cfg.frontend.scp.cmove_associations.to_string();
 
         // Frontend
         self.frontend.mode = match cfg.frontend.mode {
@@ -553,6 +558,7 @@ impl ConfigDraft {
             tls_ca_cert: m.tls_ca_cert.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
             tls_client_cert: m.tls_client_cert.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
             tls_client_key: m.tls_client_key.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
+            max_associations: m.max_associations.map(|n| n.to_string()).unwrap_or_default(),
         }).collect();
 
         // Log
@@ -627,6 +633,9 @@ impl ConfigDraft {
                     set_value(st, "accept_unknown_sop_classes", true);
                 } else {
                     st.remove("accept_unknown_sop_classes");
+                }
+                if let Ok(n) = self.scp.cmove_associations.trim().parse::<i64>() {
+                    set_value(st, "cmove_associations", n);
                 }
             }
 
@@ -821,6 +830,7 @@ impl ConfigDraft {
                 set_optional_str(&mut t, "tls_ca_cert", &dest.tls_ca_cert);
                 set_optional_str(&mut t, "tls_client_cert", &dest.tls_client_cert);
                 set_optional_str(&mut t, "tls_client_key", &dest.tls_client_key);
+                set_optional_int(&mut t, "max_associations", &dest.max_associations);
                 arr.push(t);
             }
             doc["move_destinations"] = Item::ArrayOfTables(arr);
@@ -1295,6 +1305,27 @@ note = "keep me"
         let out = written(&mut draft, &out);
         assert!(!out.contains("extra_sop_classes"), "{out}");
         assert!(!out.contains("accept_unknown_sop_classes"), "{out}");
+    }
+
+    #[test]
+    fn cmove_associations_round_trip_and_a_blank_override_writes_no_key() {
+        let mut draft = draft_of(SAMPLE);
+        assert_eq!(draft.scp.cmove_associations, "5");
+        draft.scp.cmove_associations = "3".to_string();
+        draft.move_destinations = vec![
+            MoveDestEdit { ae_title: "WS".into(), host: "h".into(), port: "104".into(),
+                           max_associations: "8".into(), ..Default::default() },
+            MoveDestEdit { ae_title: "OTHER".into(), host: "h".into(), port: "105".into(),
+                           ..Default::default() },
+        ];
+        let out = written(&mut draft, SAMPLE);
+        assert!(out.contains("cmove_associations = 3"), "{out}");
+        assert_eq!(out.matches("max_associations = 8").count(), 1, "{out}");
+
+        let reread = draft_of(&out);
+        assert_eq!(reread.scp.cmove_associations, "3");
+        assert_eq!(reread.move_destinations[0].max_associations, "8");
+        assert_eq!(reread.move_destinations[1].max_associations, "");
     }
 
     /// Enabling authentication without a key mints one — and the draft has to

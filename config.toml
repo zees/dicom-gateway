@@ -19,6 +19,10 @@ max_associations = 200
 # gateway does not implement are then refused per request (status 0122H, or an
 # A-ABORT for DIMSE-N) instead of at negotiation.
 #accept_unknown_sop_classes = false
+# Parallel C-STORE associations a C-MOVE opens to its destination. Extra ones
+# open only while instances queue up. A move destination may override it with
+# max_associations.
+#cmove_associations = 5
 
 [frontend.dicomweb]
 bind_addr = "0.0.0.0:5136"
@@ -54,6 +58,8 @@ accept_any_aet = false
 # ae_title = "WORKSTATION"
 # host = "192.168.1.20"
 # port = 11112
+# Parallel C-STORE associations (default: [frontend.scp] cmove_associations):
+# max_associations = 1
 # Optional DICOM-TLS (presence of tls_server_name enables TLS):
 # tls_server_name = "workstation.example.org"
 # tls_ca_cert    = "/etc/dicom-gateway/ca.pem"

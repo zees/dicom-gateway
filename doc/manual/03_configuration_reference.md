@@ -39,6 +39,7 @@ Used when `frontend.mode = "dimse"` or `"both"`.
 | `idle_timeout_secs` | integer | `300` | Close an association after this long with no inbound data. Only counts time spent waiting for the peer, so active transfers are never cut off. `0` disables the timeout. |
 | `extra_sop_classes` | array of strings | `[]` | Abstract syntaxes to accept on top of the built-in Storage, Query/Retrieve and Verification SOP Classes — typically private (vendor) storage SOP Class UIDs. The accepted set also limits what a C-GET requester can retrieve: an instance whose class the gateway refused on that association fails as a sub-operation. |
 | `accept_unknown_sop_classes` | bool | `false` | Accept every abstract syntax a peer proposes, listed or not. For sites that do not know their vendor UIDs in advance. Services the gateway does not implement are then refused per request instead of at negotiation: a C-FIND, C-GET or C-MOVE on an unsupported information model (e.g. Modality Worklist) gets status `0122H`, and a DIMSE-N request (MPPS, Storage Commitment) aborts the association. Each class accepted this way is logged at `info` ("Accepted unlisted abstract syntax …") so it can be moved into `extra_sop_classes`. |
+| `cmove_associations` | integer | `5` | Most C-STORE associations a C-MOVE opens to its destination at once, for every destination including `RET<port>` auto-routing. The first opens with the first instance; another opens only while instances wait for a free association, so a small move still uses one. A destination that refuses an extra association gets the rest of the move over the associations it accepted; the gateway logs this once per destination at `info`. `[[move_destinations]] max_associations` overrides it per destination. `0` behaves as `1`. |
 
 ## `[frontend.dicomweb]` — DICOMWeb HTTP frontend
 
@@ -140,12 +141,14 @@ C-MOVE is only supported on the DIMSE SCP frontend. When a C-MOVE-RQ arrives, th
 | `tls_ca_cert` | path | Custom CA certificate (default: OS trust store) |
 | `tls_client_cert` | path | Client certificate for mutual TLS |
 | `tls_client_key` | path | Private key for the client certificate |
+| `max_associations` | integer | Most C-STORE associations to this destination at once; overrides `[frontend.scp] cmove_associations` (default `5`). Set `1` for a destination that should get one association per move. |
 
 ```toml
 [[move_destinations]]
 ae_title = "WORKSTATION"   # matched against MoveDestination in C-MOVE-RQ
 host    = "192.168.1.20"
 port    = 11112
+# max_associations = 1     # default: [frontend.scp] cmove_associations
 
 # Optional — presence of tls_server_name enables DICOM-TLS for this destination
 # tls_server_name  = "workstation.example.org"

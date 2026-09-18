@@ -26,6 +26,7 @@ async fn start_test_server(
         store_calls: Arc::clone(&store_calls),
         retrieve_stream: Arc::new(Mutex::new(None)),
         retrieve_options: Default::default(),
+        inventory: None,
     };
     let (base_url, handle) = start_server_with(backend).await;
     (base_url, handle, store_calls)
@@ -46,6 +47,7 @@ fn failing_backend(first: Option<anyhow::Result<InstanceData>>) -> Backend {
         store_calls: Arc::new(Mutex::new(vec![])),
         retrieve_stream: Arc::new(Mutex::new(stream)),
         retrieve_options: Default::default(),
+        inventory: None,
     }
 }
 
@@ -655,6 +657,7 @@ async fn wado_streams_first_part_before_backend_completes() {
         store_calls,
         retrieve_stream: Arc::new(Mutex::new(Some(rx))),
         retrieve_options: Default::default(),
+        inventory: None,
     };
     let gateway = GatewayState::new(GatewayConfig {
         config_name: "test".to_string(),
@@ -1209,6 +1212,7 @@ async fn start_limited_server(
         store_calls: Arc::new(Mutex::new(Vec::new())),
         retrieve_stream: Arc::new(Mutex::new(None)),
         retrieve_options: Default::default(),
+        inventory: None,
     };
     let gateway = GatewayState::new(GatewayConfig {
         config_name: "test".to_string(),

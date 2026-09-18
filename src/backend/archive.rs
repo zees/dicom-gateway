@@ -29,7 +29,7 @@ use crate::{
     perf::ArchivePhases,
 };
 
-use super::{FindQuery, InstanceData, InstanceId};
+use super::{FindQuery, InstanceData, InstanceId, ScopeInventory};
 
 pub(super) async fn echo(store: &Arc<ArchiveStore>) -> Result<()> {
     let store = Arc::clone(store);
@@ -150,13 +150,13 @@ fn read_instance(si: StoredInstance, timing: &ArchivePhases) -> Result<InstanceD
         })
 }
 
-/// Distinct SOP Class UIDs within a retrieve scope, answered from the
-/// SQLite index — the archive is the one backend that knows the stored
-/// classes exactly.
+/// Distinct SOP Class UIDs and the instance count within a retrieve scope,
+/// answered from the SQLite index — the archive is the one backend that
+/// knows the stored classes exactly.
 pub(super) async fn list_sop_classes(
     store: &Arc<ArchiveStore>,
     id: &InstanceId,
-) -> Result<Vec<String>> {
+) -> Result<ScopeInventory> {
     use crate::archive::ScopeColumn;
     let store = Arc::clone(store);
     let (column, uid) = match id {
@@ -166,9 +166,13 @@ pub(super) async fn list_sop_classes(
     };
     let phases = ArchivePhases::current();
     let timing = phases.clone();
-    phases
+    let counts = phases
         .spawn_blocking(move || timing.db(|| store.list_sop_classes(column, &uid)))
-        .await?
+        .await??;
+    Ok(ScopeInventory {
+        instances: counts.iter().map(|(_, n)| n).sum(),
+        sop_classes: counts.into_iter().map(|(class, _)| class).collect(),
+    })
 }
 
 /// Delete every instance in scope (non-standard DICOMWeb extension); returns

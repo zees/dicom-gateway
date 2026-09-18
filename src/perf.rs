@@ -267,6 +267,8 @@ struct MeterInner {
     db_open: OpenSpans,
     file_open: OpenSpans,
     queue_open: OpenSpans,
+    /// Deliveries in progress — see [`OpMeter::delivery`].
+    delivery_open: OpenDeliveries,
     /// Reads of file-backed instances made while they were being sent — also
     /// in `file_us` and `backend_us`, and taken out of the delivery around them.
     streamed_us: AtomicU64,
@@ -346,6 +348,7 @@ impl OpMeter {
             db_open: OpenSpans::default(),
             file_open: OpenSpans::default(),
             queue_open: OpenSpans::default(),
+            delivery_open: OpenDeliveries::default(),
             streamed_us: AtomicU64::new(0),
             handoff_at: AtomicU64::new(UNSET),
             resumed_at: AtomicU64::new(0),
@@ -438,27 +441,40 @@ impl OpMeter {
     /// Run blocking `f`, counting it as delivery time — less the reads of a
     /// file-backed instance it made while sending, which
     /// [`ArchivePhases::streamed_read`] counts as backend time instead.
+    ///
+    /// Deliveries running at once — a C-MOVE sending over several
+    /// associations — count the wall time they cover, not the sum of their
+    /// durations, as the archive phases do (see [`Self::open_span`]).
     pub fn delivery<T>(&self, f: impl FnOnce() -> T) -> T {
-        let (t, streamed) = (Instant::now(), self.0.streamed_us.load(Ordering::Relaxed));
-        let out = f();
-        self.add_delivery_since(t, streamed);
-        out
+        let _span = self.open_delivery();
+        f()
     }
 
     /// Await `fut`, counting the wait as delivery time, less streamed reads as
     /// in [`Self::delivery`].
     pub async fn delivery_async<F: Future>(&self, fut: F) -> F::Output {
-        let (t, streamed) = (Instant::now(), self.0.streamed_us.load(Ordering::Relaxed));
-        let out = fut.await;
-        self.add_delivery_since(t, streamed);
-        out
+        let _span = self.open_delivery();
+        fut.await
     }
 
-    fn add_delivery_since(&self, t: Instant, streamed_before: u64) {
-        let read = self.0.streamed_us.load(Ordering::Relaxed).saturating_sub(streamed_before);
-        self.0
-            .delivery_us
-            .fetch_add(micros(t.elapsed()).saturating_sub(read), Ordering::Relaxed);
+    fn open_delivery(&self) -> DeliverySpan<'_> {
+        let mut open = self.0.delivery_open.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if open.0 == 0 {
+            open.1 = micros(self.elapsed());
+            open.2 = self.0.streamed_us.load(Ordering::Relaxed);
+        }
+        open.0 += 1;
+        DeliverySpan(self)
+    }
+
+    fn close_delivery(&self) {
+        let mut open = self.0.delivery_open.0.lock().unwrap_or_else(PoisonError::into_inner);
+        open.0 -= 1;
+        if open.0 == 0 {
+            let covered = micros(self.elapsed()).saturating_sub(open.1);
+            let read = self.0.streamed_us.load(Ordering::Relaxed).saturating_sub(open.2);
+            self.0.delivery_us.fetch_add(covered.saturating_sub(read), Ordering::Relaxed);
+        }
     }
 
     /// The response was cut short after its status had gone out — a WADO-RS
@@ -571,6 +587,20 @@ struct Span {
 impl Drop for Span {
     fn drop(&mut self) {
         self.meter.close_span(self.phase);
+    }
+}
+
+/// Deliveries open right now, when the first of them opened (in microseconds
+/// on the meter's clock), and the streamed reads counted by then.
+#[derive(Default)]
+struct OpenDeliveries(Mutex<(u32, u64, u64)>);
+
+/// An open delivery — see [`OpMeter::delivery`].
+struct DeliverySpan<'a>(&'a OpMeter);
+
+impl Drop for DeliverySpan<'_> {
+    fn drop(&mut self) {
+        self.0.close_delivery();
     }
 }
 
@@ -1490,6 +1520,32 @@ mod tests {
         phases.file(|| std::thread::sleep(Duration::from_millis(40)));
         let sequential = meter.0.file_us.load(Relaxed) - overlapped;
         assert!(sequential >= 80_000, "reads one after the other add up: {sequential} µs");
+    }
+
+    /// C-STOREs sent over parallel associations count the wall time they
+    /// cover, or a parallel C-MOVE would report more delivery than it took.
+    /// Deliveries one after the other still add up.
+    #[test]
+    fn overlapping_deliveries_count_the_wall_time_they_cover() {
+        use std::sync::atomic::Ordering::Relaxed;
+        use std::time::Duration;
+
+        let meter = super::OpMeter::start();
+        std::thread::scope(|s| {
+            for _ in 0..2 {
+                s.spawn(|| meter.delivery(|| std::thread::sleep(Duration::from_millis(60))));
+            }
+        });
+        let overlapped = meter.0.delivery_us.load(Relaxed);
+        assert!(
+            (60_000..110_000).contains(&overlapped),
+            "two overlapping 60 ms deliveries cover ~60 ms, not 120: {overlapped} µs"
+        );
+
+        meter.delivery(|| std::thread::sleep(Duration::from_millis(30)));
+        meter.delivery(|| std::thread::sleep(Duration::from_millis(30)));
+        let sequential = meter.0.delivery_us.load(Relaxed) - overlapped;
+        assert!(sequential >= 60_000, "deliveries one after the other add up: {sequential} µs");
     }
 
     use super::*;

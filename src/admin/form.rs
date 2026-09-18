@@ -315,6 +315,8 @@ pub fn sections(d: &ConfigDraft) -> Vec<Section> {
                 boolean("scp.accept_unknown_sop_classes", "Accept unknown SOP classes",
                     d.scp.accept_unknown_sop_classes,
                     "accept every proposed abstract syntax; unsupported services are refused per request"),
+                number("scp.cmove_associations", "C-MOVE associations", &d.scp.cmove_associations,
+                    "parallel C-STORE associations per C-MOVE; a destination may override it"),
             ],
         },
         Section {
@@ -538,6 +540,7 @@ pub fn apply(d: &mut ConfigDraft, form: &HashMap<String, String>) {
     text_field!("scp.idle_timeout_secs" => scp.idle_timeout_secs);
     text_field!("scp.extra_sop_classes" => scp.extra_sop_classes);
     d.scp.accept_unknown_sop_classes = b("scp.accept_unknown_sop_classes");
+    text_field!("scp.cmove_associations" => scp.cmove_associations);
 
     text_field!("frontend.bind_addr" => frontend.bind_addr);
     text_field!("frontend.path" => frontend.path);
@@ -687,6 +690,7 @@ fn apply_move_destinations(d: &mut ConfigDraft, form: &HashMap<String, String>) 
             "tls_ca_cert",
             "tls_client_cert",
             "tls_client_key",
+            "max_associations",
         ],
     ) else {
         return;
@@ -694,7 +698,7 @@ fn apply_move_destinations(d: &mut ConfigDraft, form: &HashMap<String, String>) 
     d.move_destinations = rows
         .into_iter()
         .map(
-            |[ae_title, host, port, tls_server_name, tls_ca_cert, tls_client_cert, tls_client_key]| {
+            |[ae_title, host, port, tls_server_name, tls_ca_cert, tls_client_cert, tls_client_key, max_associations]| {
                 MoveDestEdit {
                     ae_title,
                     host,
@@ -703,6 +707,7 @@ fn apply_move_destinations(d: &mut ConfigDraft, form: &HashMap<String, String>) 
                     tls_ca_cert,
                     tls_client_cert,
                     tls_client_key,
+                    max_associations,
                 }
             },
         )
@@ -1205,6 +1210,7 @@ mod move_dest_tests {
         form.insert(row(0, "host"), "10.0.0.5".to_string());
         form.insert(row(0, "port"), "11112".to_string());
         form.insert(row(0, "tls_ca_cert"), "/etc/gw/ca.pem".to_string());
+        form.insert(row(0, "max_associations"), "3".to_string());
         form.insert(row(1, "ae_title"), "VIEWER".to_string());
 
         let mut d = ConfigDraft::new();
@@ -1217,7 +1223,9 @@ mod move_dest_tests {
         assert_eq!(first.port, "11112");
         assert_eq!(first.tls_ca_cert, "/etc/gw/ca.pem");
         assert_eq!(first.tls_client_key, "");
+        assert_eq!(first.max_associations, "3");
         assert_eq!(d.move_destinations[1].ae_title, "VIEWER");
+        assert_eq!(d.move_destinations[1].max_associations, "");
     }
 
     #[test]
