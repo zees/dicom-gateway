@@ -267,6 +267,8 @@ button:hover { border-color: var(--accent); }
 
 .grid tbody tr:last-child td { border-bottom: none; }
 
+#assoc-table tr.closed td { color: var(--muted); }
+
 .grid td.empty, .grid tr.empty td {
   color: var(--muted);
   font-family: inherit;

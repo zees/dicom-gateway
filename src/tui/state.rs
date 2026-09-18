@@ -16,7 +16,7 @@ use std::{
         atomic::{AtomicU32, AtomicU64, Ordering},
         Arc, Mutex, OnceLock,
     },
-    time::{Instant, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 use crate::{archive::ArchiveStore, backend::LearnedClasses, perf::PerfRecorder};
@@ -54,7 +54,27 @@ pub struct ScpAssocEntry {
     pub peer_addr: String,
     pub peer_aet:  String,
     pub op:        ScpOp,
+    /// The most recent operation other than `Idle` — what a closed
+    /// association is listed with.
+    pub last_op:   ScpOp,
     pub started:   Instant,
+}
+
+/// How long a closed association stays listed. Most last well under a second,
+/// far too short to ever be seen in a list of open ones.
+pub const CLOSED_ASSOC_RETENTION: Duration = Duration::from_secs(5 * 60);
+
+/// Caps the closed list under a burst of associations.
+const MAX_CLOSED_ASSOCS: usize = 500;
+
+#[derive(Clone, Debug)]
+pub struct ClosedScpAssoc {
+    pub id:        u64,
+    pub peer_addr: String,
+    pub peer_aet:  String,
+    pub last_op:   ScpOp,
+    pub duration:  Duration,
+    pub closed:    Instant,
 }
 
 // ── Transfer history entries ──────────────────────────────────────────────────
@@ -181,6 +201,9 @@ pub struct SubscriptionEvent {
 pub struct GatewayState {
     pub cfg:               GatewayConfig,
     pub scp_assocs:        Mutex<Vec<ScpAssocEntry>>,
+    /// Recently closed inbound associations, oldest first, kept for
+    /// [`CLOSED_ASSOC_RETENTION`].
+    pub closed_scp_assocs: Mutex<VecDeque<ClosedScpAssoc>>,
     pub http_active:       AtomicU32,
     pub scu_active:        AtomicU32,
     pub dw_backend_active: AtomicU32,
@@ -210,6 +233,7 @@ impl GatewayState {
         Arc::new(Self {
             cfg,
             scp_assocs:        Mutex::new(Vec::new()),
+            closed_scp_assocs: Mutex::new(VecDeque::new()),
             http_active:       AtomicU32::new(0),
             scu_active:        AtomicU32::new(0),
             dw_backend_active: AtomicU32::new(0),
@@ -302,6 +326,7 @@ impl GatewayState {
                 peer_addr,
                 peer_aet: String::new(),
                 op: ScpOp::Idle,
+                last_op: ScpOp::Idle,
                 started: Instant::now(),
             });
         ScpAssocGuard { state: Arc::clone(self), id }
@@ -351,6 +376,9 @@ impl ScpAssocGuard {
     pub fn set_op(&self, op: ScpOp) {
         if let Ok(mut g) = self.state.scp_assocs.lock()
             && let Some(e) = g.iter_mut().find(|e| e.id == self.id) {
+                if op != ScpOp::Idle {
+                    e.last_op = op.clone();
+                }
                 e.op = op;
             }
     }
@@ -358,8 +386,38 @@ impl ScpAssocGuard {
 
 impl Drop for ScpAssocGuard {
     fn drop(&mut self) {
-        if let Ok(mut g) = self.state.scp_assocs.lock() {
-            g.retain(|e| e.id != self.id);
+        let entry = {
+            let mut g = self.state.scp_assocs.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(pos) = g.iter().position(|e| e.id == self.id) else { return };
+            g.remove(pos)
+        };
+        let now = Instant::now();
+        let mut closed = self
+            .state
+            .closed_scp_assocs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        prune_closed(&mut closed, now);
+        if closed.len() >= MAX_CLOSED_ASSOCS {
+            closed.pop_front();
         }
+        closed.push_back(ClosedScpAssoc {
+            id: entry.id,
+            peer_addr: entry.peer_addr,
+            peer_aet: entry.peer_aet,
+            last_op: entry.last_op,
+            duration: now.saturating_duration_since(entry.started),
+            closed: now,
+        });
+    }
+}
+
+/// Drops closed associations older than [`CLOSED_ASSOC_RETENTION`].
+pub fn prune_closed(closed: &mut VecDeque<ClosedScpAssoc>, now: Instant) {
+    while closed
+        .front()
+        .is_some_and(|c| now.saturating_duration_since(c.closed) > CLOSED_ASSOC_RETENTION)
+    {
+        closed.pop_front();
     }
 }

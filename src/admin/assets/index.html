@@ -89,12 +89,13 @@
 
   <!-- ── Associations ─────────────────────────────────────────────────── -->
   <section class="panel" role="tabpanel" data-panel="Associations" hidden>
-    <h2>Open associations <span class="count" id="assoc-count">0</span></h2>
+    <h2>Associations <span class="count" id="assoc-count">0</span></h2>
+    <p class="note">Inbound DIMSE associations. Closed ones stay listed for 5 minutes.</p>
     <table class="grid" id="assoc-table">
       <thead>
-        <tr><th>Peer AE</th><th>Address</th><th>Operation</th><th class="num">Age</th></tr>
+        <tr><th>Peer AE</th><th>Address</th><th>Operation</th><th class="num">Duration</th><th>State</th></tr>
       </thead>
-      <tbody><tr class="empty"><td colspan="4">no open associations</td></tr></tbody>
+      <tbody><tr class="empty"><td colspan="5">no associations in the last 5 minutes</td></tr></tbody>
     </table>
   </section>
 

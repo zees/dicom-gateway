@@ -77,6 +77,20 @@ pub struct ScpAssocDto {
     pub age_ms: u64,
 }
 
+/// An inbound association that has ended, listed for a few minutes after.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClosedScpAssocDto {
+    pub id: u64,
+    pub peer_addr: String,
+    pub peer_aet: String,
+    /// The last operation it carried; `idle` when it carried none.
+    pub op: ScpOpDto,
+    pub duration_ms: u64,
+    /// How long ago it closed, in milliseconds — relative for the same reason
+    /// as [`ScpAssocDto::age_ms`].
+    pub closed_ago_ms: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LogLineDto {
     pub seq: u64,
@@ -158,6 +172,10 @@ pub struct Hello {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Snapshot {
     pub scp_assocs: Vec<ScpAssocDto>,
+    /// Filled only for the admin UI, newest first: the tray and the attach
+    /// TUI poll every second and show open associations only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub closed_scp_assocs: Vec<ClosedScpAssocDto>,
     pub http_active: u32,
     pub scu_active: u32,
     pub dw_backend_active: u32,

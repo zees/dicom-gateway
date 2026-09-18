@@ -616,11 +616,13 @@ async fn api_snapshot(
     State(state): State<AdminState>,
     Query(cursors): Query<Cursors>,
 ) -> Json<Snapshot> {
-    Json(wire::capture(
+    let mut snapshot = wire::capture(
         &state.gateway,
         cursors.since_log_seq,
         cursors.since_xfer_seq,
-    ))
+    );
+    snapshot.closed_scp_assocs = wire::closed_scp_assocs(&state.gateway);
+    Json(snapshot)
 }
 
 /// Cursor state carried across one client's live feed.
@@ -687,7 +689,8 @@ async fn api_events(
             }
         }
 
-        let snapshot = wire::capture(&feed.state.gateway, feed.log_seq, feed.xfer_seq);
+        let mut snapshot = wire::capture(&feed.state.gateway, feed.log_seq, feed.xfer_seq);
+        snapshot.closed_scp_assocs = wire::closed_scp_assocs(&feed.state.gateway);
         feed.log_seq = snapshot.log_seq;
         feed.xfer_seq = snapshot.xfer_seq;
 

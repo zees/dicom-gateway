@@ -394,7 +394,7 @@ function applySnapshot(snap) {
   state.logSeq = snap.log_seq;
   state.xferSeq = snap.xfer_seq;
 
-  renderAssocs(snap.scp_assocs);
+  renderAssocs(snap.scp_assocs, snap.closed_scp_assocs || []);
   setCounter(counters.http, snap.http_active, 'req');
   setCounter(counters.scu, snap.scu_active, 'ops');
   setCounter(counters.dwBackend, snap.dw_backend_active, 'ops');
@@ -409,25 +409,39 @@ function setCounter(node, value, unit) {
 
 // ── Associations ────────────────────────────────────────────────────────────
 
-function renderAssocs(assocs) {
+function renderAssocs(open, closed) {
   const table = document.getElementById('assoc-table');
-  document.getElementById('assoc-count').textContent = assocs.length;
+  document.getElementById('assoc-count').textContent =
+    closed.length ? `${open.length} open · ${closed.length} closed` : open.length;
 
-  if (!assocs.length) {
-    emptyRow(table, 4, 'no open associations');
+  if (!open.length && !closed.length) {
+    emptyRow(table, 5, 'no associations in the last 5 minutes');
     return;
   }
 
   const body = table.tBodies[0];
   clear(body);
-  for (const a of assocs) {
-    const tr = el('tr');
-    tr.appendChild(el('td', null, orDash(a.peer_aet)));
-    tr.appendChild(el('td', null, a.peer_addr));
-    tr.appendChild(el('td', null, opLabel(a.op)));
-    tr.appendChild(el('td', 'num', `${(a.age_ms / 1000).toFixed(1)}s`));
-    body.appendChild(tr);
+  for (const a of open) {
+    body.appendChild(assocRow(a, a.age_ms, 'open', null));
   }
+  for (const a of closed) {
+    body.appendChild(assocRow(a, a.duration_ms, `closed ${formatAgo(a.closed_ago_ms)} ago`, 'closed'));
+  }
+}
+
+function assocRow(a, durationMs, stateText, className) {
+  const tr = el('tr', className);
+  tr.appendChild(el('td', null, orDash(a.peer_aet)));
+  tr.appendChild(el('td', null, a.peer_addr));
+  tr.appendChild(el('td', null, opLabel(a.op)));
+  tr.appendChild(el('td', 'num', `${(durationMs / 1000).toFixed(1)}s`));
+  tr.appendChild(el('td', null, stateText));
+  return tr;
+}
+
+function formatAgo(ms) {
+  const secs = Math.floor(ms / 1000);
+  return secs < 60 ? `${secs}s` : `${Math.floor(secs / 60)}m ${secs % 60}s`;
 }
 
 function opLabel(op) {
