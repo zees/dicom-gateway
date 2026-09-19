@@ -163,15 +163,9 @@ fn fetch_live(config: &std::path::Path) -> Option<Live> {
     let endpoint = observe_socket(config);
     let mut client = Client::connect(&endpoint).ok()?;
     let hello = client.hello().ok()?;
-    let snapshot = client.poll(u64::MAX, u64::MAX).ok()?;
 
     Some(Live {
         pid: hello.pid,
         version: hello.version,
-        scp_assocs: snapshot.scp_assocs.len(),
-        http_active: snapshot.http_active,
-        archive_active: snapshot.archive_active,
-        scu_active: snapshot.scu_active,
-        dw_backend_active: snapshot.dw_backend_active,
     })
 }
