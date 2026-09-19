@@ -1,7 +1,11 @@
 # Plan 23 — DICOMweb backend detail in the Performance tab
 
-> *Status: proposed 2026-09-18 on `improve-gateway-performance`, nothing
-> implemented. Decisions taken with Christof: both parts — a phase split of the
+> *Status: implemented 2026-09-19 on `improve-gateway-performance`, uncommitted;
+> verified live through a scratch DIMSE → DICOMweb relay. Deviations: the
+> parallel path reads each instance inline (`WadoClient::fetch_instance`)
+> instead of through a second reader task; per-kind request counts in the
+> detail dialog come from the fetched rows, so they show only when no row was
+> dropped. Decisions taken with Christof: both parts — a phase split of the
 > backend wait (§2) **and** a per-operation list of the backend's HTTP requests
 > with a per-request-kind summary (§3–§6).*
 

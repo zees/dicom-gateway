@@ -170,7 +170,7 @@ pub(super) async fn api_forget(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::io::{Read, Write};
     use std::net::SocketAddr;
     use std::sync::Arc;
@@ -183,9 +183,9 @@ mod tests {
 
     const PRIVATE: &str = "1.2.826.0.1.3680043.2.1234.5.1";
     const CT: &str = "1.2.840.10008.5.1.4.1.1.2";
-    const OPEN_CSRF: &str = "open-csrf-token";
+    pub(in crate::admin) const OPEN_CSRF: &str = "open-csrf-token";
 
-    fn gateway() -> Arc<GatewayState> {
+    pub(in crate::admin) fn gateway() -> Arc<GatewayState> {
         GatewayState::new(GatewayConfig {
             config_name: "test".to_string(),
             dimse_scp: Some("GW@localhost:11112".to_string()),
@@ -206,7 +206,7 @@ mod tests {
     }
 
     /// Serve the admin router on loopback; returns its address.
-    async fn serve(gateway: Arc<GatewayState>, accounts: Vec<Account>) -> SocketAddr {
+    pub(in crate::admin) async fn serve(gateway: Arc<GatewayState>, accounts: Vec<Account>) -> SocketAddr {
         let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
         let state = AdminState {
             gateway,
@@ -241,7 +241,7 @@ mod tests {
     }
 
     /// One HTTP/1.1 request; returns the status and body.
-    async fn request(addr: SocketAddr, method: &str, path: &str, csrf: Option<&str>, body: &str) -> (u16, String) {
+    pub(in crate::admin) async fn request(addr: SocketAddr, method: &str, path: &str, csrf: Option<&str>, body: &str) -> (u16, String) {
         let mut head = format!(
             "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
             body.len()

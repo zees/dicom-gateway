@@ -33,6 +33,25 @@ fn request_failed(what: &str, e: reqwest::Error) -> anyhow::Error {
     }
 }
 
+/// A failed request in one line for the Performance tab: what kind of failure
+/// and its cause, without the URL `reqwest` puts in its own message — a QIDO-RS
+/// URL can carry a patient's name.
+fn describe(e: &reqwest::Error) -> String {
+    let what = if e.is_timeout() {
+        "timed out"
+    } else if e.is_connect() {
+        "connection failed"
+    } else if e.is_body() || e.is_decode() {
+        "response body failed"
+    } else {
+        "request failed"
+    };
+    match std::error::Error::source(e) {
+        Some(cause) => format!("{what}: {cause}"),
+        None => what.to_string(),
+    }
+}
+
 /// Fail on a non-success response. A server still busy once the retries in
 /// [`retry`] ran out is reported as busy, so the frontend can pass the back-off
 /// on to its own client.

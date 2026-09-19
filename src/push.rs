@@ -487,7 +487,9 @@ async fn push_dimse_streaming(
     // downloads rather than after it. Only the first instance is waited for
     // here — as the metered backend wait; the listing's remainder, if any,
     // is waited for below. An empty retrieve drops the listing unfinished.
-    let mut listing = pin!(maybe_done(list_scopes(backend, matches, level, token)));
+    // Scoped to the meter, so the backend times the listing for this
+    // operation, although it runs beside the metered wait.
+    let mut listing = pin!(maybe_done(meter.scoped(list_scopes(backend, matches, level, token))));
     let first = {
         let mut first = pin!(stream.next(&mut result.failed));
         poll_fn(|cx| {
@@ -1187,6 +1189,102 @@ mod tests {
         assert_eq!(result.failed, 0);
         dest_handle.join().unwrap();
         assert_eq!(*dest_count.lock().unwrap(), 2);
+    }
+
+    /// The SOP-class listing a C-MOVE runs beside its first download is timed
+    /// for the operation, although it is polled outside the metered wait.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_sop_class_listing_is_timed_for_the_move() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        use crate::config::DicomWebConfig;
+        use crate::dicomweb::client::{qido::QidoClient, stow::StowClient, wado::WadoClient};
+        use crate::perf::{OpDone, OpKind, Outcome, PerfRecorder};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/instances"))
+            // Still running when the first instance has arrived.
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_millis(150)).set_body_json(
+                serde_json::json!([{"00080016": {"vr": "UI", "Value": [CT_STORAGE]},
+                                    "00080018": {"vr": "UI", "Value": ["1.2.3.4.1"]}}]),
+            ))
+            .mount(&server)
+            .await;
+        let part = {
+            let meta = dicom_object::FileMetaTableBuilder::new()
+                .media_storage_sop_class_uid(CT_STORAGE)
+                .media_storage_sop_instance_uid("1.2.3.4.1")
+                .transfer_syntax(EXPLICIT_VR_LE)
+                .build()
+                .unwrap();
+            let mut bytes = Vec::new();
+            dicom_object::FileDicomObject::new_empty_with_meta(meta).write_all(&mut bytes).unwrap();
+            bytes
+        };
+        let mut body = b"--b\r\nContent-Type: application/dicom\r\n\r\n".to_vec();
+        body.extend_from_slice(&part);
+        body.extend_from_slice(b"\r\n--b--\r\n");
+        Mock::given(method("GET"))
+            .and(path("/studies/1.2.3"))
+            .respond_with(ResponseTemplate::new(200)
+                .set_body_raw(body, "multipart/related; type=\"application/dicom\"; boundary=b"))
+            .mount(&server)
+            .await;
+
+        let cfg = DicomWebConfig {
+            base_url: server.uri(),
+            use_tls: Some(false),
+            tls_server_name: None,
+            tls_ca_cert: None,
+            tls_client_cert: None,
+            tls_client_key: None,
+            auth_token: None,
+            parallel_retrieve_threshold: None,
+            max_parallel_connections: 4,
+            acquire_timeout_secs: 300,
+        };
+        let http = crate::dicomweb::client::build_http_client(&cfg).unwrap();
+        let backend = Backend::DicomWeb {
+            config: Arc::new(cfg.clone()),
+            qido: Arc::new(QidoClient::with_client(&cfg, http.clone())),
+            wado: Arc::new(WadoClient::with_client(&cfg, http.clone())),
+            stow: Arc::new(StowClient::with_client(&cfg, http.clone())),
+            http,
+            retrieve_pool: crate::limits::FairPool::new(4, cfg.acquire_timeout()),
+            listings: Default::default(),
+        };
+
+        let (dest_port, _, dest_handle) = start_cstore_dest(1);
+        let delivery = PushDelivery::DimseCStore {
+            cfg: dest_cfg(dest_port),
+            gateway: test_gateway(),
+            move_originator: None,
+            dest_aet: "DEST-SCP".to_string(),
+            dest_addr: format!("127.0.0.1:{dest_port}"),
+            associations: 1,
+        };
+        let meter = OpMeter::start();
+        let result = tokio::time::timeout(
+            Duration::from_secs(15),
+            execute_push(&backend, &[study_identifier("1.2.3")], "STUDY", delivery, None, &meter, |_| {}),
+        )
+        .await
+        .expect("delivery hung");
+        assert_eq!(result.completed, 1);
+        dest_handle.join().unwrap();
+
+        let perf = PerfRecorder::new();
+        perf.record_op(&meter, OpDone {
+            kind: OpKind::CMove, outcome: Outcome::Success, status: None, via: "dicomweb", peer: "SCU".into(), assoc_id: None,
+        });
+        let op = perf.report(0, 0, 0).ops.remove(0);
+        let rows = perf.op_requests(op.seq, 0).unwrap().rows;
+        let kinds: Vec<&str> = rows.iter().map(|r| r.kind.as_str()).collect();
+        assert!(kinds.contains(&"qido"), "the listing is timed: {kinds:?}");
+        assert!(kinds.contains(&"wado"), "{kinds:?}");
+        assert!(op.dicomweb.unwrap().server_us >= 140_000, "the listing's wait is server time");
     }
 
     /// An empty retrieve must not open a connection (nothing listens on the

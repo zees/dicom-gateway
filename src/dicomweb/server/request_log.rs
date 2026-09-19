@@ -91,6 +91,12 @@ const QUERY_VALUES: &[&str] = &[
     "_include", "_count", "_format", "_summary", "modality", "study",
 ];
 
+/// Whether a query parameter's value may be shown. Also used for the
+/// DICOMweb backend's requests in the Performance tab.
+pub(crate) fn query_value_shown(name: &str) -> bool {
+    QUERY_VALUES.iter().any(|allowed| allowed.eq_ignore_ascii_case(name))
+}
+
 /// Longest header value kept; `Accept` lists and user agents can run long.
 const MAX_VALUE: usize = 1024;
 
@@ -185,7 +191,7 @@ fn allowed_headers(headers: &HeaderMap, allowed: &[&'static str]) -> Vec<(&'stat
 fn query_params(query: &str) -> Vec<(String, Option<String>)> {
     form_urlencoded::parse(query.as_bytes())
         .map(|(name, value)| {
-            let shown = QUERY_VALUES.iter().any(|allowed| allowed.eq_ignore_ascii_case(&name));
+            let shown = query_value_shown(&name);
             let value = shown.then(|| truncate(value.into_owned()));
             (truncate(name.into_owned()), value)
         })

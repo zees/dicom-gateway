@@ -1245,7 +1245,7 @@ button.primary {
 
 .breakdown-row {
   display: grid;
-  grid-template-columns: 88px minmax(0, 1fr) max-content;
+  grid-template-columns: 112px minmax(0, 1fr) max-content;
   align-items: center;
   gap: 10px;
   font-size: 12px;
@@ -1268,6 +1268,54 @@ button.primary {
 }
 
 .breakdown-value { font-family: var(--mono); text-align: right; }
+
+/* Backend requests of one operation, with a waterfall on its timeline. */
+.detail-requests { display: flex; flex-direction: column; gap: 6px; }
+.detail-requests[hidden] { display: none; }
+.detail-requests h4 { margin: 0; font-size: 12px; font-weight: 600; }
+.detail-requests .perf-note { margin: 0; }
+
+.req-table td { vertical-align: middle; }
+.req-table .num { width: auto; white-space: nowrap; }
+.req-table .wf-col { width: 180px; min-width: 120px; }
+.req-table td.req-path {
+  max-width: 320px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.req-kind { color: var(--muted); }
+.req-url { font-family: var(--mono); font-size: 11px; }
+
+.wf-track {
+  position: relative;
+  height: 8px;
+  border-radius: 2px;
+  background: var(--bg);
+}
+
+/* The surface-coloured edge is the gap between touching segments. */
+.wf-seg {
+  position: absolute;
+  top: 0;
+  height: 100%;
+  min-width: 2px;
+  box-sizing: border-box;
+  border-right: 2px solid var(--surface);
+  border-radius: 2px;
+}
+/* Nothing follows the last segment, so it keeps its colour however thin. */
+.wf-seg:last-child { border-right: 0; min-width: 3px; }
+.wf-queued   { background: var(--muted); opacity: 0.45; }
+.wf-upload   { background: var(--series-fhir); }
+.wf-server   { background: var(--series-dimse); }
+.wf-download { background: var(--series-dicomweb); }
+
+.legend-swatch {
+  width: 12px;
+  height: 8px;
+  border-radius: 2px;
+}
 
 /* ── SOP Classes tab ─────────────────────────────────────────────────── */
 

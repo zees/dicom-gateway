@@ -22,6 +22,7 @@ use dicom_object::InMemDicomObject;
 use tracing::{debug, info};
 
 use crate::config::DicomWebConfig;
+use crate::perf::{BackendRequest, RequestKind};
 
 /// Async QIDO-RS client wrapping [`DicomWebClient`].
 #[derive(Clone)]
@@ -164,6 +165,8 @@ impl QidoClient {
         filters.extend(include_fields.iter().map(|t| {
             ("includefield".to_string(), format!("{:04X}{:04X}", t.group(), t.element()))
         }));
+        let mut request = BackendRequest::current(RequestKind::Qido);
+        request.target("GET", &self.base_url, url, &filters);
         let mut req = self
             .client
             .get(url)
@@ -172,23 +175,34 @@ impl QidoClient {
         if let Some(tok) = token {
             req = req.header(reqwest::header::AUTHORIZATION, format!("Bearer {tok}"));
         }
-        let resp = super::retry::send_retrying(req)
+        let resp = super::retry::send_retrying(req, &mut request)
             .await
             .map_err(|e| super::request_failed("QIDO-RS", e))?;
         super::check_status("QIDO-RS", &resp)?;
 
-        let payload = resp
-            .json::<Vec<serde_json::Value>>()
-            .await
-            .map_err(|e| anyhow!("Invalid QIDO-RS JSON response: {}", e))?;
+        // The body first, then the parse, so the two are timed apart.
+        let body = request.download(resp.bytes()).await.map_err(|e| {
+            request.failed(super::describe(&e));
+            anyhow!("QIDO-RS response body failed: {}", e.without_url())
+        })?;
+        request.received(body.len());
+        request.complete();
 
-        payload
-            .into_iter()
-            .map(|value| {
-                from_value::<InMemDicomObject>(value)
-                    .map_err(|e| anyhow!("Invalid DICOM JSON object: {}", e))
-            })
-            .collect()
+        let decoded = request.decode(|| -> Result<Vec<InMemDicomObject>> {
+            let payload: Vec<serde_json::Value> = serde_json::from_slice(&body)
+                .map_err(|e| anyhow!("Invalid QIDO-RS JSON response: {}", e))?;
+            payload
+                .into_iter()
+                .map(|value| {
+                    from_value::<InMemDicomObject>(value)
+                        .map_err(|e| anyhow!("Invalid DICOM JSON object: {}", e))
+                })
+                .collect()
+        });
+        if let Err(e) = &decoded {
+            request.failed(e);
+        }
+        decoded
     }
 
     // ── Logging helpers ───────────────────────────────────────────────────────

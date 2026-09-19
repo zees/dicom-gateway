@@ -47,7 +47,7 @@ use tracing::{debug, error, info, warn};
 
 use dicom_gateway::{
     observe_client::SubscriptionDto,
-    snapshot::{Hello, PerfReportDto, Snapshot, PROTOCOL_VERSION},
+    snapshot::{Hello, OpRequestsDto, PerfReportDto, Snapshot, PROTOCOL_VERSION},
 };
 
 use super::auth::{self, Account, LoginThrottle, SessionInfo, Sessions};
@@ -292,6 +292,7 @@ pub(super) fn build_router(state: AdminState) -> Router {
         .route("/api/subscriptions", get(api_subscriptions))
         .route("/api/subscriptions/{id}", delete(api_delete_subscription))
         .route("/api/perf", get(api_perf))
+        .route("/api/perf/ops/{seq}/requests", get(api_perf_op_requests))
         .route("/api/perf/reset", post(api_perf_reset))
         .route("/api/perf/recording", post(api_perf_recording))
         .route("/api/sop-classes", get(super::sop_class_routes::api_sop_classes))
@@ -772,6 +773,31 @@ async fn api_perf(
     ))
 }
 
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+struct PerfGeneration {
+    #[serde(default)]
+    generation: u64,
+}
+
+/// The DICOMweb backend requests of one operation, for its detail dialog.
+///
+/// Fetched when the dialog opens rather than carried in the 2 s poll, which
+/// would otherwise repeat up to fifty rows per operation. 404 once the
+/// operation has left the ring or the measurements were reset since
+/// `generation`.
+async fn api_perf_op_requests(
+    State(state): State<AdminState>,
+    Path(seq): Path<u64>,
+    Query(query): Query<PerfGeneration>,
+) -> Result<Json<OpRequestsDto>, StatusCode> {
+    state
+        .gateway
+        .perf
+        .op_requests(seq, query.generation)
+        .map(Json)
+        .ok_or(StatusCode::NOT_FOUND)
+}
+
 /// Discard every measurement, so a benchmark run starts from nothing.
 ///
 /// CSRF-checked by `require_session` like every other POST. Not gated on
@@ -916,5 +942,43 @@ impl IntoResponse for ApiError {
             Json(serde_json::json!({ "error": self.message })),
         )
             .into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::sop_class_routes::tests::{gateway, request, serve, OPEN_CSRF};
+    use crate::perf::{BackendRequest, OpDone, OpKind, OpMeter, Outcome, RequestKind};
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_operations_backend_requests_are_served_until_a_reset() {
+        let gateway = gateway();
+        let meter = OpMeter::start();
+        meter
+            .backend(async {
+                let mut request = BackendRequest::current(RequestKind::Qido);
+                request.target("GET", "http://pacs", "http://pacs/studies", &[]);
+                request.responded(200);
+                request.complete();
+            })
+            .await;
+        gateway.perf.record_op(&meter, OpDone {
+            kind: OpKind::CFind, outcome: Outcome::Success, status: Some(0), via: "dicomweb", peer: "SCU".into(), assoc_id: None,
+        });
+        let addr = serve(gateway, Vec::new()).await;
+
+        let (status, body) = request(addr, "GET", "/api/perf/ops/1/requests?generation=0", None, "").await;
+        assert_eq!(status, 200, "{body}");
+        let rows: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(rows["requests"], 1);
+        assert_eq!(rows["rows"][0]["path"], "/studies");
+        assert_eq!(rows["rows"][0]["label"], "QIDO-RS");
+
+        let (status, _) = request(addr, "GET", "/api/perf/ops/2/requests?generation=0", None, "").await;
+        assert_eq!(status, 404, "no such operation");
+        let (status, _) = request(addr, "POST", "/api/perf/reset", Some(OPEN_CSRF), "").await;
+        assert_eq!(status, 204);
+        let (status, _) = request(addr, "GET", "/api/perf/ops/1/requests?generation=0", None, "").await;
+        assert_eq!(status, 404, "gone after a reset");
     }
 }

@@ -202,6 +202,34 @@
     </table>
     </div>
 
+    <div id="perf-requests" hidden>
+    <h3 class="perf-heading">DICOMweb backend requests</h3>
+    <div class="table-scroll">
+    <table class="grid perf-table" id="perf-request-summary">
+      <thead>
+        <tr>
+          <th>Request</th>
+          <th class="num">Requests</th>
+          <th class="num" title="No response, an error status, or a broken body">Failed</th>
+          <th class="num" title="The body was not read to the end: the operation stopped reading">Aborted</th>
+          <th class="num" title="Answered only after the backend asked, with 503 or 429, for the request to be sent again">Retried</th>
+          <th class="num" title="Half of the answered requests had their response headers within this, from the first attempt">Headers p50</th>
+          <th class="num">Headers p95</th>
+          <th class="num" title="Half of the answered requests were read to the end within this, from the first attempt">p50</th>
+          <th class="num">p95</th>
+          <th class="num">Max</th>
+          <th class="num" title="Megabytes received per second spent waiting for body bytes, per request">MB/s down</th>
+          <th class="num" title="STOW-RS bodies sent">Sent</th>
+        </tr>
+      </thead>
+      <tbody><tr class="empty"><td colspan="12">no requests in this window</td></tr></tbody>
+    </table>
+    </div>
+    <p class="perf-note">Every HTTP request the DICOMweb backend made for an operation,
+      retries included in the one request they repeat. Durations leave out a
+      parallel download's wait for a connection.</p>
+    </div>
+
     <h3 class="perf-heading">Latency over time</h3>
     <div class="perf-legend" id="perf-legend"></div>
     <div class="perf-chart" id="perf-chart">
@@ -361,6 +389,7 @@
     <dl class="fields" id="detail-fields"></dl>
     <div class="breakdown" id="detail-breakdown" hidden></div>
     <div class="detail-contexts" id="detail-contexts" hidden></div>
+    <div class="detail-requests" id="detail-requests" hidden></div>
     <button type="button" id="detail-close">Close</button>
   </div>
 </div>

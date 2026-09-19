@@ -23,7 +23,7 @@
 
 use anyhow::{anyhow, Result};
 use bytes::{Buf, Bytes, BytesMut};
-use futures_util::StreamExt;
+use futures_util::{Stream, StreamExt};
 use memchr::memmem;
 use tokio::sync::mpsc;
 use tracing::info;
@@ -31,6 +31,7 @@ use tracing::info;
 use crate::backend::InstanceData;
 use crate::config::DicomWebConfig;
 use crate::dicomweb::part10::parse_part;
+use crate::perf::{self, BackendRequest, RequestKind};
 
 /// Async WADO-RS client.
 #[derive(Clone)]
@@ -86,21 +87,48 @@ impl WadoClient {
         sop_uid: &str,
         token: Option<&str>,
     ) -> Result<mpsc::Receiver<Result<InstanceData>>> {
-        let url = format!(
-            "{}/studies/{}/series/{}/instances/{}",
-            self.base_url, study_uid, series_uid, sop_uid
-        );
-        self.retrieve_stream(url, token).await
+        self.retrieve_stream(self.instance_url(study_uid, series_uid, sop_uid), token).await
     }
 
-    /// Start a WADO-RS request and spawn a background task that feeds
-    /// instances into the returned channel as multipart boundaries arrive.
-    async fn retrieve_stream(&self, url: String, token: Option<&str>) -> Result<mpsc::Receiver<Result<InstanceData>>> {
+    /// Fetch a single instance and read its response to the end, for a caller
+    /// fetching many at once. `request` was started by the caller, so the row
+    /// includes the wait for a connection.
+    pub async fn fetch_instance(
+        &self,
+        study_uid: &str,
+        series_uid: &str,
+        sop_uid: &str,
+        token: Option<&str>,
+        mut request: BackendRequest,
+    ) -> Result<InstanceData> {
+        let url = self.instance_url(study_uid, series_uid, sop_uid);
+        let mut reader = self.open(&url, token, &mut request).await?;
+        let first = reader.next_part(&mut request).await;
+        // Read the closing delimiter too, so the connection can be reused and
+        // the request counts as read to the end.
+        while let Some(Ok(_)) = reader.next_part(&mut request).await {}
+        match first {
+            Some(part) => parse_part(part?),
+            None => Err(anyhow!("WADO-RS returned no data for instance {sop_uid}")),
+        }
+    }
+
+    fn instance_url(&self, study_uid: &str, series_uid: &str, sop_uid: &str) -> String {
+        format!(
+            "{}/studies/{}/series/{}/instances/{}",
+            self.base_url, study_uid, series_uid, sop_uid
+        )
+    }
+
+    /// Send the request and check its answer; the body is read from the
+    /// returned reader.
+    async fn open(&self, url: &str, token: Option<&str>, request: &mut BackendRequest) -> Result<PartReader> {
         info!(method = "GET", url = %url, "WADO-RS request");
+        request.target("GET", &self.base_url, url, &[]);
 
         let mut req = self
             .client
-            .get(&url)
+            .get(url)
             .header(
                 reqwest::header::ACCEPT,
                 "multipart/related; type=\"application/dicom\"",
@@ -108,7 +136,7 @@ impl WadoClient {
         if let Some(tok) = token {
             req = req.header(reqwest::header::AUTHORIZATION, format!("Bearer {tok}"));
         }
-        let resp = super::retry::send_retrying(req)
+        let resp = super::retry::send_retrying(req, request)
             .await
             .map_err(|e| super::request_failed("WADO-RS", e))?;
         super::check_status("WADO-RS", &resp)?;
@@ -120,11 +148,24 @@ impl WadoClient {
             .unwrap_or("")
             .to_string();
 
-        let boundary = extract_boundary(&content_type)
-            .ok_or_else(|| {
-                anyhow!("No multipart boundary in WADO-RS Content-Type: {}", content_type)
-            })?
-            .to_string();
+        let boundary = extract_boundary(&content_type).ok_or_else(|| {
+            let e = anyhow!("No multipart boundary in WADO-RS Content-Type: {}", content_type);
+            request.failed(&e);
+            e
+        })?;
+
+        Ok(PartReader {
+            stream: Box::pin(resp.bytes_stream()),
+            parser: IncrementalMultipartParser::new(boundary),
+            ended: false,
+        })
+    }
+
+    /// Start a WADO-RS request and spawn a background task that feeds
+    /// instances into the returned channel as multipart boundaries arrive.
+    async fn retrieve_stream(&self, url: String, token: Option<&str>) -> Result<mpsc::Receiver<Result<InstanceData>>> {
+        let mut request = BackendRequest::current(RequestKind::Wado);
+        let mut reader = self.open(&url, token, &mut request).await?;
 
         // Channel depth of 4: the downloader can stay up to 4 instances ahead
         // of the C-STORE sender, hiding download latency behind DIMSE round-trips.
@@ -133,45 +174,76 @@ impl WadoClient {
         // large objects is not held four deep while the consumer sends.
         let budget = crate::backend::ReadAheadBudget::new();
 
-        tokio::spawn(async move {
-            let mut stream = resp.bytes_stream();
-            let mut parser = IncrementalMultipartParser::new(&boundary);
+        // Carries the operation's meter, so the download is timed for it.
+        tokio::spawn(perf::carry(async move {
             let mut count = 0usize;
-
-            while let Some(chunk_result) = stream.next().await {
-                match chunk_result {
-                    Err(e) => {
-                        let _ = tx
-                            .send(Err(anyhow!("WADO-RS stream error: {}", e)))
-                            .await;
-                        return;
+            while let Some(part) = reader.next_part(&mut request).await {
+                let item = match part {
+                    Ok(data) => {
+                        count += 1;
+                        parse_part(budget.admit(data).await)
                     }
-                    Ok(chunk) => {
-                        parser.feed(&chunk);
-                        loop {
-                            match parser.try_extract() {
-                                PartResult::Part(data) => {
-                                    count += 1;
-                                    let data = budget.admit(data).await;
-                                    if tx.send(parse_part(data)).await.is_err() {
-                                        return; // C-GET handler dropped the receiver
-                                    }
-                                }
-                                PartResult::End => {
-                                    info!(url = %url, instances = count, "WADO-RS stream complete");
-                                    return;
-                                }
-                                PartResult::Incomplete => break,
-                            }
-                        }
-                    }
+                    Err(e) => Err(e),
+                };
+                perf::handoff();
+                if tx.send(item).await.is_err() {
+                    return; // C-GET handler dropped the receiver
                 }
             }
-            // HTTP stream ended without a closing delimiter — treat as complete.
             info!(url = %url, instances = count, "WADO-RS stream complete");
-        });
+            // Filed before the channel closes, so the operation it belongs to
+            // has it by the time it sees the end.
+            drop(request);
+            perf::handoff();
+            drop(tx);
+        }));
 
         Ok(rx)
+    }
+}
+
+/// A multipart WADO-RS response body, read one part at a time.
+struct PartReader {
+    stream: std::pin::Pin<Box<dyn Stream<Item = reqwest::Result<Bytes>> + Send>>,
+    parser: IncrementalMultipartParser,
+    ended: bool,
+}
+
+impl PartReader {
+    /// The next part's body; `None` once the closing delimiter — or the end of
+    /// the response — has been read, or after a stream error.
+    async fn next_part(&mut self, request: &mut BackendRequest) -> Option<Result<Bytes>> {
+        loop {
+            if self.ended {
+                return None;
+            }
+            match self.parser.try_extract() {
+                PartResult::Part(data) => return Some(Ok(data)),
+                PartResult::End => {
+                    self.ended = true;
+                    request.complete();
+                    return None;
+                }
+                PartResult::Incomplete => {}
+            }
+            match request.download(self.stream.next()).await {
+                Some(Ok(chunk)) => {
+                    request.received(chunk.len());
+                    self.parser.feed(&chunk);
+                }
+                Some(Err(e)) => {
+                    self.ended = true;
+                    request.failed(super::describe(&e));
+                    return Some(Err(anyhow!("WADO-RS stream error: {}", e.without_url())));
+                }
+                // HTTP stream ended without a closing delimiter — treat as complete.
+                None => {
+                    self.ended = true;
+                    request.complete();
+                    return None;
+                }
+            }
+        }
     }
 }
 

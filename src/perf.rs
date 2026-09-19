@@ -22,7 +22,8 @@
 //! [`GatewayState`]: crate::tui::GatewayState
 
 use std::{
-    collections::{HashMap, VecDeque},
+    cmp::Reverse,
+    collections::{BinaryHeap, HashMap, VecDeque},
     future::Future,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -31,10 +32,13 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use bytes::Bytes;
 use dicom_gateway::snapshot::{
-    AssocRecordDto, AssocStatsDto, AssocSummaryDto, OpRecordDto, OpStatsDto, OpSummaryDto,
-    ArchivePhasesDto, PerfKindDto, PerfReportDto, SopClassCountDto,
+    AssocRecordDto, AssocStatsDto, AssocSummaryDto, ArchivePhasesDto, BackendRequestDto,
+    DicomWebMeansDto, DicomWebPhasesDto, OpRecordDto, OpRequestsDto, OpStatsDto, OpSummaryDto,
+    PerfKindDto, PerfReportDto, RequestStatsDto, RequestSummaryDto, SopClassCountDto,
 };
+use futures_util::{Stream, StreamExt};
 
 use crate::backend::InstanceId;
 
@@ -261,16 +265,15 @@ struct MeterInner {
     bytes: AtomicU64,
     failed: AtomicBool,
     details: Mutex<Details>,
-    /// Archive phases — see [`ArchivePhases`].
-    db_us: AtomicU64,
-    file_us: AtomicU64,
-    queue_us: AtomicU64,
+    /// Per [`Phase`]: the archive's phases (see [`ArchivePhases`]) and the
+    /// DICOMweb backend's (see [`BackendRequest`]).
+    phase_us: [AtomicU64; Phase::COUNT],
+    /// Per [`Phase`]: the spans open right now, of work that may run several
+    /// at once — see [`OpMeter::open_span`].
+    phase_open: [OpenSpans; Phase::COUNT],
+    /// Result ready, waiting for the operation's task to pick it up — see
+    /// [`OpMeter::backend`].
     resume_us: AtomicU64,
-    /// Spans of the three phases above that the archive may run several of at
-    /// once — see [`OpMeter::open_span`].
-    db_open: OpenSpans,
-    file_open: OpenSpans,
-    queue_open: OpenSpans,
     /// Deliveries in progress — see [`OpMeter::delivery`].
     delivery_open: OpenDeliveries,
     /// Reads of file-backed instances made while they were being sent — also
@@ -285,6 +288,17 @@ struct MeterInner {
     /// The archive timed work for this operation, so the phases mean something
     /// even when they are zero.
     phased: AtomicBool,
+    /// DICOMweb backend requests made for this operation — see
+    /// [`BackendRequest`]. Counted whether or not a row is kept.
+    requests: AtomicU64,
+    retries: AtomicU64,
+    bytes_in: AtomicU64,
+    bytes_out: AtomicU64,
+    /// The DICOMweb backend timed a request for this operation: the
+    /// counterpart of `phased`.
+    relayed: AtomicBool,
+    /// Finished requests, for the summary and the detail view.
+    request_log: Mutex<RequestLog>,
 }
 
 /// What an operation was about, for its detail view.
@@ -345,18 +359,20 @@ impl OpMeter {
             bytes: AtomicU64::new(0),
             failed: AtomicBool::new(false),
             details: Mutex::new(Details::default()),
-            db_us: AtomicU64::new(0),
-            file_us: AtomicU64::new(0),
-            queue_us: AtomicU64::new(0),
+            phase_us: std::array::from_fn(|_| AtomicU64::new(0)),
+            phase_open: std::array::from_fn(|_| OpenSpans::default()),
             resume_us: AtomicU64::new(0),
-            db_open: OpenSpans::default(),
-            file_open: OpenSpans::default(),
-            queue_open: OpenSpans::default(),
             delivery_open: OpenDeliveries::default(),
             streamed_us: AtomicU64::new(0),
             handoff_at: AtomicU64::new(UNSET),
             resumed_at: AtomicU64::new(0),
             phased: AtomicBool::new(false),
+            requests: AtomicU64::new(0),
+            retries: AtomicU64::new(0),
+            bytes_in: AtomicU64::new(0),
+            bytes_out: AtomicU64::new(0),
+            relayed: AtomicBool::new(false),
+            request_log: Mutex::new(RequestLog::default()),
         }))
     }
 
@@ -399,6 +415,14 @@ impl OpMeter {
         out
     }
 
+    /// Await `fut` with this meter current, as [`Self::backend`] does, but
+    /// without counting the wait as backend time: for backend work that runs
+    /// beside the operation's metered wait rather than as part of it, such as
+    /// a C-MOVE's SOP-class listing polled alongside its first download.
+    pub async fn scoped<F: Future>(&self, fut: F) -> F::Output {
+        BACKEND_METER.scope(self.clone(), fut).await
+    }
+
     /// Start a span of `phase` work; dropping the returned [`Span`] ends it.
     ///
     /// Only the time during which at least one span of the phase is open is
@@ -406,8 +430,7 @@ impl OpMeter {
     /// in parallel — adds up to the wall time it covers, not to the sum of its
     /// durations, and stays part of the backend wait it overlaps.
     fn open_span(&self, phase: Phase) -> Span {
-        let (spans, _) = self.phase(phase);
-        let mut spans = spans.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut spans = self.0.phase_open[phase as usize].0.lock().unwrap_or_else(PoisonError::into_inner);
         if spans.0 == 0 {
             spans.1 = micros(self.elapsed());
         }
@@ -416,24 +439,30 @@ impl OpMeter {
     }
 
     fn close_span(&self, phase: Phase) {
-        let (spans, total) = self.phase(phase);
-        let mut spans = spans.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut spans = self.0.phase_open[phase as usize].0.lock().unwrap_or_else(PoisonError::into_inner);
         spans.0 -= 1;
         if spans.0 == 0 {
-            total.fetch_add(micros(self.elapsed()).saturating_sub(spans.1), Ordering::Relaxed);
+            self.0.phase_us[phase as usize]
+                .fetch_add(micros(self.elapsed()).saturating_sub(spans.1), Ordering::Relaxed);
         }
     }
 
-    fn phase(&self, phase: Phase) -> (&OpenSpans, &AtomicU64) {
-        match phase {
-            Phase::Db => (&self.0.db_open, &self.0.db_us),
-            Phase::File => (&self.0.file_open, &self.0.file_us),
-            Phase::Queue => (&self.0.queue_open, &self.0.queue_us),
-        }
+    fn phase_total(&self, phase: Phase) -> u64 {
+        self.0.phase_us[phase as usize].load(Ordering::Relaxed)
+    }
+
+    /// A result is about to be passed on — see [`handoff`].
+    fn hand_off(&self) {
+        let _ = self.0.handoff_at.compare_exchange(
+            UNSET,
+            micros(self.elapsed()),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
     }
 
     /// Count the time from `since_us` (on this meter's clock) until now as the
-    /// wait for the awaiting task to pick up an archive result.
+    /// wait for the awaiting task to pick up a backend result.
     fn add_resume(&self, since_us: u64) {
         let now = micros(self.elapsed());
         self.0
@@ -553,6 +582,12 @@ impl OpMeter {
         self.0.bytes.fetch_add(n, Ordering::Relaxed);
     }
 
+    /// Backend requests filed so far and not yet taken by the recorder.
+    #[cfg(test)]
+    pub fn finished_requests(&self) -> usize {
+        self.0.request_log.lock().unwrap_or_else(PoisonError::into_inner).samples.len()
+    }
+
     fn instance_count(&self) -> u64 {
         self.0.instances.load(Ordering::Relaxed)
     }
@@ -569,12 +604,57 @@ tokio::task_local! {
     static BACKEND_METER: OpMeter;
 }
 
-#[derive(Clone, Copy)]
+/// Run `fut` with the meter current now — the one of the backend call being
+/// awaited — current, wherever it is polled: for a task the backend spawns,
+/// which would otherwise lose it. Outside a metered call it runs untimed.
+pub fn carry<F: Future>(fut: F) -> impl Future<Output = F::Output> {
+    let meter = BACKEND_METER.try_with(OpMeter::clone).ok();
+    async move {
+        match meter {
+            Some(meter) => BACKEND_METER.scope(meter, fut).await,
+            None => fut.await,
+        }
+    }
+}
+
+/// A backend task running beside the operation is about to pass a result on:
+/// sent into a channel the operation reads, or that channel closed. The
+/// operation's next backend wait counts from here until it ends as pickup
+/// time. Only the oldest handoff not yet picked up is kept: a result sent
+/// while an earlier one still waits is received without waiting.
+///
+/// Uses the current meter — see [`carry`]; [`ArchivePhases::handoff`] is the
+/// same for the archive's blocking threads, which have none.
+pub fn handoff() {
+    if let Ok(meter) = BACKEND_METER.try_with(OpMeter::clone) {
+        meter.hand_off();
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
+    // The local archive.
     Db,
     File,
     /// A blocking task waiting for a worker thread.
     Queue,
+    // The DICOMweb backend.
+    /// A parallel download waiting for a connection from the retrieve pool.
+    Pool,
+    /// An attempt sent, waiting for the response headers.
+    Server,
+    /// A STOW-RS body being sent.
+    Upload,
+    /// Waiting for the next chunk of a response body.
+    Download,
+    /// A QIDO-RS answer being parsed.
+    Decode,
+    /// Backing off after a 503 or 429.
+    Retry,
+}
+
+impl Phase {
+    const COUNT: usize = Phase::Retry as usize + 1;
 }
 
 /// Spans of one phase open right now, and when the first of them opened (in
@@ -686,12 +766,7 @@ impl ArchivePhases {
     /// an earlier one still waits is received without waiting.
     pub fn handoff(&self) {
         if let Some(meter) = &self.0 {
-            let _ = meter.0.handoff_at.compare_exchange(
-                UNSET,
-                micros(meter.elapsed()),
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            );
+            meter.hand_off();
         }
     }
 
@@ -731,6 +806,493 @@ impl ArchivePhases {
     }
 }
 
+// ── DICOMweb backend requests ─────────────────────────────────────────────────
+
+/// Request rows kept per operation: failed and retried ones first, then the
+/// slowest.
+const MAX_ROWS_PER_OP: usize = 50;
+/// Request rows held across every operation in the ring; beyond it the oldest
+/// operations lose theirs.
+const MAX_HELD_ROWS: usize = 20_000;
+/// Requests of one operation fed into the per-kind summary; beyond it only the
+/// operation's counters grow.
+const MAX_SAMPLES_PER_OP: usize = 20_000;
+/// Longest request path kept for a row.
+const MAX_PATH: usize = 1024;
+/// Longest error text kept for a row.
+const MAX_ERROR: usize = 200;
+
+/// What a request to the DICOMweb backend was for. The declaration order is
+/// the order of the summary table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum RequestKind {
+    Qido,
+    Wado,
+    Stow,
+    Echo,
+}
+
+impl RequestKind {
+    fn id(self) -> &'static str {
+        match self {
+            RequestKind::Qido => "qido",
+            RequestKind::Wado => "wado",
+            RequestKind::Stow => "stow",
+            RequestKind::Echo => "echo",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            RequestKind::Qido => "QIDO-RS",
+            RequestKind::Wado => "WADO-RS",
+            RequestKind::Stow => "STOW-RS",
+            RequestKind::Echo => "Echo",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RequestOutcome {
+    Ok,
+    /// No response, an error status, or a broken body.
+    Failed,
+    /// The body was not read to the end.
+    Aborted,
+}
+
+impl RequestOutcome {
+    fn id(self) -> &'static str {
+        match self {
+            RequestOutcome::Ok => "ok",
+            RequestOutcome::Failed => "failed",
+            RequestOutcome::Aborted => "aborted",
+        }
+    }
+}
+
+/// One finished request as the per-kind summary needs it.
+#[derive(Clone, Copy, Debug)]
+struct RequestSample {
+    kind: RequestKind,
+    outcome: RequestOutcome,
+    retried: bool,
+    /// First attempt sent until the headers of the answer used; `UNSET`
+    /// without one.
+    headers_us: u64,
+    /// First attempt sent (or queued, if never sent) until done.
+    total_us: u64,
+    bytes_in: u64,
+    bytes_out: u64,
+    download_us: u64,
+}
+
+/// One request for the operation's detail view. Times are on the
+/// operation's clock.
+#[derive(Clone, Debug)]
+struct RequestRow {
+    kind: RequestKind,
+    method: &'static str,
+    path: String,
+    status: Option<u16>,
+    error: Option<String>,
+    outcome: RequestOutcome,
+    retries: u32,
+    queued_us: u64,
+    sent_us: Option<u64>,
+    uploaded_us: Option<u64>,
+    headers_us: Option<u64>,
+    done_us: u64,
+    bytes_in: u64,
+    bytes_out: u64,
+}
+
+impl RequestRow {
+    /// Failed and retried requests rank above every clean one, then by how
+    /// long they took from the operation's point of view.
+    fn rank(&self) -> (bool, u64) {
+        (
+            self.outcome != RequestOutcome::Ok || self.retries > 0,
+            self.done_us.saturating_sub(self.queued_us),
+        )
+    }
+
+    fn to_dto(&self) -> BackendRequestDto {
+        BackendRequestDto {
+            kind: self.kind.id().to_string(),
+            label: self.kind.label().to_string(),
+            method: self.method.to_string(),
+            path: self.path.clone(),
+            status: self.status,
+            error: self.error.clone(),
+            outcome: self.outcome.id().to_string(),
+            retries: self.retries,
+            queued_us: self.queued_us,
+            sent_us: self.sent_us,
+            uploaded_us: self.uploaded_us,
+            headers_us: self.headers_us,
+            done_us: self.done_us,
+            bytes_in: self.bytes_in,
+            bytes_out: self.bytes_out,
+        }
+    }
+}
+
+/// A row in the min-heap of the highest-ranked ones.
+struct RankedRow(RequestRow);
+
+impl PartialEq for RankedRow {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.rank() == other.0.rank()
+    }
+}
+
+impl Eq for RankedRow {}
+
+impl PartialOrd for RankedRow {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for RankedRow {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.rank().cmp(&other.0.rank())
+    }
+}
+
+/// The finished requests of one operation in flight.
+#[derive(Default)]
+struct RequestLog {
+    samples: Vec<RequestSample>,
+    /// The highest-ranked rows, lowest on top.
+    rows: BinaryHeap<Reverse<RankedRow>>,
+    rows_dropped: u64,
+}
+
+impl RequestLog {
+    fn add(&mut self, sample: RequestSample, row: RequestRow) {
+        if self.samples.len() < MAX_SAMPLES_PER_OP {
+            self.samples.push(sample);
+        }
+        if self.rows.len() < MAX_ROWS_PER_OP {
+            self.rows.push(Reverse(RankedRow(row)));
+            return;
+        }
+        self.rows_dropped += 1;
+        let beats_lowest = self.rows.peek().is_some_and(|Reverse(low)| row.rank() > low.0.rank());
+        if beats_lowest {
+            self.rows.pop();
+            self.rows.push(Reverse(RankedRow(row)));
+        }
+    }
+}
+
+/// The rows an operation kept, in the order the requests were queued.
+#[derive(Clone, Debug)]
+struct RequestRows {
+    rows: Vec<RequestRow>,
+    rows_dropped: u64,
+}
+
+/// A STOW-RS body on its way out — see [`BackendRequest::upload`].
+struct UploadState {
+    meter: OpMeter,
+    /// The upload span while the body is being sent, then the server span
+    /// once its last byte has been handed over.
+    span: Mutex<Option<Span>>,
+    uploaded_at: AtomicU64,
+    bytes: AtomicU64,
+}
+
+impl UploadState {
+    fn sent(&self, n: usize) {
+        self.bytes.fetch_add(n as u64, Ordering::Relaxed);
+        self.meter.0.bytes_out.fetch_add(n as u64, Ordering::Relaxed);
+    }
+
+    /// The last body byte was handed over: the server has the whole request.
+    fn ended(&self) {
+        let mut span = self.span.lock().unwrap_or_else(PoisonError::into_inner);
+        if span.is_some() {
+            let _ = self.uploaded_at.compare_exchange(
+                UNSET,
+                micros(self.meter.elapsed()),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+            // The upload span closes as the server span opens.
+            *span = Some(self.meter.open_span(Phase::Server));
+        }
+    }
+}
+
+/// The query string as a row shows it: values of parameters outside the
+/// frontend request log's allow-list are left out, so a patient's name in a
+/// QIDO-RS query shows as the parameter name only.
+fn redacted_query(query: &[(String, String)]) -> String {
+    query
+        .iter()
+        .map(|(name, value)| {
+            if crate::dicomweb::server::request_log::query_value_shown(name) {
+                format!("{name}={value}")
+            } else {
+                name.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+fn truncated(mut s: String, max: usize) -> String {
+    if s.len() > max {
+        let mut end = max;
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        s.truncate(end);
+        s.push('…');
+    }
+    s
+}
+
+/// Timing of one HTTP request to the DICOMweb backend — one per request, not
+/// per attempt — for the operation whose backend call is being awaited.
+///
+/// Outside such a call ([`Self::current`] found no meter) every method is a
+/// no-op, and the request runs as it would untimed.
+///
+/// Moved along with the response into whatever reads its body. Dropping it
+/// files the request, so a reader ending on a stream error, a dropped
+/// receiver or a cancelled operation still leaves a row: `aborted` when the
+/// body was not read to the end.
+#[derive(Default)]
+pub struct BackendRequest(Option<Box<Pending>>);
+
+struct Pending {
+    meter: OpMeter,
+    row: RequestRow,
+    download_us: u64,
+    complete: bool,
+    upload: Option<Arc<UploadState>>,
+}
+
+impl BackendRequest {
+    /// A request of `kind` about to be made, queued now.
+    pub fn current(kind: RequestKind) -> Self {
+        let Ok(meter) = BACKEND_METER.try_with(OpMeter::clone) else {
+            return Self(None);
+        };
+        meter.0.relayed.store(true, Ordering::Relaxed);
+        meter.0.requests.fetch_add(1, Ordering::Relaxed);
+        let queued_us = micros(meter.elapsed());
+        Self(Some(Box::new(Pending {
+            meter,
+            row: RequestRow {
+                kind,
+                method: "GET",
+                path: String::new(),
+                status: None,
+                error: None,
+                outcome: RequestOutcome::Aborted,
+                retries: 0,
+                queued_us,
+                sent_us: None,
+                uploaded_us: None,
+                headers_us: None,
+                done_us: queued_us,
+                bytes_in: 0,
+                bytes_out: 0,
+            },
+            download_us: 0,
+            complete: false,
+            upload: None,
+        })))
+    }
+
+    /// What is requested: `url` is shown relative to `base_url`, with the
+    /// `query` parameters redacted.
+    pub fn target(&mut self, method: &'static str, base_url: &str, url: &str, query: &[(String, String)]) {
+        let Some(p) = &mut self.0 else { return };
+        let path = url.strip_prefix(base_url).unwrap_or(url);
+        let mut path = if path.is_empty() { "/".to_string() } else { path.to_string() };
+        if !query.is_empty() {
+            path.push('?');
+            path.push_str(&redacted_query(query));
+        }
+        p.row.method = method;
+        p.row.path = truncated(path, MAX_PATH);
+    }
+
+    fn span(&self, phase: Phase) -> Option<Span> {
+        self.0.as_ref().map(|p| p.meter.open_span(phase))
+    }
+
+    fn now(&self) -> Option<u64> {
+        self.0.as_ref().map(|p| micros(p.meter.elapsed()))
+    }
+
+    /// Await a connection from the retrieve pool.
+    pub async fn pool_wait<F: Future>(&mut self, fut: F) -> F::Output {
+        let _span = self.span(Phase::Pool);
+        fut.await
+    }
+
+    /// Send one attempt, awaiting its response headers.
+    pub async fn attempt<F: Future>(&mut self, fut: F) -> F::Output {
+        if let (Some(now), Some(p)) = (self.now(), &mut self.0) {
+            p.row.sent_us.get_or_insert(now);
+        }
+        let _span = self.span(Phase::Server);
+        fut.await
+    }
+
+    /// Back off before retrying.
+    pub async fn retry_pause<F: Future>(&mut self, fut: F) -> F::Output {
+        if let Some(p) = &mut self.0 {
+            p.row.retries += 1;
+            p.meter.0.retries.fetch_add(1, Ordering::Relaxed);
+        }
+        let _span = self.span(Phase::Retry);
+        fut.await
+    }
+
+    /// Wrap a request body so its bytes are counted and the time until its
+    /// last byte is handed over is timed as upload, the time from then until
+    /// the headers as server. Send the request with [`Self::uploading`].
+    pub fn upload<S, E>(&mut self, body: S) -> impl Stream<Item = Result<Bytes, E>> + Send + 'static
+    where
+        S: Stream<Item = Result<Bytes, E>> + Send + 'static,
+        E: Send + 'static,
+    {
+        let state = self.0.as_mut().map(|p| {
+            let state = Arc::new(UploadState {
+                meter: p.meter.clone(),
+                span: Mutex::new(None),
+                uploaded_at: AtomicU64::new(UNSET),
+                bytes: AtomicU64::new(0),
+            });
+            p.upload = Some(Arc::clone(&state));
+            state
+        });
+        let counted = state.clone();
+        body.inspect(move |item| {
+            if let (Some(state), Ok(chunk)) = (&counted, item) {
+                state.sent(chunk.len());
+            }
+        })
+        .chain(
+            futures_util::stream::once(async move {
+                if let Some(state) = state {
+                    state.ended();
+                }
+            })
+            .filter_map(|()| std::future::ready(None)),
+        )
+    }
+
+    /// Send a request whose body was wrapped with [`Self::upload`], awaiting
+    /// its response headers.
+    pub async fn uploading<F: Future>(&mut self, fut: F) -> F::Output {
+        let now = self.now();
+        let Some(p) = &mut self.0 else { return fut.await };
+        p.row.sent_us.get_or_insert(now.unwrap_or_default());
+        let state = p.upload.clone();
+        if let Some(state) = &state {
+            *state.span.lock().unwrap_or_else(PoisonError::into_inner) = Some(p.meter.open_span(Phase::Upload));
+        }
+        let out = fut.await;
+        if let Some(state) = state {
+            state.span.lock().unwrap_or_else(PoisonError::into_inner).take();
+            let uploaded = state.uploaded_at.load(Ordering::Relaxed);
+            p.row.uploaded_us = (uploaded != UNSET).then_some(uploaded);
+            p.row.bytes_out = state.bytes.load(Ordering::Relaxed);
+        }
+        out
+    }
+
+    /// Response headers arrived with `status`.
+    pub fn responded(&mut self, status: u16) {
+        let now = self.now();
+        if let Some(p) = &mut self.0 {
+            p.row.status = Some(status);
+            p.row.headers_us = now;
+        }
+    }
+
+    /// The request failed: no response, or a broken body. The first reason
+    /// given is kept.
+    pub fn failed(&mut self, error: impl std::fmt::Display) {
+        if let Some(p) = &mut self.0
+            && p.row.error.is_none()
+        {
+            let line = error.to_string().lines().next().unwrap_or_default().to_string();
+            p.row.error = Some(truncated(line, MAX_ERROR));
+        }
+    }
+
+    /// Await response body bytes.
+    pub async fn download<F: Future>(&mut self, fut: F) -> F::Output {
+        let Some(p) = &mut self.0 else { return fut.await };
+        let t = Instant::now();
+        let out = {
+            let _span = p.meter.open_span(Phase::Download);
+            fut.await
+        };
+        p.download_us += micros(t.elapsed());
+        out
+    }
+
+    /// `n` response body bytes received.
+    pub fn received(&mut self, n: usize) {
+        if let Some(p) = &mut self.0 {
+            p.row.bytes_in += n as u64;
+            p.meter.0.bytes_in.fetch_add(n as u64, Ordering::Relaxed);
+        }
+    }
+
+    /// Parse what the request returned.
+    pub fn decode<T>(&self, f: impl FnOnce() -> T) -> T {
+        let _span = self.span(Phase::Decode);
+        f()
+    }
+
+    /// Everything the caller wanted from the response has been read.
+    pub fn complete(&mut self) {
+        if let Some(p) = &mut self.0 {
+            p.complete = true;
+        }
+    }
+}
+
+impl Drop for BackendRequest {
+    fn drop(&mut self) {
+        let Some(mut p) = self.0.take() else { return };
+        let row = &mut p.row;
+        row.done_us = micros(p.meter.elapsed()).max(row.queued_us);
+        row.outcome = if row.error.is_some() || row.status.is_some_and(|s| !(200..300).contains(&s)) {
+            RequestOutcome::Failed
+        } else if p.complete {
+            RequestOutcome::Ok
+        } else {
+            RequestOutcome::Aborted
+        };
+        let from = row.sent_us.unwrap_or(row.queued_us);
+        let sample = RequestSample {
+            kind: row.kind,
+            outcome: row.outcome,
+            retried: row.retries > 0,
+            headers_us: row.headers_us.map_or(UNSET, |h| h.saturating_sub(from)),
+            total_us: row.done_us.saturating_sub(from),
+            bytes_in: row.bytes_in,
+            bytes_out: row.bytes_out,
+            download_us: p.download_us,
+        };
+        let meter = p.meter.clone();
+        meter.0.request_log.lock().unwrap_or_else(PoisonError::into_inner).add(sample, p.row);
+    }
+}
+
 /// How a finished operation is filed.
 pub struct OpDone {
     pub kind: OpKind,
@@ -767,6 +1329,60 @@ struct OpRecord {
     /// `[database, files, thread wait, pickup]` in microseconds, when the
     /// archive timed them.
     archive: Option<[u64; 4]>,
+    /// When the DICOMweb backend timed requests for it.
+    dicomweb: Option<DicomWebTiming>,
+    /// Its backend request rows, until evicted.
+    requests: Option<Box<RequestRows>>,
+    rows_evicted: bool,
+}
+
+/// The DICOMweb backend's phases and counters for one operation.
+#[derive(Clone, Copy, Debug, Default)]
+struct DicomWebTiming {
+    /// In [`Self::PHASES`] order, then pickup.
+    phases_us: [u64; 7],
+    requests: u64,
+    retries: u64,
+    bytes_in: u64,
+    bytes_out: u64,
+}
+
+impl DicomWebTiming {
+    const PHASES: [Phase; 6] =
+        [Phase::Pool, Phase::Server, Phase::Upload, Phase::Download, Phase::Decode, Phase::Retry];
+
+    fn of(meter: &OpMeter) -> Self {
+        let m = &meter.0;
+        let mut phases_us = [0; 7];
+        for (us, phase) in phases_us.iter_mut().zip(Self::PHASES) {
+            *us = meter.phase_total(phase);
+        }
+        phases_us[6] = m.resume_us.load(Ordering::Relaxed);
+        Self {
+            phases_us,
+            requests: m.requests.load(Ordering::Relaxed),
+            retries: m.retries.load(Ordering::Relaxed),
+            bytes_in: m.bytes_in.load(Ordering::Relaxed),
+            bytes_out: m.bytes_out.load(Ordering::Relaxed),
+        }
+    }
+
+    fn to_dto(self) -> DicomWebPhasesDto {
+        let [pool_us, server_us, upload_us, download_us, decode_us, retry_us, resume_us] = self.phases_us;
+        DicomWebPhasesDto {
+            pool_us,
+            server_us,
+            upload_us,
+            download_us,
+            decode_us,
+            retry_us,
+            resume_us,
+            requests: self.requests,
+            retries: self.retries,
+            bytes_in: self.bytes_in,
+            bytes_out: self.bytes_out,
+        }
+    }
 }
 
 impl OpRecord {
@@ -805,6 +1421,9 @@ impl OpRecord {
                 queue_us,
                 resume_us,
             }),
+            dicomweb: self.dicomweb.map(DicomWebTiming::to_dto),
+            request_rows: self.requests.as_ref().map_or(0, |r| r.rows.len() as u32),
+            rows_evicted: self.rows_evicted,
             study_uid: self.details.study_uid.clone(),
             series_uid: self.details.series_uid.clone(),
             sop_instance_uid: self.details.requested_instance.clone().or_else(|| {
@@ -1077,6 +1696,11 @@ struct OpStats {
     sum_resume_us: u64,
     /// Completed operations the archive timed.
     phased_n: u64,
+    /// Summed DICOMweb phases, in [`DicomWebTiming`] order, and requests.
+    sum_dicomweb_us: [u64; 7],
+    sum_requests: u64,
+    /// Completed operations the DICOMweb backend timed.
+    relayed_n: u64,
 }
 
 impl OpStats {
@@ -1110,6 +1734,13 @@ impl OpStats {
             self.sum_resume_us += resume;
             self.phased_n += 1;
         }
+        if let Some(dw) = &r.dicomweb {
+            for (sum, us) in self.sum_dicomweb_us.iter_mut().zip(dw.phases_us) {
+                *sum += us;
+            }
+            self.sum_requests += dw.requests;
+            self.relayed_n += 1;
+        }
     }
 
     fn to_dto(&self) -> OpStatsDto {
@@ -1133,6 +1764,20 @@ impl OpStats {
             mean_file_us: mean(self.sum_file_us, self.phased_n),
             mean_queue_us: mean(self.sum_queue_us, self.phased_n),
             mean_resume_us: mean(self.sum_resume_us, self.phased_n),
+            dicomweb: (self.relayed_n > 0).then(|| {
+                let [pool_us, server_us, upload_us, download_us, decode_us, retry_us, resume_us] =
+                    self.sum_dicomweb_us.map(|sum| sum / self.relayed_n);
+                DicomWebMeansDto {
+                    pool_us,
+                    server_us,
+                    upload_us,
+                    download_us,
+                    decode_us,
+                    retry_us,
+                    resume_us,
+                    requests: self.sum_requests as f64 / self.relayed_n as f64,
+                }
+            }),
             instances: self.instances,
             bytes: self.bytes,
             busy_us: self.sum_us,
@@ -1160,6 +1805,11 @@ impl Merge for OpStats {
         self.sum_queue_us += o.sum_queue_us;
         self.sum_resume_us += o.sum_resume_us;
         self.phased_n += o.phased_n;
+        for (sum, theirs) in self.sum_dicomweb_us.iter_mut().zip(o.sum_dicomweb_us) {
+            *sum += theirs;
+        }
+        self.sum_requests += o.sum_requests;
+        self.relayed_n += o.relayed_n;
         self.instances += o.instances;
         self.bytes += o.bytes;
     }
@@ -1241,6 +1891,82 @@ impl Merge for AssocStats {
     }
 }
 
+/// Per request kind of the DICOMweb backend. Durations cover requests that
+/// were answered and read to the end — whatever their status — measured from
+/// the first attempt, so a parallel download's wait for a connection is the
+/// gateway's, not the backend's, and stays out.
+#[derive(Clone, Default)]
+struct RequestStats {
+    count: u64,
+    failed: u64,
+    aborted: u64,
+    retried: u64,
+    headers: Histogram,
+    total: Histogram,
+    max_headers_us: u64,
+    max_us: u64,
+    bytes_in: u64,
+    bytes_out: u64,
+    download_us: u64,
+}
+
+impl RequestStats {
+    fn add(&mut self, r: &RequestSample) {
+        self.count += 1;
+        match r.outcome {
+            RequestOutcome::Ok => {}
+            RequestOutcome::Failed => self.failed += 1,
+            RequestOutcome::Aborted => self.aborted += 1,
+        }
+        if r.retried {
+            self.retried += 1;
+        }
+        self.bytes_in += r.bytes_in;
+        self.bytes_out += r.bytes_out;
+        self.download_us += r.download_us;
+        if r.headers_us == UNSET || r.outcome == RequestOutcome::Aborted {
+            return;
+        }
+        self.headers.add(r.headers_us);
+        self.max_headers_us = self.max_headers_us.max(r.headers_us);
+        self.total.add(r.total_us);
+        self.max_us = self.max_us.max(r.total_us);
+    }
+
+    fn to_dto(&self) -> RequestStatsDto {
+        RequestStatsDto {
+            count: self.count,
+            failed: self.failed,
+            aborted: self.aborted,
+            retried: self.retried,
+            p50_headers_us: self.headers.quantile(0.50, self.max_headers_us),
+            p95_headers_us: self.headers.quantile(0.95, self.max_headers_us),
+            p50_us: self.total.quantile(0.50, self.max_us),
+            p95_us: self.total.quantile(0.95, self.max_us),
+            max_us: (self.total.n > 0).then_some(self.max_us),
+            bytes_in: self.bytes_in,
+            bytes_out: self.bytes_out,
+            download_us: self.download_us,
+        }
+    }
+}
+
+impl Merge for RequestStats {
+    fn merge(&mut self, o: &Self) {
+        self.count += o.count;
+        self.failed += o.failed;
+        self.aborted += o.aborted;
+        self.retried += o.retried;
+        self.headers.merge(&o.headers);
+        self.total.merge(&o.total);
+        self.max_headers_us = self.max_headers_us.max(o.max_headers_us);
+        self.max_us = self.max_us.max(o.max_us);
+        self.bytes_in += o.bytes_in;
+        self.bytes_out += o.bytes_out;
+        self.download_us += o.download_us;
+    }
+}
+
 /// A cumulative aggregate plus one-minute slots for the recent window.
 #[derive(Default)]
 struct Windowed<T> {
@@ -1296,6 +2022,9 @@ struct Inner {
     /// Kept apart: the gateway's own C-STORE associations say nothing about
     /// how its peers use it.
     out_assoc_stats: Windowed<AssocStats>,
+    request_stats: HashMap<RequestKind, Windowed<RequestStats>>,
+    /// Request rows held by the records in `ops` — see [`MAX_HELD_ROWS`].
+    held_rows: usize,
 }
 
 impl Inner {
@@ -1310,8 +2039,27 @@ impl Inner {
             kinds: HashMap::new(),
             assoc_stats: Windowed::default(),
             out_assoc_stats: Windowed::default(),
+            request_stats: HashMap::new(),
+            held_rows: 0,
         }
     }
+
+    /// Take rows from the oldest operations until at most `MAX_HELD_ROWS`
+    /// are held. Their phases and counters stay.
+    fn evict_rows(&mut self) {
+        let mut ops = self.ops.iter_mut();
+        while self.held_rows > MAX_HELD_ROWS {
+            let Some(op) = ops.next() else { break };
+            if let Some(rows) = op.requests.take() {
+                self.held_rows -= rows.rows.len();
+                op.rows_evicted = true;
+            }
+        }
+    }
+}
+
+fn held(record: &OpRecord) -> usize {
+    record.requests.as_ref().map_or(0, |r| r.rows.len())
 }
 
 /// In-memory store of finished measurements. One short lock per finished
@@ -1383,7 +2131,13 @@ impl PerfRecorder {
         }
         let m = &meter.0;
         let first_us = m.first_us.load(Ordering::Relaxed);
-        let mut record = OpRecord {
+        let log = std::mem::take(&mut *m.request_log.lock().unwrap_or_else(PoisonError::into_inner));
+        let requests = (!log.rows.is_empty()).then(|| {
+            let mut rows: Vec<RequestRow> = log.rows.into_iter().map(|Reverse(RankedRow(row))| row).collect();
+            rows.sort_by_key(|row| row.queued_us);
+            Box::new(RequestRows { rows, rows_dropped: log.rows_dropped })
+        });
+        let record = OpRecord {
             seq: 0,
             kind: done.kind,
             via: done.via,
@@ -1406,17 +2160,20 @@ impl PerfRecorder {
             details: std::mem::take(&mut *meter.details()),
             archive: m.phased.load(Ordering::Relaxed).then(|| {
                 [
-                    m.db_us.load(Ordering::Relaxed),
-                    m.file_us.load(Ordering::Relaxed),
-                    m.queue_us.load(Ordering::Relaxed),
+                    meter.phase_total(Phase::Db),
+                    meter.phase_total(Phase::File),
+                    meter.phase_total(Phase::Queue),
                     m.resume_us.load(Ordering::Relaxed),
                 ]
             }),
+            dicomweb: m.relayed.load(Ordering::Relaxed).then(|| DicomWebTiming::of(meter)),
+            requests,
+            rows_evicted: false,
         };
-        self.push_op(&mut record);
+        self.push_op(record, &log.samples);
     }
 
-    fn push_op(&self, record: &mut OpRecord) {
+    fn push_op(&self, mut record: OpRecord, samples: &[RequestSample]) {
         let minute = self.minute();
         let mut inner = self.lock();
         record.seq = inner.next_op_seq;
@@ -1427,12 +2184,44 @@ impl PerfRecorder {
             stats: Windowed::default(),
         });
         entry.via = record.via;
-        entry.stats.record(minute, |s| s.add(record));
+        entry.stats.record(minute, |s| s.add(&record));
 
-        if inner.ops.len() >= MAX_OPS {
-            inner.ops.pop_front();
+        for sample in samples {
+            inner
+                .request_stats
+                .entry(sample.kind)
+                .or_default()
+                .record(minute, |s| s.add(sample));
         }
-        inner.ops.push_back(record.clone());
+
+        if inner.ops.len() >= MAX_OPS
+            && let Some(old) = inner.ops.pop_front()
+        {
+            inner.held_rows -= held(&old);
+        }
+        inner.held_rows += held(&record);
+        inner.ops.push_back(record);
+        inner.evict_rows();
+    }
+
+    /// The backend request rows of operation `seq`, while it is held and the
+    /// measurements have not been reset since `generation`.
+    pub fn op_requests(&self, seq: u64, generation: u64) -> Option<OpRequestsDto> {
+        let inner = self.lock();
+        if generation != inner.generation {
+            return None;
+        }
+        let op = inner.ops.iter().find(|r| r.seq == seq)?;
+        Some(OpRequestsDto {
+            requests: op.dicomweb.map_or(0, |dw| dw.requests),
+            rows_dropped: op.requests.as_ref().map_or(0, |r| r.rows_dropped),
+            rows_evicted: op.rows_evicted,
+            rows: op
+                .requests
+                .as_ref()
+                .map(|r| r.rows.iter().map(RequestRow::to_dto).collect())
+                .unwrap_or_default(),
+        })
     }
 
     fn record_assoc(&self, mut record: AssocRecord) {
@@ -1504,6 +2293,19 @@ impl PerfRecorder {
                 recent: inner.out_assoc_stats.recent(minute).to_dto(),
                 total: inner.out_assoc_stats.total.to_dto(),
             },
+            request_summary: {
+                let mut kinds: Vec<_> = inner.request_stats.iter().collect();
+                kinds.sort_by_key(|(kind, _)| **kind);
+                kinds
+                    .into_iter()
+                    .map(|(kind, stats)| RequestSummaryDto {
+                        kind: kind.id().to_string(),
+                        label: kind.label().to_string(),
+                        recent: stats.recent(minute).to_dto(),
+                        total: stats.total.to_dto(),
+                    })
+                    .collect()
+            },
             kinds: OpKind::ALL
                 .into_iter()
                 .map(|kind| PerfKindDto {
@@ -1534,7 +2336,7 @@ mod tests {
             phases.streamed_read(|| std::thread::sleep(Duration::from_millis(30)));
             std::thread::sleep(Duration::from_millis(10));
         });
-        let file = meter.0.file_us.load(Relaxed);
+        let file = meter.phase_total(super::Phase::File);
         let backend = meter.0.backend_us.load(Relaxed) - backend_before;
         let delivery = meter.0.delivery_us.load(Relaxed);
         assert!(file >= 30_000 && backend >= 30_000, "file {file} µs, backend {backend} µs");
@@ -1546,7 +2348,6 @@ mod tests {
     /// wait they are part of. Work one after the other still adds up.
     #[tokio::test]
     async fn overlapping_file_work_counts_the_wall_time_it_covers() {
-        use std::sync::atomic::Ordering::Relaxed;
         use std::time::Duration;
 
         let meter = super::OpMeter::start();
@@ -1557,7 +2358,7 @@ mod tests {
                 s.spawn(move || phases.file(|| std::thread::sleep(Duration::from_millis(40))));
             }
         });
-        let overlapped = meter.0.file_us.load(Relaxed);
+        let overlapped = meter.phase_total(super::Phase::File);
         assert!(
             (40_000..120_000).contains(&overlapped),
             "four overlapping 40 ms reads cover ~40 ms, not 160: {overlapped} µs"
@@ -1565,7 +2366,7 @@ mod tests {
 
         phases.file(|| std::thread::sleep(Duration::from_millis(40)));
         phases.file(|| std::thread::sleep(Duration::from_millis(40)));
-        let sequential = meter.0.file_us.load(Relaxed) - overlapped;
+        let sequential = meter.phase_total(super::Phase::File) - overlapped;
         assert!(sequential >= 80_000, "reads one after the other add up: {sequential} µs");
     }
 
@@ -1899,6 +2700,245 @@ mod tests {
         assert_eq!(report.ops.len(), 2, "switched back on until the next restart");
         let echo = report.kinds.iter().find(|k| k.kind == "c_echo").unwrap();
         assert!(echo.recorded && echo.excluded_in_config);
+    }
+
+    // ── DICOMweb backend requests ──────────────────────────────────────────
+
+    /// A request made in `meter`'s backend call, finished by `finish`.
+    async fn request(meter: &OpMeter, kind: RequestKind, finish: impl FnOnce(&mut BackendRequest)) {
+        meter
+            .backend(async {
+                let mut request = BackendRequest::current(kind);
+                request.target("GET", "http://pacs/dicomweb", "http://pacs/dicomweb/studies", &[]);
+                finish(&mut request);
+            })
+            .await;
+    }
+
+    fn ok(request: &mut BackendRequest) {
+        request.responded(200);
+        request.complete();
+    }
+
+    /// Parallel downloads count the wall time they cover once, and stay part
+    /// of the backend wait around them.
+    #[tokio::test]
+    async fn overlapping_requests_count_each_phase_once() {
+        let perf = PerfRecorder::new();
+        let meter = OpMeter::start();
+        meter
+            .backend(async {
+                let download = || async {
+                    let mut request = BackendRequest::current(RequestKind::Wado);
+                    request.attempt(tokio::time::sleep(Duration::from_millis(10))).await;
+                    request.responded(200);
+                    request.download(tokio::time::sleep(Duration::from_millis(60))).await;
+                    request.received(1000);
+                    request.complete();
+                };
+                tokio::join!(download(), download(), download());
+            })
+            .await;
+        perf.record_op(&meter, done(OpKind::CGet, Outcome::Success));
+
+        let op = &perf.report(0, 0, 0).ops[0];
+        let dw = op.dicomweb.as_ref().expect("DICOMweb phases recorded");
+        assert!((60_000..150_000).contains(&dw.download_us), "three overlapping 60 ms downloads: {}", dw.download_us);
+        assert!((10_000..50_000).contains(&dw.server_us), "server {}", dw.server_us);
+        assert_eq!((dw.requests, dw.bytes_in, dw.retries), (3, 3000, 0));
+        assert!(op.backend_us >= dw.download_us + dw.server_us);
+        assert_eq!(op.request_rows, 3);
+        assert!(op.archive.is_none());
+    }
+
+    #[tokio::test]
+    async fn outside_an_operation_nothing_is_timed() {
+        let mut request = BackendRequest::current(RequestKind::Qido);
+        request.target("GET", "http://pacs", "http://pacs/studies", &[]);
+        request.attempt(async {}).await;
+        request.responded(200);
+        request.received(10);
+        request.complete();
+        assert!(request.0.is_none());
+
+        let perf = PerfRecorder::new();
+        let meter = OpMeter::start();
+        meter.backend(async {}).await;
+        perf.record_op(&meter, done(OpKind::CFind, Outcome::Success));
+        let report = perf.report(0, 0, 0);
+        assert!(report.ops[0].dicomweb.is_none());
+        assert!(report.request_summary.is_empty());
+    }
+
+    #[tokio::test]
+    async fn carry_and_scoped_make_the_meter_current_elsewhere() {
+        let perf = PerfRecorder::new();
+        let meter = OpMeter::start();
+        // A task spawned inside the backend call keeps the meter.
+        meter
+            .backend(async {
+                let task = tokio::spawn(carry(async {
+                    let mut request = BackendRequest::current(RequestKind::Wado);
+                    ok(&mut request);
+                }));
+                task.await.unwrap();
+            })
+            .await;
+        // Scoped: timed for the operation, but not backend time.
+        let backend_before = meter.0.backend_us.load(Ordering::Relaxed);
+        meter
+            .scoped(async {
+                let mut request = BackendRequest::current(RequestKind::Qido);
+                request.attempt(tokio::time::sleep(Duration::from_millis(20))).await;
+                ok(&mut request);
+            })
+            .await;
+        assert_eq!(meter.0.backend_us.load(Ordering::Relaxed), backend_before, "scoped adds no backend time");
+        // Outside a metered call a spawned task has nobody to time for.
+        tokio::spawn(carry(async { assert!(BackendRequest::current(RequestKind::Wado).0.is_none()) }))
+            .await
+            .unwrap();
+
+        perf.record_op(&meter, done(OpKind::CMove, Outcome::Success));
+        let op = &perf.report(0, 0, 0).ops[0];
+        let dw = op.dicomweb.as_ref().unwrap();
+        assert_eq!(dw.requests, 2, "the carried request and the scoped one");
+        assert!(dw.server_us >= 20_000, "server {}", dw.server_us);
+    }
+
+    #[tokio::test]
+    async fn rows_keep_failed_and_retried_requests_then_the_slowest() {
+        let perf = PerfRecorder::new();
+        let meter = OpMeter::start();
+        request(&meter, RequestKind::Wado, |r| {
+            r.responded(404);
+        })
+        .await;
+        meter
+            .backend(async {
+                let mut r = BackendRequest::current(RequestKind::Qido);
+                r.retry_pause(async {}).await;
+                ok(&mut r);
+            })
+            .await;
+        // One slow clean request among many fast ones.
+        meter
+            .backend(async {
+                let mut r = BackendRequest::current(RequestKind::Wado);
+                r.download(tokio::time::sleep(Duration::from_millis(20))).await;
+                ok(&mut r);
+            })
+            .await;
+        for _ in 0..(MAX_ROWS_PER_OP + 10) {
+            request(&meter, RequestKind::Wado, ok).await;
+        }
+        request(&meter, RequestKind::Wado, |r| r.responded(200)).await; // body never read
+        perf.record_op(&meter, done(OpKind::CGet, Outcome::Success));
+
+        let op = &perf.report(0, 0, 0).ops[0];
+        assert_eq!(op.dicomweb.as_ref().unwrap().requests, MAX_ROWS_PER_OP as u64 + 14);
+        let rows = perf.op_requests(op.seq, 0).unwrap();
+        assert_eq!(rows.rows.len(), MAX_ROWS_PER_OP);
+        assert_eq!(rows.rows_dropped, 14);
+        let outcomes: Vec<&str> = rows.rows.iter().map(|r| r.outcome.as_str()).collect();
+        assert_eq!(outcomes.iter().filter(|o| **o == "failed").count(), 1);
+        assert_eq!(outcomes.iter().filter(|o| **o == "aborted").count(), 1);
+        assert!(rows.rows.iter().any(|r| r.retries == 1), "the retried request is kept");
+        assert!(
+            rows.rows.iter().any(|r| r.done_us - r.queued_us >= 20_000),
+            "the slowest clean request is kept"
+        );
+        assert!(rows.rows.windows(2).all(|w| w[0].queued_us <= w[1].queued_us), "sorted by start");
+        assert_eq!(rows.rows[0].path, "/studies");
+
+        let summary = &perf.report(0, 0, 0).request_summary;
+        let wado = summary.iter().find(|s| s.kind == "wado").unwrap();
+        assert_eq!((wado.total.count, wado.total.failed, wado.total.aborted), (MAX_ROWS_PER_OP as u64 + 13, 1, 1));
+        let qido = summary.iter().find(|s| s.kind == "qido").unwrap();
+        assert_eq!((qido.total.count, qido.total.retried), (1, 1));
+        assert_eq!(qido.recent.count, 1);
+        assert_eq!(summary[0].kind, "qido", "in declaration order");
+    }
+
+    #[tokio::test]
+    async fn the_row_budget_evicts_the_oldest_operations_first() {
+        let perf = PerfRecorder::new();
+        let ops_per_budget = MAX_HELD_ROWS / MAX_ROWS_PER_OP;
+        for _ in 0..ops_per_budget + 2 {
+            let meter = OpMeter::start();
+            for _ in 0..MAX_ROWS_PER_OP {
+                request(&meter, RequestKind::Wado, ok).await;
+            }
+            perf.record_op(&meter, done(OpKind::CGet, Outcome::Success));
+        }
+        let report = perf.report(0, 0, 0);
+        let evicted: Vec<bool> = report.ops.iter().map(|op| op.rows_evicted).collect();
+        assert_eq!(evicted[..2], [true, true]);
+        assert!(evicted[2..].iter().all(|e| !e));
+        assert_eq!(report.ops[0].request_rows, 0);
+        assert!(report.ops[0].dicomweb.is_some(), "phases and counters stay");
+        let first = perf.op_requests(report.ops[0].seq, 0).unwrap();
+        assert!(first.rows_evicted && first.rows.is_empty());
+        assert_eq!(first.requests, MAX_ROWS_PER_OP as u64);
+        assert_eq!(perf.lock().held_rows, MAX_HELD_ROWS);
+
+        // Operations leaving the ring release their rows.
+        for _ in 0..MAX_OPS {
+            perf.record_op(&OpMeter::start(), done(OpKind::CEcho, Outcome::Success));
+        }
+        assert_eq!(perf.lock().held_rows, 0);
+
+        perf.reset();
+        assert!(perf.op_requests(report.ops[5].seq, 0).is_none(), "gone after a reset");
+        assert!(perf.report(0, 0, 0).request_summary.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_upload_is_timed_apart_from_the_server() {
+        let perf = PerfRecorder::new();
+        let meter = OpMeter::start();
+        meter
+            .backend(async {
+                let mut request = BackendRequest::current(RequestKind::Stow);
+                let chunks = futures_util::stream::iter([
+                    Ok::<Bytes, std::io::Error>(Bytes::from_static(b"12345")),
+                    Ok(Bytes::from_static(b"678")),
+                ])
+                .then(|chunk| async {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    chunk
+                });
+                let mut body = std::pin::pin!(request.upload(chunks));
+                request
+                    .uploading(async {
+                        while body.next().await.is_some() {}
+                        // The server thinking once it has the whole body.
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                    })
+                    .await;
+                ok(&mut request);
+            })
+            .await;
+        perf.record_op(&meter, done(OpKind::CStore, Outcome::Success));
+
+        let op = &perf.report(0, 0, 0).ops[0];
+        let dw = op.dicomweb.as_ref().unwrap();
+        assert!((40_000..70_000).contains(&dw.upload_us), "upload {}", dw.upload_us);
+        assert!((30_000..60_000).contains(&dw.server_us), "server {}", dw.server_us);
+        assert_eq!(dw.bytes_out, 8);
+        let row = &perf.op_requests(op.seq, 0).unwrap().rows[0];
+        assert_eq!(row.bytes_out, 8);
+        assert!(row.uploaded_us.unwrap() < row.headers_us.unwrap());
+    }
+
+    #[test]
+    fn query_values_are_redacted() {
+        let query = [
+            ("00100010".to_string(), "Doe^John".to_string()),
+            ("limit".to_string(), "10".to_string()),
+            ("includefield".to_string(), "00081030".to_string()),
+        ];
+        assert_eq!(redacted_query(&query), "00100010&limit=10&includefield=00081030");
     }
 
     #[test]

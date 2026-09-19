@@ -563,6 +563,10 @@ function resetDetailModal(title, wide) {
   const contexts = document.getElementById('detail-contexts');
   clear(contexts);
   contexts.hidden = true;
+  const requests = document.getElementById('detail-requests');
+  clear(requests);
+  requests.hidden = true;
+  perf.detailSeq = null;
   document.querySelector('#detail .modal-box').classList.toggle('wide', wide);
   const fields = document.getElementById('detail-fields');
   clear(fields);
@@ -1084,6 +1088,8 @@ const perf = {
   loading: false,
   points: [],
   active: null,
+  // The operation whose backend requests the detail dialog is fetching.
+  detailSeq: null,
 };
 
 function protocolLabel(id) {
@@ -1147,15 +1153,46 @@ function numCell(text) {
   return el('td', 'num', text);
 }
 
-/** Backend time, with the archive's database / file / thread-wait / resume split beneath. */
-function backendCell(us, phases) {
+// The DICOMweb backend's phases, in the order a request meets them: field,
+// short name for the table split, name in the breakdown, and what a large one
+// means.
+const DICOMWEB_PHASES = [
+  ['pool_us', 'wait', 'connection wait',
+    'Parallel downloads waiting for a connection from the retrieve pool. A download keeps its connection until its '
+    + 'instance is handed on, so with a large delivery time this is the requester being slower than the downloads; '
+    + 'otherwise max_parallel_connections is too low, or other retrieves hold the pool'],
+  ['upload_us', 'upload', 'upload', 'Sending STOW-RS bodies: bandwidth to the backend'],
+  ['server_us', 'server', 'server',
+    'Request sent, waiting for the response headers: backend processing and network round trip, including setting up a new connection'],
+  ['download_us', 'download', 'download', 'Waiting for response body bytes: bandwidth from the backend'],
+  ['decode_us', 'decode', 'decode', 'Parsing QIDO-RS JSON answers'],
+  ['retry_us', 'retry', 'retry pause', 'Backing off after the backend answered 503 or 429: it is shedding load'],
+  ['resume_us', 'resume', 'resume',
+    'A result was ready; waiting for the request to be scheduled again to pick it up: the gateway is busy'],
+];
+
+const DICOMWEB_TITLE = 'DICOMweb backend, wall time with at least one request in each phase '
+  + '(parallel requests overlap, so the parts can add up to more than the backend time):\n'
+  + DICOMWEB_PHASES.map(([, , name, hint]) => `${name}: ${hint}`).join('\n');
+
+/**
+ * Backend time, with a split beneath: the archive's database / file /
+ * thread-wait / resume, or the DICOMweb backend's non-zero phases.
+ */
+function backendCell(us, archive, dicomweb) {
   const td = numCell(fmtUs(us));
-  if (phases) {
+  if (archive) {
     td.appendChild(el('span', 'phase-split',
-      `db ${fmtUs(phases.db_us)} · file ${fmtUs(phases.file_us)} · wait ${fmtUs(phases.queue_us)}` +
-      ` · resume ${fmtUs(phases.resume_us)}`));
+      `db ${fmtUs(archive.db_us)} · file ${fmtUs(archive.file_us)} · wait ${fmtUs(archive.queue_us)}` +
+      ` · resume ${fmtUs(archive.resume_us)}`));
     td.title = 'Archive: database · file I/O · waiting for a worker thread · '
       + 'result ready, waiting for the request to resume';
+  } else if (dicomweb) {
+    const parts = DICOMWEB_PHASES
+      .filter(([key]) => dicomweb[key] > 0)
+      .map(([key, short]) => `${short} ${fmtUs(dicomweb[key])}`);
+    if (parts.length) td.appendChild(el('span', 'phase-split', parts.join(' · ')));
+    td.title = DICOMWEB_TITLE;
   }
   return td;
 }
@@ -1246,6 +1283,7 @@ function renderPerf() {
   // Associations are not filtered by operation: hiding C-ECHO does not make
   // the associations that carried one any shorter.
   renderAssocSummary(report.assoc_summary[windowKey], report.out_assoc_summary[windowKey], shown('dimse'));
+  renderRequestSummary(report.request_summary || [], windowKey);
 
   const ops = perf.ops.filter(kindShown);
   renderPerfChart(ops);
@@ -1410,7 +1448,7 @@ function renderPerfSummary(rows, windowKey) {
         file_us: st.mean_file_us,
         queue_us: st.mean_queue_us,
         resume_us: st.mean_resume_us,
-      }),
+      }, st.dicomweb),
       numCell(fmtUs(st.mean_gateway_us)),
       numCell(fmtUs(st.mean_delivery_us)),
       numCell(fmtUs(st.mean_first_us)),
@@ -1461,6 +1499,43 @@ function renderAssocSummary(inbound, outbound, dimseShown) {
   }
 }
 
+/**
+ * The DICOMweb backend's requests by kind. Shown once any were recorded; the
+ * protocol and operation filters do not apply — it is the backend's view.
+ */
+function renderRequestSummary(summary, windowKey) {
+  document.getElementById('perf-requests').hidden = !summary.length;
+  if (!summary.length) return;
+  const table = document.getElementById('perf-request-summary');
+  const rows = summary.filter((s) => s[windowKey].count > 0);
+  if (!rows.length) {
+    emptyRow(table, 12, windowKey === 'recent' ? 'no requests in the last 5 minutes' : 'no requests measured yet');
+    return;
+  }
+
+  const body = table.tBodies[0];
+  clear(body);
+  for (const s of rows) {
+    const st = s[windowKey];
+    const tr = el('tr');
+    tr.append(
+      el('td', null, s.label),
+      numCell(st.count),
+      numCell(st.failed || '—'),
+      numCell(st.aborted || '—'),
+      numCell(st.retried || '—'),
+      numCell(fmtUs(st.p50_headers_us)),
+      numCell(fmtUs(st.p95_headers_us)),
+      numCell(fmtUs(st.p50_us)),
+      numCell(fmtUs(st.p95_us)),
+      numCell(fmtUs(st.max_us)),
+      numCell(fmtRate(st.bytes_in, st.download_us, 1e6)),
+      numCell(fmtBytes(st.bytes_out)),
+    );
+    body.appendChild(tr);
+  }
+}
+
 /** Inbound: a peer opened it. Outbound: the gateway opened it to deliver. */
 function directionCell(direction) {
   const outbound = direction === 'out';
@@ -1494,7 +1569,7 @@ function renderPerfOps(ops) {
       peer,
       numCell(fmtUs(op.total_us)),
       numCell(op.receive_us ? fmtUs(op.receive_us) : '—'),
-      backendCell(op.backend_us, op.archive),
+      backendCell(op.backend_us, op.archive, op.dicomweb),
       numCell(fmtUs(op.gateway_us)),
       numCell(fmtUs(op.delivery_us)),
       numCell(fmtUs(op.first_us)),
@@ -1708,7 +1783,7 @@ function showPerfDetail(seq) {
   const op = perf.ops.find((o) => o.seq === seq);
   if (!op) return;
 
-  const fields = resetDetailModal(`${op.label} · ${fmtUs(op.total_us)}`, false);
+  const fields = resetDetailModal(`${op.label} · ${fmtUs(op.total_us)}`, op.request_rows > 0);
 
   const status = statusText(op);
   const rows = [
@@ -1739,16 +1814,191 @@ function showPerfDetail(seq) {
     ['Size', `${fmtBytes(op.bytes)}${perInstance}`],
   );
 
+  const dw = op.dicomweb;
+  if (dw) {
+    const retries = dw.retries ? ` · ${dw.retries} ${dw.retries === 1 ? 'retry' : 'retries'}` : '';
+    rows.push(['Backend requests', `${dw.requests}${retries}`]);
+    if (dw.bytes_in) rows.push(['Downloaded', transferText(dw.bytes_in, dw.download_us, 'while downloading')]);
+    if (dw.bytes_out) rows.push(['Uploaded', transferText(dw.bytes_out, dw.upload_us, 'while uploading')]);
+  }
+
+  let requestsField = null;
   for (const [label, value] of rows) {
     fields.appendChild(el('dt', null, label));
     const dd = el('dd');
     if (value instanceof Node) dd.appendChild(value);
     else dd.textContent = String(value);
     fields.appendChild(dd);
+    if (label === 'Backend requests') requestsField = dd;
   }
 
   renderBreakdown(op);
   document.getElementById('detail').hidden = false;
+  if (dw) loadOpRequests(op, requestsField);
+}
+
+/** `110 MB · 85 MB/s while downloading`. */
+function transferText(bytes, us, what) {
+  const rate = fmtRate(bytes, us, 1e6);
+  return rate === '—' ? fmtBytes(bytes) : `${fmtBytes(bytes)} · ${rate} MB/s ${what}`;
+}
+
+/**
+ * The operation's backend requests, fetched when its dialog opens: the counts
+ * by kind for the Backend requests field, and the kept rows as a table with a
+ * waterfall on the operation's timeline.
+ */
+async function loadOpRequests(op, requestsField) {
+  perf.detailSeq = op.seq;
+  const box = document.getElementById('detail-requests');
+  let data;
+  try {
+    const res = await api(`/api/perf/ops/${op.seq}/requests?generation=${perf.report.generation}`);
+    if (perf.detailSeq !== op.seq) return;
+    if (!res || !res.ok) {
+      box.appendChild(el('p', 'perf-note', res && res.status === 404
+        ? 'Request details are no longer held: the operation has left the record, or measurements were reset.'
+        : 'Request details are unavailable.'));
+      box.hidden = false;
+      return;
+    }
+    data = await res.json();
+  } catch (_) {
+    return;
+  }
+  if (perf.detailSeq !== op.seq) return;
+
+  // Counts by kind are exact only when every request kept its row.
+  if (requestsField && !data.rows_dropped && !data.rows_evicted && data.rows.length) {
+    const byKind = new Map();
+    for (const row of data.rows) byKind.set(row.label, (byKind.get(row.label) || 0) + 1);
+    const retries = op.dicomweb.retries;
+    requestsField.textContent = [...byKind].map(([label, n]) => `${n} ${label}`).join(' + ')
+      + (retries ? ` · ${retries} ${retries === 1 ? 'retry' : 'retries'}` : '');
+  }
+
+  if (data.rows_evicted) {
+    box.appendChild(el('p', 'perf-note', 'Request details are no longer held; the phases above still are.'));
+    box.hidden = false;
+    return;
+  }
+  if (!data.rows.length) return;
+  renderRequestRows(box, op, data);
+  box.hidden = false;
+}
+
+// A request's outcome as the tab's outcome colours show it.
+const REQUEST_OUTCOME_CLASS = { ok: 'success', failed: 'failure', aborted: 'aborted' };
+
+// Waterfall segments: class and legend name, in the order they occur.
+const WATERFALL_SEGMENTS = [
+  ['queued', 'waiting for a connection'],
+  ['upload', 'upload'],
+  ['server', 'server'],
+  ['download', 'download'],
+];
+
+/** The spans of one request on the operation's clock, as [class, from, to]. */
+function requestSegments(row) {
+  const sent = row.sent_us === null ? row.done_us : row.sent_us;
+  const headers = row.headers_us === null ? row.done_us : row.headers_us;
+  // Building a request takes microseconds; only a real wait for a connection
+  // is worth a segment.
+  const segments = sent - row.queued_us >= 1000 ? [['queued', row.queued_us, sent]] : [];
+  if (row.uploaded_us !== null) {
+    segments.push(['upload', sent, row.uploaded_us], ['server', row.uploaded_us, headers]);
+  } else {
+    segments.push(['server', sent, headers]);
+  }
+  // A STOW-RS or echo answer is not read, so nothing downloads.
+  if (row.bytes_in > 0) segments.push(['download', headers, row.done_us]);
+  return segments.filter(([, from, to]) => to > from);
+}
+
+/**
+ * A long request path by its last segment: the instance or level it asks
+ * for, which the UIDs before it would push out of the cell.
+ */
+function shortPath(path) {
+  const cut = path.indexOf('?');
+  const route = cut < 0 ? path : path.slice(0, cut);
+  if (route.length <= 48) return path;
+  return `…/${route.slice(route.lastIndexOf('/') + 1)}${cut < 0 ? '' : path.slice(cut)}`;
+}
+
+function renderRequestRows(box, op, data) {
+  box.appendChild(el('h4', null, 'Backend requests'));
+  if (data.rows_dropped) {
+    box.appendChild(el('p', 'perf-note',
+      `Showing ${data.rows.length} of ${data.requests}: failed and retried ones first, then the slowest.`));
+  }
+
+  const legend = el('div', 'perf-legend');
+  const present = new Set(data.rows.flatMap((row) => requestSegments(row).map(([cls]) => cls)));
+  for (const [cls, name] of WATERFALL_SEGMENTS) {
+    if (present.has(cls)) legend.appendChild(legendItem(`legend-swatch wf-${cls}`, name));
+  }
+  box.appendChild(legend);
+
+  const table = el('table', 'ctx-table req-table');
+  const head = el('tr');
+  for (const [text, cls, title] of [
+    ['Timeline', 'wf-col', 'On the operation\'s timeline, from its start to its end'],
+    ['Request', null, null],
+    ['Status', null, null],
+    ['Retries', 'num', null],
+    ['Headers', 'num', 'Response headers after the first attempt was sent'],
+    ['Duration', 'num', 'From queued to read to the end'],
+    ['Size', 'num', null],
+  ]) {
+    const th = el('th', cls, text);
+    if (title) th.title = title;
+    head.appendChild(th);
+  }
+  table.appendChild(el('thead')).appendChild(head);
+
+  const total = Math.max(op.total_us, 1);
+  const tbody = el('tbody');
+  for (const row of data.rows) {
+    const tr = el('tr');
+    const segments = requestSegments(row);
+
+    const track = el('div', 'wf-track');
+    for (const [cls, from, to] of segments) {
+      const seg = el('span', `wf-seg wf-${cls}`);
+      seg.style.left = `${Math.min(100, (100 * from) / total).toFixed(2)}%`;
+      seg.style.width = `${Math.min(100, (100 * (to - from)) / total).toFixed(2)}%`;
+      track.appendChild(seg);
+    }
+    const timeline = el('td', 'wf-col');
+    timeline.appendChild(track);
+    timeline.title = segments.map(([cls, from, to]) => `${WATERFALL_SEGMENTS.find(([c]) => c === cls)[1]} ${fmtUs(to - from)}`)
+      .join(' · ') + ` — from ${fmtUs(row.queued_us)} after the operation started`;
+
+    const request = el('td', 'req-path');
+    request.appendChild(el('span', 'req-kind', `${row.label} ${row.method} `));
+    request.appendChild(el('span', 'req-url', shortPath(row.path)));
+    request.title = `${row.method} ${row.path}`;
+
+    const statusText = row.status === null ? '—' : String(row.status);
+    const status = el('td', `outcome ${REQUEST_OUTCOME_CLASS[row.outcome]}`,
+      row.error || (row.outcome === 'aborted' ? `${statusText} · not read to the end` : statusText));
+    if (row.error) status.title = row.error;
+
+    const headers = row.headers_us !== null && row.sent_us !== null ? row.headers_us - row.sent_us : null;
+    tr.append(
+      timeline,
+      request,
+      status,
+      el('td', 'num', row.retries || '—'),
+      el('td', 'num', fmtUs(headers)),
+      el('td', 'num', fmtUs(row.done_us - row.queued_us)),
+      el('td', 'num', fmtBytes(row.bytes_in || row.bytes_out)),
+    );
+    tbody.appendChild(tr);
+  }
+  table.appendChild(tbody);
+  box.appendChild(table);
 }
 
 /** One line per SOP class: its standard name where known, how many, its UID. */
@@ -1782,6 +2032,13 @@ function renderBreakdown(op) {
       ['resume', op.archive.resume_us,
         'The archive result was ready; waiting for the request to be scheduled again to pick it up', true],
     );
+  }
+  if (op.dicomweb) {
+    // Wall time with at least one request in the phase; parallel requests
+    // overlap, so these can add up to more than the backend wait above.
+    for (const [key, , name, hint] of DICOMWEB_PHASES) {
+      if (op.dicomweb[key] > 0) parts.push([name, op.dicomweb[key], hint, true]);
+    }
   }
   parts.push(
     ['Gateway', op.gateway_us, 'Decoding, transcoding, encoding and scheduling in the gateway'],

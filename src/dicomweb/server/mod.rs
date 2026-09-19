@@ -18,7 +18,7 @@ pub mod delete;
 pub mod http;
 pub mod perf;
 pub mod qido;
-mod request_log;
+pub(crate) mod request_log;
 pub mod send;
 pub mod stow;
 pub mod wado;

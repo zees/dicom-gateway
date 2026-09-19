@@ -220,6 +220,9 @@ pub struct PerfReportDto {
     pub assoc_summary: AssocSummaryDto,
     /// The C-STORE associations the gateway opened to move destinations.
     pub out_assoc_summary: AssocSummaryDto,
+    /// The DICOMweb backend's HTTP requests, one entry per request kind seen.
+    #[serde(default)]
+    pub request_summary: Vec<RequestSummaryDto>,
     /// Every operation kind, recorded or not — what the tab's menu offers.
     pub kinds: Vec<PerfKindDto>,
 }
@@ -276,6 +279,134 @@ pub struct OpRecordDto {
     /// How the local archive spent its part of `backend_us`; absent for other
     /// backends and for archive calls that do no timed work.
     pub archive: Option<ArchivePhasesDto>,
+    /// How the DICOMweb backend spent its part of `backend_us`; absent for
+    /// other backends.
+    #[serde(default)]
+    pub dicomweb: Option<DicomWebPhasesDto>,
+    /// Backend request rows held for `GET /api/perf/ops/{seq}/requests`; 0
+    /// when there are none or they were evicted.
+    #[serde(default)]
+    pub request_rows: u32,
+    /// The rows were dropped to keep memory bounded; phases and counters stay.
+    #[serde(default)]
+    pub rows_evicted: bool,
+}
+
+/// The DICOMweb backend's timing of one operation.
+///
+/// Each phase is the wall time during which at least one of the operation's
+/// requests was in it, so parallel downloads are not counted twice. Phases
+/// overlap each other on the parallel path and can add up to more than the
+/// backend wait.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DicomWebPhasesDto {
+    /// Parallel downloads waiting for a connection from the retrieve pool.
+    pub pool_us: u64,
+    /// Request sent, waiting for the response headers.
+    pub server_us: u64,
+    /// STOW-RS bodies being sent.
+    pub upload_us: u64,
+    /// Waiting for response body bytes.
+    pub download_us: u64,
+    /// Parsing QIDO-RS JSON answers.
+    pub decode_us: u64,
+    /// Backing off after 503 / 429.
+    pub retry_us: u64,
+    /// A result ready, waiting for the operation's task to pick it up.
+    pub resume_us: u64,
+    pub requests: u64,
+    pub retries: u64,
+    /// Response body bytes.
+    pub bytes_in: u64,
+    /// STOW-RS body bytes.
+    pub bytes_out: u64,
+}
+
+/// Mean DICOMweb phases over the completed operations that carried them.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DicomWebMeansDto {
+    pub pool_us: u64,
+    pub server_us: u64,
+    pub upload_us: u64,
+    pub download_us: u64,
+    pub decode_us: u64,
+    pub retry_us: u64,
+    pub resume_us: u64,
+    pub requests: f64,
+}
+
+/// Per request kind of the DICOMweb backend.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RequestSummaryDto {
+    /// `qido`, `wado`, `stow` or `echo`.
+    pub kind: String,
+    /// e.g. `QIDO-RS`.
+    pub label: String,
+    pub recent: RequestStatsDto,
+    pub total: RequestStatsDto,
+}
+
+/// Durations are measured from the request's first attempt, so a parallel
+/// download's wait for a connection is not in them. They cover requests that
+/// were answered and read to the end, whatever their status.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RequestStatsDto {
+    pub count: u64,
+    /// No response, an error status, or a broken body.
+    pub failed: u64,
+    /// The body was not read to the end: the operation stopped reading.
+    pub aborted: u64,
+    /// Answered only after at least one retry.
+    pub retried: u64,
+    pub p50_headers_us: Option<u64>,
+    pub p95_headers_us: Option<u64>,
+    pub p50_us: Option<u64>,
+    pub p95_us: Option<u64>,
+    pub max_us: Option<u64>,
+    pub bytes_in: u64,
+    pub bytes_out: u64,
+    /// Summed time spent waiting for body bytes — the denominator for the
+    /// download rate per request.
+    pub download_us: u64,
+}
+
+/// Response to `GET /api/perf/ops/{seq}/requests`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OpRequestsDto {
+    /// Every request the operation made, whether a row was kept or not.
+    pub requests: u64,
+    /// Requests without a row: beyond the kept ones.
+    pub rows_dropped: u64,
+    pub rows_evicted: bool,
+    /// Sorted by the time each was queued.
+    pub rows: Vec<BackendRequestDto>,
+}
+
+/// One HTTP request to the DICOMweb backend. Times are microseconds since the
+/// operation started.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackendRequestDto {
+    pub kind: String,
+    pub label: String,
+    pub method: String,
+    /// Relative to the backend's base URL; query values outside a short
+    /// allow-list are left out.
+    pub path: String,
+    pub status: Option<u16>,
+    /// Transport error or broken body, one line.
+    pub error: Option<String>,
+    /// `ok`, `failed` or `aborted`.
+    pub outcome: String,
+    pub retries: u32,
+    pub queued_us: u64,
+    /// First attempt sent (after any wait for a connection).
+    pub sent_us: Option<u64>,
+    /// STOW-RS: last body byte handed over.
+    pub uploaded_us: Option<u64>,
+    pub headers_us: Option<u64>,
+    pub done_us: u64,
+    pub bytes_in: u64,
+    pub bytes_out: u64,
 }
 
 /// The local archive's own timing, measured inside its worker threads.
@@ -339,6 +470,9 @@ pub struct OpStatsDto {
     pub mean_file_us: Option<u64>,
     pub mean_queue_us: Option<u64>,
     pub mean_resume_us: Option<u64>,
+    /// Means of the DICOMweb phases, over the operations that have them.
+    #[serde(default)]
+    pub dicomweb: Option<DicomWebMeansDto>,
     pub instances: u64,
     pub bytes: u64,
     /// Summed duration of the completed operations — the denominator for

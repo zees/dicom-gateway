@@ -26,6 +26,7 @@ use crate::backend::tls::{self, OutboundTlsPaths};
 use crate::backend::InstanceData;
 use crate::config::DicomWebConfig;
 use crate::dicomweb::part10::instance_part10_header;
+use crate::perf::{BackendRequest, RequestKind};
 
 /// Fixed multipart boundary. Long and specific enough that a collision with
 /// DICOM payload bytes is not a practical concern.
@@ -71,6 +72,8 @@ impl StowClient {
     pub async fn store_instance(&self, instance: &InstanceData, token: Option<&str>) -> Result<()> {
         let url = format!("{}/studies", self.base_url);
         info!(method = "POST", url = %url, bytes = instance.payload.len(), "STOW-RS request");
+        let mut request = BackendRequest::current(RequestKind::Stow);
+        request.target("POST", &self.base_url, &url, &[]);
 
         // Prologue chunk: part headers + preamble + DICM magic + file meta.
         let mut prologue =
@@ -84,7 +87,7 @@ impl StowClient {
         let chunks = futures_util::stream::iter([Ok::<Bytes, std::io::Error>(prologue.into())])
             .chain(instance.payload.stream())
             .chain(futures_util::stream::iter([Ok(Bytes::from(epilogue))]));
-        let body = reqwest::Body::wrap_stream(chunks);
+        let body = reqwest::Body::wrap_stream(request.upload(chunks));
 
         let mut req = self
             .client
@@ -97,13 +100,15 @@ impl StowClient {
         if let Some(tok) = token {
             req = req.header(reqwest::header::AUTHORIZATION, format!("Bearer {tok}"));
         }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| anyhow!("STOW-RS request failed: {}", e))?;
+        let resp = request.uploading(req.send()).await.map_err(|e| {
+            request.failed(super::describe(&e));
+            anyhow!("STOW-RS request failed: {}", e)
+        })?;
+        request.responded(resp.status().as_u16());
         if !resp.status().is_success() {
             return Err(anyhow!("STOW-RS failed: HTTP {}", resp.status()));
         }
+        request.complete();
         Ok(())
     }
 }

@@ -21,6 +21,8 @@ use std::time::Duration;
 use reqwest::{header::{HeaderMap, RETRY_AFTER}, RequestBuilder, Response, StatusCode};
 use tracing::{debug, info, warn};
 
+use crate::perf::BackendRequest;
+
 /// Retries after the first attempt. Against a server asking for one second —
 /// as this gateway's own frontend does when it sheds — a request gives up
 /// after about three seconds.
@@ -41,12 +43,17 @@ const FALLBACK_PAUSES_MS: [u64; MAX_RETRIES] = [100, 500, 1000];
 /// handled and may be repeated. Other errors, including a failed connection,
 /// return at once. Once the retries run out the last busy response is returned
 /// for the caller to report like any other status.
-pub(super) async fn send_retrying(req: RequestBuilder) -> reqwest::Result<Response> {
+///
+/// `request` times each attempt and each pause for the Performance tab.
+pub(super) async fn send_retrying(req: RequestBuilder, request: &mut BackendRequest) -> reqwest::Result<Response> {
+    // A GET has no body, so it always clones; anything else is sent once.
+    if req.try_clone().is_none() {
+        return send_once(req, request).await;
+    }
     let mut retries = 0;
     loop {
-        // A GET has no body, so it always clones; anything else is sent once.
-        let Some(attempt) = req.try_clone() else { return req.send().await };
-        let resp = attempt.send().await?;
+        let Some(attempt) = req.try_clone() else { unreachable!("cloned above") };
+        let resp = send_once(attempt, request).await?;
         match retry_pause(resp.status(), resp.headers(), retries) {
             None => {
                 if retries > 0 {
@@ -63,8 +70,22 @@ pub(super) async fn send_retrying(req: RequestBuilder) -> reqwest::Result<Respon
                 debug!(retry = retries, pause_ms = pause.as_millis() as u64, status = %resp.status(),
                        url = %resp.url(), "DICOMweb server busy, retrying");
                 drop(resp);
-                tokio::time::sleep(pause).await;
+                request.retry_pause(tokio::time::sleep(pause)).await;
             }
+        }
+    }
+}
+
+/// One attempt, timed on `request`.
+async fn send_once(req: RequestBuilder, request: &mut BackendRequest) -> reqwest::Result<Response> {
+    match request.attempt(req.send()).await {
+        Ok(resp) => {
+            request.responded(resp.status().as_u16());
+            Ok(resp)
+        }
+        Err(e) => {
+            request.failed(super::describe(&e));
+            Err(e)
         }
     }
 }
@@ -146,7 +167,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let resp = send_retrying(reqwest::Client::new().get(server.uri())).await.unwrap();
+        let resp = send_retrying(reqwest::Client::new().get(server.uri()), &mut BackendRequest::default()).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(requests(&server).await, 3);
     }
@@ -159,7 +180,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let resp = send_retrying(reqwest::Client::new().get(server.uri())).await.unwrap();
+        let resp = send_retrying(reqwest::Client::new().get(server.uri()), &mut BackendRequest::default()).await.unwrap();
         assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(requests(&server).await, 1 + MAX_RETRIES);
     }
@@ -172,7 +193,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let resp = send_retrying(reqwest::Client::new().get(server.uri())).await.unwrap();
+        let resp = send_retrying(reqwest::Client::new().get(server.uri()), &mut BackendRequest::default()).await.unwrap();
         assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(requests(&server).await, 1);
     }

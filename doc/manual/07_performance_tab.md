@@ -15,7 +15,7 @@ The tab polls the gateway every 2 seconds while it is open. The gateway records 
 
 | Control | Effect |
 |---|---|
-| **summaries** | Which window the two summary tables cover: *last 5 minutes* or *since start*. The line under the heading says which is active. The chart and the two *Recent* tables are not affected. |
+| **summaries** | Which window the summary tables cover: *last 5 minutes* or *since start*. The line under the heading says which is active. The chart and the two *Recent* tables are not affected. |
 | **protocol** | Show only operations that arrived on one frontend: DIMSE, DICOMweb or FHIR. Choosing DICOMweb or FHIR empties both association tables, because associations exist only in DIMSE. |
 | **operations** | A menu listing every operation kind, grouped by protocol, with two checkboxes per kind (see below). |
 | **reset** | Discards every measurement of this instance, for everyone viewing it. Use it before running a benchmark. |
@@ -47,7 +47,7 @@ Not recorded: SEND-RS status polls, `OPTIONS`, `/capabilities`, `/health`, and t
 | Part | Meaning |
 |---|---|
 | **Receive** | Receiving the request's payload: the dataset PDUs of a C-STORE, the multipart body of a STOW-RS. Zero for requests without a payload. |
-| **Backend** | Waiting on the backend: the DICOMweb or DIMSE target, or the local archive. This is the time the operation actually *waited*. The DICOMweb backend fetches several instances in parallel, so a retrieve can show less backend time than its individual downloads add up to. |
+| **Backend** | Waiting on the backend: the DICOMweb or DIMSE target, or the local archive. This is the time the operation actually *waited*. The DICOMweb backend fetches several instances in parallel, so a retrieve can show less backend time than its individual downloads add up to. The local archive and the DICOMweb backend split this further; see [Archive split](#archive-split) and [DICOMweb split](#dicomweb-split). |
 | **Delivery** | Writing the response to the requester — C-FIND responses, C-STORE sub-operations of a C-GET, HTTP body frames — or, for C-MOVE and SEND-RS, sending the instances to the destination. |
 | **Gateway** | What is left: total − receive − backend − delivery. Decoding, transcoding, encoding, and waiting to be scheduled. |
 
@@ -76,7 +76,7 @@ One row per operation kind that has been measured, in a fixed order: DIMSE first
 | **p99** | 99 % of the completed operations finished within this. With fewer than 100 operations in the window this is close to, or equal to, **Max**. |
 | **Max** | The slowest completed operation, exact. |
 | **Receive** | Mean receive time per completed operation. A dash for kinds that carry no payload. |
-| **Backend** | Mean backend wait per completed operation. With the local archive a second line splits it further; see [Archive split](#archive-split) below. |
+| **Backend** | Mean backend wait per completed operation. With the local archive or the DICOMweb backend a second line splits it further; see [Archive split](#archive-split) and [DICOMweb split](#dicomweb-split) below. |
 | **Gateway** | Mean time in the gateway itself per completed operation. |
 | **Delivery** | Mean delivery time per completed operation. |
 | **First** | Mean time from the start to the *first result*, averaged over the operations that produced one. The first result is the first C-FIND pending response; the first instance delivered, for C-GET, C-MOVE and SEND-RS; or, for HTTP requests, the moment the response headers are ready. A large gap between **First** and **p50** means the requester starts receiving quickly but the rest takes long. |
@@ -112,6 +112,30 @@ How to read them:
 
 In the summary table these are means over the operations the archive timed. For a retrieve of many instances, files are read ahead while earlier instances are still being delivered, so the four can add up to more than the backend wait. C-ECHO and DELETE are not split.
 
+### DICOMweb split
+
+With the DICOMweb backend, the **Backend** cell carries a second line listing the parts that were not zero:
+
+```
+server 42 ms · download 310 ms · wait 12 ms · retry 1.1 s
+```
+
+The gateway times every HTTP request it makes to the DICOMweb server for an operation:
+
+| Part | Meaning | A large value points at |
+|---|---|---|
+| **wait** (connection wait) | A parallel download waiting for a connection from the retrieve pool. Only retrieves above `parallel_retrieve_threshold` fetch in parallel. A download keeps its connection until its instance has been handed on, so that memory stays bounded. | With a large **Delivery**: the requester or destination taking instances more slowly than they download; the downloads are waiting for it. Otherwise `max_parallel_connections` is set too low, or other retrieves are holding the pool. |
+| **upload** | Sending STOW-RS bodies. | Bandwidth to the server. |
+| **server** | From a request being sent until its response headers arrived. For a STOW-RS it starts once the last body byte has been handed over, so a large instance on a slow link shows as upload, not server. Setting up a new TCP or TLS connection counts here too. | The server taking long to answer, or a long network round trip. |
+| **download** | Waiting for the next part of a response body. Time spent waiting for the requester to take the data already downloaded is not in it; that is delivery. | Bandwidth from the server. |
+| **decode** | Parsing a QIDO-RS JSON answer. | A C-FIND or query with a very large answer. |
+| **retry** (retry pause) | Pausing before sending a request again after the server answered `503` or `429`. | The server shedding load. |
+| **resume** | A result was ready, but the operation had not been scheduled again to pick it up. | The gateway's own request-handling threads being busy. |
+
+Each figure is the wall time during which *at least one* of the operation's requests was in that part. Parallel downloads are therefore not counted twice. Parts can still overlap each other: on the parallel path, one download can be waiting for a connection while another is downloading. The parts can therefore add up to more than the backend wait.
+
+In the summary table these are means over the operations the DICOMweb backend timed. Requests the gateway makes on its own are not timed, such as the connection check at startup. Neither are the STOW-RS requests a SEND-RS sends to its destination: those are delivery, not backend.
+
 ---
 
 ## DIMSE associations (summary)
@@ -140,6 +164,27 @@ The two rows are kept apart because the gateway's own associations tell you noth
 
 ---
 
+## DICOMweb backend requests (summary)
+
+Shown only with a DICOMweb backend, once it has made a request for an operation. One row per kind of request: `QIDO-RS`, `WADO-RS`, `STOW-RS`, and `Echo` (the probes a C-ECHO sends to check the server). It follows the **summaries** window. The **protocol** and **operations** filters do not apply: this is the backend's view, whatever the requests were made for. Requests of an operation kind that is not recorded are not counted either.
+
+A request that the gateway sends again after a `503` or `429` counts once, as retried.
+
+| Column | Meaning |
+|---|---|
+| **Requests** | Requests made in the window. |
+| **Failed** | Requests that got no response, were answered with a status outside `2xx`, or whose body broke off. |
+| **Aborted** | Requests whose response body was not read to the end, because the operation stopped reading, e.g. a requester that went away mid-retrieve. |
+| **Retried** | Requests answered only after at least one retry. |
+| **Headers p50 / p95** | Time from the request's first attempt until the response headers of the answer the gateway used, retries included. |
+| **p50 / p95 / Max** | Time from the first attempt until the response was read to the end. |
+| **MB/s down** | Megabytes received per second spent waiting for body bytes, per request. Parallel downloads each count their own time, so this is the rate of one request. |
+| **Sent** | STOW-RS body bytes sent. |
+
+The durations cover requests that were answered and read to the end, whatever their status. They are measured from the first attempt, so a parallel download's wait for a connection is left out: that wait is the gateway's own limit, not the server's latency. Percentiles are accurate to about 9 %, as elsewhere.
+
+---
+
 ## Latency over time (chart)
 
 Not a table, but it plots the same operations as the table below. Each dot is one operation. Its position across marks when it finished; its height marks its total time, on a logarithmic scale — a C-ECHO and a whole-study retrieve can differ by five orders of magnitude. Colour marks the protocol. A hollow dot is an operation that failed or was aborted. Hover a dot for a summary; click it to open the detail dialog described below.
@@ -157,7 +202,7 @@ The newest operations first. The number beside the heading counts how many rows 
 | **Peer** | Who made the request. DIMSE: the calling AE title. HTTP: the client's IP address and port — the address of the last hop, such as a reverse proxy, if one sits in front. SEND-RS: the destination URL the instances were sent to. |
 | **Total** | Time from the request starting to arrive until the last response byte left. |
 | **Receive** | Time spent receiving the request payload; a dash when there was none. |
-| **Backend** | Time spent waiting on the backend, with the [archive split](#archive-split) beneath it when the archive timed its work. |
+| **Backend** | Time spent waiting on the backend, with the [archive split](#archive-split) or the [DICOMweb split](#dicomweb-split) beneath it. |
 | **Gateway** | Total minus receive, backend and delivery: the gateway's own work. |
 | **Delivery** | Time spent writing the response to the requester or the destination. |
 | **First** | Time from the start to the first result (see **First** in the summary table); a dash when the operation produced none. |
@@ -173,7 +218,21 @@ Clicking a row or a chart dot opens a dialog with:
 - **Outcome**, with the exact DIMSE status (e.g. `0xB000`) or HTTP status (e.g. `404`).
 - What the request was about: the **Study UID**, **Series UID** and **SOP instance** it named — wildcards and blank keys are left out — and the **SOP classes** moved, with a count each. A SOP instance UID also appears when exactly one instance was moved.
 - **First result after**, **Instances**, and **Size**, with the average size per instance when more than one was moved. The size per instance is what tells a heavy RT Dose from a light RT Plan in the same retrieve.
-- A bar chart of where the time went: receive, backend (with the archive split), gateway and delivery, each as a share of the total.
+- With the DICOMweb backend: **Backend requests**, the number of requests the operation made by kind (e.g. `1 QIDO-RS + 212 WADO-RS · 3 retries`), and **Downloaded** / **Uploaded**, the bytes moved with the rate while the transfer was under way. The rate is measured over the [download](#dicomweb-split) (or upload) time of the whole operation, so parallel downloads count together here.
+- A bar chart of where the time went: receive, backend (with the archive or DICOMweb split beneath it), gateway and delivery, each as a share of the total.
+- With the DICOMweb backend, a **Backend requests** table with one row per request, in the order they were queued:
+
+  | Column | Meaning |
+  |---|---|
+  | **Timeline** | The request on the operation's timeline, from its start (left edge) to its end (right edge). The bar shows when the request waited for a connection, was uploading (STOW-RS), waited for the server, and was downloading. On a parallel retrieve it shows how many downloads ran at once, and where they queued for a connection. Hover for the figures. |
+  | **Request** | The kind, method and path, relative to the backend's `base_url`. Query parameter values are shown only for the same short list as the HTTP request log, such as `limit`, `includefield` and the UIDs. Any other parameter, e.g. a patient's name in a QIDO-RS query, shows by name only. |
+  | **Status** | The HTTP status of the answer used, or the error for a request that got none. *not read to the end* marks an aborted request. |
+  | **Retries** | Times the request was sent again after `503` / `429`. |
+  | **Headers** | Time from the first attempt until the response headers arrived. |
+  | **Duration** | Time from the request being queued until it was read to the end, including any wait for a connection. |
+  | **Size** | Body bytes received, or sent for a STOW-RS. |
+
+  The dialog fetches the table when it opens; the 2-second poll does not carry it. At most 50 rows are kept per operation, failed and retried requests first, then the slowest. The note above the table says when some were left out. To keep memory bounded, the gateway holds rows for at most 20 000 requests across all operations. Beyond that the oldest operations lose their rows first, and the dialog says the details are no longer held. Their phases and counts stay.
 
 ---
 
