@@ -321,6 +321,7 @@ pub async fn run_frontend(
     stop_rx: tokio::sync::watch::Receiver<bool>,
     gateway: Arc<GatewayState>,
 ) -> Result<()> {
+    log_disabled_services(&config);
     let result = match config.frontend.mode {
         FrontendMode::Dimse => {
             let backend = Arc::new(build_scp_backend(&config, &instance_dir, &gateway)?);
@@ -376,6 +377,7 @@ pub async fn run_frontend(
                 && config.archive.as_ref().is_some_and(|a| a.changes);
             let state = Arc::new(
                 AppState::new(backend, Arc::clone(&gateway), config.auth.clone(), ttl)
+                    .with_disabled_services(fe_cfg.disabled_services.clone())
                     .with_fhir_endpoint(fhir_dicomweb_endpoint)
                     .with_allow_delete(allow_delete)
                     .with_changes(changes_enabled)
@@ -428,6 +430,7 @@ pub async fn run_frontend(
                     config.auth.clone(),
                     fe_cfg.send_request_ttl_secs,
                 )
+                .with_disabled_services(fe_cfg.disabled_services.clone())
                 .with_fhir_endpoint(fhir_dicomweb_endpoint)
                 .with_allow_delete(arc_cfg.allow_delete)
                 .with_changes(arc_cfg.changes)
@@ -558,11 +561,61 @@ fn start_change_recorder(
     archive::start_change_recorder_task(Arc::clone(store), rx, retain);
 }
 
+/// Name the services switched off on the interfaces this instance runs, so a
+/// log read later shows which scenario it was running.
+fn log_disabled_services(config: &config::Config) {
+    use config::{disabled_labels, DicomWebService, DimseService};
+
+    let dimse = |s: &[DimseService]| disabled_labels(s, DimseService::label);
+    let dicomweb = |s: &[DicomWebService]| disabled_labels(s, DicomWebService::label);
+    let interfaces = [
+        (
+            "DIMSE frontend",
+            (config.frontend.mode != FrontendMode::DicomWeb)
+                .then(|| dimse(&config.frontend.scp.disabled_services))
+                .flatten(),
+        ),
+        (
+            "DICOMweb frontend",
+            config.frontend.dicomweb.as_ref()
+                .filter(|_| config.frontend.mode != FrontendMode::Dimse)
+                .and_then(|fe| dicomweb(&fe.disabled_services)),
+        ),
+        (
+            "DIMSE backend",
+            config.dimse_client.as_ref()
+                .filter(|_| config.backend.mode == BackendMode::Dimse)
+                .and_then(|dc| dimse(&dc.disabled_services)),
+        ),
+        (
+            "DICOMweb backend",
+            config.dicomweb.as_ref()
+                .filter(|_| config.backend.mode == BackendMode::DicomWeb)
+                .and_then(|dw| dicomweb(&dw.disabled_services)),
+        ),
+    ];
+    for (interface, disabled) in interfaces {
+        if let Some(disabled) = disabled {
+            warn!(interface, disabled = %disabled, "Services disabled by configuration");
+        }
+    }
+    if let Some(dc) = config.dimse_client.as_ref().filter(|_| config.backend.mode == BackendMode::Dimse) {
+        match dc.effective_retrieve_method() {
+            None => warn!("DIMSE backend: C-GET and C-MOVE are both disabled; retrieves will fail"),
+            Some(method) if method != dc.retrieve_method => warn!(
+                configured = ?dc.retrieve_method, used = ?method,
+                "DIMSE backend: retrieve_method is disabled; retrieving with the other"
+            ),
+            Some(_) => {}
+        }
+    }
+}
+
 /// Hand the admin UI a DIMSE backend's learned SOP classes, when it retrieves
 /// by C-GET — the only retrieve that learns them.
 fn share_learned_sop_classes(backend: &Backend, gateway: &GatewayState) {
     if let Backend::Dimse { config, learned, .. } = backend
-        && matches!(config.retrieve_method, config::RetrieveMethod::CGet)
+        && matches!(config.effective_retrieve_method(), Some(config::RetrieveMethod::CGet))
     {
         gateway.set_learned_sop_classes(Arc::clone(learned));
     }
@@ -702,7 +755,7 @@ fn build_gateway_config(config: &config::Config, config_path: &Path) -> GatewayC
         auth_enabled: config.auth.is_some() && config.backend.mode == BackendMode::Archive,
         sop_classes_learned: config.backend.mode == BackendMode::Dimse
             && config.dimse_client.as_ref()
-                .is_some_and(|c| matches!(c.retrieve_method, config::RetrieveMethod::CGet)),
+                .is_some_and(|c| matches!(c.effective_retrieve_method(), Some(config::RetrieveMethod::CGet))),
         sop_classes_negotiation,
     }
 }

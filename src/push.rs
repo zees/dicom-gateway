@@ -977,6 +977,7 @@ mod tests {
             move_aet: None,
             move_port: None,
             extra_sop_classes: Vec::new(),
+            disabled_services: Vec::new(),
         }
     }
 
@@ -1244,6 +1245,7 @@ mod tests {
             parallel_retrieve_threshold: None,
             max_parallel_connections: 4,
             acquire_timeout_secs: 300,
+            disabled_services: Vec::new(),
         };
         let http = crate::dicomweb::client::build_http_client(&cfg).unwrap();
         let backend = Backend::DicomWeb {
@@ -1658,6 +1660,7 @@ mod tests {
             parallel_retrieve_threshold: None,
             max_parallel_connections: 4,
             acquire_timeout_secs: 300,
+            disabled_services: Vec::new(),
         };
         let http = crate::dicomweb::client::build_http_client(&cfg).unwrap();
         let backend = Backend::DicomWeb {

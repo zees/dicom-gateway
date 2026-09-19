@@ -5,6 +5,7 @@ use dicom_object::InMemDicomObject;
 
 use crate::app_state::AppState;
 use crate::backend::{Backend, InstanceData};
+use crate::config::DicomWebService;
 use crate::tui::state::{GatewayConfig, GatewayState};
 
 use super::{build_router, RequestLimits};
@@ -52,6 +53,14 @@ fn failing_backend(first: Option<anyhow::Result<InstanceData>>) -> Backend {
 }
 
 async fn start_server_with(backend: Backend) -> (String, tokio::task::JoinHandle<()>) {
+    start_server_disabling(backend, vec![]).await
+}
+
+/// A server with `disabled` switched off, as `[frontend.dicomweb] disabled_services` would.
+async fn start_server_disabling(
+    backend: Backend,
+    disabled: Vec<DicomWebService>,
+) -> (String, tokio::task::JoinHandle<()>) {
     let gateway = GatewayState::new(GatewayConfig {
         config_name: "test".to_string(),
         dimse_scp: None,
@@ -69,7 +78,7 @@ async fn start_server_with(backend: Backend) -> (String, tokio::task::JoinHandle
         sop_classes_learned: false,
         sop_classes_negotiation: false,
     });
-    let state = Arc::new(AppState::new(backend, gateway, None, 3600));
+    let state = Arc::new(AppState::new(backend, gateway, None, 3600).with_disabled_services(disabled));
     let router = build_router(state, "/dicomweb", None, None);
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1302,6 +1311,7 @@ async fn requests_below_the_cap_are_untouched() {
         send_request_ttl_secs: 3600,
         max_concurrent_requests: 8,
         max_concurrent_requests_per_client: None,
+        disabled_services: Vec::new(),
     })
     .expect("a positive cap yields limits");
 
@@ -1626,5 +1636,70 @@ async fn changes_reports_truncated_when_the_recorder_dropped_events() {
     // The marker is past a cursor already beyond it.
     let (_, body) = get_json(format!("{base}/dicomweb/changes?since=2")).await;
     assert_eq!(body["truncated"], false);
+    handle.abort();
+}
+
+// ── Disabled services ────────────────────────────────────────────────────────
+
+fn test_backend() -> Backend {
+    Backend::Test {
+        echo_ok: true,
+        find_result: Arc::new(Mutex::new(vec![])),
+        find_fail: false,
+        retrieve_result: Arc::new(Mutex::new(vec![])),
+        store_calls: Arc::new(Mutex::new(vec![])),
+        retrieve_stream: Arc::new(Mutex::new(None)),
+        retrieve_options: Default::default(),
+        inventory: None,
+    }
+}
+
+#[tokio::test]
+async fn a_disabled_service_is_answered_like_a_server_without_it() {
+    let (base, handle) = start_server_disabling(test_backend(), vec![DicomWebService::Stow]).await;
+    let studies = format!("{base}/dicomweb/studies");
+
+    // QIDO-RS shares the path, so STOW-RS is a method not allowed there.
+    let stow = client().post(&studies).send().await.unwrap();
+    assert_eq!(stow.status().as_u16(), 405);
+    let qido = client().get(&studies).send().await.unwrap();
+    assert_eq!(qido.status().as_u16(), 200);
+
+    let options = client().request(reqwest::Method::OPTIONS, &studies).send().await.unwrap();
+    let allow = options.headers().get("allow").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    assert_eq!(allow, "GET, OPTIONS");
+
+    let caps: serde_json::Value =
+        client().get(format!("{base}/dicomweb/capabilities")).send().await.unwrap().json().await.unwrap();
+    assert!(caps["studies"].get("STOW-RS").is_none(), "{caps}");
+    assert!(caps["studies"].get("QIDO-RS").is_some(), "{caps}");
+    handle.abort();
+}
+
+#[tokio::test]
+async fn a_path_left_without_services_is_not_there_at_all() {
+    let disabled = vec![DicomWebService::Qido, DicomWebService::Stow, DicomWebService::SendRs];
+    let (base, handle) = start_server_disabling(test_backend(), disabled).await;
+    for (method, url) in [
+        (reqwest::Method::GET, format!("{base}/dicomweb/studies")),
+        (reqwest::Method::OPTIONS, format!("{base}/dicomweb/studies")),
+        (reqwest::Method::GET, format!("{base}/dicomweb/studies/1.2.3/series")),
+        (reqwest::Method::POST, format!("{base}/dicomweb/studies/send-requests/1.2.3.tx.0")),
+    ] {
+        let resp = client().request(method.clone(), &url).send().await.unwrap();
+        assert_eq!(resp.status().as_u16(), 404, "{method} {url}");
+    }
+    handle.abort();
+}
+
+#[tokio::test]
+async fn retrieve_resources_without_wado_offer_only_what_is_left() {
+    let (base, handle) = start_server_disabling(test_backend(), vec![DicomWebService::Wado]).await;
+    let study = format!("{base}/dicomweb/studies/1.2.3");
+    let get = client().get(&study).send().await.unwrap();
+    assert_eq!(get.status().as_u16(), 405, "DELETE keeps the path registered");
+    let options = client().request(reqwest::Method::OPTIONS, &study).send().await.unwrap();
+    let allow = options.headers().get("allow").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    assert_eq!(allow, "OPTIONS", "deletion is off in the test state too");
     handle.abort();
 }

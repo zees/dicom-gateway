@@ -120,6 +120,8 @@ where
         extra_sop_classes: config.dimse_client.as_ref()
             .map(|dc| dc.extra_sop_classes.clone())
             .unwrap_or_default(),
+        // The backend's service switches describe the PACS, not this peer.
+        disabled_services: Vec::new(),
     };
 
     let originator_aet = assoc.peer_ae_title().trim().to_string();

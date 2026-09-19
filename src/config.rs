@@ -96,6 +96,108 @@ impl FrontendClientAuthMode {
     }
 }
 
+// ── Service switches ──────────────────────────────────────────────────────────
+//
+// Each DIMSE and DICOMweb interface can have individual services switched off,
+// so that a scenario — a PACS without C-GET, an archive that cannot take
+// STOW-RS — can be reproduced without another server. Kept as lists of what is
+// *disabled*: everything is on unless named, and a service added later is on
+// for existing configurations.
+
+/// A DIMSE service, as named in `disabled_services` of `[frontend.scp]` and
+/// `[dimse_client]`.
+// The C- is the service's name, not a prefix.
+#[allow(clippy::enum_variant_names)]
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DimseService {
+    CEcho,
+    CFind,
+    CGet,
+    CMove,
+    CStore,
+}
+
+impl DimseService {
+    pub const ALL: [DimseService; 5] = [
+        DimseService::CEcho,
+        DimseService::CFind,
+        DimseService::CGet,
+        DimseService::CMove,
+        DimseService::CStore,
+    ];
+
+    /// Identifier in the configuration file.
+    pub fn id(self) -> &'static str {
+        match self {
+            DimseService::CEcho => "c_echo",
+            DimseService::CFind => "c_find",
+            DimseService::CGet => "c_get",
+            DimseService::CMove => "c_move",
+            DimseService::CStore => "c_store",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            DimseService::CEcho => "C-ECHO",
+            DimseService::CFind => "C-FIND",
+            DimseService::CGet => "C-GET",
+            DimseService::CMove => "C-MOVE",
+            DimseService::CStore => "C-STORE",
+        }
+    }
+}
+
+/// A DICOMweb service, as named in `disabled_services` of `[frontend.dicomweb]`
+/// and `[dicomweb]`. SEND-RS is a frontend service only.
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DicomWebService {
+    Qido,
+    Wado,
+    Stow,
+    SendRs,
+}
+
+impl DicomWebService {
+    /// Every service the DICOMweb frontend offers.
+    pub const FRONTEND: [DicomWebService; 4] = [
+        DicomWebService::Qido,
+        DicomWebService::Wado,
+        DicomWebService::Stow,
+        DicomWebService::SendRs,
+    ];
+    /// Every service the DICOMweb backend uses.
+    pub const BACKEND: [DicomWebService; 3] =
+        [DicomWebService::Qido, DicomWebService::Wado, DicomWebService::Stow];
+
+    /// Identifier in the configuration file.
+    pub fn id(self) -> &'static str {
+        match self {
+            DicomWebService::Qido => "qido",
+            DicomWebService::Wado => "wado",
+            DicomWebService::Stow => "stow",
+            DicomWebService::SendRs => "send_rs",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            DicomWebService::Qido => "QIDO-RS",
+            DicomWebService::Wado => "WADO-RS",
+            DicomWebService::Stow => "STOW-RS",
+            DicomWebService::SendRs => "SEND-RS",
+        }
+    }
+}
+
+/// Labels of the disabled services, for the startup log; `None` when all are on.
+pub fn disabled_labels<T: Copy>(disabled: &[T], label: fn(T) -> &'static str) -> Option<String> {
+    (!disabled.is_empty())
+        .then(|| disabled.iter().map(|s| label(*s)).collect::<Vec<_>>().join(", "))
+}
+
 fn default_fhir_path() -> String { "/fhir".to_string() }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -183,9 +285,19 @@ pub struct DicomWebFrontendConfig {
     /// fixed ceiling, or `0` to disable the per-client cap.
     #[serde(default)]
     pub max_concurrent_requests_per_client: Option<usize>,
+    /// Services this frontend does not offer. Their routes are not registered,
+    /// so a request for one is answered as by a server without it: 404, or 405
+    /// where another method shares the path. OPTIONS and the capabilities
+    /// document leave them out.
+    #[serde(default)]
+    pub disabled_services: Vec<DicomWebService>,
 }
 
 impl DicomWebFrontendConfig {
+    pub fn service_enabled(&self, service: DicomWebService) -> bool {
+        !self.disabled_services.contains(&service)
+    }
+
     /// Global in-flight request cap, or `None` when disabled.
     pub fn request_limit(&self) -> Option<usize> {
         (self.max_concurrent_requests > 0).then_some(self.max_concurrent_requests)
@@ -370,6 +482,12 @@ pub struct ScpConfig {
     /// per destination. `0` behaves as `1`. Default: 5.
     #[serde(default = "default_cmove_associations")]
     pub cmove_associations: usize,
+    /// Services this SCP does not provide. Their abstract syntaxes are not
+    /// accepted at negotiation — the storage classes stay while C-GET needs
+    /// them for its sub-operations — and a request that reaches the SCP anyway
+    /// is refused with 0122H (SOP Class not supported).
+    #[serde(default)]
+    pub disabled_services: Vec<DimseService>,
 }
 
 impl Default for ScpConfig {
@@ -385,11 +503,16 @@ impl Default for ScpConfig {
             extra_sop_classes: Vec::new(),
             accept_unknown_sop_classes: false,
             cmove_associations: default_cmove_associations(),
+            disabled_services: Vec::new(),
         }
     }
 }
 
 impl ScpConfig {
+    pub fn service_enabled(&self, service: DimseService) -> bool {
+        !self.disabled_services.contains(&service)
+    }
+
     /// Per-peer association cap actually enforced.
     pub fn peer_cap(&self) -> PeerCap {
         match self.max_associations_per_peer {
@@ -439,6 +562,12 @@ pub struct DicomWebConfig {
     /// forever (the pre-timeout behaviour). Default: 300.
     #[serde(default = "default_acquire_timeout_secs")]
     pub acquire_timeout_secs: u64,
+    /// Services the gateway does not use toward this server. An operation that
+    /// needs one fails instead; where QIDO-RS only speeds something up (the
+    /// parallel retrieve, the SOP classes proposed for a C-GET) it is done
+    /// without it. SEND-RS is not a backend service.
+    #[serde(default)]
+    pub disabled_services: Vec<DicomWebService>,
 }
 
 fn default_max_parallel_connections() -> usize {
@@ -446,6 +575,10 @@ fn default_max_parallel_connections() -> usize {
 }
 
 impl DicomWebConfig {
+    pub fn service_enabled(&self, service: DicomWebService) -> bool {
+        !self.disabled_services.contains(&service)
+    }
+
     /// Ceiling on the wait for a pool slot, or `None` to wait indefinitely.
     pub fn acquire_timeout(&self) -> Option<std::time::Duration> {
         (self.acquire_timeout_secs > 0)
@@ -599,9 +732,33 @@ pub struct DimseClientConfig {
     /// associations to the PACS, on top of the built-in set.
     #[serde(default)]
     pub extra_sop_classes: Vec<String>,
+    /// Services the gateway does not use toward the PACS. An operation that
+    /// needs one fails instead, except a retrieve: with `retrieve_method`
+    /// disabled it uses the other of C-GET and C-MOVE.
+    #[serde(default)]
+    pub disabled_services: Vec<DimseService>,
 }
 
 impl DimseClientConfig {
+    pub fn service_enabled(&self, service: DimseService) -> bool {
+        !self.disabled_services.contains(&service)
+    }
+
+    /// How a retrieve reaches the PACS: `retrieve_method` while it is enabled,
+    /// otherwise the other one, or `None` with both disabled.
+    pub fn effective_retrieve_method(&self) -> Option<RetrieveMethod> {
+        let service = |m: &RetrieveMethod| match m {
+            RetrieveMethod::CGet => DimseService::CGet,
+            RetrieveMethod::CMove => DimseService::CMove,
+        };
+        let other = match self.retrieve_method {
+            RetrieveMethod::CGet => RetrieveMethod::CMove,
+            RetrieveMethod::CMove => RetrieveMethod::CGet,
+        };
+        [self.retrieve_method.clone(), other]
+            .into_iter()
+            .find(|m| self.service_enabled(service(m)))
+    }
     /// Ceiling on the wait for a pool slot, or `None` to wait indefinitely.
     pub fn acquire_timeout(&self) -> Option<std::time::Duration> {
         (self.acquire_timeout_secs > 0)
@@ -1125,6 +1282,23 @@ pub fn validate(config: &Config) -> Result<()> {
         }
     }
 
+    // An SCP without a single abstract syntax cannot negotiate at all: dicom-ul
+    // fails the association before answering it.
+    if config.frontend.mode != FrontendMode::DicomWeb
+        && DimseService::ALL.iter().all(|s| !config.frontend.scp.service_enabled(*s))
+    {
+        return Err(anyhow!(
+            "[frontend.scp] disabled_services disables every DIMSE service; \
+             set frontend.mode to \"dicom_web\" instead"
+        ));
+    }
+    if config.dicomweb.as_ref().is_some_and(|dw| !dw.service_enabled(DicomWebService::SendRs)) {
+        return Err(anyhow!(
+            "[dicomweb] disabled_services: \"send_rs\" is a frontend service; \
+             disable it under [frontend.dicomweb]"
+        ));
+    }
+
     if config.fhir.is_some() && config.backend.mode != BackendMode::Archive {
         return Err(anyhow!(
             "[fhir] requires backend.mode = \"archive\""
@@ -1250,6 +1424,103 @@ mod tests {
 
     fn parse(toml: &str) -> Config {
         toml::from_str(toml).expect("TOML parse failed")
+    }
+
+    // ── Service switches ──────────────────────────────────────────────────────
+
+    #[test]
+    fn every_service_is_on_unless_disabled() {
+        let cfg = parse(
+            r#"
+            [frontend]
+            mode = "both"
+            [frontend.scp]
+            disabled_services = ["c_get", "c_store"]
+            [frontend.dicomweb]
+            disabled_services = ["send_rs"]
+            "#,
+        );
+        let scp = &cfg.frontend.scp;
+        assert!(!scp.service_enabled(DimseService::CGet));
+        assert!(!scp.service_enabled(DimseService::CStore));
+        assert!(scp.service_enabled(DimseService::CFind));
+        let dw = cfg.frontend.dicomweb.as_ref().unwrap();
+        assert!(!dw.service_enabled(DicomWebService::SendRs));
+        assert!(dw.service_enabled(DicomWebService::Stow));
+    }
+
+    /// A typo must not leave the service it meant to switch off running.
+    #[test]
+    fn an_unknown_service_is_refused_at_parse_time() {
+        let err = toml::from_str::<Config>(
+            r#"
+            [frontend.scp]
+            disabled_services = ["c_gte"]
+            "#,
+        )
+        .expect_err("refused");
+        assert!(err.to_string().contains("c_gte"), "{err}");
+    }
+
+    #[test]
+    fn an_scp_without_any_service_is_refused() {
+        let mut cfg = parse(
+            r#"
+            [frontend]
+            mode = "dimse"
+            [backend]
+            mode = "archive"
+            [archive]
+            dir = "a"
+            "#,
+        );
+        cfg.frontend.scp.disabled_services = DimseService::ALL.to_vec();
+        let err = validate(&cfg).unwrap_err().to_string();
+        assert!(err.contains("every DIMSE service"), "{err}");
+        // Not running the SCP at all, the list does not matter.
+        cfg.frontend.mode = FrontendMode::DicomWeb;
+        cfg.frontend.dicomweb = parse("[frontend.dicomweb]").frontend.dicomweb;
+        assert!(validate(&cfg).is_ok());
+    }
+
+    #[test]
+    fn send_rs_is_not_a_backend_service() {
+        let cfg = parse(
+            r#"
+            [frontend]
+            mode = "dimse"
+            [backend]
+            mode = "dicom_web"
+            [dicomweb]
+            base_url = "http://pacs"
+            disabled_services = ["send_rs"]
+            "#,
+        );
+        let err = validate(&cfg).unwrap_err().to_string();
+        assert!(err.contains("frontend service"), "{err}");
+    }
+
+    #[test]
+    fn a_retrieve_uses_the_other_method_while_the_configured_one_is_off() {
+        let cfg = |method: &str, disabled: &str| {
+            parse(&format!(
+                r#"
+                [dimse_client]
+                host = "pacs"
+                port = 104
+                calling_ae_title = "GW"
+                called_ae_title = "PACS"
+                retrieve_method = "{method}"
+                disabled_services = [{disabled}]
+                "#
+            ))
+            .dimse_client
+            .unwrap()
+        };
+        assert_eq!(cfg("c_get", "").effective_retrieve_method(), Some(RetrieveMethod::CGet));
+        assert_eq!(cfg("c_get", r#""c_get""#).effective_retrieve_method(), Some(RetrieveMethod::CMove));
+        assert_eq!(cfg("c_move", r#""c_move""#).effective_retrieve_method(), Some(RetrieveMethod::CGet));
+        assert_eq!(cfg("c_get", r#""c_get", "c_move""#).effective_retrieve_method(), None);
     }
 
     // ── Admin UI ──────────────────────────────────────────────────────────────
@@ -2050,6 +2321,7 @@ mode = "foobar""#).is_err());
             parallel_retrieve_threshold: None,
             max_parallel_connections: 20,
             acquire_timeout_secs: 300,
+            disabled_services: Vec::new(),
         };
         assert!(cfg.use_tls_enabled());
     }
@@ -2067,6 +2339,7 @@ mode = "foobar""#).is_err());
             parallel_retrieve_threshold: None,
             max_parallel_connections: 20,
             acquire_timeout_secs: 300,
+            disabled_services: Vec::new(),
         };
         assert!(!cfg.use_tls_enabled());
     }
@@ -2084,6 +2357,7 @@ mode = "foobar""#).is_err());
             parallel_retrieve_threshold: None,
             max_parallel_connections: 20,
             acquire_timeout_secs: 300,
+            disabled_services: Vec::new(),
         };
         assert!(cfg.use_tls_enabled());
     }

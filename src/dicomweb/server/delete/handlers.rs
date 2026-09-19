@@ -43,7 +43,7 @@ async fn delete_response(
     meter: OpMeter,
 ) -> Response {
     if !state.allow_delete {
-        return method_not_allowed();
+        return method_not_allowed(&state);
     }
     meter.scope_id(&id);
     match meter.backend(state.backend.delete(&id, token)).await {
@@ -53,7 +53,7 @@ async fn delete_response(
             info!(peer = %peer_addr, deleted, "DELETE: instances removed from archive");
             Json(serde_json::json!({ "deleted": deleted })).into_response()
         }
-        Ok(None) => method_not_allowed(),
+        Ok(None) => method_not_allowed(&state),
         Err(e) => {
             error!(peer = %peer_addr, error = %e, "DELETE failed");
             GatewayError::Config(e.to_string()).into_response()
@@ -61,10 +61,15 @@ async fn delete_response(
     }
 }
 
-fn method_not_allowed() -> Response {
+fn method_not_allowed(state: &AppState) -> Response {
+    // WADO-RS may be switched off too, leaving OPTIONS alone.
+    let allow = crate::dicomweb::server::http::handlers::allow(
+        state,
+        &[("GET", Some(crate::config::DicomWebService::Wado))],
+    );
     (
         StatusCode::METHOD_NOT_ALLOWED,
-        [(header::ALLOW, "GET, OPTIONS")],
+        [(header::ALLOW, allow)],
         "DELETE is not enabled (local archive backend with allow_delete only)",
     )
         .into_response()

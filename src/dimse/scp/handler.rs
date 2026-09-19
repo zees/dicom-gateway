@@ -34,7 +34,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::{
     backend::Backend,
-    config::{BackendMode, Config, ScpConfig},
+    config::{BackendMode, Config, DimseService, ScpConfig},
     dimse::auth::{GatewayAccessControl, PresentedIdentity},
     limits::PeerSlot,
     perf::{AssocMeter, AssocOutcome, OpKind, OpMeter},
@@ -46,7 +46,7 @@ use crate::{
 };
 use crate::dimse::{
     build_cfind_rsp_command, build_cget_rsp_command, build_cmove_rsp_command,
-    build_cstore_rsp_command, is_supported_qr_model,
+    build_cecho_rsp_command, build_cstore_rsp_command, is_supported_qr_model,
     C_CANCEL_RQ, EXPLICIT_VR_LE, IMPLICIT_VR_LE,
     PATIENT_ROOT_FIND, PATIENT_ROOT_GET, PATIENT_ROOT_MOVE,
     STATUS_FAILURE_CANNOT_UNDERSTAND, STATUS_SOP_CLASS_NOT_SUPPORTED, STATUS_SUCCESS,
@@ -130,22 +130,12 @@ pub async fn handle_connection(
         .ae_access_control(access_ctrl)
         .ae_title(config.frontend.scp.ae_title.as_str())
         .with_negotiation(GatewayRoleNegotiation)
-        .with_abstract_syntax(STUDY_ROOT_FIND)
-        .with_abstract_syntax(PATIENT_ROOT_FIND)
-        .with_abstract_syntax(STUDY_ROOT_GET)
-        .with_abstract_syntax(PATIENT_ROOT_GET)
-        .with_abstract_syntax(STUDY_ROOT_MOVE)
-        .with_abstract_syntax(PATIENT_ROOT_MOVE)
-        .with_abstract_syntax(VERIFICATION_SOP_CLASS)
         .with_transfer_syntax(EXPLICIT_VR_LE)
         .with_transfer_syntax(IMPLICIT_VR_LE)
         .max_pdu_length(config.frontend.scp.max_pdu_length);
 
-    for sop in STORAGE_SOP_CLASSES {
-        opts = opts.with_abstract_syntax(*sop);
-    }
-    for sop in &config.frontend.scp.extra_sop_classes {
-        opts = opts.with_abstract_syntax(sop.trim());
+    for sop in accepted_abstract_syntaxes(&config.frontend.scp) {
+        opts = opts.with_abstract_syntax(sop);
     }
     // `false` is dicom-ul's default too; set either way so the policy is
     // visible here. Q/R models and DIMSE commands the gateway does not
@@ -367,6 +357,14 @@ where
                     assoc_meter.record(&meter, OpKind::CFind, STATUS_SOP_CLASS_NOT_SUPPORTED);
                     continue;
                 }
+                if !config.frontend.scp.service_enabled(DimseService::CFind) {
+                    let rsp = build_cfind_rsp_command(
+                        &cmd.affected_sop_class, cmd.message_id, STATUS_SOP_CLASS_NOT_SUPPORTED, false,
+                    );
+                    refuse_disabled_service(&mut assoc, ctx_id, DimseService::CFind, rsp, &meter);
+                    assoc_meter.record(&meter, OpKind::CFind, STATUS_SOP_CLASS_NOT_SUPPORTED);
+                    continue;
+                }
                 guard.set_op(ScpOp::CFind);
                 let status = match handle_cfind(
                     &mut assoc, &cmd, &id_bytes, ctx_id, &ts_uid, backend, token.as_deref(), &meter,
@@ -393,6 +391,14 @@ where
                         &cmd.affected_sop_class, cmd.message_id, STATUS_SOP_CLASS_NOT_SUPPORTED, 0, 0, 0, 0,
                     );
                     refuse_unsupported_model(&mut assoc, ctx_id, &cmd.affected_sop_class, rsp, &meter);
+                    assoc_meter.record(&meter, OpKind::CGet, STATUS_SOP_CLASS_NOT_SUPPORTED);
+                    continue;
+                }
+                if !config.frontend.scp.service_enabled(DimseService::CGet) {
+                    let rsp = build_cget_rsp_command(
+                        &cmd.affected_sop_class, cmd.message_id, STATUS_SOP_CLASS_NOT_SUPPORTED, 0, 0, 0, 0,
+                    );
+                    refuse_disabled_service(&mut assoc, ctx_id, DimseService::CGet, rsp, &meter);
                     assoc_meter.record(&meter, OpKind::CGet, STATUS_SOP_CLASS_NOT_SUPPORTED);
                     continue;
                 }
@@ -427,6 +433,14 @@ where
                     assoc_meter.record(&meter, OpKind::CMove, STATUS_SOP_CLASS_NOT_SUPPORTED);
                     continue;
                 }
+                if !config.frontend.scp.service_enabled(DimseService::CMove) {
+                    let rsp = build_cmove_rsp_command(
+                        &cmd.affected_sop_class, cmd.message_id, STATUS_SOP_CLASS_NOT_SUPPORTED, 0, 0, 0, 0,
+                    );
+                    refuse_disabled_service(&mut assoc, ctx_id, DimseService::CMove, rsp, &meter);
+                    assoc_meter.record(&meter, OpKind::CMove, STATUS_SOP_CLASS_NOT_SUPPORTED);
+                    continue;
+                }
                 guard.set_op(ScpOp::CMove);
                 let status = match handle_cmove(
                     &mut assoc, &cmd, &id_bytes, ctx_id, &ts_uid, backend, config, &peer_ip,
@@ -448,6 +462,14 @@ where
             }
             AssocMessage::CEcho { cmd, ctx_id } => {
                 debug!(msg_id = cmd.message_id, "C-ECHO-RQ received");
+                if !config.frontend.scp.service_enabled(DimseService::CEcho) {
+                    let rsp = build_cecho_rsp_command(
+                        &cmd.affected_sop_class, cmd.message_id, STATUS_SOP_CLASS_NOT_SUPPORTED,
+                    );
+                    refuse_disabled_service(&mut assoc, ctx_id, DimseService::CEcho, rsp, &meter);
+                    assoc_meter.record(&meter, OpKind::CEcho, STATUS_SOP_CLASS_NOT_SUPPORTED);
+                    continue;
+                }
                 guard.set_op(ScpOp::CEcho);
                 let status = match handle_cecho(&mut assoc, &cmd, ctx_id, backend, &meter).await {
                     Ok(status) => status,
@@ -462,6 +484,17 @@ where
             AssocMessage::CStore { cmd, data_bytes, ctx_id, ts_uid } => {
                 debug!(msg_id = cmd.message_id, sop_class = %cmd.affected_sop_class,
                        ctx_id, ts = %ts_uid, "C-STORE-RQ received");
+                // Reached with C-STORE off when C-GET keeps the storage
+                // classes negotiable, or under accept_unknown_sop_classes.
+                if !config.frontend.scp.service_enabled(DimseService::CStore) {
+                    let rsp = build_cstore_rsp_command(
+                        &cmd.affected_sop_class, cmd.message_id, STATUS_SOP_CLASS_NOT_SUPPORTED,
+                        &cmd.affected_sop_instance,
+                    );
+                    refuse_disabled_service(&mut assoc, ctx_id, DimseService::CStore, rsp, &meter);
+                    assoc_meter.record(&meter, OpKind::CStore, STATUS_SOP_CLASS_NOT_SUPPORTED);
+                    continue;
+                }
                 guard.set_op(ScpOp::CStore);
                 // Bytes: the clone below shares the buffer with the backend
                 // store — no copy of the instance payload.
@@ -561,6 +594,32 @@ where
     Ok(())
 }
 
+/// The abstract syntaxes the SCP accepts: those of its enabled services.
+///
+/// The storage classes serve C-GET as well as C-STORE — a C-GET's
+/// sub-operations travel on them — so they stay while either is enabled.
+fn accepted_abstract_syntaxes(scp: &ScpConfig) -> Vec<&str> {
+    let on = |service| scp.service_enabled(service);
+    let mut uids = Vec::new();
+    if on(DimseService::CEcho) {
+        uids.push(VERIFICATION_SOP_CLASS);
+    }
+    if on(DimseService::CFind) {
+        uids.extend([STUDY_ROOT_FIND, PATIENT_ROOT_FIND]);
+    }
+    if on(DimseService::CGet) {
+        uids.extend([STUDY_ROOT_GET, PATIENT_ROOT_GET]);
+    }
+    if on(DimseService::CMove) {
+        uids.extend([STUDY_ROOT_MOVE, PATIENT_ROOT_MOVE]);
+    }
+    if on(DimseService::CStore) || on(DimseService::CGet) {
+        uids.extend(STORAGE_SOP_CLASSES.iter().copied());
+        uids.extend(scp.extra_sop_classes.iter().map(|s| s.trim()));
+    }
+    uids
+}
+
 /// Whether `uid` is on the SCP's own list — the built-in abstract syntaxes plus
 /// `extra_sop_classes` — rather than accepted only by `accept_unknown_sop_classes`.
 fn is_listed_abstract_syntax(uid: &str, scp: &ScpConfig) -> bool {
@@ -568,6 +627,24 @@ fn is_listed_abstract_syntax(uid: &str, scp: &ScpConfig) -> bool {
         || is_supported_qr_model(uid)
         || STORAGE_SOP_CLASSES.contains(&uid)
         || scp.extra_sop_classes.iter().any(|s| s.trim() == uid)
+}
+
+/// Answer a request for a service switched off in `disabled_services` with
+/// 0122H, as an SCP that does not implement it would.
+fn refuse_disabled_service<S>(
+    assoc: &mut ServerAssociation<S>,
+    ctx_id: u8,
+    service: DimseService,
+    rsp: Vec<u8>,
+    meter: &OpMeter,
+) where
+    S: Read + Write + CloseSocket + Send + 'static,
+    ServerAssociation<S>: SyncAssociation<S>,
+{
+    info!(service = service.label(), "Request for a disabled service; refusing with 0122H");
+    if let Err(e) = tokio::task::block_in_place(|| meter.delivery(|| send_command(assoc, ctx_id, rsp))) {
+        warn!(error = %e, "Failed to send SOP-class-not-supported response");
+    }
 }
 
 /// Answer a C-FIND/C-GET/C-MOVE on an information model the SCP does not
@@ -729,6 +806,7 @@ mod tests {
             move_aet: None,
             move_port: None,
             extra_sop_classes: Vec::new(),
+            disabled_services: Vec::new(),
         }
     }
 
@@ -2032,8 +2110,89 @@ mod tests {
         assert_eq!(connections.load(Ordering::SeqCst), 2, "C-GET and inventory only");
         assert!(relay.learned_sop_classes().is_empty());
     }
-}
 
+    // ── Disabled services ─────────────────────────────────────────────────────
+
+    fn config_disabling(disabled: &[crate::config::DimseService]) -> Config {
+        let mut cfg = test_config();
+        cfg.frontend.scp.disabled_services = disabled.to_vec();
+        cfg
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_disabled_service_is_not_negotiated_and_the_others_are() {
+        use crate::config::DimseService::CGet;
+        assert!(!proposal_is_accepted(config_disabling(&[CGet]), STUDY_ROOT_GET).await);
+        assert!(proposal_is_accepted(config_disabling(&[CGet]), STUDY_ROOT_FIND).await);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn storage_classes_stay_negotiable_while_c_get_needs_them() {
+        use crate::config::DimseService::{CGet, CStore};
+        assert!(proposal_is_accepted(config_disabling(&[CStore]), CT_STORAGE).await);
+        assert!(!proposal_is_accepted(config_disabling(&[CStore, CGet]), CT_STORAGE).await);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_c_store_with_the_service_off_is_refused_and_not_stored() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let scu = std::thread::spawn(move || {
+            let pairs = [(CT_STORAGE.to_string(), IMPLICIT_VR_LE.to_string())];
+            let mut assoc = establish_association_cstore(&scu_cfg(port), &pairs, None).unwrap();
+            let pc_id = find_pc_for_abstract_syntax(&assoc, CT_STORAGE).expect("kept for C-GET");
+            let outcome = execute_cstore(&mut assoc, pc_id, CT_STORAGE, "1.2.3.4.5", vec![0u8; 4].into(), 1, None);
+            let _ = assoc.release();
+            outcome
+        });
+        let (backend, store_calls) = test_backend(true, vec![], false, vec![]);
+        serve_one(listener, &config_disabling(&[crate::config::DimseService::CStore]), &backend).await;
+
+        let outcome = scu.join().unwrap();
+        assert!(
+            matches!(outcome, Err(crate::error::GatewayError::DimseStatus(STATUS_SOP_CLASS_NOT_SUPPORTED))),
+            "{outcome:?}"
+        );
+        assert!(store_calls.lock().unwrap().is_empty());
+    }
+
+    /// Promiscuous acceptance lets a disabled service's context through; the
+    /// request itself is still refused.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_disabled_c_find_is_refused_even_when_negotiated() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let scu = std::thread::spawn(move || {
+            let mut assoc = ClientAssociationOptions::new()
+                .calling_ae_title("TEST-SCU")
+                .called_ae_title("GATEWAY")
+                .with_presentation_context(STUDY_ROOT_FIND, vec![IMPLICIT_VR_LE])
+                .establish(format!("127.0.0.1:{port}"))
+                .unwrap();
+            let pc_id = pc_for(&assoc, STUDY_ROOT_FIND);
+            let id = encode_identifier_dataset(&[(0x0008, 0x0052, encode_str("STUDY"))]);
+            assoc.send(&Pdu::PData { data: vec![
+                PDataValue {
+                    presentation_context_id: pc_id,
+                    value_type: PDataValueType::Command,
+                    is_last: true,
+                    data: command_set(C_FIND_RQ, STUDY_ROOT_FIND, 1, true),
+                },
+                PDataValue { presentation_context_id: pc_id, value_type: PDataValueType::Data, is_last: true, data: id },
+            ]}).unwrap();
+            let Ok(Pdu::PData { data }) = assoc.receive() else { panic!("expected a response") };
+            let cmd_bytes = data.into_iter().find(|v| v.value_type == PDataValueType::Command).unwrap().data;
+            let cmd = DimseCommand::parse(&cmd_bytes).unwrap();
+            let _ = assoc.release();
+            (cmd.command_field, cmd.status)
+        });
+        let (backend, _) = test_backend(true, vec![InMemDicomObject::new_empty()], false, vec![]);
+        let mut cfg = config_disabling(&[crate::config::DimseService::CFind]);
+        cfg.frontend.scp.accept_unknown_sop_classes = true;
+        serve_one(listener, &cfg, &backend).await;
+        assert_eq!(scu.join().unwrap(), (C_FIND_RSP, STATUS_SOP_CLASS_NOT_SUPPORTED));
+    }
+}
 
 #[cfg(test)]
 mod presented_identity_tests {

@@ -40,6 +40,7 @@ Used when `frontend.mode = "dimse"` or `"both"`.
 | `extra_sop_classes` | array of strings | `[]` | Abstract syntaxes to accept on top of the built-in Storage, Query/Retrieve and Verification SOP Classes — typically private (vendor) storage SOP Class UIDs. The accepted set also limits what a C-GET requester can retrieve: an instance whose class the gateway refused on that association fails as a sub-operation. |
 | `accept_unknown_sop_classes` | bool | `false` | Accept every abstract syntax a peer proposes, listed or not. For sites that do not know their vendor UIDs in advance. Services the gateway does not implement are then refused per request instead of at negotiation: a C-FIND, C-GET or C-MOVE on an unsupported information model (e.g. Modality Worklist) gets status `0122H`, and a DIMSE-N request (MPPS, Storage Commitment) aborts the association. Each class accepted this way is logged at `info` ("Accepted unlisted abstract syntax …") so it can be moved into `extra_sop_classes`. |
 | `cmove_associations` | integer | `5` | Most C-STORE associations a C-MOVE opens to its destination at once, for every destination including `RET<port>` auto-routing. The first opens with the first instance; another opens only while instances wait for a free association, so a small move still uses one. A destination that refuses an extra association gets the rest of the move over the associations it accepted; the gateway logs this once per destination at `info`. `[[move_destinations]] max_associations` overrides it per destination. `0` behaves as `1`. |
+| `disabled_services` | array of strings | `[]` | DIMSE services this SCP does not provide, from `"c_echo"`, `"c_find"`, `"c_get"`, `"c_move"`, `"c_store"`. See [Switching services off](#switching-services-off). |
 
 ## `[frontend.dicomweb]` — DICOMWeb HTTP frontend
 
@@ -52,6 +53,7 @@ Required when `frontend.mode = "dicom_web"` or `"both"`.
 | `send_request_ttl_secs` | integer | `3600` | Seconds a completed SEND-RS transaction remains queryable before returning 410 Gone; active (Pending) transactions are never expired |
 | `max_concurrent_requests` | integer | `100` | HTTP requests handled at once. Requests above the cap are answered `503 Service Unavailable` with `Retry-After: 1` instead of being queued, so callers back off rather than piling work onto the much smaller backend connection pool. `0` disables the cap. |
 | `max_concurrent_requests_per_client` | integer | elastic | Concurrent requests allowed from a single source IP, so one client cannot consume the whole request budget. Omitted (the default) shares the budget: `max_concurrent_requests` divided by the number of clients currently connected, so a lone client may use all of it. A number sets a fixed ceiling; `0` disables the per-client cap. Ignored when `max_concurrent_requests = 0`. |
+| `disabled_services` | array of strings | `[]` | DICOMweb services this frontend does not offer, from `"qido"`, `"wado"`, `"stow"`, `"send_rs"`. See [Switching services off](#switching-services-off). |
 
 ---
 
@@ -77,6 +79,7 @@ Required when `backend.mode = "dicom_web"`.
 | `parallel_retrieve_threshold` | integer | — | Instances in a series needed before retrieval switches from one series-level WADO-RS GET to concurrent instance-level GETs. Absent = always serial. |
 | `max_parallel_connections` | integer | `20` | Ceiling on concurrent WADO-RS GETs. Process-wide: the cap is shared by every retrieve in flight, not applied per request. The pool divides itself between concurrent retrieves, so a large one cannot monopolise it and a retrieve starting mid-transfer gets connections straight away. Ignored when `parallel_retrieve_threshold` is absent. |
 | `acquire_timeout_secs` | integer | `300` | Seconds a retrieve waits for a free connection in that pool before failing the instance. `0` waits indefinitely. Ignored when `parallel_retrieve_threshold` is absent. |
+| `disabled_services` | array of strings | `[]` | DICOMweb services the gateway does not use toward this server, from `"qido"`, `"wado"`, `"stow"`. See [Switching services off](#switching-services-off). |
 
 When the server answers a QIDO-RS or WADO-RS request with `503 Service Unavailable` or `429 Too Many Requests`, the gateway sends it again up to three times. It waits as long as `Retry-After` asks, but never more than 2 s per attempt; without that header it waits 100, 500 and 1000 ms. Other errors are reported at once. STOW-RS uploads are not retried.
 
@@ -102,8 +105,36 @@ Required when `backend.mode = "dimse"`.
 | `move_aet` | string | — | Local AE title for the C-MOVE listener; required when `retrieve_method = "c_move"`. Accepts `RET<port>` convention. |
 | `move_port` | integer | — | TCP port for the local C-MOVE listener; optional when encoded in `move_aet` via `RET<port>` |
 | `extra_sop_classes` | array of strings | `[]` | Private (vendor) storage SOP Class UIDs to propose on outbound associations to the PACS, on top of the built-in set. Also added to the classes proposed when forwarding PACS instances to a C-MOVE destination. A C-GET that is missing a class not listed here recovers the instances and learns the class on its own (see [SOP Classes Tab](08_sop_classes_tab.md)); listing a class here keeps it proposed for good. The built-in list, these classes and learned classes share the 127 places an association has beside Study Root GET. |
+| `disabled_services` | array of strings | `[]` | DIMSE services the gateway does not use toward the PACS, from `"c_echo"`, `"c_find"`, `"c_get"`, `"c_move"`, `"c_store"`. See [Switching services off](#switching-services-off). |
 
 When the PACS turns an association away as transient — typically because it is at its association limit — the gateway retries after 10, 50, 200, 500 and 1000 ms before failing the C-FIND, C-GET, C-MOVE or C-STORE. The operation keeps its connection permit while it waits. A permanent rejection or a failed connection is reported at once, and C-ECHO is never retried.
+
+## Switching services off
+
+Each DIMSE and DICOMweb interface, frontend or backend, can have single services switched off. It is a testing aid: it shows how a client copes with a server that lacks a service, or how the gateway copes with a backend that does, without setting up another server. Every service is on unless listed. A name that is not a service stops the configuration from loading, so a typo cannot leave a service running unnoticed. In the browser UI's configuration form they are the service checkboxes at the end of the **DIMSE Frontend**, **DICOMWeb Frontend**, **DIMSE Backend** and **DICOMWeb Backend** tabs.
+
+```toml
+[frontend.scp]
+disabled_services = ["c_get"]           # a PACS that only does C-MOVE
+
+[frontend.dicomweb]
+disabled_services = ["stow", "send_rs"] # a read-only DICOMweb server
+
+[dimse_client]
+disabled_services = ["c_get"]           # retrieve from the PACS by C-MOVE
+```
+
+**DIMSE frontend.** A disabled service's SOP classes are refused during association negotiation (`abstract-syntax-not-supported`), as by an SCP that lacks the service. The storage SOP classes are also used by C-GET sub-operations, so they stay accepted while C-GET is enabled. A request that reaches the SCP anyway gets status `0122H` (SOP Class not supported) and the backend is not asked. This happens with C-STORE disabled and C-GET enabled, and under `accept_unknown_sop_classes`. Disabling all five services is refused at startup: an SCP that accepts no SOP class cannot complete association negotiation.
+
+**DICOMweb frontend.** A disabled service's routes are not registered. A request for it gets `404`, or `405` where another service uses the same path: `POST /studies` with STOW-RS disabled and QIDO-RS enabled, or `GET /studies/{uid}` with WADO-RS disabled, since DELETE uses that path too. The `Allow` header of OPTIONS responses and the capabilities document leave the service out. `DELETE` and the `changes` feed keep their own switches, `[archive] allow_delete` and `[archive] changes`.
+
+**Backends.** The gateway never sends a disabled service's request to the backend. An operation that needs that service fails. A DICOMweb client gets `501 Not Implemented`, a STOW-RS store lists the instance as failed, and a DIMSE client gets the usual failure status. Some operations continue by another route:
+
+- DICOMweb backend without QIDO-RS: a large series is retrieved with one series-level request instead of parallel instance-level requests (`parallel_retrieve_threshold` has no effect), and C-GET/C-MOVE propose the full list of built-in storage SOP classes instead of those in the study.
+- DIMSE backend with `retrieve_method` disabled: retrieves use the other of C-GET and C-MOVE, and C-MOVE needs `move_aet`. Retrieves fail only when both are disabled.
+- DIMSE backend without C-FIND: C-GET no longer recovers instances the PACS failed to deliver, because that recovery lists the instances with C-FIND.
+
+At startup the gateway logs a warning for each interface that has disabled services.
 
 ## `[archive]` — Local archive backend
 

@@ -35,7 +35,8 @@ pub(crate) use readahead::ReadAheadBudget;
 
 use crate::{
     archive::ArchiveStore,
-    config::{DicomWebConfig, DimseClientConfig},
+    config::{DicomWebConfig, DicomWebService, DimseClientConfig, DimseService},
+    error::GatewayError,
     dicomweb::client::{qido::QidoClient, stow::StowClient, wado::WadoClient},
     limits::FairPool,
 };
@@ -261,11 +262,38 @@ impl Backend {
     }
 }
 
+/// The error for an operation whose backend service is switched off in
+/// `disabled_services`.
+pub(crate) fn service_disabled(backend: &str, service: &str) -> anyhow::Error {
+    GatewayError::ServiceDisabled(format!("{service} is disabled for the {backend} backend")).into()
+}
+
+/// Fail unless the DIMSE backend may use `service`.
+fn dimse_allows(config: &DimseClientConfig, service: DimseService) -> Result<()> {
+    if config.service_enabled(service) {
+        Ok(())
+    } else {
+        Err(service_disabled("DIMSE", service.label()))
+    }
+}
+
+/// Fail unless the DICOMweb backend may use `service`.
+fn dicomweb_allows(config: &DicomWebConfig, service: DicomWebService) -> Result<()> {
+    if config.service_enabled(service) {
+        Ok(())
+    } else {
+        Err(service_disabled("DICOMweb", service.label()))
+    }
+}
+
 impl BackendTrait for Backend {
     async fn echo(&self) -> Result<()> {
         match self {
             Backend::DicomWeb { config, http, .. } => dicomweb::echo(config, http).await,
-            Backend::Dimse { config, semaphore, .. } => dimse::echo(config, semaphore).await,
+            Backend::Dimse { config, semaphore, .. } => {
+                dimse_allows(config, DimseService::CEcho)?;
+                dimse::echo(config, semaphore).await
+            }
             Backend::LocalArchive(store) => archive::echo(store).await,
             #[cfg(test)]
             Backend::Test { echo_ok, .. } => {
@@ -277,8 +305,14 @@ impl BackendTrait for Backend {
     async fn find(&self, query: &FindQuery, token: Option<&str>) -> Result<Vec<InMemDicomObject>> {
         let token = self.effective_token(token);
         match self {
-            Backend::DicomWeb { qido, .. } => dicomweb::find(qido, query, token).await,
-            Backend::Dimse { config, semaphore, .. } => dimse::find(config, semaphore, query, token).await,
+            Backend::DicomWeb { config, qido, .. } => {
+                dicomweb_allows(config, DicomWebService::Qido)?;
+                dicomweb::find(qido, query, token).await
+            }
+            Backend::Dimse { config, semaphore, .. } => {
+                dimse_allows(config, DimseService::CFind)?;
+                dimse::find(config, semaphore, query, token).await
+            }
             Backend::LocalArchive(store) => archive::find(store, query).await,
             #[cfg(test)]
             Backend::Test { find_result, find_fail, .. } => {
@@ -299,8 +333,11 @@ impl BackendTrait for Backend {
     ) -> Result<mpsc::Receiver<Result<InstanceData>>> {
         let token = self.effective_token(token);
         match self {
-            Backend::DicomWeb { config, qido, wado, retrieve_pool, listings, .. } =>
-                dicomweb::retrieve(config, qido, wado, retrieve_pool, listings, id, token).await,
+            Backend::DicomWeb { config, qido, wado, retrieve_pool, listings, .. } => {
+                dicomweb_allows(config, DicomWebService::Wado)?;
+                dicomweb::retrieve(config, qido, wado, retrieve_pool, listings, id, token).await
+            }
+            // C-GET or C-MOVE, whichever is enabled; decided there.
             Backend::Dimse { config, semaphore, learned } =>
                 dimse::retrieve(config, semaphore, learned, id, token, options).await,
             Backend::LocalArchive(store) => archive::retrieve(store, id).await,
@@ -318,8 +355,14 @@ impl BackendTrait for Backend {
     async fn store(&self, instance: &InstanceData, token: Option<&str>) -> Result<()> {
         let token = self.effective_token(token);
         match self {
-            Backend::DicomWeb { stow, .. } => dicomweb::store(stow, instance, token).await,
-            Backend::Dimse { config, semaphore, .. } => dimse::store(config, semaphore, instance, token).await,
+            Backend::DicomWeb { config, stow, .. } => {
+                dicomweb_allows(config, DicomWebService::Stow)?;
+                dicomweb::store(stow, instance, token).await
+            }
+            Backend::Dimse { config, semaphore, .. } => {
+                dimse_allows(config, DimseService::CStore)?;
+                dimse::store(config, semaphore, instance, token).await
+            }
             Backend::LocalArchive(store) => archive::store(store, instance).await,
             #[cfg(test)]
             Backend::Test { store_calls, .. } => {
@@ -332,6 +375,8 @@ impl BackendTrait for Backend {
     async fn list_sop_classes(&self, id: &InstanceId, token: Option<&str>) -> Result<Option<ScopeInventory>> {
         let token = self.effective_token(token);
         match self {
+            // Without QIDO-RS there is no cheap listing either.
+            Backend::DicomWeb { config, .. } if !config.service_enabled(DicomWebService::Qido) => Ok(None),
             Backend::DicomWeb { qido, listings, .. } =>
                 dicomweb::list_sop_classes(qido, listings, id, token).await.map(Some),
             Backend::LocalArchive(store) =>
@@ -347,6 +392,8 @@ impl BackendTrait for Backend {
     async fn store_batch(&self, instances: &[InstanceData], token: Option<&str>) -> Vec<Result<()>> {
         let token = self.effective_token(token);
         match self {
+            Backend::Dimse { config, .. } if !config.service_enabled(DimseService::CStore) =>
+                instances.iter().map(|_| dimse_allows(config, DimseService::CStore)).collect(),
             Backend::Dimse { config, semaphore, .. } =>
                 dimse::store_batch(config, semaphore, instances, token).await,
             Backend::LocalArchive(store) => archive::store_batch(store, instances).await,

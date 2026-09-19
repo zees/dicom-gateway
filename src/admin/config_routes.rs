@@ -297,7 +297,7 @@ fn refuse(state: &AdminState, csrf: &str, user: &str, message: &str) -> Response
 }
 
 fn warnings(draft: &ConfigDraft) -> Vec<String> {
-    validate::frontend_tls_warnings(&validate::FrontendTlsDraft {
+    let mut warnings = validate::frontend_tls_warnings(&validate::FrontendTlsDraft {
         dimse_active: draft.frontend.mode == 0 || draft.frontend.mode == 2,
         dicomweb_active: draft.frontend.mode == 1 || draft.frontend.mode == 2,
         tls_dimse_enabled: draft.frontend.tls_dimse_enabled,
@@ -307,7 +307,9 @@ fn warnings(draft: &ConfigDraft) -> Vec<String> {
         tls_client_ca: draft.frontend.tls_client_ca.clone(),
         client_auth_dimse: client_auth(draft.frontend.tls_client_auth_dimse),
         client_auth_dicomweb: client_auth(draft.frontend.tls_client_auth_dicomweb),
-    })
+    });
+    warnings.extend(validate::service_warnings(draft));
+    warnings
 }
 
 fn client_auth(index: usize) -> dicom_gateway::config::FrontendClientAuthMode {

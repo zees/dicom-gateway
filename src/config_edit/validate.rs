@@ -16,9 +16,9 @@
 //! that would refuse to start is flagged while it is still being written rather
 //! than after a service restart has already taken the listener down.
 
-use crate::config::{AdminConfig, AdminUserConfig, FrontendClientAuthMode};
+use crate::config::{AdminConfig, AdminUserConfig, DimseService, FrontendClientAuthMode};
 
-use super::draft::AdminEdit;
+use super::draft::{AdminEdit, ConfigDraft, RETRIEVE_METHODS};
 
 /// The `[frontend]` TLS fields as an editor holds them: text and toggles, not a
 /// parsed configuration, because half of them are routinely mid-edit.
@@ -91,6 +91,42 @@ pub fn frontend_tls_warnings(draft: &FrontendTlsDraft) -> Vec<String> {
                 .push("client cert auth is set but no client CA file is configured".to_string());
         } else if let Some(w) = client_ca_file_warning(ca) {
             warnings.push(w);
+        }
+    }
+
+    warnings
+}
+
+/// What the switched-off services leave unable to work.
+pub fn service_warnings(draft: &ConfigDraft) -> Vec<String> {
+    let mut warnings = Vec::new();
+
+    let dimse_frontend = draft.frontend.mode == 0 || draft.frontend.mode == 2;
+    if dimse_frontend
+        && DimseService::ALL.iter().all(|s| !draft.scp.services.is_enabled(s.id()))
+    {
+        warnings.push(
+            "every DIMSE frontend service is disabled, which the gateway refuses to start with"
+                .to_string(),
+        );
+    }
+
+    // The DIMSE backend retrieves with whichever of C-GET and C-MOVE is on.
+    if draft.backend.mode == 2 {
+        let services = &draft.dimse_client.services;
+        let configured = RETRIEVE_METHODS[draft.dimse_client.retrieve_method.min(1)];
+        let other = RETRIEVE_METHODS[1 - draft.dimse_client.retrieve_method.min(1)];
+        if !services.is_enabled(configured) {
+            if !services.is_enabled(other) {
+                warnings.push("DIMSE backend: C-GET and C-MOVE are both disabled, so every retrieve fails".to_string());
+            } else {
+                warnings.push(format!(
+                    "DIMSE backend: retrieve method {configured} is disabled, so retrieves use {other}"
+                ));
+                if other == "c_move" && draft.dimse_client.move_aet.trim().is_empty() {
+                    warnings.push("DIMSE backend: retrieving by C-MOVE needs a C-MOVE destination AE".to_string());
+                }
+            }
         }
     }
 
@@ -197,6 +233,32 @@ pub fn admin_warnings(admin: &AdminEdit, accounts: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_disabled_retrieve_method_is_said_out_loud() {
+        let mut draft = ConfigDraft::new();
+        draft.backend.mode = 2; // dimse
+        assert!(service_warnings(&draft).is_empty());
+
+        draft.dimse_client.services.set_enabled("c_get", false);
+        let warnings = service_warnings(&draft);
+        assert!(warnings.iter().any(|w| w.contains("retrieves use c_move")), "{warnings:?}");
+        assert!(warnings.iter().any(|w| w.contains("C-MOVE destination AE")), "{warnings:?}");
+
+        draft.dimse_client.services.set_enabled("c_move", false);
+        let warnings = service_warnings(&draft);
+        assert!(warnings.iter().any(|w| w.contains("every retrieve fails")), "{warnings:?}");
+    }
+
+    #[test]
+    fn an_scp_with_nothing_enabled_is_flagged() {
+        let mut draft = ConfigDraft::new();
+        for service in DimseService::ALL {
+            draft.scp.services.set_enabled(service.id(), false);
+        }
+        let warnings = service_warnings(&draft);
+        assert!(warnings.iter().any(|w| w.contains("every DIMSE frontend service")), "{warnings:?}");
+    }
 
     fn tls_enabled_draft() -> FrontendTlsDraft {
         FrontendTlsDraft {

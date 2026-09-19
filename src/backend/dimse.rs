@@ -25,7 +25,7 @@ use dicom_ul::ClientAssociation;
 use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use tracing::{debug, info, warn};
 
-use crate::config::{aet_implied_port, DimseClientConfig, RetrieveMethod};
+use crate::config::{aet_implied_port, DimseClientConfig, DimseService, RetrieveMethod};
 use crate::error::GatewayError;
 use crate::dimse::scu::{
     cfind::{execute_cfind, find_study_root_pc},
@@ -174,6 +174,8 @@ pub(super) async fn retrieve(
     token: Option<&str>,
     options: &RetrieveOptions,
 ) -> Result<mpsc::Receiver<Result<InstanceData>>> {
+    let method = config.effective_retrieve_method()
+        .ok_or_else(|| super::service_disabled("DIMSE", "C-GET and C-MOVE"))?;
     let permit = acquire_permit(config, semaphore).await?;
     let cfg = Arc::clone(config);
     let learned = Arc::clone(learned);
@@ -203,7 +205,7 @@ pub(super) async fn retrieve(
             .is_ok()
         };
         let outcome: Result<()> = (|| {
-            match &cfg.retrieve_method {
+            match method {
                 RetrieveMethod::CGet => cget_retrieve(
                     &cfg, &learned, &id, tok.as_deref(), requester.as_deref(), &mut forward,
                 ),
@@ -423,7 +425,9 @@ fn cget_retrieve(
             Err(GatewayError::DimseStatus(first.status).into())
         };
     }
-    if requester.is_some() {
+    // Recovery takes an inventory by C-FIND, which the PACS may be configured
+    // not to be asked.
+    if requester.is_some() || !cfg.service_enabled(DimseService::CFind) {
         return failed_subops(first.failed);
     }
     recover(cfg, learned, id, token, &contexts, first.failed, &delivered, &mut tracking)

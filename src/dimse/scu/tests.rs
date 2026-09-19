@@ -49,6 +49,7 @@ fn mock_cfg(port: u16) -> DimseClientConfig {
         move_aet: None,
         move_port: None,
         extra_sop_classes: Vec::new(),
+        disabled_services: Vec::new(),
     }
 }
 

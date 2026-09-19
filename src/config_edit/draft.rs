@@ -30,8 +30,8 @@ use anyhow::{Context, Result};
 use toml_edit::{value, Array, DocumentMut, Item, Table};
 
 use crate::config::{
-    self, BackendMode, Config, FhirMode, FrontendClientAuthMode, FrontendMode,
-    FrontendTlsVersionMode, RetrieveMethod,
+    self, BackendMode, Config, DicomWebService, DimseService, FhirMode, FrontendClientAuthMode,
+    FrontendMode, FrontendTlsVersionMode, RetrieveMethod,
 };
 
 use super::{
@@ -56,6 +56,7 @@ pub struct ScpEdit {
     pub accept_unknown_sop_classes: bool,
     /// Parallel C-STORE associations per C-MOVE (`cmove_associations`).
     pub cmove_associations: String,
+    pub services: ServiceSwitches,
 }
 
 #[derive(Default)]
@@ -75,6 +76,8 @@ pub struct FrontendEdit {
     pub tls_client_ca: String,
     pub tls_client_auth_dimse: usize, // index into FRONTEND_CLIENT_AUTH_MODES
     pub tls_client_auth_dicomweb: usize,
+    /// Services of the DICOMweb listener (`[frontend.dicomweb]`).
+    pub services: ServiceSwitches,
 }
 
 #[derive(Default)]
@@ -118,6 +121,7 @@ pub struct DicomWebBackendEdit {
     pub parallel_retrieve_threshold: String,
     pub max_parallel_connections: String,
     pub acquire_timeout_secs: String,
+    pub services: ServiceSwitches,
 }
 
 #[derive(Default)]
@@ -157,6 +161,7 @@ pub struct DimseClientEdit {
     pub auth_token: String,
     /// One UID per line, as for [`ScpEdit::extra_sop_classes`].
     pub extra_sop_classes: String,
+    pub services: ServiceSwitches,
 }
 
 #[derive(Default, Clone)]
@@ -193,6 +198,42 @@ pub struct AdminEdit {
     pub allow_network_without_login: bool,
     /// `allow_network_without_tls`. Read-only, as above.
     pub allow_network_without_tls: bool,
+}
+
+/// Which services of one DIMSE or DICOMweb interface are switched on.
+///
+/// Held as the file's `disabled_services` list, by identifier, like
+/// [`PerformanceEdit`]: every service is on unless named.
+#[derive(Default)]
+pub struct ServiceSwitches {
+    pub disabled: Vec<String>,
+}
+
+impl ServiceSwitches {
+    fn of<T: Copy>(disabled: &[T], id: fn(T) -> &'static str) -> Self {
+        Self { disabled: disabled.iter().map(|s| id(*s).to_string()).collect() }
+    }
+
+    pub fn is_enabled(&self, id: &str) -> bool {
+        !self.disabled.iter().any(|d| d.trim() == id)
+    }
+
+    pub fn set_enabled(&mut self, id: &str, enabled: bool) {
+        if enabled {
+            self.disabled.retain(|d| d.trim() != id);
+        } else if self.is_enabled(id) {
+            self.disabled.push(id.to_string());
+        }
+    }
+
+    /// Write `disabled_services`, or remove the key while everything is on.
+    fn write(&self, table: &mut Table) {
+        if self.disabled.is_empty() {
+            table.remove("disabled_services");
+        } else {
+            set_value(table, "disabled_services", Array::from_iter(self.disabled.iter().map(|d| d.trim())));
+        }
+    }
 }
 
 /// Which operation kinds the admin UI's Performance tab records.
@@ -365,6 +406,7 @@ impl ConfigDraft {
         self.scp.extra_sop_classes = cfg.frontend.scp.extra_sop_classes.join("\n");
         self.scp.accept_unknown_sop_classes = cfg.frontend.scp.accept_unknown_sop_classes;
         self.scp.cmove_associations = cfg.frontend.scp.cmove_associations.to_string();
+        self.scp.services = ServiceSwitches::of(&cfg.frontend.scp.disabled_services, DimseService::id);
 
         // Frontend
         self.frontend.mode = match cfg.frontend.mode {
@@ -381,6 +423,9 @@ impl ConfigDraft {
             .unwrap_or_else(|| "100".to_string());
         self.frontend.max_concurrent_requests_per_client = cfg.frontend.dicomweb
             .as_ref().and_then(|c| c.max_concurrent_requests_per_client.map(|n| n.to_string()))
+            .unwrap_or_default();
+        self.frontend.services = cfg.frontend.dicomweb.as_ref()
+            .map(|c| ServiceSwitches::of(&c.disabled_services, DicomWebService::id))
             .unwrap_or_default();
         self.frontend.tls_version_mode = match cfg.frontend.tls_version_mode {
             FrontendTlsVersionMode::Tls13 => 0,
@@ -512,6 +557,9 @@ impl ConfigDraft {
             .as_ref()
             .map(|c| c.acquire_timeout_secs.to_string())
             .unwrap_or_else(|| "300".to_string());
+        self.dw_backend.services = cfg.dicomweb.as_ref()
+            .map(|c| ServiceSwitches::of(&c.disabled_services, DicomWebService::id))
+            .unwrap_or_default();
 
         // Archive backend
         if let Some(arc) = &cfg.archive {
@@ -547,6 +595,7 @@ impl ConfigDraft {
             self.dimse_client.tls_client_key = dc.tls_client_key.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
             self.dimse_client.auth_token = dc.auth_token.clone().unwrap_or_default();
             self.dimse_client.extra_sop_classes = dc.extra_sop_classes.join("\n");
+            self.dimse_client.services = ServiceSwitches::of(&dc.disabled_services, DimseService::id);
         }
 
         // Move destinations
@@ -637,6 +686,7 @@ impl ConfigDraft {
                 if let Ok(n) = self.scp.cmove_associations.trim().parse::<i64>() {
                     set_value(st, "cmove_associations", n);
                 }
+                self.scp.services.write(st);
             }
 
             let has_dw = self.frontend.mode == 1 || self.frontend.mode == 2;
@@ -657,6 +707,7 @@ impl ConfigDraft {
                     "max_concurrent_requests_per_client",
                     &self.frontend.max_concurrent_requests_per_client,
                 );
+                self.frontend.services.write(dt);
             } else {
                 t.remove("dicomweb");
             }
@@ -732,6 +783,7 @@ impl ConfigDraft {
                     t.remove("max_parallel_connections");
                     t.remove("acquire_timeout_secs");
                 }
+                self.dw_backend.services.write(t);
             }
             _ => { doc.remove("dicomweb"); }
         }
@@ -812,6 +864,7 @@ impl ConfigDraft {
                 }
                 set_optional_str(t, "auth_token", &self.dimse_client.auth_token);
                 set_uid_list(t, "extra_sop_classes", &self.dimse_client.extra_sop_classes);
+                self.dimse_client.services.write(t);
             }
             _ => { doc.remove("dimse_client"); }
         }
@@ -1326,6 +1379,26 @@ note = "keep me"
         assert_eq!(reread.scp.cmove_associations, "3");
         assert_eq!(reread.move_destinations[0].max_associations, "8");
         assert_eq!(reread.move_destinations[1].max_associations, "");
+    }
+
+    #[test]
+    fn disabled_services_round_trip_and_all_on_writes_no_key() {
+        let mut draft = draft_of(SAMPLE);
+        assert!(draft.scp.services.is_enabled("c_get"));
+        draft.scp.services.set_enabled("c_get", false);
+        draft.frontend.services.set_enabled("stow", false);
+        let out = written(&mut draft, SAMPLE);
+        assert!(out.contains(r#"disabled_services = ["c_get"]"#), "{out}");
+        assert!(out.contains(r#"disabled_services = ["stow"]"#), "{out}");
+
+        let mut reread = draft_of(&out);
+        assert!(!reread.scp.services.is_enabled("c_get"));
+        assert!(!reread.frontend.services.is_enabled("stow"));
+
+        reread.scp.services.set_enabled("c_get", true);
+        reread.frontend.services.set_enabled("stow", true);
+        let out = written(&mut reread, &out);
+        assert!(!out.contains("disabled_services"), "{out}");
     }
 
     /// Enabling authentication without a key mints one — and the draft has to

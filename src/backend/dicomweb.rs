@@ -22,7 +22,7 @@ use futures_util::future::{BoxFuture, FutureExt, Shared};
 use tokio::sync::mpsc;
 use tracing::warn;
 
-use crate::config::DicomWebConfig;
+use crate::config::{DicomWebConfig, DicomWebService};
 use crate::error::GatewayError;
 use crate::limits::{FairPool, PoolError};
 use crate::perf::{self, BackendRequest, RequestKind};
@@ -192,8 +192,10 @@ pub(super) async fn retrieve(
 ) -> Result<mpsc::Receiver<Result<InstanceData>>> {
     // Parallel path: for large series, pre-fetch instance UIDs via QIDO
     // and issue concurrent instance-level WADO-RS GETs.
+    // The instance list comes from QIDO-RS; without it only the serial path is left.
     if let InstanceId::Series { study_uid, series_uid } = id
-        && let Some(threshold) = config.parallel_retrieve_threshold {
+        && let Some(threshold) = config.parallel_retrieve_threshold
+        && config.service_enabled(DicomWebService::Qido) {
             let buffer = config.max_parallel_connections;
             match listings.get(qido, id, token).await {
                 Err(e) => warn!(
@@ -339,6 +341,7 @@ mod tests {
             parallel_retrieve_threshold: threshold,
             max_parallel_connections: 4,
             acquire_timeout_secs: 300,
+            disabled_services: Vec::new(),
         }
     }
 

@@ -23,10 +23,15 @@ max_associations = 200
 # open only while instances queue up. A move destination may override it with
 # max_associations.
 #cmove_associations = 5
+# DIMSE services to switch off, e.g. to act like a PACS without C-GET:
+# "c_echo", "c_find", "c_get", "c_move", "c_store". All are on by default.
+#disabled_services = ["c_get"]
 
 [frontend.dicomweb]
 bind_addr = "0.0.0.0:5136"
 path = "/dicomweb"
+# DICOMweb services to switch off: "qido", "wado", "stow", "send_rs".
+#disabled_services = ["stow"]
 
 [backend]
 mode = "archive"
@@ -34,6 +39,8 @@ mode = "archive"
 [dicomweb]
 # Base URL of the DICOMWeb server (no trailing slash)
 base_url = "http://localhost:58301/dicomweb/v1"
+# Services the gateway does not use toward this server: "qido", "wado", "stow".
+#disabled_services = ["qido"]
 
 [archive]
 dir = "./dicom-archive"

@@ -31,7 +31,7 @@ use axum::{
     http::{header, StatusCode},
     middleware,
     response::{IntoResponse, Response},
-    routing::{get, options, post},
+    routing::{delete, get, options, post, MethodRouter},
     Router,
 };
 use axum::serve::ListenerExt;
@@ -45,7 +45,7 @@ use tracing::{debug, info, warn};
 
 use crate::{
     app_state::AppState,
-    config::{DicomWebFrontendConfig, FrontendConfig},
+    config::{DicomWebFrontendConfig, DicomWebService, FrontendConfig},
     frontend_tls::{self, FrontendListener, ServerTls},
     limits::PeerLimiter,
 };
@@ -181,46 +181,51 @@ pub fn build_router(
 ) -> Router {
     let mount_path = normalize_mount_path(mount_path);
 
+    let on = |service| state.service_enabled(service);
+    let (qido, wado, stow, send) = (
+        on(DicomWebService::Qido),
+        on(DicomWebService::Wado),
+        on(DicomWebService::Stow),
+        on(DicomWebService::SendRs),
+    );
+
     let dicomweb_routes = Router::new()
         // ── Capabilities (PS3.18 §8.9) ───────────────────────────────────────
-        .route("/", options(http::handlers::options_service_root))
-        // ── QIDO-RS (PS3.18 §6.7) / STOW-RS (PS3.18 §6.6) ──────────────────
-        .route("/studies",
-            get(qido::handlers::search_studies)
-            .post(stow::handlers::store_instances)
-            .options(http::handlers::options_studies))
-        .route("/studies/{study_uid}/series",
-            get(qido::handlers::search_series)
-            .options(http::handlers::options_series))
-        .route("/studies/{study_uid}/series/{series_uid}/instances",
-            get(qido::handlers::search_instances)
-            .options(http::handlers::options_instances))
-        // ── WADO-RS (PS3.18 §6.5) + non-standard DELETE (archive only) ──────
-        .route("/studies/{study_uid}",
-            get(wado::handlers::retrieve_study)
-            .delete(delete::handlers::delete_study)
-            .options(http::handlers::options_study))
-        .route("/studies/{study_uid}/series/{series_uid}",
-            get(wado::handlers::retrieve_series)
-            .delete(delete::handlers::delete_series)
-            .options(http::handlers::options_series_uid))
-        .route("/studies/{study_uid}/series/{series_uid}/instances/{sop_uid}",
-            get(wado::handlers::retrieve_instance)
-            .delete(delete::handlers::delete_instance)
-            .options(http::handlers::options_instance_uid))
-        // ── SEND-RS (Supplement 248) ──────────────────────────────────────────
-        .route("/studies/send-requests/{tx_uid}",
-            post(send::handlers::send_studies)
-            .get(send::handlers::check_send_studies)
-            .options(http::handlers::options_send_requests))
-        .route("/studies/{study_uid}/series/send-requests/{tx_uid}",
-            post(send::handlers::send_series_in_study)
-            .get(send::handlers::check_send_series_in_study)
-            .options(http::handlers::options_send_requests))
-        .route("/studies/{study_uid}/series/{series_uid}/instances/send-requests/{tx_uid}",
-            post(send::handlers::send_instances_in_series)
-            .get(send::handlers::check_send_instances_in_series)
-            .options(http::handlers::options_send_requests))
+        .route("/", options(http::handlers::options_service_root));
+    // ── QIDO-RS (PS3.18 §6.7) / STOW-RS (PS3.18 §6.6) ──────────────────────
+    let dicomweb_routes = add_route(dicomweb_routes, "/studies",
+        [(qido, get(qido::handlers::search_studies)), (stow, post(stow::handlers::store_instances))],
+        options(http::handlers::options_studies));
+    let dicomweb_routes = add_route(dicomweb_routes, "/studies/{study_uid}/series",
+        [(qido, get(qido::handlers::search_series))],
+        options(http::handlers::options_series));
+    let dicomweb_routes = add_route(dicomweb_routes, "/studies/{study_uid}/series/{series_uid}/instances",
+        [(qido, get(qido::handlers::search_instances))],
+        options(http::handlers::options_instances));
+    // ── WADO-RS (PS3.18 §6.5) + non-standard DELETE (archive only) ──────────
+    // DELETE stays registered either way: `allow_delete` answers it with 405.
+    let dicomweb_routes = add_route(dicomweb_routes, "/studies/{study_uid}",
+        [(wado, get(wado::handlers::retrieve_study)), (true, delete(delete::handlers::delete_study))],
+        options(http::handlers::options_study));
+    let dicomweb_routes = add_route(dicomweb_routes, "/studies/{study_uid}/series/{series_uid}",
+        [(wado, get(wado::handlers::retrieve_series)), (true, delete(delete::handlers::delete_series))],
+        options(http::handlers::options_series_uid));
+    let dicomweb_routes = add_route(dicomweb_routes, "/studies/{study_uid}/series/{series_uid}/instances/{sop_uid}",
+        [(wado, get(wado::handlers::retrieve_instance)), (true, delete(delete::handlers::delete_instance))],
+        options(http::handlers::options_instance_uid));
+    // ── SEND-RS (Supplement 248) ────────────────────────────────────────────
+    let dicomweb_routes = add_route(dicomweb_routes, "/studies/send-requests/{tx_uid}",
+        [(send, post(send::handlers::send_studies).get(send::handlers::check_send_studies))],
+        options(http::handlers::options_send_requests));
+    let dicomweb_routes = add_route(dicomweb_routes, "/studies/{study_uid}/series/send-requests/{tx_uid}",
+        [(send, post(send::handlers::send_series_in_study).get(send::handlers::check_send_series_in_study))],
+        options(http::handlers::options_send_requests));
+    let dicomweb_routes = add_route(dicomweb_routes,
+        "/studies/{study_uid}/series/{series_uid}/instances/send-requests/{tx_uid}",
+        [(send, post(send::handlers::send_instances_in_series).get(send::handlers::check_send_instances_in_series))],
+        options(http::handlers::options_send_requests));
+
+    let dicomweb_routes = dicomweb_routes
         // ── Capabilities alias (convenience, not PS3.18 conformance) ─────────
         .route("/capabilities", get(http::handlers::get_capabilities))
         // ── Health ────────────────────────────────────────────────────────────
@@ -279,6 +284,27 @@ pub fn build_router(
     router
         .layer(TraceLayer::new_for_http())
         .with_state(state)
+}
+
+/// Register `path` with the handlers of its enabled services, plus OPTIONS.
+///
+/// A path none of whose services is enabled is not registered at all, so it
+/// answers 404 as on a server without them; one that keeps some answers the
+/// others with 405.
+fn add_route<const N: usize>(
+    router: Router<Arc<AppState>>,
+    path: &str,
+    methods: [(bool, MethodRouter<Arc<AppState>>); N],
+    options: MethodRouter<Arc<AppState>>,
+) -> Router<Arc<AppState>> {
+    let enabled = methods
+        .into_iter()
+        .filter_map(|(enabled, handler)| enabled.then_some(handler))
+        .reduce(MethodRouter::merge);
+    match enabled {
+        Some(handlers) => router.route(path, handlers.merge(options)),
+        None => router,
+    }
 }
 
 fn normalize_fhir_path(path: &str) -> String {

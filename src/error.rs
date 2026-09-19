@@ -68,6 +68,11 @@ pub enum GatewayError {
     #[error("Internal error: {0}")]
     Internal(String),
 
+    /// The backend service an operation needs is switched off in the
+    /// configuration's `disabled_services`.
+    #[error("Service disabled: {0}")]
+    ServiceDisabled(String),
+
     /// The PACS completed a retrieve but failed this many of its
     /// sub-operations: instances the requester will not receive.
     #[error("the PACS failed {0} sub-operation(s) of the retrieve")]
@@ -86,6 +91,7 @@ impl GatewayError {
             match cause.downcast_ref::<GatewayError>() {
                 Some(GatewayError::BackendBusy(m)) => return GatewayError::BackendBusy(m.clone()),
                 Some(GatewayError::BackendTimeout(m)) => return GatewayError::BackendTimeout(m.clone()),
+                Some(GatewayError::ServiceDisabled(m)) => return GatewayError::ServiceDisabled(m.clone()),
                 _ => {}
             }
         }
@@ -113,6 +119,8 @@ impl IntoResponse for GatewayError {
                 StatusCode::SERVICE_UNAVAILABLE
             }
             GatewayError::BackendTimeout(_) => StatusCode::GATEWAY_TIMEOUT,
+            // The gateway, as configured, cannot do this at all.
+            GatewayError::ServiceDisabled(_) => StatusCode::NOT_IMPLEMENTED,
             GatewayError::Backend(_) => StatusCode::BAD_GATEWAY,
             GatewayError::DicomParse(_) => StatusCode::BAD_REQUEST,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
@@ -136,6 +144,7 @@ mod tests {
             (GatewayError::BackendTimeout("x".into()), StatusCode::GATEWAY_TIMEOUT),
             (GatewayError::Backend("x".into()), StatusCode::BAD_GATEWAY),
             (GatewayError::Internal("x".into()), StatusCode::INTERNAL_SERVER_ERROR),
+            (GatewayError::ServiceDisabled("x".into()), StatusCode::NOT_IMPLEMENTED),
         ] {
             assert_eq!(error.into_response().status(), status);
         }
@@ -159,6 +168,9 @@ mod tests {
         ));
         let timeout = anyhow::Error::new(GatewayError::BackendTimeout("no answer".into()));
         assert!(matches!(GatewayError::from_backend(timeout, false), GatewayError::BackendTimeout(_)));
+        let disabled = anyhow::Error::new(GatewayError::ServiceDisabled("C-FIND".into()))
+            .context("C-FIND backend error");
+        assert!(matches!(GatewayError::from_backend(disabled, true), GatewayError::ServiceDisabled(_)));
     }
 
     #[test]

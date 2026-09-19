@@ -27,6 +27,7 @@ fn dw_cfg(base_url: String) -> DicomWebConfig {
         parallel_retrieve_threshold: None,
         max_parallel_connections: 20,
         acquire_timeout_secs: 300,
+        disabled_services: Vec::new(),
     }
 }
 
@@ -469,6 +470,7 @@ async fn dimse_backend_retrieve_streams_during_cget() {
             move_aet: None,
             move_port: None,
             extra_sop_classes: Vec::new(),
+            disabled_services: Vec::new(),
         }),
         semaphore: Arc::new(Semaphore::new(1)),
         learned: Arc::new(super::LearnedClasses::in_memory("TEST", 38)),
@@ -579,6 +581,7 @@ async fn dimse_backend_store_batch_uses_one_association() {
             move_aet: None,
             move_port: None,
             extra_sop_classes: Vec::new(),
+            disabled_services: Vec::new(),
         }),
         semaphore: Arc::new(Semaphore::new(1)),
         learned: Arc::new(super::LearnedClasses::in_memory("TEST", 38)),
@@ -697,6 +700,7 @@ async fn dimse_backend_store_transcodes_to_the_accepted_syntax() {
             move_aet: None,
             move_port: None,
             extra_sop_classes: Vec::new(),
+            disabled_services: Vec::new(),
         }),
         semaphore: Arc::new(Semaphore::new(1)),
         learned: Arc::new(super::LearnedClasses::in_memory("TEST", 38)),
@@ -905,6 +909,7 @@ fn relay_cfg(port: u16) -> crate::config::DimseClientConfig {
         move_aet: None,
         move_port: None,
         extra_sop_classes: Vec::new(),
+        disabled_services: Vec::new(),
     }
 }
 
@@ -1052,3 +1057,92 @@ async fn a_refused_uid_list_is_asked_for_one_instance_at_a_time() {
     assert_eq!((learned[0].recoveries, learned[0].instances), (1, 2));
     assert_no_further_association(listener);
 }
+
+// ── Disabled services ─────────────────────────────────────────────────────
+
+/// Whether `error` is the refusal of a switched-off service, which the
+/// frontends answer differently from a backend failure.
+fn is_service_disabled(error: &anyhow::Error) -> bool {
+    error.chain().any(|c| matches!(
+        c.downcast_ref::<crate::error::GatewayError>(),
+        Some(crate::error::GatewayError::ServiceDisabled(_))
+    ))
+}
+
+#[tokio::test]
+async fn a_dicomweb_backend_without_qido_asks_nothing_and_has_no_listing() {
+    use crate::config::DicomWebService;
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET")).respond_with(ResponseTemplate::new(200)).expect(0).mount(&server).await;
+    let mut cfg = dw_cfg(server.uri());
+    cfg.disabled_services = vec![DicomWebService::Qido];
+    let backend = dicomweb_backend(&cfg);
+
+    let query = FindQuery { level: "STUDY".to_string(), identifier: minimal_obj() };
+    let err = backend.find(&query, None).await.unwrap_err();
+    assert!(is_service_disabled(&err), "{err:#}");
+
+    // Association negotiation falls back to the generic class list.
+    let id = InstanceId::Study { study_uid: "1.2.3".to_string() };
+    assert!(backend.list_sop_classes(&id, None).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_dicomweb_backend_without_stow_or_wado_fails_those_operations() {
+    use crate::config::DicomWebService;
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST")).respond_with(ResponseTemplate::new(200)).expect(0).mount(&server).await;
+    let mut cfg = dw_cfg(server.uri());
+    cfg.disabled_services = vec![DicomWebService::Stow, DicomWebService::Wado];
+    let backend = dicomweb_backend(&cfg);
+
+    let err = backend.store(&minimal_instance(), None).await.unwrap_err();
+    assert!(is_service_disabled(&err), "{err:#}");
+    let id = InstanceId::Study { study_uid: "1.2.3".to_string() };
+    let err = backend.retrieve(&id, None, &Default::default()).await.expect_err("refused");
+    assert!(is_service_disabled(&err), "{err:#}");
+}
+
+#[tokio::test]
+async fn a_dimse_backend_refuses_its_disabled_services_before_connecting() {
+    use crate::config::{DimseClientConfig, DimseService, RetrieveMethod};
+
+    // Port 9 (discard) on loopback: any attempt to connect would fail with a
+    // different error than the one asserted.
+    let cfg = DimseClientConfig {
+        host: "127.0.0.1".to_string(),
+        port: 9,
+        calling_ae_title: "TEST-SCU".to_string(),
+        called_ae_title: "TEST-SCP".to_string(),
+        max_connections: 1,
+        acquire_timeout_secs: 300,
+        use_tls: Some(false),
+        tls_server_name: None,
+        tls_ca_cert: None,
+        tls_client_cert: None,
+        tls_client_key: None,
+        auth_token: None,
+        retrieve_method: RetrieveMethod::CGet,
+        move_aet: None,
+        move_port: None,
+        extra_sop_classes: Vec::new(),
+        disabled_services: DimseService::ALL.to_vec(),
+    };
+    let backend = Backend::dimse(cfg, None);
+
+    let err = backend.echo().await.unwrap_err();
+    assert!(is_service_disabled(&err), "{err:#}");
+    let query = FindQuery { level: "STUDY".to_string(), identifier: minimal_obj() };
+    let err = backend.find(&query, None).await.unwrap_err();
+    assert!(is_service_disabled(&err), "{err:#}");
+    let err = backend.store(&minimal_instance(), None).await.unwrap_err();
+    assert!(is_service_disabled(&err), "{err:#}");
+    let outcomes = backend.store_batch(&[minimal_instance(), minimal_instance()], None).await;
+    assert!(outcomes.iter().all(|o| o.as_ref().is_err_and(is_service_disabled)));
+    let id = InstanceId::Study { study_uid: "1.2.3".to_string() };
+    let err = backend.retrieve(&id, None, &Default::default()).await.expect_err("refused");
+    assert!(is_service_disabled(&err), "{err:#}");
+}
+

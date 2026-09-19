@@ -23,9 +23,9 @@
 
 use std::collections::HashMap;
 
-use crate::config::PERF_OPERATIONS;
+use crate::config::{DicomWebService, DimseService, PERF_OPERATIONS};
 use dicom_gateway::config_edit::draft::{
-    ClientAuthEdit, ConfigDraft, MoveDestEdit, AUTH_MODES, BACKEND_MODES, FHIR_MODES, FRONTEND_CLIENT_AUTH_MODES, FRONTEND_MODES,
+    ClientAuthEdit, ConfigDraft, MoveDestEdit, ServiceSwitches, AUTH_MODES, BACKEND_MODES, FHIR_MODES, FRONTEND_CLIENT_AUTH_MODES, FRONTEND_MODES,
     FRONTEND_TLS_VERSION_MODE_LABELS, LOG_LEVELS, RETRIEVE_METHODS,
 };
 
@@ -75,7 +75,7 @@ pub fn holds(when: When, values: &HashMap<String, String>) -> bool {
 pub fn values(d: &ConfigDraft) -> HashMap<String, String> {
     sections(d)
         .into_iter()
-        .flat_map(|section| section.fields)
+        .flat_map(|section| section.all_fields())
         .map(|field| (field.name.to_string(), field.value))
         .collect()
 }
@@ -168,6 +168,22 @@ pub struct Section {
     /// is archive" is a sentence about this gateway and the clause is a pair of
     /// indices. A section with no rule needs no reason.
     pub reason: &'static str,
+    pub fields: Vec<Field>,
+    /// The interface's service switches, shown as a section of their own below
+    /// the fields; `None` for everything that is not a DIMSE or DICOMweb interface.
+    pub services: Option<Services>,
+}
+
+impl Section {
+    /// Its own fields, then its service switches.
+    pub fn all_fields(self) -> impl Iterator<Item = Field> {
+        self.fields.into_iter().chain(self.services.into_iter().flat_map(|s| s.fields))
+    }
+}
+
+/// The service checkboxes of one interface, and what unticking one does.
+pub struct Services {
+    pub note: &'static str,
     pub fields: Vec<Field>,
 }
 
@@ -279,6 +295,79 @@ const PERF_FIELDS: [&str; 16] = [
     "performance.fhir",
 ];
 
+/// One checkbox per service of each interface, in the order of
+/// [`DimseService::ALL`], [`DicomWebService::FRONTEND`] and
+/// [`DicomWebService::BACKEND`]. Spelled out for the same reason as
+/// [`PERF_FIELDS`], and pinned by a test the same way.
+const SCP_SERVICE_FIELDS: [&str; 5] = [
+    "scp.service.c_echo",
+    "scp.service.c_find",
+    "scp.service.c_get",
+    "scp.service.c_move",
+    "scp.service.c_store",
+];
+const DICOMWEB_FRONTEND_SERVICE_FIELDS: [&str; 4] = [
+    "frontend.service.qido",
+    "frontend.service.wado",
+    "frontend.service.stow",
+    "frontend.service.send_rs",
+];
+const DIMSE_BACKEND_SERVICE_FIELDS: [&str; 5] = [
+    "dimse_client.service.c_echo",
+    "dimse_client.service.c_find",
+    "dimse_client.service.c_get",
+    "dimse_client.service.c_move",
+    "dimse_client.service.c_store",
+];
+const DICOMWEB_BACKEND_SERVICE_FIELDS: [&str; 3] = [
+    "dw_backend.service.qido",
+    "dw_backend.service.wado",
+    "dw_backend.service.stow",
+];
+
+/// Checkboxes for the services of one interface, ticked while enabled.
+fn service_fields<T: Copy>(
+    names: &[&'static str],
+    services: &[T],
+    id: fn(T) -> &'static str,
+    label: fn(T) -> &'static str,
+    switches: &ServiceSwitches,
+) -> Vec<Field> {
+    names
+        .iter()
+        .zip(services)
+        .map(|(name, service)| {
+            let hint = service_hint(name);
+            boolean(name, label(*service), switches.is_enabled(id(*service)), hint)
+        })
+        .collect()
+}
+
+/// What switching a service off does beyond the obvious, where it is not.
+fn service_hint(name: &str) -> &'static str {
+    match name {
+        "scp.service.c_store" => "storage classes stay negotiable while C-GET is on",
+        "dimse_client.service.c_find" => "also stops the C-GET recovery of undelivered instances",
+        "dimse_client.service.c_get" | "dimse_client.service.c_move" =>
+            "with the retrieve method off, the other one is used",
+        "dw_backend.service.qido" => "retrieves are then serial, never parallel",
+        _ => "",
+    }
+}
+
+/// Copy the submitted service checkboxes into `switches`.
+fn apply_services<T: Copy>(
+    switches: &mut ServiceSwitches,
+    names: &[&str],
+    services: &[T],
+    id: fn(T) -> &'static str,
+    form: &HashMap<String, String>,
+) {
+    for (name, service) in names.iter().zip(services) {
+        switches.set_enabled(id(*service), form.contains_key(*name));
+    }
+}
+
 /// Every editable field, grouped as the page lays them out.
 pub fn sections(d: &ConfigDraft) -> Vec<Section> {
     vec![
@@ -293,6 +382,7 @@ pub fn sections(d: &ConfigDraft) -> Vec<Section> {
                 select("frontend.mode", "Mode", FRONTEND_MODES, d.frontend.mode,
                     "\"both\" requires the archive backend"),
             ],
+            services: None,
         },
         Section {
             key: "frontend.dimse",
@@ -318,6 +408,12 @@ pub fn sections(d: &ConfigDraft) -> Vec<Section> {
                 number("scp.cmove_associations", "C-MOVE associations", &d.scp.cmove_associations,
                     "parallel C-STORE associations per C-MOVE; a destination may override it"),
             ],
+            services: Some(Services {
+                note: "Unticked services are not accepted at association negotiation, and are \
+                       answered 0122H (SOP Class not supported) if requested anyway.",
+                fields: service_fields(&SCP_SERVICE_FIELDS, &DimseService::ALL,
+                    DimseService::id, DimseService::label, &d.scp.services),
+            }),
         },
         Section {
             key: "frontend.dicomweb",
@@ -335,6 +431,13 @@ pub fn sections(d: &ConfigDraft) -> Vec<Section> {
                     &d.frontend.max_concurrent_requests_per_client,
                     "blank shares the cap between clients; 0 disables it"),
             ],
+            services: Some(Services {
+                note: "Unticked services have no routes: they answer 404, or 405 where another \
+                       method shares the path, and are left out of OPTIONS and the capabilities document.",
+                fields: service_fields(&DICOMWEB_FRONTEND_SERVICE_FIELDS,
+                    &DicomWebService::FRONTEND, DicomWebService::id, DicomWebService::label,
+                    &d.frontend.services),
+            }),
         },
         Section {
             key: "frontend.fhir",
@@ -359,6 +462,7 @@ pub fn sections(d: &ConfigDraft) -> Vec<Section> {
                 text("fhir.client_id", "Client ID", &d.fhir.client_id, "").when(FHIR_OAUTH),
                 secret("fhir.client_secret", "Client secret", &d.fhir.client_secret, "").when(FHIR_OAUTH),
             ],
+            services: None,
         },
         Section {
             key: "frontend.auth",
@@ -373,6 +477,7 @@ pub fn sections(d: &ConfigDraft) -> Vec<Section> {
                 secret("auth.secret_key", "Signing key", &d.auth.secret_key,
                     "32 bytes of hex; generated on save when blank").when(AUTH_ON),
             ],
+            services: None,
         },
         Section {
             key: "frontend.tls",
@@ -395,6 +500,7 @@ pub fn sections(d: &ConfigDraft) -> Vec<Section> {
                 select("frontend.tls_client_auth_dicomweb", "Client certs (DICOMWeb)",
                     FRONTEND_CLIENT_AUTH_MODES, d.frontend.tls_client_auth_dicomweb, ""),
             ],
+            services: None,
         },
         Section {
             key: "backend.mode",
@@ -406,6 +512,7 @@ pub fn sections(d: &ConfigDraft) -> Vec<Section> {
             fields: vec![
                 select("backend.mode", "Mode", BACKEND_MODES, d.backend.mode, ""),
             ],
+            services: None,
         },
         Section {
             key: "backend.dimse",
@@ -437,6 +544,12 @@ pub fn sections(d: &ConfigDraft) -> Vec<Section> {
                 path("dimse_client.tls_client_cert", "Client certificate", &d.dimse_client.tls_client_cert, "").when(DIMSE_BACKEND_TLS),
                 path("dimse_client.tls_client_key", "Client key", &d.dimse_client.tls_client_key, "").when(DIMSE_BACKEND_TLS),
             ],
+            services: Some(Services {
+                note: "The gateway never asks the PACS for an unticked service; an operation \
+                       that needs one fails.",
+                fields: service_fields(&DIMSE_BACKEND_SERVICE_FIELDS, &DimseService::ALL,
+                    DimseService::id, DimseService::label, &d.dimse_client.services),
+            }),
         },
         Section {
             key: "backend.dicomweb",
@@ -462,6 +575,13 @@ pub fn sections(d: &ConfigDraft) -> Vec<Section> {
                 number("dw_backend.acquire_timeout_secs", "Acquire timeout",
                     &d.dw_backend.acquire_timeout_secs, "seconds"),
             ],
+            services: Some(Services {
+                note: "The gateway never asks the server for an unticked service; an operation \
+                       that needs one fails.",
+                fields: service_fields(&DICOMWEB_BACKEND_SERVICE_FIELDS,
+                    &DicomWebService::BACKEND, DicomWebService::id, DicomWebService::label,
+                    &d.dw_backend.services),
+            }),
         },
         Section {
             key: "backend.archive",
@@ -479,6 +599,7 @@ pub fn sections(d: &ConfigDraft) -> Vec<Section> {
                 number("archive.changes_retain", "Change entries kept", &d.archive.changes_retain,
                     "0 keeps them all"),
             ],
+            services: None,
         },
         Section {
             key: "logging",
@@ -491,6 +612,7 @@ pub fn sections(d: &ConfigDraft) -> Vec<Section> {
                 select("log.level", "Level", LOG_LEVELS, d.log.level, ""),
                 boolean("log.file", "Write log files", d.log.file, ""),
             ],
+            services: None,
         },
         Section {
             key: "logging.performance",
@@ -506,6 +628,7 @@ pub fn sections(d: &ConfigDraft) -> Vec<Section> {
                 .zip(PERF_OPERATIONS)
                 .map(|(name, op)| boolean(name, op.label, d.performance.is_recorded(op.id), ""))
                 .collect(),
+            services: None,
         },
     ]
 }
@@ -618,6 +741,14 @@ pub fn apply(d: &mut ConfigDraft, form: &HashMap<String, String>) {
         d.performance.set_recorded(op.id, b(name));
     }
 
+    apply_services(&mut d.scp.services, &SCP_SERVICE_FIELDS, &DimseService::ALL, DimseService::id, form);
+    apply_services(&mut d.frontend.services, &DICOMWEB_FRONTEND_SERVICE_FIELDS,
+        &DicomWebService::FRONTEND, DicomWebService::id, form);
+    apply_services(&mut d.dimse_client.services, &DIMSE_BACKEND_SERVICE_FIELDS,
+        &DimseService::ALL, DimseService::id, form);
+    apply_services(&mut d.dw_backend.services, &DICOMWEB_BACKEND_SERVICE_FIELDS,
+        &DicomWebService::BACKEND, DicomWebService::id, form);
+
     apply_clients(d, form);
     apply_move_destinations(d, form);
 }
@@ -727,7 +858,7 @@ mod tests {
         // coincidentally already holding what we set.
         let mut form = HashMap::new();
         for section in sections(&before) {
-            for field in section.fields {
+            for field in section.all_fields() {
                 let submitted = match field.kind {
                     Kind::Bool => "on".to_string(),
                     Kind::Select(labels) => (labels.len() - 1).to_string(),
@@ -741,7 +872,7 @@ mod tests {
         apply(&mut before, &form);
 
         for section in sections(&before) {
-            for field in section.fields {
+            for field in section.all_fields() {
                 let expected = form.get(field.name).expect("every field was submitted");
                 match field.kind {
                     Kind::Bool => assert_eq!(field.value, "true", "{} was not applied", field.name),
@@ -757,6 +888,40 @@ mod tests {
         for (name, op) in PERF_FIELDS.iter().zip(PERF_OPERATIONS) {
             assert_eq!(*name, format!("performance.{}", op.id));
         }
+    }
+
+    #[test]
+    fn service_fields_follow_the_service_tables() {
+        let pin = |names: &[&str], prefix: &str, ids: Vec<&str>| {
+            assert_eq!(names.len(), ids.len(), "{prefix}");
+            for (name, id) in names.iter().zip(ids) {
+                assert_eq!(*name, format!("{prefix}.service.{id}"));
+            }
+        };
+        let dimse = DimseService::ALL.iter().map(|s| s.id()).collect::<Vec<_>>();
+        pin(&SCP_SERVICE_FIELDS, "scp", dimse.clone());
+        pin(&DIMSE_BACKEND_SERVICE_FIELDS, "dimse_client", dimse);
+        pin(&DICOMWEB_FRONTEND_SERVICE_FIELDS, "frontend",
+            DicomWebService::FRONTEND.iter().map(|s| s.id()).collect());
+        pin(&DICOMWEB_BACKEND_SERVICE_FIELDS, "dw_backend",
+            DicomWebService::BACKEND.iter().map(|s| s.id()).collect());
+    }
+
+    #[test]
+    fn an_unticked_service_is_disabled_and_a_ticked_one_enabled() {
+        let mut draft = ConfigDraft::new();
+        draft.dw_backend.services.disabled = vec!["wado".to_string()];
+        let mut form = HashMap::new();
+        for name in SCP_SERVICE_FIELDS.iter().chain(&DICOMWEB_BACKEND_SERVICE_FIELDS) {
+            form.insert(name.to_string(), "on".to_string());
+        }
+        form.remove("scp.service.c_get");
+        form.remove("dw_backend.service.stow");
+
+        apply(&mut draft, &form);
+
+        assert_eq!(draft.scp.services.disabled, ["c_get"]);
+        assert_eq!(draft.dw_backend.services.disabled, ["stow"], "WADO-RS ticked back on");
     }
 
     #[test]
@@ -829,7 +994,7 @@ mod relevance_tests {
                 continue;
             }
             enabled_tabs.push(section.key);
-            for field in section.fields {
+            for field in section.all_fields() {
                 if holds(field.when, &values) {
                     shown_fields.push(field.name);
                 }
