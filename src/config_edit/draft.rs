@@ -395,8 +395,13 @@ impl ConfigDraft {
     }
 
     /// Read a configuration file into a draft.
+    ///
+    /// Parsed but not validated: the file an operator most needs to open in an
+    /// editor is the one the gateway refuses to start with, so a refusal must
+    /// not stand between them and the field that caused it.
+    /// [`Self::check`] is what keeps a bad value from being written back.
     pub fn read(path: &Path) -> Result<Self> {
-        let cfg = config::load(path)?;
+        let cfg = config::parse_file(path)?;
         let mut draft = Self::new();
         draft.from_config(&cfg);
         Ok(draft)
@@ -1156,6 +1161,39 @@ note = "keep me"
         assert_eq!(draft.backend.mode, 0, "archive");
         assert!(draft.archive.accept_any_aet);
         assert_eq!(draft.log.level, 2, "info");
+    }
+
+    /// The save an operator makes after clearing the field by accident. It has
+    /// to fail here, not at the restart that follows it.
+    #[test]
+    fn an_empty_bind_address_is_refused_before_it_reaches_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, SAMPLE).unwrap();
+
+        let mut draft = ConfigDraft::read(&path).expect("sample parses");
+        draft.frontend.bind_addr = String::new();
+        let err = draft.write_checked(&path).unwrap_err().to_string();
+        assert!(err.contains("bind_addr is empty"), "{err}");
+
+        // And the file is untouched: a refused save is not a half-save.
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), SAMPLE);
+    }
+
+    /// The other half of refusing the save: whatever did reach the file —
+    /// hand-edited, or written by an older build — still has to open, or there
+    /// is nowhere left to repair it from.
+    #[test]
+    fn a_config_the_gateway_refuses_still_opens_in_the_editor() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, SAMPLE.replace(r#"bind_addr = "0.0.0.0:8080""#, r#"bind_addr = """#))
+            .unwrap();
+
+        assert!(config::load(&path).is_err(), "the gateway must refuse this file");
+        let draft = ConfigDraft::read(&path).expect("the editor must still open it");
+        assert_eq!(draft.frontend.bind_addr, "");
+        assert_eq!(draft.scp.ae_title, "DEPT-GW", "the rest of the file is intact");
     }
 
     #[test]

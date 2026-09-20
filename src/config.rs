@@ -298,6 +298,29 @@ impl DicomWebFrontendConfig {
         !self.disabled_services.contains(&service)
     }
 
+    /// Parsed listen address, or why it cannot be one.
+    ///
+    /// The server binds what this returns, and [`validate`] asks the same
+    /// question before a file is written, so an address that would only fail
+    /// at startup — with the listener already down and the editor gone — is
+    /// refused while it is still being edited.
+    pub fn socket_addr(&self) -> Result<std::net::SocketAddr> {
+        let addr = self.bind_addr.trim();
+        if addr.is_empty() {
+            return Err(anyhow!(
+                "[frontend.dicomweb] bind_addr is empty: give it an address and \
+                 port, e.g. \"0.0.0.0:8080\""
+            ));
+        }
+        addr.parse().map_err(|e| {
+            anyhow!(
+                "[frontend.dicomweb] bind_addr {:?} is not an address:port ({e}), \
+                 e.g. \"0.0.0.0:8080\"",
+                self.bind_addr
+            )
+        })
+    }
+
     /// Global in-flight request cap, or `None` when disabled.
     pub fn request_limit(&self) -> Option<usize> {
         (self.max_concurrent_requests > 0).then_some(self.max_concurrent_requests)
@@ -1297,12 +1320,24 @@ pub fn resolve_paths(config: &mut Config, config_path: &Path) {
 }
 
 pub fn load(path: &Path) -> Result<Config> {
+    let config = parse_file(path)?;
+    validate(&config)?;
+    Ok(config)
+}
+
+/// Read and parse `path` without asking whether the result is startable.
+///
+/// Split out of [`load`] for the two callers that must not be stopped by a
+/// refusal: the gateway, which brings logging up first so [`validate`]'s
+/// complaint reaches the log file rather than a stderr nobody reads, and the
+/// editors, which have to open exactly the unstartable file an operator came
+/// to repair.
+pub fn parse_file(path: &Path) -> Result<Config> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| anyhow!("Cannot read config file {}: {}", path.display(), e))?;
     let mut config: Config = toml::from_str(&text)
         .map_err(|e| anyhow!("Cannot parse config file {}: {}", path.display(), e))?;
     resolve_paths(&mut config, path);
-    validate(&config)?;
     Ok(config)
 }
 
@@ -1392,6 +1427,16 @@ pub fn validate(config: &Config) -> Result<()> {
                 ));
             }
         }
+    }
+
+    // The HTTP listener's address, checked here rather than only where it is
+    // bound: an empty or malformed bind_addr is an easy thing to save and a
+    // hard thing to diagnose, because the gateway is already shutting its old
+    // listener down by the time it finds out.
+    if matches!(config.frontend.mode, FrontendMode::DicomWeb | FrontendMode::Both)
+        && let Some(dicomweb) = config.frontend.dicomweb.as_ref()
+    {
+        dicomweb.socket_addr()?;
     }
 
     // Frontend client-certificate authentication (mTLS) — fail closed: a
@@ -1501,6 +1546,60 @@ mod tests {
         )
         .expect_err("refused");
         assert!(err.to_string().contains("c_gte"), "{err}");
+    }
+
+    /// The bind address the gateway would only complain about at startup —
+    /// by which time the editor that wrote it is gone and the listener with it.
+    #[test]
+    fn an_empty_dicomweb_bind_addr_is_refused() {
+        let cfg = parse(
+            r#"
+            [frontend]
+            mode = "dicom_web"
+            [frontend.dicomweb]
+            bind_addr = ""
+            [backend]
+            mode = "archive"
+            [archive]
+            dir = "a"
+            "#,
+        );
+        let err = validate(&cfg).unwrap_err().to_string();
+        assert!(err.contains("bind_addr is empty"), "{err}");
+    }
+
+    #[test]
+    fn a_malformed_dicomweb_bind_addr_is_refused() {
+        let mut cfg = parse(
+            r#"
+            [frontend]
+            mode = "dicom_web"
+            [frontend.dicomweb]
+            bind_addr = "8080"
+            [backend]
+            mode = "archive"
+            [archive]
+            dir = "a"
+            "#,
+        );
+        let err = validate(&cfg).unwrap_err().to_string();
+        assert!(err.contains("address:port"), "{err}");
+
+        // Not serving HTTP at all, a stale section is not worth refusing over.
+        cfg.frontend.mode = FrontendMode::Dimse;
+        assert!(validate(&cfg).is_ok(), "{:?}", validate(&cfg));
+    }
+
+    #[test]
+    fn a_good_dicomweb_bind_addr_parses_to_what_the_server_binds() {
+        let cfg = parse(
+            r#"
+            [frontend.dicomweb]
+            bind_addr = "0.0.0.0:8080"
+            "#,
+        );
+        let addr = cfg.frontend.dicomweb.unwrap().socket_addr().expect("parses");
+        assert_eq!(addr.port(), 8080);
     }
 
     #[test]

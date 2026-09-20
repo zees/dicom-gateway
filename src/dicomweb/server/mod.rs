@@ -338,8 +338,7 @@ pub async fn run(
         "DICOMWeb frontend request limits"
     );
     let router = build_router(Arc::clone(&state), &fe_cfg.path, fhir_path, limits);
-    let addr: std::net::SocketAddr = fe_cfg.bind_addr.parse()
-        .with_context(|| format!("Invalid bind address: {}", fe_cfg.bind_addr))?;
+    let addr = fe_cfg.socket_addr()?;
 
     let tls = match frontend_tls::for_listener(frontend, FrontendListener::DicomWeb)? {
         ServerTls::Enabled { config, client_auth } => Some((config, client_auth)),
@@ -375,10 +374,17 @@ pub async fn run(
             .acceptor(RustlsAcceptor::new(tls).acceptor(NoDelayAcceptor))
             .handle(handle)
             .serve(router.into_make_service_with_connect_info::<SocketAddr>())
-            .await?;
+            .await
+            .with_context(|| format!("DICOMWeb listener on {addr}"))?;
     } else {
+        // Bound before it is announced: "listening" in the log has to mean the
+        // port is actually taken, or a failure here reads as a server that came
+        // up and then vanished.
+        let listener = tokio::net::TcpListener::bind(addr)
+            .await
+            .with_context(|| format!("Cannot bind the DICOMWeb listener to {addr}"))?;
         info!(addr = %addr, "DICOMWeb server listening (HTTP)");
-        let listener = tokio::net::TcpListener::bind(addr).await?.tap_io(|tcp| {
+        let listener = listener.tap_io(|tcp| {
             if let Err(e) = tcp.set_nodelay(true) {
                 debug!(error = %e, "Could not set TCP_NODELAY on a DICOMWeb connection");
             }

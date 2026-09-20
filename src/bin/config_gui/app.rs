@@ -68,14 +68,29 @@ impl ConfigApp {
 
     /// Re-read the file into the draft, discarding unsaved edits.
     pub fn reload(&mut self) {
-        match config::load(&self.config_path) {
+        // Parsed, not validated: a file the gateway refuses to start with is
+        // exactly the one that has to open here, or there is nowhere to fix
+        // it. The refusal is shown instead of swallowed, and `save` is what
+        // keeps it from being written back.
+        match config::parse_file(&self.config_path) {
             Ok(cfg) => {
                 // From a fresh draft, so a key removed from the file since the
                 // last load reverts to its default rather than lingering.
                 self.draft = ConfigDraft::new();
                 self.draft.from_config(&cfg);
-                self.status = format!("Loaded {}", self.config_path.display());
-                self.status_error = false;
+                match config::validate(&cfg) {
+                    Ok(()) => {
+                        self.status = format!("Loaded {}", self.config_path.display());
+                        self.status_error = false;
+                    }
+                    Err(e) => {
+                        self.status = format!(
+                            "Loaded {} — but the gateway will not start with it: {e:#}",
+                            self.config_path.display()
+                        );
+                        self.status_error = true;
+                    }
+                }
                 self.dimse_echo_status.clear();
                 self.dimse_echo_details.clear();
                 self.dicomweb_echo_status.clear();
@@ -101,6 +116,16 @@ impl ConfigApp {
             self.draft.admin.accounts,
         ));
         let path = self.config_path.clone();
+
+        // Checked, not just written: a save here restarts a service around the
+        // result, and a value the gateway refuses (an empty bind address, say)
+        // would otherwise only announce itself as an instance that never came
+        // back up.
+        if let Err(e) = self.draft.check(&path) {
+            self.status = format!("Not saved — {e:#}");
+            self.status_error = true;
+            return;
+        }
 
         match self.draft.write(&path) {
             Ok(()) => {

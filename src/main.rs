@@ -35,7 +35,7 @@ pub use app_state::AppState;
 use anyhow::{anyhow, Result};
 use clap::{Parser, Subcommand};
 use std::{path::{Path, PathBuf}, sync::{atomic::{AtomicBool, Ordering}, Arc}};
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 use tracing_subscriber::{fmt, EnvFilter, Layer, layer::SubscriberExt, util::SubscriberInitExt};
 use x509_parser::{extensions::GeneralName, prelude::parse_x509_certificate};
 
@@ -164,7 +164,10 @@ fn main() -> Result<()> {
         return admin::passwd::run(name);
     }
 
-    let config = config::load(&config_path)?;
+    // Parsed, not yet checked: `config::validate` runs below, once logging is
+    // up, so a refusal is written where an operator looks for it instead of
+    // only to a stderr a service manager throws away.
+    let config = config::parse_file(&config_path)?;
 
     let use_tui = tui::is_tty() && !cli.no_tui;
 
@@ -178,6 +181,15 @@ fn main() -> Result<()> {
     // A typo in what to measure must not keep the gateway from serving.
     for id in unknown_perf_kinds {
         warn!(entry = %id, "Unknown operation kind in [performance] exclude; ignored");
+    }
+
+    if let Err(e) = config::validate(&config) {
+        error!(
+            config = %config_path.display(),
+            error = %format!("{e:#}"),
+            "Refusing to start: the configuration is not one the gateway can run"
+        );
+        return Err(e);
     }
 
     match cli.command.unwrap_or(Command::Run) {
@@ -462,6 +474,14 @@ pub async fn run_frontend(
             ).map(|_| ())
         }
     };
+
+    // Said out loud here rather than left to whatever the caller does with the
+    // error: a frontend that fails on the way up (a port already taken, an
+    // address that will not parse) otherwise ends the process with the log
+    // file's last line being "starting", which reads like a silent death.
+    if let Err(e) = &result {
+        error!(error = %format!("{e:#}"), "Frontend stopped with an error");
+    }
 
     // Frontends have stopped; flush the archive WAL into the main DB so the
     // database is left clean on every entry point — including the Windows

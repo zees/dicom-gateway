@@ -85,6 +85,16 @@ pub async fn get_config(
             .to_string(),
     });
 
+    // The draft is rendered from a file that was parsed, not validated, so
+    // that an unstartable configuration can be repaired here. Which means this
+    // page is the one place that has to say it is unstartable — first in the
+    // list, because nothing else on it matters until that is fixed.
+    let mut page_warnings = Vec::new();
+    if let Err(e) = crate::config::load(path) {
+        page_warnings.push(format!("The saved configuration will not start: {e:#}"));
+    }
+    page_warnings.extend(warnings(&draft));
+
     let (csrf, user) = identity(&state, session.as_deref());
     Html(config_page::render(
         &draft,
@@ -93,7 +103,7 @@ pub async fn get_config(
         &user,
         !state.opts.allow_config_write,
         saved.as_ref(),
-        &warnings(&draft),
+        &page_warnings,
         view.tab.as_deref(),
     ))
     .into_response()
