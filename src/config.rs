@@ -821,6 +821,14 @@ impl DimseClientConfig {
     pub fn splits_retrieves(&self) -> bool {
         self.parallel_retrieve_threshold > 0 && self.service_enabled(DimseService::CFind)
     }
+    /// Port the local C-MOVE listener binds: `move_port`, or the one a
+    /// `RET<port>` AE title encodes. `None` when neither says, which is what
+    /// stops the backend being built.
+    pub fn move_listener_port(&self) -> Option<u16> {
+        self.move_port
+            .or_else(|| self.move_aet.as_deref().and_then(aet_implied_port))
+    }
+
     /// Ceiling on the wait for a pool slot, or `None` to wait indefinitely.
     pub fn acquire_timeout(&self) -> Option<std::time::Duration> {
         (self.acquire_timeout_secs > 0)
@@ -1317,6 +1325,43 @@ pub fn resolve_paths(config: &mut Config, config_path: &Path) {
     if let Some(key) = config.admin.tls_key.clone() {
         config.admin.tls_key = Some(resolve_against(&base, &key));
     }
+
+    // And every other certificate and key, for the same reason and to the same
+    // rule: a path in the file is relative to the file. Left to the working
+    // directory they would resolve differently for the service (whose unit sets
+    // it to the config directory) than for the same instance started by hand,
+    // which is a difference nobody can see in the file.
+    let anchor = |path: &mut Option<PathBuf>| {
+        if let Some(p) = path.clone() {
+            *path = Some(resolve_against(&base, &p));
+        }
+    };
+    anchor(&mut config.frontend.tls_cert);
+    anchor(&mut config.frontend.tls_key);
+    anchor(&mut config.frontend.tls_client_ca);
+    if let Some(dicomweb) = config.dicomweb.as_mut() {
+        anchor(&mut dicomweb.tls_ca_cert);
+        anchor(&mut dicomweb.tls_client_cert);
+        anchor(&mut dicomweb.tls_client_key);
+    }
+    if let Some(dimse) = config.dimse_client.as_mut() {
+        anchor(&mut dimse.tls_ca_cert);
+        anchor(&mut dimse.tls_client_cert);
+        anchor(&mut dimse.tls_client_key);
+    }
+    for dest in config.move_destinations.iter_mut() {
+        anchor(&mut dest.tls_ca_cert);
+        anchor(&mut dest.tls_client_cert);
+        anchor(&mut dest.tls_client_key);
+    }
+    if let Some(fhir) = config.fhir.as_mut() {
+        anchor(&mut fhir.tls_ca_cert);
+        anchor(&mut fhir.tls_client_cert);
+        anchor(&mut fhir.tls_client_key);
+        if let Some(oauth) = fhir.oauth.as_mut() {
+            anchor(&mut oauth.tls_ca_cert);
+        }
+    }
 }
 
 pub fn load(path: &Path) -> Result<Config> {
@@ -1347,6 +1392,130 @@ fn is_valid_uid(uid: &str) -> bool {
     !uid.is_empty()
         && uid.len() <= 64
         && uid.split('.').all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// What a PEM file has to hold for the loader that will read it.
+enum Pem {
+    Certificates,
+    PrivateKey,
+}
+
+/// Read a certificate or key the way the startup loader will.
+///
+/// The listeners read this material while coming up and refuse to start
+/// without it, so the same reading done here turns "the service did not come
+/// back" into a message naming the file, at the moment the path is typed.
+fn check_pem(path: &Path, kind: Pem, key: &str) -> Result<()> {
+    let pem = std::fs::read(path)
+        .map_err(|e| anyhow!("{key}: cannot read {}: {e}", path.display()))?;
+    match kind {
+        Pem::Certificates => {
+            let certs: std::result::Result<Vec<_>, _> =
+                rustls_pemfile::certs(&mut pem.as_slice()).collect();
+            match certs {
+                Err(e) => Err(anyhow!(
+                    "{key}: {} is not valid certificate PEM: {e}",
+                    path.display()
+                )),
+                Ok(certs) if certs.is_empty() => {
+                    Err(anyhow!("{key}: {} holds no certificates", path.display()))
+                }
+                Ok(_) => Ok(()),
+            }
+        }
+        Pem::PrivateKey => match rustls_pemfile::private_key(&mut pem.as_slice()) {
+            Err(e) => Err(anyhow!(
+                "{key}: cannot parse the private key in {}: {e}",
+                path.display()
+            )),
+            Ok(None) => Err(anyhow!("{key}: no private key in {}", path.display())),
+            Ok(Some(_)) => Ok(()),
+        },
+    }
+}
+
+/// One socket an instance will open, as a complaint would name it.
+struct Listener {
+    what: &'static str,
+    host: String,
+    port: u16,
+}
+
+impl Listener {
+    /// Whether these two would fight over one socket.
+    ///
+    /// A wildcard host covers every address on its port, so it collides with
+    /// anything there; two named hosts only collide when they are the same
+    /// one. Hostnames are compared as text — resolving them would make saving
+    /// a configuration depend on DNS, and a name that resolves here need not
+    /// be the name that resolves on the gateway.
+    fn collides_with(&self, other: &Listener) -> bool {
+        // Port 0 is "give me any free one", which never collides. The C-MOVE
+        // listener's tests rely on it.
+        self.port != 0
+            && self.port == other.port
+            && (is_wildcard_host(&self.host)
+                || is_wildcard_host(&other.host)
+                || self.host.eq_ignore_ascii_case(&other.host))
+    }
+}
+
+fn is_wildcard_host(host: &str) -> bool {
+    matches!(host.trim(), "" | "0.0.0.0" | "::" | "[::]" | "*")
+}
+
+/// The sockets this configuration will open, in the order they are explained.
+///
+/// Only the ones whose failure to bind is fatal, plus the admin UI: it starts
+/// before the frontends and so takes the port from under them, which turns a
+/// mistyped admin port into an instance that does not come up at all.
+fn listeners(config: &Config) -> Vec<Listener> {
+    let mut listeners = Vec::new();
+
+    if config.frontend.mode != FrontendMode::DicomWeb {
+        listeners.push(Listener {
+            what: "[frontend.scp]",
+            host: config.frontend.scp.host.trim().to_string(),
+            port: config.frontend.scp.port,
+        });
+    }
+
+    if config.frontend.mode != FrontendMode::Dimse
+        && let Some(addr) = config.frontend.dicomweb.as_ref().and_then(|d| d.socket_addr().ok())
+    {
+        listeners.push(Listener {
+            what: "[frontend.dicomweb] bind_addr",
+            host: addr.ip().to_string(),
+            port: addr.port(),
+        });
+    }
+
+    // A malformed or refused admin address is not the gateway's problem — the
+    // UI simply does not start — so it only joins the list when it will bind.
+    if config.admin.enabled
+        && config.admin.listen_refusal().is_none()
+        && let Ok(addr) = config.admin.socket_addr()
+    {
+        listeners.push(Listener {
+            what: "[admin] bind_addr",
+            host: addr.ip().to_string(),
+            port: addr.port(),
+        });
+    }
+
+    if let Some(dimse) = config.dimse_client.as_ref()
+        && dimse.effective_retrieve_method() == Some(RetrieveMethod::CMove)
+        && let Some(port) = dimse.move_listener_port()
+    {
+        listeners.push(Listener {
+            // Bound on every interface, whatever the PACS is reached through.
+            what: "[dimse_client] move_port",
+            host: "0.0.0.0".to_string(),
+            port,
+        });
+    }
+
+    listeners
 }
 
 pub fn validate(config: &Config) -> Result<()> {
@@ -1429,14 +1598,43 @@ pub fn validate(config: &Config) -> Result<()> {
         }
     }
 
-    // The HTTP listener's address, checked here rather than only where it is
-    // bound: an empty or malformed bind_addr is an easy thing to save and a
-    // hard thing to diagnose, because the gateway is already shutting its old
-    // listener down by the time it finds out.
+    // ── Listeners ─────────────────────────────────────────────────────────
+    //
+    // Everything below is checked here rather than only where the socket is
+    // opened. All of it already stops the gateway starting; finding out at
+    // that point is finding out with the old listener already down and the
+    // editor that wrote the value long gone.
+
+    // The HTTP listener's address.
     if matches!(config.frontend.mode, FrontendMode::DicomWeb | FrontendMode::Both)
         && let Some(dicomweb) = config.frontend.dicomweb.as_ref()
     {
         dicomweb.socket_addr()?;
+    }
+
+    // The SCP's. Empty, it is bound as ":11112", which resolves to nothing.
+    if config.frontend.mode != FrontendMode::DicomWeb
+        && config.frontend.scp.host.trim().is_empty()
+    {
+        return Err(anyhow!(
+            "[frontend.scp] host is empty: give it an address to listen on, \
+             e.g. \"0.0.0.0\" for every interface"
+        ));
+    }
+
+    // Two listeners on one port. The second to bind gets EADDRINUSE, and which
+    // one that is depends on start order — so the symptom is one of the
+    // gateway's ports missing, not an obviously wrong number in the file.
+    let listeners = listeners(config);
+    for (i, first) in listeners.iter().enumerate() {
+        if let Some(second) = listeners[i + 1..].iter().find(|l| first.collides_with(l)) {
+            return Err(anyhow!(
+                "{} and {} both listen on port {}: only one of them can bind it",
+                first.what,
+                second.what,
+                first.port
+            ));
+        }
     }
 
     // Frontend client-certificate authentication (mTLS) — fail closed: a
@@ -1474,6 +1672,80 @@ pub fn validate(config: &Config) -> Result<()> {
                 "frontend.{key} = \"{}\" requires TLS to be enabled for that listener",
                 mode.as_str()
             ));
+        }
+    }
+
+    // ── Material read on the way up ───────────────────────────────────────
+    //
+    // A certificate that cannot be read stops the listener that reads it, and
+    // with it the gateway. Material that is merely *absent* does not: the
+    // listener says so and serves plaintext, which is why only configured
+    // paths are checked here.
+    let dimse_listener = config.frontend.mode != FrontendMode::DicomWeb;
+    let dicomweb_listener = config.frontend.mode != FrontendMode::Dimse;
+
+    let frontend_tls_active = (dimse_listener && config.frontend.dimse_tls_enabled())
+        || (dicomweb_listener && config.frontend.dicomweb_tls_enabled());
+    if frontend_tls_active
+        && let (Some(cert), Some(key)) = (&config.frontend.tls_cert, &config.frontend.tls_key)
+    {
+        check_pem(cert, Pem::Certificates, "[frontend] tls_cert")?;
+        check_pem(key, Pem::PrivateKey, "[frontend] tls_key")?;
+    }
+
+    let client_auth_active = (dimse_listener && config.frontend.tls_client_auth_dimse.enabled())
+        || (dicomweb_listener && config.frontend.tls_client_auth_dicomweb.enabled());
+    if client_auth_active
+        && let Some(ca) = &config.frontend.tls_client_ca
+    {
+        check_pem(ca, Pem::Certificates, "[frontend] tls_client_ca")?;
+    }
+
+    // The DICOMweb backend builds its HTTP client — and reads these — while
+    // the gateway starts, unlike the DIMSE backend, which reads its own at the
+    // first connection.
+    if config.backend.mode == BackendMode::DicomWeb
+        && let Some(dicomweb) = config.dicomweb.as_ref()
+        && dicomweb.use_tls_enabled()
+    {
+        if let Some(ca) = &dicomweb.tls_ca_cert {
+            check_pem(ca, Pem::Certificates, "[dicomweb] tls_ca_cert")?;
+        }
+        if let Some(cert) = &dicomweb.tls_client_cert {
+            check_pem(cert, Pem::Certificates, "[dicomweb] tls_client_cert")?;
+        }
+        if let Some(key) = &dicomweb.tls_client_key {
+            check_pem(key, Pem::PrivateKey, "[dicomweb] tls_client_key")?;
+        }
+    }
+
+    // Retrieving by C-MOVE means the PACS sends the study to a listener of the
+    // gateway's own, which it has to be able to name and open. Both of these
+    // stop the backend being built at all, so neither is a warning.
+    if let Some(dimse) = config.dimse_client.as_ref()
+        && dimse.effective_retrieve_method() == Some(RetrieveMethod::CMove)
+    {
+        // Two ways to end up here, and an operator who never chose C-MOVE
+        // deserves to be told which one this is.
+        let why = if dimse.retrieve_method == RetrieveMethod::CMove {
+            "retrieve_method = \"c_move\""
+        } else {
+            "c_get is disabled, so retrieves use C-MOVE, which"
+        };
+        match dimse.move_aet.as_deref().map(str::trim) {
+            None | Some("") => {
+                return Err(anyhow!(
+                    "[dimse_client] {why} requires move_aet: the AE title the \
+                     PACS sends the instances back to"
+                ));
+            }
+            Some(aet) if dimse.move_listener_port().is_none() => {
+                return Err(anyhow!(
+                    "[dimse_client] {why} requires move_port, unless move_aet \
+                     encodes it as RET<port> (move_aet is {aet:?})"
+                ));
+            }
+            Some(_) => {}
         }
     }
 
@@ -1546,6 +1818,194 @@ mod tests {
         )
         .expect_err("refused");
         assert!(err.to_string().contains("c_gte"), "{err}");
+    }
+
+    #[test]
+    fn an_empty_scp_host_is_refused() {
+        let cfg = parse(
+            r#"
+            [frontend]
+            mode = "dimse"
+            [frontend.scp]
+            host = ""
+            [backend]
+            mode = "archive"
+            [archive]
+            dir = "a"
+            "#,
+        );
+        let err = validate(&cfg).unwrap_err().to_string();
+        assert!(err.contains("[frontend.scp] host is empty"), "{err}");
+    }
+
+    /// Both frontends on one port: whichever binds second gets EADDRINUSE, so
+    /// the symptom is a missing listener rather than an obviously wrong number.
+    #[test]
+    fn two_listeners_on_one_port_are_refused() {
+        let cfg = parse(
+            r#"
+            [frontend]
+            mode = "both"
+            [frontend.scp]
+            host = "127.0.0.1"
+            port = 8080
+            [frontend.dicomweb]
+            bind_addr = "127.0.0.1:8080"
+            [backend]
+            mode = "archive"
+            [archive]
+            dir = "a"
+            "#,
+        );
+        let err = validate(&cfg).unwrap_err().to_string();
+        assert!(err.contains("both listen on port 8080"), "{err}");
+    }
+
+    /// A wildcard covers every address on its port, so it collides with a
+    /// listener named for one of them.
+    #[test]
+    fn a_wildcard_collides_with_a_named_address_on_its_port() {
+        let cfg = parse(
+            r#"
+            [frontend]
+            mode = "both"
+            [frontend.scp]
+            host = "0.0.0.0"
+            port = 8080
+            [frontend.dicomweb]
+            bind_addr = "127.0.0.1:8080"
+            [backend]
+            mode = "archive"
+            [archive]
+            dir = "a"
+            "#,
+        );
+        let err = validate(&cfg).unwrap_err().to_string();
+        assert!(err.contains("both listen on port 8080"), "{err}");
+    }
+
+    /// The admin listener starts before the frontends, so its port is taken
+    /// from under them — a mistyped admin port stops the whole instance.
+    #[test]
+    fn the_admin_ui_may_not_take_a_frontend_port() {
+        let cfg = parse(
+            r#"
+            [frontend]
+            mode = "dicom_web"
+            [frontend.dicomweb]
+            bind_addr = "127.0.0.1:8080"
+            [backend]
+            mode = "archive"
+            [archive]
+            dir = "a"
+            [admin]
+            enabled = true
+            bind_addr = "127.0.0.1:8080"
+            "#,
+        );
+        let err = validate(&cfg).unwrap_err().to_string();
+        assert!(err.contains("[admin] bind_addr"), "{err}");
+    }
+
+    /// Different ports on one host, which is the ordinary arrangement.
+    #[test]
+    fn listeners_on_different_ports_are_fine() {
+        let cfg = parse(
+            r#"
+            [frontend]
+            mode = "both"
+            [frontend.scp]
+            host = "0.0.0.0"
+            port = 11112
+            [frontend.dicomweb]
+            bind_addr = "0.0.0.0:8080"
+            [backend]
+            mode = "archive"
+            [archive]
+            dir = "a"
+            [admin]
+            enabled = true
+            bind_addr = "127.0.0.1:8443"
+            "#,
+        );
+        assert!(validate(&cfg).is_ok(), "{:?}", validate(&cfg));
+    }
+
+    #[test]
+    fn c_move_retrieval_without_a_move_aet_is_refused() {
+        let cfg = parse(
+            r#"
+            [frontend]
+            mode = "dicom_web"
+            [frontend.dicomweb]
+            bind_addr = "0.0.0.0:8080"
+            [backend]
+            mode = "dimse"
+            [dimse_client]
+            host = "pacs"
+            port = 104
+            calling_ae_title = "GW"
+            called_ae_title = "PACS"
+            retrieve_method = "c_move"
+            "#,
+        );
+        let err = validate(&cfg).unwrap_err().to_string();
+        assert!(err.contains("requires move_aet"), "{err}");
+    }
+
+    /// The same refusal reached the other way: C-GET switched off leaves
+    /// C-MOVE, which needs the listener all the same. The complaint has to say
+    /// so, because the operator never chose C-MOVE.
+    #[test]
+    fn a_disabled_c_get_inherits_the_c_move_requirements() {
+        let cfg = parse(
+            r#"
+            [frontend]
+            mode = "dicom_web"
+            [frontend.dicomweb]
+            bind_addr = "0.0.0.0:8080"
+            [backend]
+            mode = "dimse"
+            [dimse_client]
+            host = "pacs"
+            port = 104
+            calling_ae_title = "GW"
+            called_ae_title = "PACS"
+            disabled_services = ["c_get"]
+            "#,
+        );
+        let err = validate(&cfg).unwrap_err().to_string();
+        assert!(err.contains("c_get is disabled"), "{err}");
+        assert!(err.contains("requires move_aet"), "{err}");
+    }
+
+    #[test]
+    fn c_move_retrieval_without_a_port_anywhere_is_refused() {
+        let base = r#"
+            [frontend]
+            mode = "dicom_web"
+            [frontend.dicomweb]
+            bind_addr = "0.0.0.0:8080"
+            [backend]
+            mode = "dimse"
+            [dimse_client]
+            host = "pacs"
+            port = 104
+            calling_ae_title = "GW"
+            called_ae_title = "PACS"
+            retrieve_method = "c_move"
+            move_aet = "GWMOVE"
+        "#;
+        let err = validate(&parse(base)).unwrap_err().to_string();
+        assert!(err.contains("requires move_port"), "{err}");
+
+        // Either way of supplying it is enough.
+        let with_port = parse(&format!("{base}
+move_port = 11113
+"));
+        assert!(validate(&with_port).is_ok(), "{:?}", validate(&with_port));
+        let ret_convention = parse(&base.replace(r#""GWMOVE""#, r#""RET11113""#));
+        assert!(validate(&ret_convention).is_ok(), "{:?}", validate(&ret_convention));
     }
 
     /// The bind address the gateway would only complain about at startup —
@@ -2589,21 +3049,105 @@ mode = "foobar""#).is_err());
         assert!(err.contains("requires TLS to be enabled"), "{err}");
     }
 
+    /// A real certificate and key on disk. The material checks read what a
+    /// listener would, so a fictional path no longer stands in for one.
+    fn tls_material(dir: &Path) -> (PathBuf, PathBuf) {
+        let signing_key = rcgen::KeyPair::generate().expect("a key");
+        let cert = rcgen::CertificateParams::new(vec!["localhost".to_string()])
+            .expect("parameters")
+            .self_signed(&signing_key)
+            .expect("a certificate");
+        let cert_path = dir.join("server.pem");
+        let key_path = dir.join("server.key");
+        std::fs::write(&cert_path, cert.pem()).unwrap();
+        std::fs::write(&key_path, signing_key.serialize_pem()).unwrap();
+        (cert_path, key_path)
+    }
+
     #[test]
     fn client_auth_fully_configured_validates_ok() {
-        let cfg = parse(
+        let dir = tempfile::tempdir().unwrap();
+        let (cert, key) = tls_material(dir.path());
+        let cfg = parse(&format!(
             r#"
             [frontend]
-            tls_cert = "/pki/server.pem"
-            tls_key = "/pki/server.key"
-            tls_client_ca = "/pki/clients-ca.pem"
+            tls_cert = "{cert}"
+            tls_key = "{key}"
+            tls_client_ca = "{cert}"
             tls_client_auth_dimse = "required"
             tls_client_auth_dicomweb = "optional"
             [archive]
             dir = "/tmp/dicom"
             "#,
+            cert = cert.display(),
+            key = key.display(),
+        ));
+        assert!(validate(&cfg).is_ok(), "{:?}", validate(&cfg));
+    }
+
+    /// The certificate path with a typo in it: fatal at the listener, so it
+    /// has to be fatal here, where it can still be corrected.
+    #[test]
+    fn an_unreadable_frontend_certificate_is_refused() {
+        let cfg = parse(
+            r#"
+            [frontend]
+            mode = "dimse"
+            tls_cert = "/nonexistent/server.pem"
+            tls_key = "/nonexistent/server.key"
+            tls_dimse_enabled = true
+            [backend]
+            mode = "archive"
+            [archive]
+            dir = "/tmp/dicom"
+            "#,
         );
-        assert!(validate(&cfg).is_ok());
+        let err = validate(&cfg).unwrap_err().to_string();
+        assert!(err.contains("tls_cert"), "{err}");
+        assert!(err.contains("cannot read"), "{err}");
+    }
+
+    #[test]
+    fn a_certificate_that_is_not_certificate_pem_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, key) = tls_material(dir.path());
+        // The classic slip: cert and key the right way round in the editor,
+        // the wrong way round in the file.
+        let cfg = parse(&format!(
+            r#"
+            [frontend]
+            mode = "dimse"
+            tls_cert = "{key}"
+            tls_key = "{key}"
+            tls_dimse_enabled = true
+            [backend]
+            mode = "archive"
+            [archive]
+            dir = "/tmp/dicom"
+            "#,
+            key = key.display(),
+        ));
+        let err = validate(&cfg).unwrap_err().to_string();
+        assert!(err.contains("holds no certificates"), "{err}");
+    }
+
+    /// Material for a listener this instance does not run is not its problem.
+    #[test]
+    fn an_unused_certificate_path_is_not_checked() {
+        let cfg = parse(
+            r#"
+            [frontend]
+            mode = "dimse"
+            tls_cert = "/nonexistent/server.pem"
+            tls_key = "/nonexistent/server.key"
+            tls_dimse_enabled = false
+            [backend]
+            mode = "archive"
+            [archive]
+            dir = "/tmp/dicom"
+            "#,
+        );
+        assert!(validate(&cfg).is_ok(), "{:?}", validate(&cfg));
     }
 
     // ── SCP defaults ──────────────────────────────────────────────────────────

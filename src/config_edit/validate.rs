@@ -116,17 +116,23 @@ pub fn service_warnings(draft: &ConfigDraft) -> Vec<String> {
         let services = &draft.dimse_client.services;
         let configured = RETRIEVE_METHODS[draft.dimse_client.retrieve_method.min(1)];
         let other = RETRIEVE_METHODS[1 - draft.dimse_client.retrieve_method.min(1)];
-        if !services.is_enabled(configured) {
-            if !services.is_enabled(other) {
-                warnings.push("DIMSE backend: C-GET and C-MOVE are both disabled, so every retrieve fails".to_string());
-            } else {
-                warnings.push(format!(
-                    "DIMSE backend: retrieve method {configured} is disabled, so retrieves use {other}"
-                ));
-                if other == "c_move" && draft.dimse_client.move_aet.trim().is_empty() {
-                    warnings.push("DIMSE backend: retrieving by C-MOVE needs a C-MOVE destination AE".to_string());
-                }
-            }
+        let effective = if services.is_enabled(configured) {
+            Some(configured)
+        } else if services.is_enabled(other) {
+            warnings.push(format!(
+                "DIMSE backend: retrieve method {configured} is disabled, so retrieves use {other}"
+            ));
+            Some(other)
+        } else {
+            warnings.push("DIMSE backend: C-GET and C-MOVE are both disabled, so every retrieve fails".to_string());
+            None
+        };
+
+        // Either route into C-MOVE needs somewhere for the PACS to send to,
+        // and the gateway refuses to start without it — so this is a live hint
+        // for a save that is going to be rejected, not advice.
+        if effective == Some("c_move") && draft.dimse_client.move_aet.trim().is_empty() {
+            warnings.push("DIMSE backend: retrieving by C-MOVE needs a C-MOVE destination AE".to_string());
         }
     }
 
@@ -248,6 +254,20 @@ mod tests {
         draft.dimse_client.services.set_enabled("c_move", false);
         let warnings = service_warnings(&draft);
         assert!(warnings.iter().any(|w| w.contains("every retrieve fails")), "{warnings:?}");
+    }
+
+    /// Choosing C-MOVE outright needs the destination AE just as much as
+    /// falling back to it does.
+    #[test]
+    fn a_chosen_c_move_without_a_destination_ae_is_flagged() {
+        let mut draft = ConfigDraft::new();
+        draft.backend.mode = 2; // dimse
+        draft.dimse_client.retrieve_method = 1; // c_move
+        let warnings = service_warnings(&draft);
+        assert!(warnings.iter().any(|w| w.contains("C-MOVE destination AE")), "{warnings:?}");
+
+        draft.dimse_client.move_aet = "GWMOVE".into();
+        assert!(service_warnings(&draft).is_empty());
     }
 
     #[test]
