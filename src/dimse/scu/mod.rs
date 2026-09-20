@@ -18,6 +18,7 @@ pub mod contexts;
 pub mod cstore;
 pub mod echo;
 pub mod encode;
+pub mod move_listener;
 
 #[cfg(test)]
 mod tests;

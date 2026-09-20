@@ -18,7 +18,7 @@ use anyhow::Result;
 #[cfg(test)]
 use anyhow::anyhow;
 use dicom_object::InMemDicomObject;
-use tokio::sync::{mpsc, Semaphore};
+use tokio::sync::mpsc;
 
 pub mod tls;
 
@@ -40,6 +40,11 @@ use crate::{
     dicomweb::client::{qido::QidoClient, stow::StowClient, wado::WadoClient},
     limits::FairPool,
 };
+
+/// Instances a backend without a streaming store of its own takes at a time.
+/// Big enough that a store is not one round trip per instance, small enough that
+/// the first instances are stored while the rest are still arriving.
+pub const STREAM_BATCH: usize = 16;
 
 // ── Shared data types ──────────────────────────────────────────────────────────
 
@@ -136,10 +141,21 @@ pub enum Backend {
     /// Reach a PACS via DIMSE SCU (used by DICOMWeb HTTP frontend or DIMSE SCP proxy).
     Dimse {
         config: Arc<DimseClientConfig>,
-        semaphore: Arc<Semaphore>,
+        /// Every association the backend opens takes a permit from here, so
+        /// `max_connections` bounds them all; each operation holds one lease, so
+        /// a study retrieve over several associations cannot leave a query
+        /// queued behind it for the whole transfer.
+        pool: Arc<FairPool>,
+        /// Where the sub-operations of every C-MOVE retrieve arrive, bound once
+        /// for the process's life. `None` unless the backend retrieves by
+        /// C-MOVE.
+        move_listener: Option<Arc<dimse::CMoveListener>>,
         /// Storage classes a C-GET recovered that the base list lacks; see
         /// [`LearnedClasses`].
         learned: Arc<LearnedClasses>,
+        /// Where the associations this backend opens are filed — see
+        /// [`Backend::recording_assocs`]. Records nothing until set.
+        assocs: crate::perf::OutboundAssocs,
     },
     /// Local file archive backed by SQLite (used by both frontends).
     LocalArchive(Arc<ArchiveStore>),
@@ -187,6 +203,24 @@ pub trait BackendTrait: Send + Sync {
     /// batch over a **single** association (instead of one per instance);
     /// the other backends store sequentially.
     async fn store_batch(&self, instances: &[InstanceData], token: Option<&str>) -> Vec<Result<()>>;
+    /// Store instances as they arrive, sending one outcome per instance into
+    /// `outcomes` in the order they were received.
+    ///
+    /// For a STOW-RS this is what lets the store overlap the upload: the first
+    /// instance is on its way to the backend while the client is still sending
+    /// the second, and only what the caller's read-ahead budget admits is held
+    /// in memory. Returns once `instances` is closed and every outcome has been
+    /// sent — or once the receiver of `outcomes` is gone.
+    ///
+    /// The DIMSE backend keeps as few associations open as the instances allow;
+    /// the others fall back to [`store_batch`](Self::store_batch) over batches
+    /// of [`STREAM_BATCH`], which is what it already does well.
+    async fn store_stream(
+        &self,
+        instances: mpsc::Receiver<InstanceData>,
+        outcomes: mpsc::Sender<Result<()>>,
+        token: Option<&str>,
+    );
     /// Delete every instance in scope (non-standard DICOMWeb extension).
     /// `Ok(Some(n))` means `n` instances were removed (0 = nothing matched);
     /// `Ok(None)` means the backend does not support deletion.
@@ -202,18 +236,34 @@ pub trait BackendTrait: Send + Sync {
 impl Backend {
     /// A DIMSE backend. Its learned SOP classes are kept in `instance_dir`,
     /// or only in memory without one.
-    pub fn dimse(config: DimseClientConfig, instance_dir: Option<&std::path::Path>) -> Self {
+    ///
+    /// Fails when the backend retrieves by C-MOVE and its sub-operation
+    /// listener cannot bind — a port already in use is a startup error with a
+    /// clear message, rather than a retrieve that fails hours later.
+    pub fn dimse(config: DimseClientConfig, instance_dir: Option<&std::path::Path>) -> Result<Self> {
         let identity = LearnedClasses::identity(&config);
         let capacity = dimse::learned_capacity(&config);
         let learned = match instance_dir {
             Some(dir) => LearnedClasses::load(LearnedClasses::path_in(dir), identity, capacity),
             None => LearnedClasses::in_memory(identity, capacity),
         };
-        Backend::Dimse {
-            semaphore: Arc::new(Semaphore::new(config.max_connections)),
+        Ok(Backend::Dimse {
+            pool: FairPool::new(config.max_connections, config.acquire_timeout()),
+            move_listener: dimse::bind_move_listener(&config)?,
             config: Arc::new(config),
             learned: Arc::new(learned),
+            assocs: crate::perf::OutboundAssocs::default(),
+        })
+    }
+
+    /// File the associations a DIMSE backend opens with the gateway's
+    /// recorder, so they show up in the Performance tab's Associations table.
+    /// Without it they are opened just the same, only not recorded.
+    pub fn recording_assocs(mut self, outbound: crate::perf::OutboundAssocs) -> Self {
+        if let Backend::Dimse { assocs, .. } = &mut self {
+            *assocs = outbound;
         }
+        self
     }
 
     /// Short name of the backend kind, as the Performance tab shows it.
@@ -290,9 +340,9 @@ impl BackendTrait for Backend {
     async fn echo(&self) -> Result<()> {
         match self {
             Backend::DicomWeb { config, http, .. } => dicomweb::echo(config, http).await,
-            Backend::Dimse { config, semaphore, .. } => {
+            Backend::Dimse { config, pool, assocs, .. } => {
                 dimse_allows(config, DimseService::CEcho)?;
-                dimse::echo(config, semaphore).await
+                dimse::echo(config, pool, assocs).await
             }
             Backend::LocalArchive(store) => archive::echo(store).await,
             #[cfg(test)]
@@ -309,9 +359,9 @@ impl BackendTrait for Backend {
                 dicomweb_allows(config, DicomWebService::Qido)?;
                 dicomweb::find(qido, query, token).await
             }
-            Backend::Dimse { config, semaphore, .. } => {
+            Backend::Dimse { config, pool, assocs, .. } => {
                 dimse_allows(config, DimseService::CFind)?;
-                dimse::find(config, semaphore, query, token).await
+                dimse::find(config, pool, assocs, query, token).await
             }
             Backend::LocalArchive(store) => archive::find(store, query).await,
             #[cfg(test)]
@@ -338,8 +388,11 @@ impl BackendTrait for Backend {
                 dicomweb::retrieve(config, qido, wado, retrieve_pool, listings, id, token).await
             }
             // C-GET or C-MOVE, whichever is enabled; decided there.
-            Backend::Dimse { config, semaphore, learned } =>
-                dimse::retrieve(config, semaphore, learned, id, token, options).await,
+            Backend::Dimse { config, pool, learned, assocs, move_listener } =>
+                dimse::retrieve(
+                    config, pool, learned, assocs, move_listener.as_ref(), id, token, options,
+                )
+                .await,
             Backend::LocalArchive(store) => archive::retrieve(store, id).await,
             #[cfg(test)]
             Backend::Test { retrieve_result, retrieve_stream, retrieve_options, .. } => {
@@ -359,9 +412,9 @@ impl BackendTrait for Backend {
                 dicomweb_allows(config, DicomWebService::Stow)?;
                 dicomweb::store(stow, instance, token).await
             }
-            Backend::Dimse { config, semaphore, .. } => {
+            Backend::Dimse { config, pool, assocs, .. } => {
                 dimse_allows(config, DimseService::CStore)?;
-                dimse::store(config, semaphore, instance, token).await
+                dimse::store(config, pool, assocs, instance, token).await
             }
             Backend::LocalArchive(store) => archive::store(store, instance).await,
             #[cfg(test)]
@@ -394,8 +447,8 @@ impl BackendTrait for Backend {
         match self {
             Backend::Dimse { config, .. } if !config.service_enabled(DimseService::CStore) =>
                 instances.iter().map(|_| dimse_allows(config, DimseService::CStore)).collect(),
-            Backend::Dimse { config, semaphore, .. } =>
-                dimse::store_batch(config, semaphore, instances, token).await,
+            Backend::Dimse { config, pool, assocs, .. } =>
+                dimse::store_batch(config, pool, assocs, instances, token).await,
             Backend::LocalArchive(store) => archive::store_batch(store, instances).await,
             // Sequential per-instance stores; the DICOMweb client reuses its
             // pooled HTTP connection between them.
@@ -405,6 +458,45 @@ impl BackendTrait for Backend {
                     outcomes.push(self.store(instance, token).await);
                 }
                 outcomes
+            }
+        }
+    }
+
+    async fn store_stream(
+        &self,
+        mut instances: mpsc::Receiver<InstanceData>,
+        outcomes: mpsc::Sender<Result<()>>,
+        token: Option<&str>,
+    ) {
+        let token = self.effective_token(token);
+        if let Backend::Dimse { config, pool, assocs, .. } = self
+            && config.service_enabled(DimseService::CStore)
+        {
+            dimse::store_stream(config, pool, assocs, instances, outcomes, token).await;
+            return;
+        }
+        // Everything else stores in batches as they arrive: the first batch is
+        // on its way while the next instances are still being received.
+        loop {
+            let mut batch = Vec::with_capacity(STREAM_BATCH);
+            while batch.len() < STREAM_BATCH {
+                match instances.recv().await {
+                    Some(instance) => batch.push(instance),
+                    None => break,
+                }
+                // Take what has already arrived, but never wait for a full batch
+                // while the sender has nothing more to give.
+                if instances.is_empty() {
+                    break;
+                }
+            }
+            if batch.is_empty() {
+                return;
+            }
+            for outcome in self.store_batch(&batch, token).await {
+                if outcomes.send(outcome).await.is_err() {
+                    return;
+                }
             }
         }
     }

@@ -149,6 +149,13 @@ pub struct DimseClientEdit {
     pub called_aet: String,
     pub max_connections: String,
     pub acquire_timeout_secs: String,
+    /// Largest PDU accepted on an association the gateway opens, in bytes.
+    pub max_pdu: String,
+    /// Instances in a scope from which a retrieve is split over several C-GET
+    /// associations; `0` keeps one.
+    pub parallel_retrieve_threshold: String,
+    /// C-GET associations one split retrieve may use.
+    pub retrieve_associations: String,
     pub retrieve_method: usize, // 0=c_get 1=c_move
     pub move_aet: String,
     pub move_port: String,
@@ -370,6 +377,9 @@ impl ConfigDraft {
             dimse_client: DimseClientEdit {
                 max_connections: "10".into(),
                 acquire_timeout_secs: "300".into(),
+                max_pdu: "262144".into(),
+                parallel_retrieve_threshold: "50".into(),
+                retrieve_associations: "4".into(),
                 ..Default::default()
             },
             log: LogEdit { level: 2, ..Default::default() },
@@ -582,6 +592,10 @@ impl ConfigDraft {
             self.dimse_client.called_aet = dc.called_ae_title.clone();
             self.dimse_client.max_connections = dc.max_connections.to_string();
             self.dimse_client.acquire_timeout_secs = dc.acquire_timeout_secs.to_string();
+            self.dimse_client.max_pdu = dc.max_pdu_length.to_string();
+            self.dimse_client.parallel_retrieve_threshold =
+                dc.parallel_retrieve_threshold.to_string();
+            self.dimse_client.retrieve_associations = dc.retrieve_associations.to_string();
             self.dimse_client.retrieve_method = match dc.retrieve_method {
                 RetrieveMethod::CGet => 0,
                 RetrieveMethod::CMove => 1,
@@ -837,6 +851,15 @@ impl ConfigDraft {
                 if let Ok(p) = self.dimse_client.max_connections.trim().parse::<i64>() { t["max_connections"] = value(p); }
                 if let Ok(s) = self.dimse_client.acquire_timeout_secs.trim().parse::<i64>() {
                     set_value(t, "acquire_timeout_secs", s);
+                }
+                if let Ok(p) = self.dimse_client.max_pdu.trim().parse::<i64>() {
+                    set_value(t, "max_pdu_length", p);
+                }
+                if let Ok(n) = self.dimse_client.parallel_retrieve_threshold.trim().parse::<i64>() {
+                    set_value(t, "parallel_retrieve_threshold", n);
+                }
+                if let Ok(n) = self.dimse_client.retrieve_associations.trim().parse::<i64>() {
+                    set_value(t, "retrieve_associations", n);
                 }
                 set_value(t, "retrieve_method", RETRIEVE_METHODS[self.dimse_client.retrieve_method]);
                 set_value(t, "use_tls", self.dimse_client.use_tls);

@@ -12,7 +12,7 @@
  */
 //! Local file archive backend backed by SQLite.
 //!
-//! Every blocking task goes through [`ArchivePhases`], which splits the
+//! Every blocking task goes through [`BackendPhases`], which splits the
 //! backend time an operation sees into database work, file work, the wait
 //! for a worker thread and the wait for the operation to pick the result up.
 
@@ -26,7 +26,7 @@ use tracing::info;
 
 use crate::{
     archive::{ArchiveStore, StoredInstance},
-    perf::ArchivePhases,
+    perf::BackendPhases,
 };
 
 use super::{FindQuery, InstanceData, InstanceId, ScopeInventory};
@@ -49,7 +49,7 @@ pub(super) async fn find(
     let filters = cfind_to_archive_filters(&query.identifier);
     let req = requested_tags(&query.identifier);
     let level = query.level.clone();
-    let phases = ArchivePhases::current();
+    let phases = BackendPhases::archive();
     let timing = phases.clone();
     phases.spawn_blocking(move || -> Result<Vec<InMemDicomObject>> {
         // Only the queries are database time; building the response datasets
@@ -86,7 +86,7 @@ pub(super) async fn retrieve(
         InstanceId::Series  { series_uid, .. } => ("series",   series_uid.clone(), String::new(), String::new()),
         InstanceId::Instance { sop_uid, .. }  => ("instance", sop_uid.clone(),    String::new(), String::new()),
     };
-    let phases = ArchivePhases::current();
+    let phases = BackendPhases::archive();
     // Phase 1: DB query — returns only metadata (file paths), no file bytes.
     let timing = phases.clone();
     let stored = phases
@@ -105,7 +105,13 @@ pub(super) async fn retrieve(
     // are read while they are sent. The payload carries these phases along, so
     // those reads still count as this operation's file work and backend time,
     // not as delivery.
-    let (tx, rx) = mpsc::channel(4);
+    //
+    // The depth is READ_AHEAD_INSTANCES because a shallow queue makes the
+    // reads wait for the consumer one by one even when it is keeping up; an
+    // instance held in memory here is below STREAM_FROM_FILE_MIN, so the
+    // queue is worth at most 64 MiB — the same ceiling as the read-ahead
+    // budget the other two backends are bounded by.
+    let (tx, rx) = mpsc::channel(READ_AHEAD_INSTANCES);
     let timing = phases.clone();
     let reads = futures_util::stream::iter(stored)
         .map(move |si| {
@@ -136,10 +142,14 @@ pub(super) async fn retrieve(
 /// `STREAM_FROM_FILE_MIN` in memory, or one open file above it.
 const READS_IN_FLIGHT: usize = 4;
 
+/// Instances a retrieve hands on ahead of the consumer, at most
+/// `STREAM_FROM_FILE_MIN` each.
+const READ_AHEAD_INSTANCES: usize = 16;
+
 /// Open one stored instance. Files are stored as Part-10; the payload is the
 /// bare dataset the message paths expect (legacy bare files pass through
 /// unchanged).
-fn read_instance(si: StoredInstance, timing: &ArchivePhases) -> Result<InstanceData> {
+fn read_instance(si: StoredInstance, timing: &BackendPhases) -> Result<InstanceData> {
     timing
         .file(|| crate::archive::open_instance_payload(&si.file_path))
         .map(|payload| InstanceData {
@@ -164,7 +174,7 @@ pub(super) async fn list_sop_classes(
         InstanceId::Series { series_uid, .. } => (ScopeColumn::Series, series_uid.clone()),
         InstanceId::Instance { sop_uid, .. } => (ScopeColumn::Instance, sop_uid.clone()),
     };
-    let phases = ArchivePhases::current();
+    let phases = BackendPhases::archive();
     let timing = phases.clone();
     let counts = phases
         .spawn_blocking(move || timing.db(|| store.list_sop_classes(column, &uid)))
@@ -214,7 +224,7 @@ pub(super) async fn store_batch(
     let items: Vec<InstanceData> = instances.to_vec(); // Bytes clones — no payload copy
     let n = items.len();
 
-    let phases = ArchivePhases::current();
+    let phases = BackendPhases::archive();
     let timing = phases.clone();
     let joined = phases.spawn_blocking(move || -> Vec<Result<()>> {
         // Phase 1: metadata + file writes, one outcome per instance.
@@ -271,7 +281,7 @@ pub(super) async fn store(
     let store = Arc::clone(store);
     let payload = instance.payload.clone();
     let ts = instance.transfer_syntax.clone();
-    let phases = ArchivePhases::current();
+    let phases = BackendPhases::archive();
     let timing = phases.clone();
     phases
         .spawn_blocking(move || -> Result<()> {

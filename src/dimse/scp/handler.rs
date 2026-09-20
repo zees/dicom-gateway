@@ -796,6 +796,9 @@ mod tests {
             called_ae_title: "GATEWAY".to_string(),
             max_connections: 1,
             acquire_timeout_secs: 300,
+            max_pdu_length: 262_144,
+            parallel_retrieve_threshold: 0,
+            retrieve_associations: 4,
             use_tls: Some(false),
             tls_server_name: None,
             tls_ca_cert: None,
@@ -1195,7 +1198,7 @@ mod tests {
                                     pending_cmd.extend_from_slice(&pdv.data);
                                     if pdv.is_last {
                                         let pc_id = pdv.presentation_context_id;
-                                        if let Ok((sop_class, sop_instance, msg_id)) =
+                                        if let Ok((sop_class, sop_instance, msg_id, _)) =
                                             parse_c_store_rq_command(&pending_cmd)
                                         {
                                             *count_clone.lock().unwrap() += 1;
@@ -2079,7 +2082,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let (port, connections) = archive_pacs(dir.path(), &[PRIVATE_STORAGE]).await;
-        let relay = Backend::dimse(scu_cfg(port), None);
+        let relay = Backend::dimse(scu_cfg(port), None).expect("DIMSE backend");
 
         let (uids, errors) = retrieve_series(&relay).await;
         assert_eq!(uids, ["1.2.3.4.1", "1.2.3.4.5"], "{errors:?}");
@@ -2101,7 +2104,7 @@ mod tests {
         let (port, connections) = archive_pacs(dir.path(), &[]).await;
         let mut cfg = scu_cfg(port);
         cfg.extra_sop_classes = vec![PRIVATE_STORAGE.to_string()];
-        let relay = Backend::dimse(cfg, None);
+        let relay = Backend::dimse(cfg, None).expect("DIMSE backend");
 
         let (uids, errors) = retrieve_series(&relay).await;
         assert_eq!(uids, ["1.2.3.4.1"]);

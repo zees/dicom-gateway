@@ -1,11 +1,72 @@
 # Plan 25 — DIMSE backend transfer performance
 
-> *Status: proposed 2026-09-20 on `improve-gateway-performance`, nothing
-> implemented. Written after reviewing the DICOMweb frontend with the DIMSE
-> backend, the last of the three frontend/backend pairings (plans 8–10 covered
-> the archive, plans 21–24 the DIMSE frontend with the DICOMweb backend).
-> Decisions 3, 6 and 8 in the table below are recommendations that still need
-> Christof's confirmation; the rest follow precedents already in the tree.*
+> *Status: **implemented 2026-09-20** on `improve-gateway-performance`,
+> uncommitted — all nine steps. `cargo test` passes (639 + 140 + 27) and
+> `cargo clippy --all-targets` adds no warning. **Nothing is verified against a
+> real PACS yet**: the Verification list below is still to run, and the figures
+> the Performance tab now shows are unconfirmed.*
+>
+> *Written after reviewing the DICOMweb frontend with the DIMSE backend, the
+> last of the three frontend/backend pairings (plans 8–10 covered the archive,
+> plans 21–24 the DIMSE frontend with the DICOMweb backend).*
+>
+> **Decisions 3, 6 and 8, confirmed.** 3: parallel retrieve is **on by
+> default** — `parallel_retrieve_threshold = 50`, `retrieve_associations = 4`,
+> and `0` switches it off. A study or series retrieve past the threshold
+> therefore costs one inventory C-FIND it did not cost before; an instance
+> retrieve is exempt, since one instance is never worth splitting. 6: an
+> untagged sub-operation with several moves in flight is refused (0xA700), and
+> every move in flight counts it as a failed sub-operation of its own, since
+> none can prove it was not theirs. 8: §7 was built, last.
+>
+> **Where the build departs from the sketch below.**
+>
+> - *§1.3, the phase helpers.* Not methods on `BackendRequest` after all. The
+>   SCU is synchronous and layered — `collect_pdata` is four calls below the
+>   backend, and a C-MOVE's sub-operation sessions run on threads of their own —
+>   so a `&mut BackendRequest` could not reach them without a signature change
+>   per layer and a mutex for the sessions. `BackendRequest::driver()` instead
+>   hands out a cloneable, `Send` `DimseDriver`; the backend enters it on the
+>   thread driving the association, and the SCU calls
+>   `perf::dimse::{associating, requested, receiving, sending_span, received,
+>   sent}`, which act on whatever the calling thread is driving and do nothing on
+>   a thread driving none. `requested` and `receiving` together keep *wait* (the
+>   peer's first response) apart from *stream* (everything after it) with no
+>   double counting. The C-MOVE listener, which learns whose instance it has only
+>   after parsing the C-STORE-RQ, uses `DimseDriver::streamed(since)` instead,
+>   backed by a new `OpMeter::open_span_at`. `permit` is an `async` method on
+>   `BackendPhases`: the permit is per operation, a row is per association.
+> - *Decision 5, the retrieve pool.* One `FairPool` of `max_connections` for
+>   **every** outbound association, not a second pool beside the semaphore. A
+>   second pool would raise the gateway's total concurrent associations above the
+>   configured `max_connections`, which is exactly the number a PACS's own limit
+>   is set against. `FairPool`'s share — `max_connections / live operations` —
+>   gives decision 5's actual goal within one budget: a study download cannot
+>   leave a QIDO C-FIND queued behind it. **Worth a second look.**
+> - *§6.2.4, lazily started workers.* Workers are started eagerly, one per
+>   share, up to `retrieve_associations`. The threshold already keeps small
+>   retrieves on one association, and a slow requester idles the extra
+>   associations through the bounded channel rather than costing CPU. What the
+>   sketch did not cover is a share whose association the PACS refuses: it goes
+>   back to the queue once, so the remaining associations finish it, and only a
+>   share nobody could take counts its instances as failed. A retrieve that
+>   delivered nothing at all still fails outright.
+> - *§7's shape.* `BackendTrait::store_stream(instances, outcomes, token)` over
+>   two channels rather than `impl Stream`: a default body cannot spawn a task
+>   borrowing `&self`, and channels are what `retrieve` already uses. The DIMSE
+>   implementation keeps one association and re-negotiates only when an instance
+>   turns up whose `(SOP class, transfer syntax)` pair the open association does
+>   not carry — more robust than negotiating from the first instance alone. The
+>   other backends batch in `STREAM_BATCH` (16) as instances arrive.
+> - *§3, the archive's channel.* Raised to 16, not 32: the archive has no
+>   `ReadAheadBudget`, so its bound is the item count times
+>   `STREAM_FROM_FILE_MIN`, and 16 is what makes that the same 64 MiB the other
+>   two backends are held to.
+> - *Smaller.* `ArchivePhases` became `BackendPhases` with two constructors
+>   (`archive()`, `dimse()`) and no alias. `config.toml` has no `[dimse_client]`
+>   section to put commented examples in; the manual's reference table documents
+>   the three new keys. A streamed STOW-RS overlaps *receive* and *backend*, so
+>   its **Gateway** figure in the Performance tab reads 0.*
 
 ## Motivation
 

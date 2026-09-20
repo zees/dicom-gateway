@@ -283,6 +283,10 @@ pub struct OpRecordDto {
     /// other backends.
     #[serde(default)]
     pub dicomweb: Option<DicomWebPhasesDto>,
+    /// How the DIMSE backend spent its part of `backend_us`; absent for other
+    /// backends.
+    #[serde(default)]
+    pub dimse: Option<DimsePhasesDto>,
     /// Backend request rows held for `GET /api/perf/ops/{seq}/requests`; 0
     /// when there are none or they were evicted.
     #[serde(default)]
@@ -322,6 +326,49 @@ pub struct DicomWebPhasesDto {
     pub bytes_out: u64,
 }
 
+/// The DIMSE backend's timing of one operation.
+///
+/// Each phase is the wall time during which at least one of the operation's
+/// associations was in it, so parallel retrieve associations are not counted
+/// twice. Phases overlap each other on the parallel path and can add up to
+/// more than the backend wait.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DimsePhasesDto {
+    /// Waiting for one of the backend's outbound-association slots.
+    pub permit_us: u64,
+    /// Connecting and negotiating, including the pauses before a retry of a
+    /// transient A-ASSOCIATE-RJ.
+    pub associate_us: u64,
+    /// A request sent, waiting for the peer's first response to it.
+    pub wait_us: u64,
+    /// Awaiting further PDUs of a transfer: bandwidth from the peer. The wait
+    /// for the operation to take an instance is delivery, not this.
+    pub stream_us: u64,
+    /// C-STORE datasets being written, each until its C-STORE-RSP.
+    pub send_us: u64,
+    /// A result ready, waiting for the operation's task to pick it up.
+    pub resume_us: u64,
+    /// Associations the backend opened for the operation.
+    pub associations: u64,
+    pub instances: u64,
+    /// Dataset bytes received from the peer.
+    pub bytes_in: u64,
+    /// Dataset bytes sent to the peer.
+    pub bytes_out: u64,
+}
+
+/// Mean DIMSE phases over the completed operations that carried them.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DimseMeansDto {
+    pub permit_us: u64,
+    pub associate_us: u64,
+    pub wait_us: u64,
+    pub stream_us: u64,
+    pub send_us: u64,
+    pub resume_us: u64,
+    pub associations: f64,
+}
+
 /// Mean DICOMweb phases over the completed operations that carried them.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DicomWebMeansDto {
@@ -335,10 +382,11 @@ pub struct DicomWebMeansDto {
     pub requests: f64,
 }
 
-/// Per request kind of the DICOMweb backend.
+/// Per request kind of a relaying backend.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RequestSummaryDto {
-    /// `qido`, `wado`, `stow` or `echo`.
+    /// `qido`, `wado`, `stow`, `echo`, or `c_find` / `c_get` / `c_move` /
+    /// `c_store` / `c_echo` for the DIMSE backend.
     pub kind: String,
     /// e.g. `QIDO-RS`.
     pub label: String,
@@ -382,16 +430,19 @@ pub struct OpRequestsDto {
     pub rows: Vec<BackendRequestDto>,
 }
 
-/// One HTTP request to the DICOMweb backend. Times are microseconds since the
-/// operation started.
+/// One request to a relaying backend — one HTTP request to the DICOMweb
+/// backend, one DIMSE operation on one association for the DIMSE backend.
+/// Times are microseconds since the operation started.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackendRequestDto {
     pub kind: String,
     pub label: String,
     pub method: String,
-    /// Relative to the backend's base URL; query values outside a short
-    /// allow-list are left out.
+    /// Relative to the backend's base URL, with query values outside a short
+    /// allow-list left out; for the DIMSE backend, the scope it named, as
+    /// `study/<uid>`.
     pub path: String,
+    /// HTTP status, or the DIMSE status word for a DIMSE kind.
     pub status: Option<u16>,
     /// Transport error or broken body, one line.
     pub error: Option<String>,
@@ -473,6 +524,9 @@ pub struct OpStatsDto {
     /// Means of the DICOMweb phases, over the operations that have them.
     #[serde(default)]
     pub dicomweb: Option<DicomWebMeansDto>,
+    /// Means of the DIMSE phases, over the operations that have them.
+    #[serde(default)]
+    pub dimse: Option<DimseMeansDto>,
     pub instances: u64,
     pub bytes: u64,
     /// Summed duration of the completed operations — the denominator for
@@ -485,9 +539,14 @@ pub struct OpStatsDto {
 pub struct AssocRecordDto {
     pub seq: u64,
     pub assoc_id: u64,
-    /// `in` for an association a peer opened, `out` for a C-STORE association
-    /// the gateway opened to a move destination.
+    /// `in` for an association a peer opened, `out` for one the gateway
+    /// opened.
     pub direction: String,
+    /// What an outbound association was for: `backend` for one the DIMSE
+    /// backend opened to serve an operation, `destination` for a C-STORE
+    /// association to a move or SEND-RS destination. Empty when inbound.
+    #[serde(default)]
+    pub purpose: String,
     /// The calling AE (inbound) or the called AE (outbound).
     pub peer_aet: String,
     pub peer_addr: String,

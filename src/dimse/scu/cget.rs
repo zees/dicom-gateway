@@ -116,7 +116,8 @@ fn collect_pdata<S: Read + Write + CloseSocket>(
     spillover.extend(leftover);
 
     loop {
-        match assoc.receive().map_err(|e| GatewayError::Dimse(e.to_string()))? {
+        let received = crate::perf::dimse::receiving(|| assoc.receive());
+        match received.map_err(|e| GatewayError::Dimse(e.to_string()))? {
             Pdu::PData { data } => {
                 let mut done = false;
                 for item in data {
@@ -214,6 +215,7 @@ pub fn execute_cget_with<S: Read + Write + CloseSocket>(
             data: identifier_bytes,
         }],
     })?;
+    crate::perf::dimse::requested();
 
     let mut count = 0usize;
     let failed: u16;
@@ -229,13 +231,14 @@ pub fn execute_cget_with<S: Read + Write + CloseSocket>(
         match cmd_field {
             // C-STORE-RQ — PACS is pushing an instance back to us
             0x0001 => {
-                let (sop_class, sop_instance, store_msg_id) =
+                let (sop_class, sop_instance, store_msg_id, _) =
                     parse_c_store_rq_command(&cmd_bytes)
                         .map_err(|e| GatewayError::DicomParse(e.to_string()))?;
                 debug!(sop_instance = %sop_instance, "Receiving C-STORE-RQ sub-operation");
 
                 let (data_pc_id, dataset_bytes) =
                     collect_pdata(assoc, PDataValueType::Data, &mut spillover)?;
+                crate::perf::dimse::received(dataset_bytes.len());
 
                 let ts_uid = assoc
                     .presentation_contexts()

@@ -39,6 +39,9 @@ fn mock_cfg(port: u16) -> DimseClientConfig {
         called_ae_title: "TEST-SCP".to_string(),
         max_connections: 1,
         acquire_timeout_secs: 300,
+        max_pdu_length: 262_144,
+        parallel_retrieve_threshold: 0,
+        retrieve_associations: 4,
         use_tls: Some(false),
         tls_server_name: None,
         tls_ca_cert: None,
@@ -662,4 +665,64 @@ fn cget_contexts_never_exceed_the_association_limit() {
     }
     assert_eq!(contexts.total(), super::contexts::MAX_PRESENTATION_CONTEXTS);
     assert!(!contexts.left_out().is_empty());
+}
+
+// ── Maximum PDU length ───────────────────────────────────────────────────────
+
+/// Accept one association as a promiscuous SCP and report the maximum PDU
+/// length the requestor asked to receive.
+fn accepted_max_pdu(listener: TcpListener) -> u32 {
+    let (stream, _) = listener.accept().expect("accept");
+    let mut opts = ServerAssociationOptions::new()
+        .ae_title("TEST-SCP")
+        .accept_any()
+        .promiscuous(true);
+    for syntax in [
+        VERIFICATION_SOP_CLASS,
+        STUDY_ROOT_FIND,
+        STUDY_ROOT_GET,
+        super::client::STUDY_ROOT_MOVE,
+        CT_STORAGE,
+    ] {
+        opts = opts.with_abstract_syntax(syntax);
+    }
+    let assoc = opts.establish(stream).expect("SCP establish");
+    let max_pdu = assoc.requestor_max_pdu_length();
+    drop(assoc);
+    max_pdu
+}
+
+/// Every association the backend opens asks for `dimse_client.max_pdu_length`.
+///
+/// On a C-GET the *requestor's* maximum is what bounds the C-STORE PDUs the
+/// PACS sends back, so leaving it at dicom-ul's 32762 cost a round trip per
+/// fragment of every instance — eight times what the gateway's own SCP accepts.
+#[test]
+fn every_outbound_association_asks_for_the_configured_max_pdu() {
+    type Open = Box<dyn Fn(&DimseClientConfig) -> Result<dicom_ul::ClientAssociation<TcpStream>, crate::error::GatewayError>>;
+    let pairs = vec![(CT_STORAGE.to_string(), IMPLICIT_VR_LE.to_string())];
+    let openers: Vec<(&str, Open)> = vec![
+        ("C-ECHO", Box::new(|cfg| establish_association_echo(cfg, None))),
+        ("C-FIND", Box::new(|cfg| establish_association(cfg, None))),
+        ("C-GET", Box::new(|cfg| {
+            let mut storage = StorageContexts::new(1);
+            storage.add_class(CT_STORAGE);
+            establish_association_cget(cfg, &storage, None)
+        })),
+        ("C-MOVE", Box::new(|cfg| super::client::establish_association_cmove(cfg, None))),
+        ("C-STORE", Box::new(move |cfg| establish_association_cstore(cfg, &pairs, None))),
+    ];
+
+    for (name, open) in openers {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let scp = std::thread::spawn(move || accepted_max_pdu(listener));
+
+        let mut cfg = mock_cfg(port);
+        cfg.max_pdu_length = 131_072;
+        let assoc = open(&cfg).unwrap_or_else(|e| panic!("{name} association: {e}"));
+        assert_eq!(assoc.requestor_max_pdu_length(), 131_072, "{name}: what the SCU asked for");
+        let _ = assoc.abort();
+        assert_eq!(scp.join().expect("SCP panic"), 131_072, "{name}: what the PACS was told");
+    }
 }

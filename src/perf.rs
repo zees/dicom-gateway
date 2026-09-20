@@ -35,8 +35,9 @@ use std::{
 use bytes::Bytes;
 use dicom_gateway::snapshot::{
     AssocRecordDto, AssocStatsDto, AssocSummaryDto, ArchivePhasesDto, BackendRequestDto,
-    DicomWebMeansDto, DicomWebPhasesDto, OpRecordDto, OpRequestsDto, OpStatsDto, OpSummaryDto,
-    PerfKindDto, PerfReportDto, RequestStatsDto, RequestSummaryDto, SopClassCountDto,
+    DicomWebMeansDto, DicomWebPhasesDto, DimseMeansDto, DimsePhasesDto, OpRecordDto,
+    OpRequestsDto, OpStatsDto, OpSummaryDto, PerfKindDto, PerfReportDto, RequestStatsDto,
+    RequestSummaryDto, SopClassCountDto,
 };
 use futures_util::{Stream, StreamExt};
 
@@ -265,8 +266,8 @@ struct MeterInner {
     bytes: AtomicU64,
     failed: AtomicBool,
     details: Mutex<Details>,
-    /// Per [`Phase`]: the archive's phases (see [`ArchivePhases`]) and the
-    /// DICOMweb backend's (see [`BackendRequest`]).
+    /// Per [`Phase`]: the archive's phases (see [`BackendPhases`]) and those
+    /// of the DICOMweb and DIMSE backends (see [`BackendRequest`]).
     phase_us: [AtomicU64; Phase::COUNT],
     /// Per [`Phase`]: the spans open right now, of work that may run several
     /// at once — see [`OpMeter::open_span`].
@@ -297,6 +298,9 @@ struct MeterInner {
     /// The DICOMweb backend timed a request for this operation: the
     /// counterpart of `phased`.
     relayed: AtomicBool,
+    /// The DIMSE backend timed a request for this operation: the counterpart
+    /// of `phased` and `relayed`.
+    dimse: AtomicBool,
     /// Finished requests, for the summary and the detail view.
     request_log: Mutex<RequestLog>,
 }
@@ -372,6 +376,7 @@ impl OpMeter {
             bytes_in: AtomicU64::new(0),
             bytes_out: AtomicU64::new(0),
             relayed: AtomicBool::new(false),
+            dimse: AtomicBool::new(false),
             request_log: Mutex::new(RequestLog::default()),
         }))
     }
@@ -394,12 +399,12 @@ impl OpMeter {
 
     /// Await `fut`, counting the wait as backend time.
     ///
-    /// While `fut` runs this meter is also the one [`ArchivePhases::current`]
+    /// While `fut` runs this meter is also the one [`BackendPhases::archive`]
     /// finds, so the archive can time its own phases for this operation.
     ///
     /// If the archive handed a result over through a channel while this call
     /// waited, the time from that handoff until the wait ended is counted as
-    /// its pickup — see [`ArchivePhases::handoff`].
+    /// its pickup — see [`BackendPhases::handoff`].
     pub async fn backend<F: Future>(&self, fut: F) -> F::Output {
         let t = Instant::now();
         let waiting_since = micros(self.elapsed());
@@ -430,9 +435,17 @@ impl OpMeter {
     /// in parallel — adds up to the wall time it covers, not to the sum of its
     /// durations, and stays part of the backend wait it overlaps.
     fn open_span(&self, phase: Phase) -> Span {
+        self.open_span_at(phase, micros(self.elapsed()))
+    }
+
+    /// [`Self::open_span`] for work that began at `since_us` on this meter's
+    /// clock, for a phase whose start is only known once it is over. While
+    /// another span of the phase is already open the union logic keeps that
+    /// one's start, so an overlap is counted once, never twice.
+    fn open_span_at(&self, phase: Phase, since_us: u64) -> Span {
         let mut spans = self.0.phase_open[phase as usize].0.lock().unwrap_or_else(PoisonError::into_inner);
         if spans.0 == 0 {
-            spans.1 = micros(self.elapsed());
+            spans.1 = since_us;
         }
         spans.0 += 1;
         Span { meter: self.clone(), phase }
@@ -473,7 +486,7 @@ impl OpMeter {
 
     /// Run blocking `f`, counting it as delivery time — less the reads of a
     /// file-backed instance it made while sending, which
-    /// [`ArchivePhases::streamed_read`] counts as backend time instead.
+    /// [`BackendPhases::streamed_read`] counts as backend time instead.
     ///
     /// Deliveries running at once — a C-MOVE sending over several
     /// associations — count the wall time they cover, not the sum of their
@@ -597,7 +610,7 @@ impl OpMeter {
     }
 }
 
-// ── Archive phases ────────────────────────────────────────────────────────────
+// ── Backend phases ────────────────────────────────────────────────────────────
 
 tokio::task_local! {
     /// The meter whose backend call is being awaited — see [`OpMeter::backend`].
@@ -623,8 +636,8 @@ pub fn carry<F: Future>(fut: F) -> impl Future<Output = F::Output> {
 /// time. Only the oldest handoff not yet picked up is kept: a result sent
 /// while an earlier one still waits is received without waiting.
 ///
-/// Uses the current meter — see [`carry`]; [`ArchivePhases::handoff`] is the
-/// same for the archive's blocking threads, which have none.
+/// Uses the current meter — see [`carry`]; [`BackendPhases::handoff`] is the
+/// same for a backend's blocking threads, which have none.
 pub fn handoff() {
     if let Ok(meter) = BACKEND_METER.try_with(OpMeter::clone) {
         meter.hand_off();
@@ -651,10 +664,22 @@ enum Phase {
     Decode,
     /// Backing off after a 503 or 429.
     Retry,
+    // The DIMSE backend.
+    /// Waiting for an outbound-association permit.
+    Permit,
+    /// Connecting and negotiating an association, rejection retries included.
+    Associate,
+    /// A DIMSE request sent, waiting for the first response to it.
+    Wait,
+    /// Awaiting further PDUs of a transfer: bandwidth from the peer. Never the
+    /// wait for the operation to take an instance — that is delivery.
+    Stream,
+    /// A C-STORE dataset being written, until its C-STORE-RSP.
+    Send,
 }
 
 impl Phase {
-    const COUNT: usize = Phase::Retry as usize + 1;
+    const COUNT: usize = Phase::Send as usize + 1;
 }
 
 /// Spans of one phase open right now, and when the first of them opened (in
@@ -688,27 +713,39 @@ impl Drop for DeliverySpan<'_> {
     }
 }
 
-/// The local archive's timing of its own work for one operation: database,
-/// files, how long its blocking tasks waited for a worker thread, and how long
-/// its finished results waited for the operation's task to pick them up.
+/// A backend's timing of its own work for one operation, carried into the
+/// blocking threads it runs that work on: how long those waited for a worker
+/// thread, how long their finished results waited for the operation's task to
+/// pick them up, and — for the archive — database and file work.
 ///
-/// The last two are both waits for a CPU: a thread wait on the archive's side,
+/// The last two are both waits for a CPU: a thread wait on the backend's side,
 /// a pickup (resume) on the gateway's async side.
 ///
 /// Each phase is the wall time during which at least one piece of its work
-/// was under way, so work the archive runs in parallel is not counted twice.
+/// was under way, so work the backend runs in parallel is not counted twice.
 ///
 /// Taken from the backend call the operation is awaiting, so no meter has to
 /// be threaded through the backend interface. Outside such a call — the
 /// startup reconcile, tests — it times nothing.
 #[derive(Clone, Default)]
-pub struct ArchivePhases(Option<OpMeter>);
+pub struct BackendPhases(Option<OpMeter>);
 
-impl ArchivePhases {
-    pub fn current() -> Self {
+impl BackendPhases {
+    /// For the local archive: marks the operation's record as carrying an
+    /// archive split, so its phases mean something even when they are zero.
+    pub fn archive() -> Self {
+        Self::taken(|m| &m.phased)
+    }
+
+    /// For the DIMSE backend: marks the record as carrying a DIMSE split.
+    pub fn dimse() -> Self {
+        Self::taken(|m| &m.dimse)
+    }
+
+    fn taken(flag: fn(&MeterInner) -> &AtomicBool) -> Self {
         let meter = BACKEND_METER.try_with(OpMeter::clone).ok();
         if let Some(meter) = &meter {
-            meter.0.phased.store(true, Ordering::Relaxed);
+            flag(&meter.0).store(true, Ordering::Relaxed);
         }
         Self(meter)
     }
@@ -770,6 +807,12 @@ impl ArchivePhases {
         }
     }
 
+    /// Await one of the backend's outbound-association permits.
+    pub async fn permit<F: Future>(&self, fut: F) -> F::Output {
+        let _span = self.0.as_ref().map(|meter| meter.open_span(Phase::Permit));
+        fut.await
+    }
+
     /// Run `f` as database work.
     pub fn db<T>(&self, f: impl FnOnce() -> T) -> T {
         self.timed(Phase::Db, f)
@@ -804,9 +847,16 @@ impl ArchivePhases {
         let _span = meter.open_span(phase);
         f()
     }
+
+    /// A row for one request of `kind` this backend is about to make, queued
+    /// now. Unlike [`BackendRequest::current`] this works on a blocking
+    /// thread, where the operation's task-local meter is out of reach.
+    pub fn request(&self, kind: RequestKind) -> BackendRequest {
+        BackendRequest::opened(self.0.clone(), kind)
+    }
 }
 
-// ── DICOMweb backend requests ─────────────────────────────────────────────────
+// ── Backend requests ──────────────────────────────────────────────────────────
 
 /// Request rows kept per operation: failed and retried ones first, then the
 /// slowest.
@@ -822,14 +872,20 @@ const MAX_PATH: usize = 1024;
 /// Longest error text kept for a row.
 const MAX_ERROR: usize = 200;
 
-/// What a request to the DICOMweb backend was for. The declaration order is
-/// the order of the summary table.
+/// What a request to the DICOMweb or DIMSE backend was for — an HTTP request
+/// there, one DIMSE operation on one association here. The declaration order
+/// is the order of the summary table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum RequestKind {
     Qido,
     Wado,
     Stow,
     Echo,
+    CEcho,
+    CFind,
+    CGet,
+    CMove,
+    CStore,
 }
 
 impl RequestKind {
@@ -839,6 +895,11 @@ impl RequestKind {
             RequestKind::Wado => "wado",
             RequestKind::Stow => "stow",
             RequestKind::Echo => "echo",
+            RequestKind::CEcho => "c_echo",
+            RequestKind::CFind => "c_find",
+            RequestKind::CGet => "c_get",
+            RequestKind::CMove => "c_move",
+            RequestKind::CStore => "c_store",
         }
     }
 
@@ -848,7 +909,32 @@ impl RequestKind {
             RequestKind::Wado => "WADO-RS",
             RequestKind::Stow => "STOW-RS",
             RequestKind::Echo => "Echo",
+            RequestKind::CEcho => "C-ECHO",
+            RequestKind::CFind => "C-FIND",
+            RequestKind::CGet => "C-GET",
+            RequestKind::CMove => "C-MOVE",
+            RequestKind::CStore => "C-STORE",
         }
+    }
+
+    /// One DIMSE operation rather than one HTTP request: `status` is a DIMSE
+    /// status word, and the row's phases are the DIMSE ones.
+    fn is_dimse(self) -> bool {
+        matches!(
+            self,
+            RequestKind::CEcho
+                | RequestKind::CFind
+                | RequestKind::CGet
+                | RequestKind::CMove
+                | RequestKind::CStore
+        )
+    }
+
+    /// Whether `status` says the request did what was asked. DIMSE warnings —
+    /// a C-GET that lost sub-operations — count as failures of the row, as an
+    /// HTTP error status does.
+    fn status_ok(self, status: u16) -> bool {
+        if self.is_dimse() { status == 0x0000 } else { (200..300).contains(&status) }
     }
 }
 
@@ -1056,8 +1142,9 @@ fn truncated(mut s: String, max: usize) -> String {
     s
 }
 
-/// Timing of one HTTP request to the DICOMweb backend — one per request, not
-/// per attempt — for the operation whose backend call is being awaited.
+/// Timing of one request to a relaying backend — one HTTP request to the
+/// DICOMweb backend, or one DIMSE operation on one association — for the
+/// operation whose backend call is being awaited.
 ///
 /// Outside such a call ([`Self::current`] found no meter) every method is a
 /// no-op, and the request runs as it would untimed.
@@ -1075,22 +1162,28 @@ struct Pending {
     download_us: u64,
     complete: bool,
     upload: Option<Arc<UploadState>>,
+    /// For a DIMSE kind: what the thread driving the association reports back.
+    dimse: Option<DimseDriver>,
 }
 
 impl BackendRequest {
-    /// A request of `kind` about to be made, queued now.
+    /// A request of `kind` about to be made, queued now, for the operation
+    /// whose backend call is being awaited.
     pub fn current(kind: RequestKind) -> Self {
-        let Ok(meter) = BACKEND_METER.try_with(OpMeter::clone) else {
-            return Self(None);
-        };
-        meter.0.relayed.store(true, Ordering::Relaxed);
+        Self::opened(BACKEND_METER.try_with(OpMeter::clone).ok(), kind)
+    }
+
+    fn opened(meter: Option<OpMeter>, kind: RequestKind) -> Self {
+        let Some(meter) = meter else { return Self(None) };
+        let flag = if kind.is_dimse() { &meter.0.dimse } else { &meter.0.relayed };
+        flag.store(true, Ordering::Relaxed);
         meter.0.requests.fetch_add(1, Ordering::Relaxed);
         let queued_us = micros(meter.elapsed());
+        let dimse = kind.is_dimse().then(|| DimseDriver::of(&meter));
         Self(Some(Box::new(Pending {
-            meter,
             row: RequestRow {
                 kind,
-                method: "GET",
+                method: if kind.is_dimse() { kind.label() } else { "GET" },
                 path: String::new(),
                 status: None,
                 error: None,
@@ -1107,7 +1200,30 @@ impl BackendRequest {
             download_us: 0,
             complete: false,
             upload: None,
+            dimse,
+            meter,
         })))
+    }
+
+    /// A handle for the thread that will drive this DIMSE operation — see
+    /// [`DimseDriver`]. Empty for an untimed request or an HTTP one.
+    pub fn driver(&self) -> DimseDriver {
+        self.0.as_ref().and_then(|p| p.dimse.clone()).unwrap_or_default()
+    }
+
+    /// The scope a DIMSE query or retrieve names, as `study/<uid>`. UIDs are
+    /// not patient data, so nothing is redacted.
+    pub fn scope(&mut self, scope: &str) {
+        if let Some(p) = &mut self.0 {
+            p.row.path = truncated(scope.to_string(), MAX_PATH);
+        }
+    }
+
+    /// The DIMSE status the operation ended with.
+    pub fn dimse_status(&mut self, status: u16) {
+        if let Some(p) = &mut self.0 {
+            p.row.status = Some(status);
+        }
     }
 
     /// What is requested: `url` is shown relative to `base_url`, with the
@@ -1268,9 +1384,12 @@ impl BackendRequest {
 impl Drop for BackendRequest {
     fn drop(&mut self) {
         let Some(mut p) = self.0.take() else { return };
+        if let Some(driver) = p.dimse.take() {
+            driver.report(&mut p);
+        }
         let row = &mut p.row;
         row.done_us = micros(p.meter.elapsed()).max(row.queued_us);
-        row.outcome = if row.error.is_some() || row.status.is_some_and(|s| !(200..300).contains(&s)) {
+        row.outcome = if row.error.is_some() || row.status.is_some_and(|s| !row.kind.status_ok(s)) {
             RequestOutcome::Failed
         } else if p.complete {
             RequestOutcome::Ok
@@ -1290,6 +1409,266 @@ impl Drop for BackendRequest {
         };
         let meter = p.meter.clone();
         meter.0.request_log.lock().unwrap_or_else(PoisonError::into_inner).add(sample, p.row);
+    }
+}
+
+// ── DIMSE backend requests ────────────────────────────────────────────────────
+
+/// What the thread driving one DIMSE operation reports back to its row.
+struct DimseProgress {
+    /// The request PDU went out, on the meter's clock; `UNSET` until it did.
+    sent_us: AtomicU64,
+    /// The first response PDU for it arrived; `UNSET` until it did.
+    first_us: AtomicU64,
+    bytes_in: AtomicU64,
+    bytes_out: AtomicU64,
+    /// Datasets that crossed the wire either way, for the association's row.
+    instances: AtomicU64,
+    /// Time awaiting further PDUs of a transfer — the denominator of the row's
+    /// receive rate, as `download_us` is for an HTTP one.
+    stream_us: AtomicU64,
+}
+
+struct Driving {
+    meter: OpMeter,
+    progress: DimseProgress,
+}
+
+/// A handle for the thread that drives one DIMSE operation: while it is
+/// [entered](Self::enter), that thread's association setup, PDU waits and
+/// dataset bytes are part of the operation's row and phases.
+///
+/// The SCU is synchronous and layered — `collect_pdata` is four calls below
+/// the backend — so the handle travels with the thread rather than through
+/// every signature. Cloning it is cheap and `Send`, for the sub-operation
+/// sessions a C-MOVE listener serves on threads of their own.
+///
+/// A default handle times nothing, so the SCU can be driven outside a metered
+/// operation — the startup probe, tests — unchanged.
+#[derive(Clone, Default)]
+pub struct DimseDriver(Option<Arc<Driving>>);
+
+impl DimseDriver {
+    fn of(meter: &OpMeter) -> Self {
+        Self(Some(Arc::new(Driving {
+            meter: meter.clone(),
+            progress: DimseProgress {
+                sent_us: AtomicU64::new(UNSET),
+                first_us: AtomicU64::new(UNSET),
+                bytes_in: AtomicU64::new(0),
+                bytes_out: AtomicU64::new(0),
+                instances: AtomicU64::new(0),
+                stream_us: AtomicU64::new(0),
+            },
+        })))
+    }
+
+    /// Make this the operation the current thread is driving, until the
+    /// returned guard is dropped. Whatever it was driving before is restored,
+    /// so a nested drive — a recovery C-GET inside a retrieve — leaves the
+    /// outer one intact.
+    pub fn enter(&self) -> Entered {
+        Entered(dimse::swap(self.0.clone()))
+    }
+
+    /// Count the time since `started` as awaiting the PDUs of a transfer.
+    ///
+    /// For the shared C-MOVE listener, which serves every move on threads of
+    /// its own and only learns whose instance it received once the C-STORE-RQ
+    /// has been parsed — too late to have opened a span around the receive.
+    pub fn streamed(&self, started: Instant) {
+        let Some(d) = &self.0 else { return };
+        let now = micros(d.meter.elapsed());
+        let since = now.saturating_sub(micros(started.elapsed()));
+        let span = d.meter.open_span_at(Phase::Stream, since);
+        drop(span);
+        d.progress.stream_us.fetch_add(now.saturating_sub(since), Ordering::Relaxed);
+    }
+
+    /// One dataset of `n` bytes received for this operation, on a thread that is
+    /// not driving it — see [`Self::streamed`].
+    pub fn received(&self, n: usize) {
+        let Some(d) = &self.0 else { return };
+        d.progress.bytes_in.fetch_add(n as u64, Ordering::Relaxed);
+        d.progress.instances.fetch_add(1, Ordering::Relaxed);
+        d.meter.0.bytes_in.fetch_add(n as u64, Ordering::Relaxed);
+    }
+
+    fn report(&self, pending: &mut Pending) {
+        let Some(d) = &self.0 else { return };
+        let row = &mut pending.row;
+        let sent = d.progress.sent_us.load(Ordering::Relaxed);
+        if sent != UNSET {
+            row.sent_us.get_or_insert(sent);
+        }
+        let first = d.progress.first_us.load(Ordering::Relaxed);
+        if first != UNSET {
+            row.headers_us.get_or_insert(first);
+        }
+        row.bytes_in += d.progress.bytes_in.load(Ordering::Relaxed);
+        row.bytes_out += d.progress.bytes_out.load(Ordering::Relaxed);
+        pending.download_us += d.progress.stream_us.load(Ordering::Relaxed);
+    }
+}
+
+/// Restores what the thread was driving before — see [`DimseDriver::enter`].
+pub struct Entered(Option<Arc<Driving>>);
+
+impl Drop for Entered {
+    fn drop(&mut self) {
+        dimse::swap(self.0.take());
+    }
+}
+
+/// Timing hooks for the synchronous DIMSE SCU, measuring the phases where they
+/// happen: inside the establishers, the P-DATA loops and the C-STORE writer.
+///
+/// Each one applies to the operation the calling thread is driving — see
+/// [`DimseDriver`] — and does nothing on a thread driving none.
+pub mod dimse {
+    use std::cell::RefCell;
+    use std::sync::{atomic::Ordering, Arc};
+
+    use super::{micros, Driving, Phase, Span, UNSET};
+
+    thread_local! {
+        /// What this thread is driving, and the wait for the first response to
+        /// the request it has outstanding.
+        static DRIVING: RefCell<Option<(Arc<Driving>, Option<Span>)>> = const { RefCell::new(None) };
+    }
+
+    /// Install `next` and return what was there. The wait span of the outgoing
+    /// drive is closed: a request outstanding when the thread turns to
+    /// something else has no response to wait for on this thread.
+    pub(super) fn swap(next: Option<Arc<Driving>>) -> Option<Arc<Driving>> {
+        DRIVING
+            .try_with(|cell| {
+                cell.replace(next.map(|d| (d, None))).map(|(driving, _wait)| driving)
+            })
+            .unwrap_or(None)
+    }
+
+    fn with<T>(f: impl FnOnce(&mut Option<(Arc<Driving>, Option<Span>)>) -> T) -> Option<T> {
+        DRIVING.try_with(|cell| f(&mut cell.borrow_mut())).ok()
+    }
+
+    /// Run `f` as the setup of an association: connecting, negotiating, and
+    /// the pauses before a retry of a transient rejection.
+    pub fn associating<T>(f: impl FnOnce() -> T) -> T {
+        timed(Phase::Associate, f)
+    }
+
+    /// The dataset of a C-STORE is about to go out. The span covers writing it
+    /// and awaiting its C-STORE-RSP, and ends when the guard is dropped.
+    pub fn sending_span() -> Sending {
+        Sending(with(|state| state.as_ref().map(|(d, _)| d.meter.open_span(Phase::Send))).flatten())
+    }
+
+    /// A C-STORE on the wire — see [`sending_span`]. Held for its drop, which
+    /// closes the span.
+    pub struct Sending(#[allow(dead_code)] Option<Span>);
+
+    /// What this thread is driving, for a helper thread that serves part of the
+    /// same operation: the sub-operation sessions of a C-MOVE.
+    pub fn current() -> super::DimseDriver {
+        super::DimseDriver(with(|state| state.as_ref().map(|(d, _)| Arc::clone(d))).flatten())
+    }
+
+    fn timed<T>(phase: Phase, f: impl FnOnce() -> T) -> T {
+        let span = with(|state| state.as_ref().map(|(d, _)| d.meter.open_span(phase))).flatten();
+        let out = f();
+        drop(span);
+        out
+    }
+
+    /// The request PDU has gone out: the wait for the first response to it
+    /// starts here and ends with the next [`receiving`].
+    pub fn requested() {
+        with(|state| {
+            if let Some((driving, wait)) = state {
+                let _ = driving.progress.sent_us.compare_exchange(
+                    UNSET,
+                    micros(driving.meter.elapsed()),
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                );
+                *wait = Some(driving.meter.open_span(Phase::Wait));
+            }
+        });
+    }
+
+    /// Await one PDU of the exchange: the wait for the peer's first response
+    /// while one is outstanding, bandwidth from the peer after that.
+    ///
+    /// Never the wait for the operation to take an instance — that happens
+    /// after `f` has returned, and counts as delivery.
+    pub fn receiving<T>(f: impl FnOnce() -> T) -> T {
+        let waiting = with(|state| state.as_ref().is_some_and(|(_, wait)| wait.is_some()))
+            .unwrap_or(false);
+        if !waiting {
+            let t = std::time::Instant::now();
+            let out = timed(Phase::Stream, f);
+            let us = super::micros(t.elapsed());
+            with(|state| {
+                if let Some((driving, _)) = state {
+                    driving.progress.stream_us.fetch_add(us, Ordering::Relaxed);
+                }
+            });
+            return out;
+        }
+        let out = f();
+        with(|state| {
+            if let Some((driving, wait)) = state {
+                let _ = driving.progress.first_us.compare_exchange(
+                    UNSET,
+                    micros(driving.meter.elapsed()),
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                );
+                wait.take();
+            }
+        });
+        out
+    }
+
+    /// One dataset of `n` bytes received from the peer.
+    pub fn received(n: usize) {
+        counted(n, |d| &d.progress.bytes_in, |m| &m.bytes_in);
+    }
+
+    /// One dataset of `n` bytes sent to the peer.
+    pub fn sent(n: usize) {
+        counted(n, |d| &d.progress.bytes_out, |m| &m.bytes_out);
+    }
+
+    /// The datasets and dataset bytes that have crossed the association this
+    /// thread is driving, either way. Two readings bracket what one
+    /// association carried — see `on_association` in the DIMSE backend.
+    pub fn tally() -> (u64, u64) {
+        with(|state| {
+            state.as_ref().map_or((0, 0), |(d, _)| {
+                (
+                    d.progress.instances.load(Ordering::Relaxed),
+                    d.progress.bytes_in.load(Ordering::Relaxed)
+                        + d.progress.bytes_out.load(Ordering::Relaxed),
+                )
+            })
+        })
+        .unwrap_or((0, 0))
+    }
+
+    fn counted(
+        n: usize,
+        row: fn(&Driving) -> &std::sync::atomic::AtomicU64,
+        op: fn(&super::MeterInner) -> &std::sync::atomic::AtomicU64,
+    ) {
+        with(|state| {
+            if let Some((driving, _)) = state {
+                row(driving).fetch_add(n as u64, Ordering::Relaxed);
+                driving.progress.instances.fetch_add(1, Ordering::Relaxed);
+                op(&driving.meter.0).fetch_add(n as u64, Ordering::Relaxed);
+            }
+        });
     }
 }
 
@@ -1331,6 +1710,8 @@ struct OpRecord {
     archive: Option<[u64; 4]>,
     /// When the DICOMweb backend timed requests for it.
     dicomweb: Option<DicomWebTiming>,
+    /// When the DIMSE backend timed associations for it.
+    dimse: Option<DimseTiming>,
     /// Its backend request rows, until evicted.
     requests: Option<Box<RequestRows>>,
     rows_evicted: bool,
@@ -1385,6 +1766,54 @@ impl DicomWebTiming {
     }
 }
 
+/// The DIMSE backend's phases and counters for one operation.
+#[derive(Clone, Copy, Debug, Default)]
+struct DimseTiming {
+    /// In [`Self::PHASES`] order, then pickup.
+    phases_us: [u64; 6],
+    associations: u64,
+    instances: u64,
+    bytes_in: u64,
+    bytes_out: u64,
+}
+
+impl DimseTiming {
+    const PHASES: [Phase; 5] =
+        [Phase::Permit, Phase::Associate, Phase::Wait, Phase::Stream, Phase::Send];
+
+    fn of(meter: &OpMeter) -> Self {
+        let m = &meter.0;
+        let mut phases_us = [0; 6];
+        for (us, phase) in phases_us.iter_mut().zip(Self::PHASES) {
+            *us = meter.phase_total(phase);
+        }
+        phases_us[5] = m.resume_us.load(Ordering::Relaxed);
+        Self {
+            phases_us,
+            associations: m.requests.load(Ordering::Relaxed),
+            instances: m.instances.load(Ordering::Relaxed),
+            bytes_in: m.bytes_in.load(Ordering::Relaxed),
+            bytes_out: m.bytes_out.load(Ordering::Relaxed),
+        }
+    }
+
+    fn to_dto(self) -> DimsePhasesDto {
+        let [permit_us, associate_us, wait_us, stream_us, send_us, resume_us] = self.phases_us;
+        DimsePhasesDto {
+            permit_us,
+            associate_us,
+            wait_us,
+            stream_us,
+            send_us,
+            resume_us,
+            associations: self.associations,
+            instances: self.instances,
+            bytes_in: self.bytes_in,
+            bytes_out: self.bytes_out,
+        }
+    }
+}
+
 impl OpRecord {
     /// Whatever is not receiving, backend or delivery: decoding, transcoding,
     /// encoding, scheduling.
@@ -1422,6 +1851,7 @@ impl OpRecord {
                 resume_us,
             }),
             dicomweb: self.dicomweb.map(DicomWebTiming::to_dto),
+            dimse: self.dimse.map(DimseTiming::to_dto),
             request_rows: self.requests.as_ref().map_or(0, |r| r.rows.len() as u32),
             rows_evicted: self.rows_evicted,
             study_uid: self.details.study_uid.clone(),
@@ -1443,13 +1873,31 @@ impl OpRecord {
     }
 }
 
+/// What an association the gateway opened was for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AssocPurpose {
+    /// Opened by the DIMSE backend to serve one operation.
+    Backend,
+    /// A C-STORE association to a C-MOVE or SEND-RS destination.
+    Destination,
+}
+
+impl AssocPurpose {
+    fn id(self) -> &'static str {
+        match self {
+            AssocPurpose::Backend => "backend",
+            AssocPurpose::Destination => "destination",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct AssocRecord {
     seq: u64,
     assoc_id: u64,
-    /// Opened by the gateway — a C-STORE sub-operation association — rather
-    /// than accepted from a peer.
-    outbound: bool,
+    /// Opened by the gateway rather than accepted from a peer; then `purpose`
+    /// says what for.
+    outbound: Option<AssocPurpose>,
     peer_aet: String,
     peer_addr: String,
     started: SystemTime,
@@ -1466,7 +1914,8 @@ impl AssocRecord {
         AssocRecordDto {
             seq: self.seq,
             assoc_id: self.assoc_id,
-            direction: if self.outbound { "out" } else { "in" }.to_string(),
+            direction: if self.outbound.is_some() { "out" } else { "in" }.to_string(),
+            purpose: self.outbound.map(AssocPurpose::id).unwrap_or_default().to_string(),
             peer_aet: self.peer_aet.clone(),
             peer_addr: self.peer_addr.clone(),
             unix_ms: unix_ms(self.started),
@@ -1488,13 +1937,14 @@ impl AssocRecord {
 /// an early return, a `?`, a panic unwinding — still leaves a row.
 ///
 /// Inbound associations carry operations, each filed with [`Self::record`].
-/// Outbound ones — the C-STORE associations a C-MOVE or SEND-RS opens to its
-/// destination — count their C-STOREs with [`Self::stored`]; those are part of
-/// the operation that opened them, not operations of their own.
+/// Outbound ones — those the DIMSE backend opens for an operation, and the
+/// C-STORE associations a C-MOVE or SEND-RS opens to its destination — count
+/// their C-STOREs with [`Self::stored`]; those are part of the operation that
+/// opened them, not operations of their own.
 pub struct AssocMeter {
     perf: Arc<PerfRecorder>,
     id: u64,
-    outbound: bool,
+    outbound: Option<AssocPurpose>,
     via: &'static str,
     started: Instant,
     started_wall: SystemTime,
@@ -1512,7 +1962,7 @@ impl AssocMeter {
         Self {
             perf,
             id,
-            outbound: false,
+            outbound: None,
             via,
             started: Instant::now(),
             started_wall: SystemTime::now(),
@@ -1528,9 +1978,15 @@ impl AssocMeter {
 
     /// An association the gateway is about to request from `peer_aet` at
     /// `peer_addr`; its setup runs until A-ASSOCIATE-AC is received.
-    pub fn outbound(perf: Arc<PerfRecorder>, id: u64, peer_addr: String, peer_aet: &str) -> Self {
+    pub fn outbound(
+        perf: Arc<PerfRecorder>,
+        id: u64,
+        peer_addr: String,
+        peer_aet: &str,
+        purpose: AssocPurpose,
+    ) -> Self {
         let mut meter = Self::start(perf, id, peer_addr, "dimse");
-        meter.outbound = true;
+        meter.outbound = Some(purpose);
         meter.peer_aet = peer_aet.to_string();
         meter
     }
@@ -1545,6 +2001,14 @@ impl AssocMeter {
 
     pub fn set_outcome(&mut self, outcome: AssocOutcome) {
         self.outcome = outcome;
+    }
+
+    /// One DIMSE operation driven on an association the backend opened, with
+    /// the instances and dataset bytes it carried either way.
+    pub fn carried(&mut self, instances: u64, bytes: u64) {
+        self.ops = self.ops.saturating_add(1);
+        self.instances += instances;
+        self.bytes += bytes;
     }
 
     /// One C-STORE answered on an outbound association, with the bytes sent
@@ -1592,6 +2056,36 @@ impl Drop for AssocMeter {
             bytes: self.bytes,
             outcome: self.outcome,
         });
+    }
+}
+
+/// What a backend needs to file the associations it opens: the recorder they
+/// go to, and the gateway's association-id sequence, so their ids are told
+/// apart from the inbound ones.
+///
+/// A default one records nothing, which is what the startup probe and the
+/// tests use.
+#[derive(Clone, Default)]
+pub struct OutboundAssocs(Option<Arc<(Arc<PerfRecorder>, Arc<AtomicU64>)>>);
+
+impl OutboundAssocs {
+    pub fn new(perf: Arc<PerfRecorder>, next_id: Arc<AtomicU64>) -> Self {
+        Self(Some(Arc::new((perf, next_id))))
+    }
+
+    /// A meter for an association about to be requested from `peer_aet` at
+    /// `peer_addr`. Dropping it files the row, so every way out of the drive
+    /// leaves one.
+    pub fn start(&self, peer_addr: String, peer_aet: &str) -> Option<AssocMeter> {
+        let (perf, next_id) = self.0.as_deref()?;
+        let id = next_id.fetch_add(1, Ordering::Relaxed);
+        Some(AssocMeter::outbound(
+            Arc::clone(perf),
+            id,
+            peer_addr,
+            peer_aet,
+            AssocPurpose::Backend,
+        ))
     }
 }
 
@@ -1701,6 +2195,11 @@ struct OpStats {
     sum_requests: u64,
     /// Completed operations the DICOMweb backend timed.
     relayed_n: u64,
+    /// Summed DIMSE phases, in [`DimseTiming`] order, and associations.
+    sum_dimse_us: [u64; 6],
+    sum_associations: u64,
+    /// Completed operations the DIMSE backend timed.
+    dimse_n: u64,
 }
 
 impl OpStats {
@@ -1741,6 +2240,13 @@ impl OpStats {
             self.sum_requests += dw.requests;
             self.relayed_n += 1;
         }
+        if let Some(d) = &r.dimse {
+            for (sum, us) in self.sum_dimse_us.iter_mut().zip(d.phases_us) {
+                *sum += us;
+            }
+            self.sum_associations += d.associations;
+            self.dimse_n += 1;
+        }
     }
 
     fn to_dto(&self) -> OpStatsDto {
@@ -1778,6 +2284,19 @@ impl OpStats {
                     requests: self.sum_requests as f64 / self.relayed_n as f64,
                 }
             }),
+            dimse: (self.dimse_n > 0).then(|| {
+                let [permit_us, associate_us, wait_us, stream_us, send_us, resume_us] =
+                    self.sum_dimse_us.map(|sum| sum / self.dimse_n);
+                DimseMeansDto {
+                    permit_us,
+                    associate_us,
+                    wait_us,
+                    stream_us,
+                    send_us,
+                    resume_us,
+                    associations: self.sum_associations as f64 / self.dimse_n as f64,
+                }
+            }),
             instances: self.instances,
             bytes: self.bytes,
             busy_us: self.sum_us,
@@ -1810,6 +2329,11 @@ impl Merge for OpStats {
         }
         self.sum_requests += o.sum_requests;
         self.relayed_n += o.relayed_n;
+        for (sum, theirs) in self.sum_dimse_us.iter_mut().zip(o.sum_dimse_us) {
+            *sum += theirs;
+        }
+        self.sum_associations += o.sum_associations;
+        self.dimse_n += o.dimse_n;
         self.instances += o.instances;
         self.bytes += o.bytes;
     }
@@ -2167,6 +2691,7 @@ impl PerfRecorder {
                 ]
             }),
             dicomweb: m.relayed.load(Ordering::Relaxed).then(|| DicomWebTiming::of(meter)),
+            dimse: m.dimse.load(Ordering::Relaxed).then(|| DimseTiming::of(meter)),
             requests,
             rows_evicted: false,
         };
@@ -2213,7 +2738,10 @@ impl PerfRecorder {
         }
         let op = inner.ops.iter().find(|r| r.seq == seq)?;
         Some(OpRequestsDto {
-            requests: op.dicomweb.map_or(0, |dw| dw.requests),
+            requests: op
+                .dicomweb
+                .map_or(0, |dw| dw.requests)
+                .max(op.dimse.map_or(0, |d| d.associations)),
             rows_dropped: op.requests.as_ref().map_or(0, |r| r.rows_dropped),
             rows_evicted: op.rows_evicted,
             rows: op
@@ -2229,7 +2757,11 @@ impl PerfRecorder {
         let mut inner = self.lock();
         record.seq = inner.next_assoc_seq;
         inner.next_assoc_seq += 1;
-        let stats = if record.outbound { &mut inner.out_assoc_stats } else { &mut inner.assoc_stats };
+        let stats = if record.outbound.is_some() {
+            &mut inner.out_assoc_stats
+        } else {
+            &mut inner.assoc_stats
+        };
         stats.record(minute, |s| s.add(&record));
         if inner.assocs.len() >= MAX_ASSOCS {
             inner.assocs.pop_front();
@@ -2330,7 +2862,7 @@ mod tests {
         use std::time::Duration;
 
         let meter = super::OpMeter::start();
-        let phases = meter.backend(async { super::ArchivePhases::current() }).await;
+        let phases = meter.backend(async { super::BackendPhases::archive() }).await;
         let backend_before = meter.0.backend_us.load(Relaxed);
         meter.delivery(|| {
             phases.streamed_read(|| std::thread::sleep(Duration::from_millis(30)));
@@ -2351,7 +2883,7 @@ mod tests {
         use std::time::Duration;
 
         let meter = super::OpMeter::start();
-        let phases = meter.backend(async { super::ArchivePhases::current() }).await;
+        let phases = meter.backend(async { super::BackendPhases::archive() }).await;
         std::thread::scope(|s| {
             for _ in 0..4 {
                 let phases = phases.clone();
@@ -2394,6 +2926,82 @@ mod tests {
         meter.delivery(|| std::thread::sleep(Duration::from_millis(30)));
         let sequential = meter.0.delivery_us.load(Relaxed) - overlapped;
         assert!(sequential >= 60_000, "deliveries one after the other add up: {sequential} µs");
+    }
+
+    /// Parallel retrieve associations count the wall time their phases cover,
+    /// not the sum of their durations, so the DIMSE split cannot outgrow the
+    /// backend wait it is part of. Associations one after the other add up.
+    #[tokio::test]
+    async fn overlapping_dimse_associations_count_the_wall_time_they_cover() {
+        use std::time::Duration;
+
+        let meter = super::OpMeter::start();
+        let phases = meter.backend(async { super::BackendPhases::dimse() }).await;
+        std::thread::scope(|s| {
+            for _ in 0..3 {
+                let req = phases.request(super::RequestKind::CGet);
+                s.spawn(move || {
+                    let _driving = req.driver().enter();
+                    super::dimse::associating(|| std::thread::sleep(Duration::from_millis(40)));
+                });
+            }
+        });
+        let overlapped = meter.phase_total(super::Phase::Associate);
+        assert!(
+            (40_000..110_000).contains(&overlapped),
+            "three overlapping 40 ms handshakes cover ~40 ms, not 120: {overlapped} µs"
+        );
+
+        for _ in 0..2 {
+            let req = phases.request(super::RequestKind::CGet);
+            let _driving = req.driver().enter();
+            super::dimse::associating(|| std::thread::sleep(Duration::from_millis(40)));
+        }
+        let sequential = meter.phase_total(super::Phase::Associate) - overlapped;
+        assert!(sequential >= 80_000, "handshakes one after the other add up: {sequential} µs");
+    }
+
+    /// The wait for the peer's first response and the bandwidth after it are
+    /// told apart, and the wait for the *consumer* to take an instance is
+    /// neither: it happens after the receive has returned, and is what
+    /// [`OpMeter::delivery`] counts. This is the regression test for a slow
+    /// WADO-RS client reading as a slow PACS.
+    #[tokio::test]
+    async fn a_slow_consumer_is_delivery_not_stream() {
+        use std::sync::atomic::Ordering::Relaxed;
+        use std::time::Duration;
+
+        let meter = super::OpMeter::start();
+        let phases = meter.backend(async { super::BackendPhases::dimse() }).await;
+        let mut req = phases.request(super::RequestKind::CGet);
+        {
+            let _driving = req.driver().enter();
+            super::dimse::requested();
+            // The PACS thinks for 30 ms, then sends two instances of 10 ms
+            // each; the consumer takes 50 ms over each of them.
+            super::dimse::receiving(|| std::thread::sleep(Duration::from_millis(30)));
+            for _ in 0..2 {
+                super::dimse::receiving(|| std::thread::sleep(Duration::from_millis(10)));
+                super::dimse::received(4096);
+                meter.delivery(|| std::thread::sleep(Duration::from_millis(50)));
+            }
+        }
+        let wait = meter.phase_total(super::Phase::Wait);
+        let stream = meter.phase_total(super::Phase::Stream);
+        let delivery = meter.0.delivery_us.load(Relaxed);
+        assert!((30_000..45_000).contains(&wait), "the PACS thinking is the wait: {wait} µs");
+        assert!((20_000..40_000).contains(&stream), "only the receives are stream: {stream} µs");
+        assert!(delivery >= 100_000, "the consumer's time is delivery: {delivery} µs");
+
+        // The row carries the first response and the bytes the drive reported.
+        req.complete();
+        req.dimse_status(0x0000);
+        drop(req);
+        let log = meter.0.request_log.lock().unwrap();
+        let row = &log.rows.peek().unwrap().0 .0;
+        assert_eq!(row.kind, super::RequestKind::CGet);
+        assert_eq!(row.bytes_in, 8192);
+        assert!(row.headers_us.is_some_and(|us| us >= 30_000), "headers_us {:?}", row.headers_us);
     }
 
     use super::*;
@@ -2521,25 +3129,53 @@ mod tests {
     fn outbound_associations_are_kept_apart() {
         let perf = Arc::new(PerfRecorder::new());
         {
-            let mut assoc = AssocMeter::outbound(Arc::clone(&perf), 3, "10.0.0.1:104".into(), "DEST");
+            let mut assoc = AssocMeter::outbound(
+                Arc::clone(&perf),
+                3,
+                "10.0.0.1:104".into(),
+                "DEST",
+                AssocPurpose::Destination,
+            );
             assoc.established("DEST");
             assoc.stored(Some(100));
             assoc.stored(None);
             assoc.set_outcome(AssocOutcome::Released);
         }
         {
-            let mut busy = AssocMeter::outbound(Arc::clone(&perf), 4, "10.0.0.1:104".into(), "DEST");
+            let mut busy = AssocMeter::outbound(
+                Arc::clone(&perf),
+                4,
+                "10.0.0.1:104".into(),
+                "DEST",
+                AssocPurpose::Destination,
+            );
             busy.set_outcome(AssocOutcome::PeerBusy);
+        }
+
+        {
+            // One the DIMSE backend opened to serve an operation, told apart
+            // from the two above by its purpose.
+            let assocs = OutboundAssocs::new(Arc::clone(&perf), Arc::new(AtomicU64::new(9)));
+            let mut backend = assocs.start("10.0.0.2:104".into(), "PACS").expect("recorded");
+            backend.established("PACS");
+            backend.carried(3, 4096);
+            backend.set_outcome(AssocOutcome::Released);
         }
 
         let report = perf.report(0, 0, 0);
         assert!(report.ops.is_empty());
         let a = &report.assocs[0];
         assert_eq!((a.direction.as_str(), a.peer_aet.as_str()), ("out", "DEST"));
+        assert_eq!(a.purpose, "destination");
         assert_eq!((a.ops, a.instances, a.bytes), (2, 1, 100));
+        let from_backend = &report.assocs[2];
+        assert_eq!((from_backend.direction.as_str(), from_backend.purpose.as_str()), ("out", "backend"));
+        assert_eq!((from_backend.assoc_id, from_backend.ops, from_backend.instances), (9, 1, 3));
+        // An inbound one names no purpose.
+        assert!(AssocMeter::start(Arc::clone(&perf), 1, "p".into(), "dimse").outbound.is_none());
         let busy = &report.assocs[1];
         assert_eq!((busy.outcome.as_str(), busy.peer_aet.as_str()), ("peer_busy", "DEST"));
-        assert_eq!((report.out_assoc_summary.total.released, report.out_assoc_summary.total.failed), (1, 1));
+        assert_eq!((report.out_assoc_summary.total.released, report.out_assoc_summary.total.failed), (2, 1));
         assert_eq!((report.assoc_summary.total.released, report.assoc_summary.total.failed), (0, 0));
     }
 
@@ -2586,7 +3222,7 @@ mod tests {
         let meter = OpMeter::start();
         meter
             .backend(async {
-                let phases = ArchivePhases::current();
+                let phases = BackendPhases::archive();
                 let inner = phases.clone();
                 phases
                     .spawn_blocking(move || inner.db(|| std::thread::sleep(Duration::from_millis(2))))
@@ -2600,7 +3236,7 @@ mod tests {
         // A result handed over that the operation's task is slow to pick up.
         meter
             .backend(async {
-                ArchivePhases::current().handoff();
+                BackendPhases::archive().handoff();
                 tokio::time::sleep(Duration::from_millis(4)).await;
             })
             .await;
@@ -2608,7 +3244,7 @@ mod tests {
 
         // Outside a backend call there is nobody to attribute the work to.
         let untouched = OpMeter::start();
-        ArchivePhases::current().db(|| std::thread::sleep(Duration::from_millis(1)));
+        BackendPhases::archive().db(|| std::thread::sleep(Duration::from_millis(1)));
         perf.record_op(&untouched, done(OpKind::WadoInstance, Outcome::Success));
 
         let report = perf.report(0, 0, 0);

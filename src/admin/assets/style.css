@@ -1242,6 +1242,13 @@ button.primary {
   white-space: nowrap;
 }
 
+/* What an outbound association was for, beneath its direction. */
+.assoc-purpose {
+  display: block;
+  font-size: 10px;
+  color: var(--muted);
+}
+
 .breakdown-row.sub .breakdown-label { padding-left: 12px; }
 .breakdown-row.sub .breakdown-bar { background: var(--muted); }
 

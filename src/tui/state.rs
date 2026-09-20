@@ -254,7 +254,7 @@ pub struct GatewayState {
     pub logs:              Mutex<VecDeque<LogLine>>,
     pub incoming:          Mutex<VecDeque<TransferEntry>>,
     pub outgoing:          Mutex<VecDeque<TransferEntry>>,
-    pub next_id:           AtomicU64,
+    pub next_id:           Arc<AtomicU64>,
     /// Separate from `next_id` so log traffic does not punch gaps in the
     /// transfer sequence numbers the UI displays.
     pub next_log_seq:      AtomicU64,
@@ -285,7 +285,7 @@ impl GatewayState {
             logs:              Mutex::new(VecDeque::with_capacity(1000)),
             incoming:          Mutex::new(VecDeque::new()),
             outgoing:          Mutex::new(VecDeque::new()),
-            next_id:           AtomicU64::new(1),
+            next_id:           Arc::new(AtomicU64::new(1)),
             next_log_seq:      AtomicU64::new(1),
             subscription_tx:   std::sync::OnceLock::new(),
             archive_store:     OnceLock::new(),
@@ -372,6 +372,13 @@ impl GatewayState {
 
     pub fn next_seq(&self) -> u64 {
         self.next_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// What a backend needs to file the associations it opens: this state's
+    /// recorder and its association-id sequence, so a backend association is
+    /// numbered from the same sequence as an inbound one.
+    pub fn outbound_assocs(&self) -> crate::perf::OutboundAssocs {
+        crate::perf::OutboundAssocs::new(Arc::clone(&self.perf), Arc::clone(&self.next_id))
     }
 
     /// Register a new inbound DIMSE association. The returned guard removes the

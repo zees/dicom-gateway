@@ -23,7 +23,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use futures_util::Stream;
 
-use crate::perf::ArchivePhases;
+use crate::perf::BackendPhases;
 
 /// Size of each read from a file payload when it is streamed.
 pub const FILE_CHUNK: usize = 1 << 20;
@@ -59,7 +59,7 @@ impl Payload {
     /// Time the reads of a file payload against `phases`: as file work and
     /// backend time of the operation that retrieved it, wherever the reads
     /// happen. An in-memory payload is returned unchanged.
-    pub fn timed_by(self, phases: ArchivePhases) -> Self {
+    pub fn timed_by(self, phases: BackendPhases) -> Self {
         match self {
             Payload::File(file) => Payload::File(FileSlice { phases, ..file }),
             memory => memory,
@@ -141,12 +141,12 @@ pub struct FileSlice {
     offset: u64,
     len: u64,
     /// Where reads are timed; untimed until [`Payload::timed_by`].
-    phases: ArchivePhases,
+    phases: BackendPhases,
 }
 
 impl FileSlice {
     pub fn new(file: File, offset: u64, len: u64) -> Self {
-        Self { file: Arc::new(file), offset, len, phases: ArchivePhases::default() }
+        Self { file: Arc::new(file), offset, len, phases: BackendPhases::default() }
     }
 
     pub fn len(&self) -> u64 {

@@ -41,7 +41,8 @@ fn send<S: Read + Write + CloseSocket>(assoc: &mut ClientAssociation<S>, pdu: Pd
 fn collect_command<S: Read + Write + CloseSocket>(assoc: &mut ClientAssociation<S>) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
     loop {
-        match assoc.receive().map_err(|e| GatewayError::Dimse(e.to_string()))? {
+        let received = crate::perf::dimse::receiving(|| assoc.receive());
+        match received.map_err(|e| GatewayError::Dimse(e.to_string()))? {
             Pdu::PData { data } => {
                 for item in data {
                     if item.value_type == PDataValueType::Command {
@@ -75,6 +76,7 @@ pub fn execute_cecho<S: Read + Write + CloseSocket>(
             }],
         },
     )?;
+    crate::perf::dimse::requested();
 
     let rsp = collect_command(assoc)?;
     let parsed = crate::dimse::DimseCommand::parse(&rsp)

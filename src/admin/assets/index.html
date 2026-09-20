@@ -203,7 +203,7 @@
     </div>
 
     <div id="perf-requests" hidden>
-    <h3 class="perf-heading">DICOMweb backend requests</h3>
+    <h3 class="perf-heading">Backend requests</h3>
     <div class="table-scroll">
     <table class="grid perf-table" id="perf-request-summary">
       <thead>
@@ -213,21 +213,23 @@
           <th class="num" title="No response, an error status, or a broken body">Failed</th>
           <th class="num" title="The body was not read to the end: the operation stopped reading">Aborted</th>
           <th class="num" title="Answered only after the backend asked, with 503 or 429, for the request to be sent again">Retried</th>
-          <th class="num" title="Half of the answered requests had their response headers within this, from the first attempt">Headers p50</th>
+          <th class="num" title="Half of the answered requests had their response headers — for the DIMSE backend, the peer's first response — within this, from the first attempt">Headers p50</th>
           <th class="num">Headers p95</th>
           <th class="num" title="Half of the answered requests were read to the end within this, from the first attempt">p50</th>
           <th class="num">p95</th>
           <th class="num">Max</th>
-          <th class="num" title="Megabytes received per second spent waiting for body bytes, per request">MB/s down</th>
-          <th class="num" title="STOW-RS bodies sent">Sent</th>
+          <th class="num" title="Megabytes received per second spent waiting for body bytes — for the DIMSE backend, for further PDUs of a transfer — per request">MB/s down</th>
+          <th class="num" title="STOW-RS bodies, or C-STORE datasets, sent">Sent</th>
         </tr>
       </thead>
       <tbody><tr class="empty"><td colspan="12">no requests in this window</td></tr></tbody>
     </table>
     </div>
-    <p class="perf-note">Every HTTP request the DICOMweb backend made for an operation,
-      retries included in the one request they repeat. Durations leave out a
-      parallel download's wait for a connection.</p>
+    <p class="perf-note">Every request the backend made for an operation: one HTTP
+      request for the DICOMweb backend, retries included in the one request they
+      repeat, or one DIMSE operation on one association. Durations leave out a
+      parallel download's wait for a connection, and a DIMSE operation's wait for
+      an association slot and its handshake.</p>
     </div>
 
     <h3 class="perf-heading">Latency over time</h3>

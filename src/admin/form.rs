@@ -529,6 +529,11 @@ pub fn sections(d: &ConfigDraft) -> Vec<Section> {
                 number("dimse_client.max_connections", "Max connections", &d.dimse_client.max_connections, ""),
                 number("dimse_client.acquire_timeout_secs", "Acquire timeout",
                     &d.dimse_client.acquire_timeout_secs, "seconds"),
+                number("dimse_client.max_pdu", "Max PDU length", &d.dimse_client.max_pdu, "bytes"),
+                number("dimse_client.parallel_retrieve_threshold", "Parallel retrieve from",
+                    &d.dimse_client.parallel_retrieve_threshold, "instances (0 = never)"),
+                number("dimse_client.retrieve_associations", "Retrieve associations",
+                    &d.dimse_client.retrieve_associations, ""),
                 select("dimse_client.retrieve_method", "Retrieve method", RETRIEVE_METHODS,
                     d.dimse_client.retrieve_method, ""),
                 text("dimse_client.move_aet", "C-MOVE destination AE", &d.dimse_client.move_aet, "")
@@ -705,6 +710,9 @@ pub fn apply(d: &mut ConfigDraft, form: &HashMap<String, String>) {
     text_field!("dimse_client.called_aet" => dimse_client.called_aet);
     text_field!("dimse_client.max_connections" => dimse_client.max_connections);
     text_field!("dimse_client.acquire_timeout_secs" => dimse_client.acquire_timeout_secs);
+    text_field!("dimse_client.max_pdu" => dimse_client.max_pdu);
+    text_field!("dimse_client.parallel_retrieve_threshold" => dimse_client.parallel_retrieve_threshold);
+    text_field!("dimse_client.retrieve_associations" => dimse_client.retrieve_associations);
     text_field!("dimse_client.move_aet" => dimse_client.move_aet);
     text_field!("dimse_client.move_port" => dimse_client.move_port);
     text_field!("dimse_client.auth_token" => dimse_client.auth_token);

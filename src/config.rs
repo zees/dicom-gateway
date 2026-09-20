@@ -699,6 +699,29 @@ pub struct DimseClientConfig {
     /// Default: 300.
     #[serde(default = "default_acquire_timeout_secs")]
     pub acquire_timeout_secs: u64,
+    /// Smallest number of instances in a retrieve scope worth splitting over
+    /// several C-GET associations.
+    ///
+    /// `dicom-ul` negotiates no Asynchronous Operations Window, so one C-GET
+    /// association costs a network round trip per instance; several in parallel
+    /// are the achievable form of the same win. Reaching the split costs one
+    /// C-FIND for the scope's inventory, which is why small retrieves stay on
+    /// one association. `0` keeps one association whatever the size — for a
+    /// PACS that tolerates only one.
+    #[serde(default = "default_parallel_retrieve_threshold")]
+    pub parallel_retrieve_threshold: usize,
+    /// C-GET associations one split retrieve may use at once. Ignored when
+    /// `parallel_retrieve_threshold` is `0`; clamped to at least 1.
+    #[serde(default = "default_retrieve_associations")]
+    pub retrieve_associations: usize,
+    /// Largest PDU the gateway accepts on an association it opens, in bytes.
+    ///
+    /// On a C-GET this is what bounds the C-STORE PDUs the PACS sends back, so
+    /// a small value costs a round trip per fragment of every instance. The
+    /// default matches `frontend.scp.max_pdu_length`, which is what the
+    /// gateway advertises as an SCP. Capped by dicom-ul at 4 MiB.
+    #[serde(default = "default_max_pdu")]
+    pub max_pdu_length: u32,
     /// Explicitly enable TLS for the outbound DIMSE backend connection.
     ///
     /// If omitted, TLS is inferred from TLS-related fields.
@@ -758,6 +781,22 @@ impl DimseClientConfig {
         [self.retrieve_method.clone(), other]
             .into_iter()
             .find(|m| self.service_enabled(service(m)))
+    }
+
+    /// How a retrieve of `instances` instances is split: the number of C-GET
+    /// associations to use, 1 when it is not worth splitting.
+    pub fn retrieve_associations_for(&self, instances: usize) -> usize {
+        if self.parallel_retrieve_threshold == 0 || instances < self.parallel_retrieve_threshold {
+            1
+        } else {
+            self.retrieve_associations.max(1)
+        }
+    }
+
+    /// Whether a retrieve takes an inventory C-FIND up front to look for a
+    /// split worth making.
+    pub fn splits_retrieves(&self) -> bool {
+        self.parallel_retrieve_threshold > 0 && self.service_enabled(DimseService::CFind)
     }
     /// Ceiling on the wait for a pool slot, or `None` to wait indefinitely.
     pub fn acquire_timeout(&self) -> Option<std::time::Duration> {
@@ -1177,6 +1216,8 @@ fn default_ae_title() -> String { "DICOM-GATEWAY".to_string() }
 fn default_host() -> String { "0.0.0.0".to_string() }
 fn default_port() -> u16 { 11112 }
 fn default_max_pdu() -> u32 { 262_144 }
+fn default_parallel_retrieve_threshold() -> usize { 50 }
+fn default_retrieve_associations() -> usize { 4 }
 fn default_max_associations() -> usize { 10 }
 fn default_cmove_associations() -> usize { 5 }
 fn default_scp_idle_timeout_secs() -> u64 { 300 }
@@ -2023,6 +2064,18 @@ called_ae_title = \"B\"
 ");
         let dc = cfg.dimse_client.unwrap();
         assert_eq!(dc.acquire_timeout(), Some(std::time::Duration::from_secs(300)));
+        // The same default as `frontend.scp.max_pdu_length`: what the gateway
+        // accepts as an SCP is what it asks for as an SCU.
+        assert_eq!(dc.max_pdu_length, 262_144);
+
+        let cfg = parse("[dimse_client]
+host = \"p\"
+port = 104
+                         calling_ae_title = \"A\"
+called_ae_title = \"B\"
+                         max_pdu_length = 32762
+");
+        assert_eq!(cfg.dimse_client.unwrap().max_pdu_length, 32_762);
 
         let cfg = parse("[dimse_client]
 host = \"p\"

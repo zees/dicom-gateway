@@ -276,6 +276,42 @@ pub(super) fn show_dimse_client(ui: &mut egui::Ui, dc: &mut DimseClientEdit) -> 
             ui.label("s");
         });
         ui.end_row();
+        ui.label("Max PDU length");
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut dc.max_pdu).desired_width(70.0).hint_text("262144"),
+            )
+            .on_hover_text(
+                "Largest PDU the gateway accepts on an association it opens. On a \
+                 C-GET this bounds the C-STORE PDUs the PACS sends back, so a small \
+                 value costs a round trip per fragment of every instance.",
+            );
+            ui.label("bytes");
+        });
+        ui.end_row();
+        ui.label("Parallel retrieve");
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut dc.parallel_retrieve_threshold)
+                    .desired_width(50.0)
+                    .hint_text("50"),
+            )
+            .on_hover_text(
+                "Instances in a retrieve scope from which it is split over several \
+                 C-GET associations. One association costs a round trip per instance, \
+                 so a large study gains most. 0 keeps one association, for a PACS that \
+                 tolerates only one.",
+            );
+            ui.label("instances over");
+            ui.add(
+                egui::TextEdit::singleline(&mut dc.retrieve_associations)
+                    .desired_width(40.0)
+                    .hint_text("4"),
+            )
+            .on_hover_text("C-GET associations one split retrieve may use at once.");
+            ui.label("associations");
+        });
+        ui.end_row();
         ui.label("Retrieve method");
         egui::ComboBox::from_id_salt("retrieve_method")
             .selected_text(RETRIEVE_METHODS[dc.retrieve_method])

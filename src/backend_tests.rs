@@ -395,7 +395,6 @@ async fn dimse_backend_retrieve_streams_during_cget() {
 
     use dicom_ul::association::server::ServerAssociationOptions;
     use dicom_ul::pdu::{PDataValue, PDataValueType, Pdu};
-    use tokio::sync::Semaphore;
 
     use crate::config::{DimseClientConfig, RetrieveMethod};
     use crate::dimse::{
@@ -460,6 +459,9 @@ async fn dimse_backend_retrieve_streams_during_cget() {
             called_ae_title: "TEST-SCP".to_string(),
             max_connections: 1,
             acquire_timeout_secs: 300,
+            max_pdu_length: 262_144,
+            parallel_retrieve_threshold: 0,
+            retrieve_associations: 4,
             use_tls: Some(false),
             tls_server_name: None,
             tls_ca_cert: None,
@@ -472,8 +474,10 @@ async fn dimse_backend_retrieve_streams_during_cget() {
             extra_sop_classes: Vec::new(),
             disabled_services: Vec::new(),
         }),
-        semaphore: Arc::new(Semaphore::new(1)),
+        pool: crate::limits::FairPool::new(1, None),
         learned: Arc::new(super::LearnedClasses::in_memory("TEST", 38)),
+        assocs: Default::default(),
+        move_listener: None,
     };
     let id = InstanceId::Study { study_uid: "1.2.3".to_string() };
 
@@ -506,7 +510,6 @@ async fn dimse_backend_store_batch_uses_one_association() {
 
     use dicom_ul::association::server::ServerAssociationOptions;
     use dicom_ul::pdu::{PDataValue, PDataValueType, Pdu};
-    use tokio::sync::Semaphore;
 
     use crate::config::{DimseClientConfig, RetrieveMethod};
     use crate::dimse::scu::encode::{build_c_store_rsp, parse_c_store_rq_command};
@@ -537,7 +540,7 @@ async fn dimse_backend_store_batch_uses_one_association() {
                         if pdv.value_type == PDataValueType::Command {
                             pending_cmd.extend_from_slice(&pdv.data);
                             if pdv.is_last {
-                                if let Ok((sop_class, sop_instance, msg_id)) =
+                                if let Ok((sop_class, sop_instance, msg_id, _)) =
                                     parse_c_store_rq_command(&pending_cmd)
                                 {
                                     count += 1;
@@ -571,6 +574,9 @@ async fn dimse_backend_store_batch_uses_one_association() {
             called_ae_title: "DEST-SCP".to_string(),
             max_connections: 1,
             acquire_timeout_secs: 300,
+            max_pdu_length: 262_144,
+            parallel_retrieve_threshold: 0,
+            retrieve_associations: 4,
             use_tls: Some(false),
             tls_server_name: None,
             tls_ca_cert: None,
@@ -583,8 +589,10 @@ async fn dimse_backend_store_batch_uses_one_association() {
             extra_sop_classes: Vec::new(),
             disabled_services: Vec::new(),
         }),
-        semaphore: Arc::new(Semaphore::new(1)),
+        pool: crate::limits::FairPool::new(1, None),
         learned: Arc::new(super::LearnedClasses::in_memory("TEST", 38)),
+        assocs: Default::default(),
+        move_listener: None,
     };
 
     let instances: Vec<InstanceData> = (0..3)
@@ -604,6 +612,102 @@ async fn dimse_backend_store_batch_uses_one_association() {
     assert_eq!(dest.join().unwrap(), 3, "one association must carry all three instances");
 }
 
+/// `store_stream` sends each instance as it arrives, all over **one**
+/// association: the destination accepts one connection and counts the C-STOREs,
+/// and the third instance is only handed over after the first two have been
+/// answered — so nothing was buffered and nothing opened a second association.
+#[tokio::test(flavor = "multi_thread")]
+async fn dimse_backend_store_stream_sends_as_instances_arrive() {
+    use std::net::TcpListener;
+
+    use dicom_ul::association::server::ServerAssociationOptions;
+    use dicom_ul::pdu::{PDataValue, PDataValueType, Pdu};
+
+    use crate::dimse::scu::encode::{build_c_store_rsp, parse_c_store_rq_command};
+
+    const CT_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.2";
+    const IMPLICIT_VR_LE: &str = "1.2.840.10008.1.2";
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let dest = std::thread::spawn(move || -> usize {
+        let (stream, _) = listener.accept().unwrap();
+        drop(listener); // no second association may be opened
+        let mut assoc = ServerAssociationOptions::new()
+            .ae_title("DEST-SCP")
+            .accept_any()
+            .promiscuous(true)
+            .with_abstract_syntax(CT_STORAGE)
+            .establish(stream)
+            .unwrap();
+        let mut count = 0usize;
+        let mut pending_cmd: Vec<u8> = Vec::new();
+        loop {
+            match assoc.receive() {
+                Ok(Pdu::PData { data }) => {
+                    for pdv in &data {
+                        if pdv.value_type == PDataValueType::Command {
+                            pending_cmd.extend_from_slice(&pdv.data);
+                            if pdv.is_last {
+                                if let Ok((sop_class, sop_instance, msg_id, _)) =
+                                    parse_c_store_rq_command(&pending_cmd)
+                                {
+                                    count += 1;
+                                    let rsp = build_c_store_rsp(&sop_class, &sop_instance, msg_id, 0x0000);
+                                    let _ = assoc.send(&Pdu::PData {
+                                        data: vec![PDataValue {
+                                            presentation_context_id: pdv.presentation_context_id,
+                                            value_type: PDataValueType::Command,
+                                            is_last: true,
+                                            data: rsp,
+                                        }],
+                                    });
+                                }
+                                pending_cmd.clear();
+                            }
+                        }
+                    }
+                }
+                Ok(Pdu::ReleaseRQ) => { let _ = assoc.send(&Pdu::ReleaseRP); break; }
+                _ => break,
+            }
+        }
+        count
+    });
+
+    let mut cfg = relay_cfg(port);
+    cfg.calling_ae_title = "GATEWAY".to_string();
+    cfg.called_ae_title = "DEST-SCP".to_string();
+    let backend = Backend::dimse(cfg, None).expect("DIMSE backend");
+
+    let instance = |i: usize| InstanceData {
+        sop_class_uid: CT_STORAGE.to_string(),
+        sop_instance_uid: format!("1.2.3.4.{i}"),
+        transfer_syntax: IMPLICIT_VR_LE.to_string(),
+        payload: Default::default(),
+    };
+
+    let (instances_tx, instances_rx) = tokio::sync::mpsc::channel::<InstanceData>(1);
+    let (outcomes_tx, mut outcomes_rx) = tokio::sync::mpsc::channel::<anyhow::Result<()>>(1);
+
+    let feed = async {
+        // The third is offered only once the first two are answered: a backend
+        // that buffered the stream before storing would deadlock here.
+        instances_tx.send(instance(0)).await.unwrap();
+        instances_tx.send(instance(1)).await.unwrap();
+        assert!(outcomes_rx.recv().await.unwrap().is_ok());
+        assert!(outcomes_rx.recv().await.unwrap().is_ok());
+        instances_tx.send(instance(2)).await.unwrap();
+        drop(instances_tx);
+        assert!(outcomes_rx.recv().await.unwrap().is_ok());
+        assert!(outcomes_rx.recv().await.is_none(), "one outcome per instance and no more");
+    };
+    tokio::join!(feed, backend.store_stream(instances_rx, outcomes_tx, None));
+
+    assert_eq!(dest.join().unwrap(), 3, "one association carried all three instances");
+}
+
 /// The DIMSE backend sends each instance encoded in the syntax its context was
 /// accepted with. This PACS accepts only Explicit VR LE, offered as an
 /// alternative to the instances' own Implicit VR LE: sending the Implicit
@@ -614,7 +718,6 @@ async fn dimse_backend_store_transcodes_to_the_accepted_syntax() {
 
     use dicom_ul::association::server::ServerAssociationOptions;
     use dicom_ul::pdu::{PDataValue, PDataValueType, Pdu};
-    use tokio::sync::Semaphore;
 
     use crate::config::{DimseClientConfig, RetrieveMethod};
     use crate::dimse::scp::pdu::{decode_dataset, encode_dataset};
@@ -660,7 +763,7 @@ async fn dimse_backend_store_transcodes_to_the_accepted_syntax() {
                                     if pdv.is_last {
                                         received.push(decode_dataset(&data, &accepted).unwrap());
                                         data.clear();
-                                        let (sop_class, sop_instance, msg_id) = rq.take().unwrap();
+                                        let (sop_class, sop_instance, msg_id, _) = rq.take().unwrap();
                                         let _ = assoc.send(&Pdu::PData {
                                             data: vec![PDataValue {
                                                 presentation_context_id: pdv.presentation_context_id,
@@ -690,6 +793,9 @@ async fn dimse_backend_store_transcodes_to_the_accepted_syntax() {
             called_ae_title: "DEST-SCP".to_string(),
             max_connections: 1,
             acquire_timeout_secs: 300,
+            max_pdu_length: 262_144,
+            parallel_retrieve_threshold: 0,
+            retrieve_associations: 4,
             use_tls: Some(false),
             tls_server_name: None,
             tls_ca_cert: None,
@@ -702,8 +808,10 @@ async fn dimse_backend_store_transcodes_to_the_accepted_syntax() {
             extra_sop_classes: Vec::new(),
             disabled_services: Vec::new(),
         }),
-        semaphore: Arc::new(Semaphore::new(1)),
+        pool: crate::limits::FairPool::new(1, None),
         learned: Arc::new(super::LearnedClasses::in_memory("TEST", 38)),
+        assocs: Default::default(),
+        move_listener: None,
     };
 
     let instance = |sop: &str| {
@@ -899,6 +1007,9 @@ fn relay_cfg(port: u16) -> crate::config::DimseClientConfig {
         called_ae_title: "PACS".to_string(),
         max_connections: 1,
         acquire_timeout_secs: 300,
+        max_pdu_length: 262_144,
+        parallel_retrieve_threshold: 0,
+        retrieve_associations: 4,
         use_tls: Some(false),
         tls_server_name: None,
         tls_ca_cert: None,
@@ -960,7 +1071,7 @@ async fn a_c_get_for_a_dimse_requester_proposes_its_classes_and_never_recovers()
         mock_pacs::command(assoc, get_pc, build_cget_rsp_command(STUDY_ROOT_GET, command.message_id, 0xB000, 0, 1, 1, 0));
     })]);
 
-    let relay = Backend::dimse(relay_cfg(port), None);
+    let relay = Backend::dimse(relay_cfg(port), None).expect("DIMSE backend");
     let options = super::RetrieveOptions { storage_classes: Some([CT, MR, RT_DOSE].map(String::from).to_vec()) };
     let (uids, errors) = drain(&relay, &series_scope(), &options).await;
 
@@ -993,7 +1104,7 @@ async fn an_inventory_without_sop_classes_reports_the_failure_unrecovered() {
         }),
     ]);
 
-    let relay = Backend::dimse(relay_cfg(port), None);
+    let relay = Backend::dimse(relay_cfg(port), None).expect("DIMSE backend");
     let (uids, errors) = drain(&relay, &series_scope(), &Default::default()).await;
 
     let (_, listener) = pacs.join().unwrap();
@@ -1044,7 +1155,7 @@ async fn a_refused_uid_list_is_asked_for_one_instance_at_a_time() {
         }),
     ]);
 
-    let relay = Backend::dimse(relay_cfg(port), None);
+    let relay = Backend::dimse(relay_cfg(port), None).expect("DIMSE backend");
     let (mut uids, errors) = drain(&relay, &series_scope(), &Default::default()).await;
     uids.sort();
 
@@ -1055,6 +1166,312 @@ async fn a_refused_uid_list_is_asked_for_one_instance_at_a_time() {
     assert_eq!(relay.learned_sop_classes(), [PRIVATE_STORAGE]);
     let learned = match &relay { Backend::Dimse { learned, .. } => learned.entries(), _ => unreachable!() };
     assert_eq!((learned[0].recoveries, learned[0].instances), (1, 2));
+    assert_no_further_association(listener);
+}
+
+// ── DIMSE backend: parallel retrieve ──────────────────────────────────────
+
+/// A PACS holding `series`, answering the inventory C-FIND and then one C-GET
+/// per share of the split.
+///
+/// Each C-GET script answers exactly one request, so the shares a caller sets up
+/// must come out one request each: a series split over several shares, or one
+/// series per share.
+fn splitting_pacs(series: &[(&'static str, Vec<&'static str>)], gets: usize) -> (u16, mock_pacs::Finished) {
+    use crate::dimse::{
+        build_cfind_rsp_command, build_cget_rsp_command, STATUS_SUCCESS, STUDY_ROOT_FIND,
+        STUDY_ROOT_GET,
+    };
+
+    let owned: Vec<(String, Vec<String>)> = series
+        .iter()
+        .map(|(s, uids)| ((*s).to_string(), uids.iter().map(|u| (*u).to_string()).collect()))
+        .collect();
+    let mut scripts: Vec<mock_pacs::Script> = vec![Box::new(move |assoc| {
+        // The inventory: one IMAGE-level query naming every instance it holds.
+        let _ = mock_pacs::request(assoc);
+        let pc = mock_pacs::pc_of(assoc, STUDY_ROOT_FIND);
+        for (series_uid, uids) in &owned {
+            for uid in uids {
+                mock_pacs::find_match(assoc, pc, &[
+                    (Tag(0x0008, 0x0016), CT_STORAGE),
+                    (Tag(0x0008, 0x0018), uid),
+                    (Tag(0x0020, 0x000E), series_uid),
+                ]);
+            }
+        }
+        mock_pacs::command(assoc, pc, build_cfind_rsp_command(STUDY_ROOT_FIND, 1, STATUS_SUCCESS, false));
+    })];
+    for _ in 0..gets {
+        scripts.push(Box::new(|assoc| {
+            let pc = mock_pacs::pc_of(assoc, STUDY_ROOT_GET);
+            let (command, identifier) = mock_pacs::request(assoc);
+            let list = identifier.element(Tag(0x0008, 0x0018)).unwrap().to_str().unwrap().to_string();
+            let asked: Vec<&str> = list.trim_end_matches('\0').split('\\').collect();
+            for uid in &asked {
+                mock_pacs::sub_operation(assoc, CT_STORAGE, uid);
+            }
+            mock_pacs::command(assoc, pc, build_cget_rsp_command(
+                STUDY_ROOT_GET, command.message_id, STATUS_SUCCESS, 0, asked.len() as u16, 0, 0,
+            ));
+        }));
+    }
+    mock_pacs::start(128, scripts)
+}
+
+const CT_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.2";
+
+/// A series larger than one association's share is cut into UID lists: six
+/// instances over three associations is one inventory C-FIND and then three
+/// C-GET associations, each asking for two of them by UID. Every instance
+/// arrives exactly once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_series_larger_than_a_share_is_split_into_uid_lists() {
+    let (port, pacs) = splitting_pacs(
+        &[("1.2.3.4", vec!["1.2.3.4.1", "1.2.3.4.2", "1.2.3.4.3", "1.2.3.4.4", "1.2.3.4.5", "1.2.3.4.6"])],
+        3,
+    );
+
+    let mut cfg = relay_cfg(port);
+    cfg.max_connections = 4;
+    cfg.parallel_retrieve_threshold = 4;
+    cfg.retrieve_associations = 3;
+    let relay = Backend::dimse(cfg, None).expect("DIMSE backend");
+    let (mut uids, errors) = drain(&relay, &series_scope(), &Default::default()).await;
+    uids.sort();
+
+    let (proposals, listener) = pacs.join().unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(uids, ["1.2.3.4.1", "1.2.3.4.2", "1.2.3.4.3", "1.2.3.4.4", "1.2.3.4.5", "1.2.3.4.6"]);
+    assert_eq!(proposals.len(), 4, "one inventory C-FIND and three C-GET associations");
+    assert_eq!(
+        proposals.iter().filter(|p| p.contains(&crate::dimse::STUDY_ROOT_FIND.to_string())).count(),
+        1,
+        "the inventory is taken once, not once per association",
+    );
+    assert_no_further_association(listener);
+}
+
+/// Several series are split by series, so each association asks one series for
+/// its own instances.
+#[tokio::test(flavor = "multi_thread")]
+async fn several_series_are_shared_out_one_per_association() {
+    let (port, pacs) = splitting_pacs(
+        &[("1.2.3.4", vec!["1.2.3.4.1", "1.2.3.4.2"]),
+          ("1.2.3.5", vec!["1.2.3.5.1", "1.2.3.5.2"]),
+          ("1.2.3.6", vec!["1.2.3.6.1", "1.2.3.6.2"])],
+        3,
+    );
+
+    let mut cfg = relay_cfg(port);
+    cfg.max_connections = 4;
+    cfg.parallel_retrieve_threshold = 4;
+    cfg.retrieve_associations = 3;
+    let relay = Backend::dimse(cfg, None).expect("DIMSE backend");
+    let (mut uids, errors) = drain(&relay, &series_scope(), &Default::default()).await;
+    uids.sort();
+
+    let (proposals, listener) = pacs.join().unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(uids, ["1.2.3.4.1", "1.2.3.4.2", "1.2.3.5.1", "1.2.3.5.2", "1.2.3.6.1", "1.2.3.6.2"]);
+    assert_eq!(proposals.len(), 4, "one inventory C-FIND and three C-GET associations");
+    assert_no_further_association(listener);
+}
+
+/// Below the threshold nothing is split: the inventory says the scope is small,
+/// and the one C-GET asks for the scope itself rather than a UID list.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scope_below_the_threshold_stays_on_one_association() {
+    use crate::dimse::{
+        build_cfind_rsp_command, build_cget_rsp_command, STATUS_SUCCESS, STUDY_ROOT_FIND,
+        STUDY_ROOT_GET,
+    };
+
+    let (port, pacs) = mock_pacs::start(128, vec![
+        Box::new(|assoc| {
+            let _ = mock_pacs::request(assoc);
+            let pc = mock_pacs::pc_of(assoc, STUDY_ROOT_FIND);
+            for uid in ["1.2.3.4.1", "1.2.3.4.2"] {
+                mock_pacs::find_match(assoc, pc, &[
+                    (Tag(0x0008, 0x0016), CT_STORAGE),
+                    (Tag(0x0008, 0x0018), uid),
+                    (Tag(0x0020, 0x000E), "1.2.3.4"),
+                ]);
+            }
+            mock_pacs::command(assoc, pc, build_cfind_rsp_command(STUDY_ROOT_FIND, 1, STATUS_SUCCESS, false));
+        }),
+        Box::new(|assoc| {
+            let pc = mock_pacs::pc_of(assoc, STUDY_ROOT_GET);
+            let (command, identifier) = mock_pacs::request(assoc);
+            assert!(
+                identifier.element_opt(Tag(0x0008, 0x0018)).unwrap().is_none(),
+                "a small scope is asked for as a scope, not as a list of instances",
+            );
+            for uid in ["1.2.3.4.1", "1.2.3.4.2"] {
+                mock_pacs::sub_operation(assoc, CT_STORAGE, uid);
+            }
+            mock_pacs::command(assoc, pc, build_cget_rsp_command(STUDY_ROOT_GET, command.message_id, STATUS_SUCCESS, 0, 2, 0, 0));
+        }),
+    ]);
+
+    let mut cfg = relay_cfg(port);
+    cfg.parallel_retrieve_threshold = 50;
+    cfg.retrieve_associations = 3;
+    let relay = Backend::dimse(cfg, None).expect("DIMSE backend");
+    let (mut uids, errors) = drain(&relay, &series_scope(), &Default::default()).await;
+    uids.sort();
+
+    let (proposals, listener) = pacs.join().unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(uids, ["1.2.3.4.1", "1.2.3.4.2"]);
+    assert_eq!(proposals.len(), 2, "the inventory, then one C-GET");
+    assert_no_further_association(listener);
+}
+
+/// An instance retrieve is one instance: it is never worth asking the PACS what
+/// is in the scope first, however the threshold is set.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_instance_retrieve_asks_for_no_inventory() {
+    use crate::dimse::{build_cget_rsp_command, STATUS_SUCCESS, STUDY_ROOT_GET};
+
+    let (port, pacs) = mock_pacs::start(128, vec![Box::new(|assoc| {
+        let pc = mock_pacs::pc_of(assoc, STUDY_ROOT_GET);
+        let (command, _) = mock_pacs::request(assoc);
+        mock_pacs::sub_operation(assoc, CT_STORAGE, "1.2.3.4.1");
+        mock_pacs::command(assoc, pc, build_cget_rsp_command(STUDY_ROOT_GET, command.message_id, STATUS_SUCCESS, 0, 1, 0, 0));
+    })]);
+
+    let mut cfg = relay_cfg(port);
+    cfg.parallel_retrieve_threshold = 1;
+    let relay = Backend::dimse(cfg, None).expect("DIMSE backend");
+    let id = InstanceId::Instance {
+        study_uid: "1.2.3".into(),
+        series_uid: "1.2.3.4".into(),
+        sop_uid: "1.2.3.4.1".into(),
+    };
+    let (uids, errors) = drain(&relay, &id, &Default::default()).await;
+
+    let (proposals, listener) = pacs.join().unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(uids, ["1.2.3.4.1"]);
+    assert_eq!(proposals.len(), 1, "one C-GET association and nothing else");
+    assert_no_further_association(listener);
+}
+
+/// With `parallel_retrieve_threshold = 0` a retrieve behaves exactly as it did
+/// before the split existed: one association, and no inventory C-FIND.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_threshold_switched_off_keeps_one_association() {
+    use crate::dimse::{build_cget_rsp_command, STATUS_SUCCESS, STUDY_ROOT_GET};
+
+    let (port, pacs) = mock_pacs::start(128, vec![Box::new(|assoc| {
+        let pc = mock_pacs::pc_of(assoc, STUDY_ROOT_GET);
+        let (command, _) = mock_pacs::request(assoc);
+        for uid in ["1.2.3.4.1", "1.2.3.4.2"] {
+            mock_pacs::sub_operation(assoc, CT_STORAGE, uid);
+        }
+        mock_pacs::command(assoc, pc, build_cget_rsp_command(STUDY_ROOT_GET, command.message_id, STATUS_SUCCESS, 0, 2, 0, 0));
+    })]);
+
+    // relay_cfg has the threshold at 0.
+    let relay = Backend::dimse(relay_cfg(port), None).expect("DIMSE backend");
+    let (mut uids, errors) = drain(&relay, &series_scope(), &Default::default()).await;
+    uids.sort();
+
+    let (proposals, listener) = pacs.join().unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(uids, ["1.2.3.4.1", "1.2.3.4.2"]);
+    assert_eq!(proposals.len(), 1);
+    assert_no_further_association(listener);
+}
+
+/// Failed sub-operations across the shares trigger **one** recovery pass, which
+/// reuses the inventory the split already took — so the whole retrieve costs one
+/// C-FIND, not two — and asks for no instance that already arrived.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_split_retrieve_recovers_once_and_reuses_its_inventory() {
+    use crate::dimse::{
+        build_cfind_rsp_command, build_cget_rsp_command, STATUS_SUCCESS, STUDY_ROOT_FIND,
+        STUDY_ROOT_GET,
+    };
+
+    // Three instances of a class the base list proposes, three of one it does not.
+    const CT: [&str; 3] = ["1.2.3.4.1", "1.2.3.4.2", "1.2.3.4.3"];
+    const PRIVATE: [&str; 3] = ["1.2.3.4.4", "1.2.3.4.5", "1.2.3.4.6"];
+
+    let mut scripts: Vec<mock_pacs::Script> = vec![Box::new(|assoc| {
+        let _ = mock_pacs::request(assoc);
+        let pc = mock_pacs::pc_of(assoc, STUDY_ROOT_FIND);
+        for (class, uids) in [(CT_STORAGE, CT), (PRIVATE_STORAGE, PRIVATE)] {
+            for uid in uids {
+                mock_pacs::find_match(assoc, pc, &[
+                    (Tag(0x0008, 0x0016), class),
+                    (Tag(0x0008, 0x0018), uid),
+                    (Tag(0x0020, 0x000E), "1.2.3.4"),
+                ]);
+            }
+        }
+        mock_pacs::command(assoc, pc, build_cfind_rsp_command(STUDY_ROOT_FIND, 1, STATUS_SUCCESS, false));
+    })];
+    // One C-GET per share: it delivers what its list names of the proposed class
+    // and reports the rest as failed sub-operations, as a PACS does for a class
+    // the association never offered.
+    for _ in 0..3 {
+        scripts.push(Box::new(|assoc| {
+            let pc = mock_pacs::pc_of(assoc, STUDY_ROOT_GET);
+            let (command, identifier) = mock_pacs::request(assoc);
+            let list = identifier.element(Tag(0x0008, 0x0018)).unwrap().to_str().unwrap().to_string();
+            let (mut done, mut failed) = (0u16, 0u16);
+            for uid in list.trim_end_matches('\0').split('\\') {
+                if CT.contains(&uid) {
+                    mock_pacs::sub_operation(assoc, CT_STORAGE, uid);
+                    done += 1;
+                } else {
+                    failed += 1;
+                }
+            }
+            let status = if failed > 0 { 0xB000 } else { STATUS_SUCCESS };
+            mock_pacs::command(assoc, pc, build_cget_rsp_command(
+                STUDY_ROOT_GET, command.message_id, status, 0, done, failed, 0,
+            ));
+        }));
+    }
+    // The recovery pass: one association proposing only the missing class.
+    scripts.push(Box::new(|assoc| {
+        let pc = mock_pacs::pc_of(assoc, STUDY_ROOT_GET);
+        let (command, identifier) = mock_pacs::request(assoc);
+        let list = identifier.element(Tag(0x0008, 0x0018)).unwrap().to_str().unwrap().to_string();
+        let asked: Vec<&str> = list.trim_end_matches('\0').split('\\').collect();
+        assert_eq!(asked.len(), 3, "recovery asks only for what is missing: {list}");
+        assert!(asked.iter().all(|uid| PRIVATE.contains(uid)), "{list}");
+        for uid in &asked {
+            mock_pacs::sub_operation(assoc, PRIVATE_STORAGE, uid);
+        }
+        mock_pacs::command(assoc, pc, build_cget_rsp_command(
+            STUDY_ROOT_GET, command.message_id, STATUS_SUCCESS, 0, 3, 0, 0,
+        ));
+    }));
+    let (port, pacs) = mock_pacs::start(128, scripts);
+
+    let mut cfg = relay_cfg(port);
+    cfg.max_connections = 4;
+    cfg.parallel_retrieve_threshold = 4;
+    cfg.retrieve_associations = 3;
+    let relay = Backend::dimse(cfg, None).expect("DIMSE backend");
+    let (mut uids, errors) = drain(&relay, &series_scope(), &Default::default()).await;
+    uids.sort();
+
+    let (proposals, listener) = pacs.join().unwrap();
+    assert!(errors.is_empty(), "every instance was recovered: {errors:?}");
+    assert_eq!(uids.len(), 6, "{uids:?}");
+    assert_eq!(proposals.len(), 5, "inventory, three shares, one recovery");
+    assert_eq!(
+        proposals.iter().filter(|p| p.contains(&STUDY_ROOT_FIND.to_string())).count(),
+        1,
+        "the recovery reuses the inventory the split already took",
+    );
+    assert_eq!(proposals[4], [STUDY_ROOT_GET, PRIVATE_STORAGE], "recovery proposes only the missing class");
+    assert_eq!(relay.learned_sop_classes(), [PRIVATE_STORAGE]);
     assert_no_further_association(listener);
 }
 
@@ -1118,6 +1535,9 @@ async fn a_dimse_backend_refuses_its_disabled_services_before_connecting() {
         called_ae_title: "TEST-SCP".to_string(),
         max_connections: 1,
         acquire_timeout_secs: 300,
+        max_pdu_length: 262_144,
+        parallel_retrieve_threshold: 0,
+        retrieve_associations: 4,
         use_tls: Some(false),
         tls_server_name: None,
         tls_ca_cert: None,
@@ -1130,7 +1550,7 @@ async fn a_dimse_backend_refuses_its_disabled_services_before_connecting() {
         extra_sop_classes: Vec::new(),
         disabled_services: DimseService::ALL.to_vec(),
     };
-    let backend = Backend::dimse(cfg, None);
+    let backend = Backend::dimse(cfg, None).expect("DIMSE backend");
 
     let err = backend.echo().await.unwrap_err();
     assert!(is_service_disabled(&err), "{err:#}");

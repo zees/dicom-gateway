@@ -339,7 +339,8 @@ pub async fn run_frontend(
                           max_connections = dimse_cfg.max_connections,
                           acquire_timeout_secs = dimse_cfg.acquire_timeout_secs,
                           "Backend: DIMSE SCU");
-                    let backend = Backend::dimse(dimse_cfg, Some(&instance_dir));
+                    let backend = Backend::dimse(dimse_cfg, Some(&instance_dir))?
+                        .recording_assocs(gateway.outbound_assocs());
                     share_learned_sop_classes(&backend, &gateway);
                     backend
                 }
@@ -661,7 +662,8 @@ fn build_scp_backend(
                   max_connections = dmc.max_connections,
                   acquire_timeout_secs = dmc.acquire_timeout_secs,
                   "Backend: DIMSE SCU");
-            let backend = Backend::dimse(dmc.clone(), Some(instance_dir));
+            let backend = Backend::dimse(dmc.clone(), Some(instance_dir))?
+                .recording_assocs(gateway.outbound_assocs());
             share_learned_sop_classes(&backend, gateway);
             Ok(backend)
         }

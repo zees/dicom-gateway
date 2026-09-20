@@ -179,7 +179,7 @@ fn establish_retrying(
 ) -> Result<ClientAssociation<TcpStream>> {
     // Start of the latest attempt, for `establish_failure`.
     let started = Cell::new(Instant::now());
-    retry_rejected(
+    crate::perf::dimse::associating(|| retry_rejected(
         REJECTED_RETRY_PAUSES_MS,
         || {
             started.set(Instant::now());
@@ -188,7 +188,7 @@ fn establish_retrying(
         is_transient_rejection,
         |e| establish_failure(e, started.get().elapsed()),
         std::thread::sleep,
-    )
+    ))
     .map(without_nagle)
 }
 
@@ -197,7 +197,7 @@ fn establish_tls_retrying(
     addr: String,
 ) -> Result<ClientAssociation<TlsStream>> {
     let started = Cell::new(Instant::now());
-    retry_rejected(
+    crate::perf::dimse::associating(|| retry_rejected(
         REJECTED_RETRY_PAUSES_MS,
         || {
             started.set(Instant::now());
@@ -206,7 +206,7 @@ fn establish_tls_retrying(
         is_transient_rejection,
         |e| establish_failure(e, started.get().elapsed()),
         std::thread::sleep,
-    )
+    ))
     .map(without_nagle_tls)
 }
 
@@ -235,6 +235,7 @@ pub fn establish_association(
         .called_ae_title(&cfg.called_ae_title)
         .connection_timeout(CONNECT_TIMEOUT)
         .read_timeout(READ_TIMEOUT)
+        .max_pdu_length(cfg.max_pdu_length)
         .with_presentation_context(STUDY_ROOT_FIND, vec![IMPLICIT_VR_LE, EXPLICIT_VR_LE]);
     if let Some(tok) = token { opts = opts.jwt(tok); }
     establish_retrying(opts, addr)
@@ -265,6 +266,7 @@ pub fn establish_association_cget(
         .called_ae_title(&cfg.called_ae_title)
         .connection_timeout(CONNECT_TIMEOUT)
         .read_timeout(READ_TIMEOUT)
+        .max_pdu_length(cfg.max_pdu_length)
         .with_presentation_context(STUDY_ROOT_GET, vec![IMPLICIT_VR_LE, EXPLICIT_VR_LE]);
     options = storage.apply(options);
 
@@ -295,6 +297,7 @@ pub fn establish_association_tls(
         .called_ae_title(&cfg.called_ae_title)
         .connection_timeout(CONNECT_TIMEOUT)
         .read_timeout(READ_TIMEOUT)
+        .max_pdu_length(cfg.max_pdu_length)
         .with_presentation_context(STUDY_ROOT_FIND, vec![IMPLICIT_VR_LE, EXPLICIT_VR_LE])
         .tls_config(tls)
         .server_name(server_name);
@@ -321,6 +324,7 @@ pub fn establish_association_cmove(
         .called_ae_title(&cfg.called_ae_title)
         .connection_timeout(CONNECT_TIMEOUT)
         .read_timeout(READ_TIMEOUT)
+        .max_pdu_length(cfg.max_pdu_length)
         .with_presentation_context(
             STUDY_ROOT_MOVE,
             vec![IMPLICIT_VR_LE, EXPLICIT_VR_LE],
@@ -351,6 +355,7 @@ pub fn establish_association_cmove_tls(
         .called_ae_title(&cfg.called_ae_title)
         .connection_timeout(CONNECT_TIMEOUT)
         .read_timeout(READ_TIMEOUT)
+        .max_pdu_length(cfg.max_pdu_length)
         .with_presentation_context(
             STUDY_ROOT_MOVE,
             vec![IMPLICIT_VR_LE, EXPLICIT_VR_LE],
@@ -385,6 +390,7 @@ pub fn establish_association_cget_tls(
         .called_ae_title(&cfg.called_ae_title)
         .connection_timeout(CONNECT_TIMEOUT)
         .read_timeout(READ_TIMEOUT)
+        .max_pdu_length(cfg.max_pdu_length)
         .with_presentation_context(STUDY_ROOT_GET, vec![IMPLICIT_VR_LE, EXPLICIT_VR_LE])
         .tls_config(tls)
         .server_name(server_name);
@@ -417,6 +423,7 @@ pub fn establish_association_cstore_tls(
         .called_ae_title(&cfg.called_ae_title)
         .connection_timeout(CONNECT_TIMEOUT)
         .read_timeout(READ_TIMEOUT)
+        .max_pdu_length(cfg.max_pdu_length)
         .tls_config(tls)
         .server_name(server_name);
     options = cstore_contexts(sop_classes).apply(options);
@@ -452,10 +459,11 @@ pub fn establish_association_echo(
         .called_ae_title(&cfg.called_ae_title)
         .connection_timeout(CONNECT_TIMEOUT)
         .read_timeout(READ_TIMEOUT)
+        .max_pdu_length(cfg.max_pdu_length)
         .with_presentation_context(VERIFICATION_SOP_CLASS, vec![IMPLICIT_VR_LE, EXPLICIT_VR_LE]);
     if let Some(tok) = token { opts = opts.jwt(tok); }
     let started = Instant::now();
-    opts.establish(addr)
+    crate::perf::dimse::associating(|| opts.establish(addr))
         .map(without_nagle)
         .map_err(|e| establish_failure(e, started.elapsed()))
 }
@@ -481,12 +489,13 @@ pub fn establish_association_echo_tls(
         .called_ae_title(&cfg.called_ae_title)
         .connection_timeout(CONNECT_TIMEOUT)
         .read_timeout(READ_TIMEOUT)
+        .max_pdu_length(cfg.max_pdu_length)
         .with_presentation_context(VERIFICATION_SOP_CLASS, vec![IMPLICIT_VR_LE, EXPLICIT_VR_LE])
         .tls_config(tls)
         .server_name(server_name);
     if let Some(tok) = token { opts = opts.jwt(tok); }
     let started = Instant::now();
-    opts.establish_tls(addr)
+    crate::perf::dimse::associating(|| opts.establish_tls(addr))
         .map(without_nagle_tls)
         .map_err(|e| establish_failure(e, started.elapsed()))
 }
@@ -513,7 +522,8 @@ pub fn establish_association_cstore(
         .calling_ae_title(&cfg.calling_ae_title)
         .called_ae_title(&cfg.called_ae_title)
         .connection_timeout(CONNECT_TIMEOUT)
-        .read_timeout(READ_TIMEOUT);
+        .read_timeout(READ_TIMEOUT)
+        .max_pdu_length(cfg.max_pdu_length);
     options = cstore_contexts(sop_classes).apply(options);
 
     if let Some(tok) = token { options = options.jwt(tok); }

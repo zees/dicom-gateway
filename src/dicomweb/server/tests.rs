@@ -568,6 +568,151 @@ async fn stow_valid_dicom_instance_stored_successfully() {
     handle.abort();
 }
 
+/// A DICOM part of `sop_uid`, as a STOW-RS body carries it.
+fn dicom_part(sop_uid: &str, with_study_uid: bool) -> Vec<u8> {
+    use dicom_core::{DataElement, PrimitiveValue, Tag, VR};
+    use dicom_object::meta::FileMetaTableBuilder;
+
+    let mut obj = InMemDicomObject::new_empty();
+    obj.put(DataElement::new(Tag(0x0008, 0x0016), VR::UI, PrimitiveValue::from(CT_STORAGE)));
+    obj.put(DataElement::new(Tag(0x0008, 0x0018), VR::UI, PrimitiveValue::from(sop_uid)));
+    obj.put(DataElement::new(Tag(0x0020, 0x000E), VR::UI, PrimitiveValue::from("1.2.3.4")));
+    if with_study_uid {
+        obj.put(DataElement::new(Tag(0x0020, 0x000D), VR::UI, PrimitiveValue::from("1.2.3")));
+    }
+    let file_obj = obj
+        .with_meta(
+            FileMetaTableBuilder::new()
+                .media_storage_sop_class_uid(CT_STORAGE)
+                .media_storage_sop_instance_uid(sop_uid)
+                .transfer_syntax(IMPLICIT_VR_LE),
+        )
+        .unwrap();
+    let mut bytes = Vec::new();
+    file_obj.write_all(&mut bytes).unwrap();
+    bytes
+}
+
+/// The multipart framing around one part.
+fn multipart_part(boundary: &str, dicom: &[u8]) -> Vec<u8> {
+    let mut out = format!("--{boundary}\r\nContent-Type: application/dicom\r\n\r\n").into_bytes();
+    out.extend_from_slice(dicom);
+    out.extend_from_slice(b"\r\n");
+    out
+}
+
+/// An instance is stored while the client is still uploading the next one: the
+/// body is no longer buffered whole before the first C-STORE leaves.
+#[tokio::test]
+async fn stow_stores_an_instance_while_the_body_is_still_arriving() {
+    use std::time::Duration;
+
+    let boundary = "DICOMStreamBoundary";
+    let (base, handle, store_calls) = start_test_server(true, vec![], vec![]).await;
+
+    // The first chunk carries the whole first part and the start of the second,
+    // so the multipart reader can see where the first one ends.
+    let mut first = multipart_part(boundary, &dicom_part("1.2.3.4.1", true));
+    first.extend_from_slice(
+        format!("--{boundary}\r\nContent-Type: application/dicom\r\n\r\n").as_bytes(),
+    );
+    let (chunks, body) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(1);
+    chunks.send(Ok(first)).await.unwrap();
+
+    let ct = format!("multipart/related; type=\"application/dicom\"; boundary=\"{boundary}\"");
+    let request = tokio::spawn(
+        client()
+            .post(format!("{base}/dicomweb/studies"))
+            .header("Content-Type", ct)
+            .body(reqwest::Body::wrap_stream(futures_util::stream::unfold(
+                body,
+                |mut chunks| async move { chunks.recv().await.map(|chunk| (chunk, chunks)) },
+            )))
+            .send(),
+    );
+
+    // The first instance must reach the backend before the rest of the body is
+    // even sent. Before streaming, the handler waited for the closing boundary.
+    let stored_first = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if !store_calls.lock().unwrap().is_empty() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(stored_first.is_ok(), "the first instance was not stored until the body ended");
+
+    let mut rest = dicom_part("1.2.3.4.2", true);
+    rest.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    chunks.send(Ok(rest)).await.unwrap();
+    drop(chunks);
+
+    let resp = request.await.unwrap().unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    let mut succeeded: Vec<String> = body["succeeded"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    succeeded.sort();
+    assert_eq!(succeeded, ["1.2.3.4.1", "1.2.3.4.2"]);
+    assert!(body["failed"].as_array().unwrap().is_empty());
+    handle.abort();
+}
+
+/// One instance the backend cannot store fails alone: the others are stored and
+/// the response names both lists, as it did before the store was streamed.
+#[tokio::test]
+async fn stow_reports_a_failing_instance_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(
+        tokio::task::spawn_blocking({
+            let dir = dir.path().to_path_buf();
+            move || crate::archive::ArchiveStore::open(dir)
+        })
+        .await
+        .unwrap()
+        .unwrap(),
+    );
+
+    let boundary = "DICOMPartialBoundary";
+    let mut body = multipart_part(boundary, &dicom_part("1.2.3.4.1", true));
+    // No StudyInstanceUID: the archive refuses this one and only this one.
+    body.extend_from_slice(&multipart_part(boundary, &dicom_part("1.2.3.4.2", false)));
+    body.extend_from_slice(&multipart_part(boundary, &dicom_part("1.2.3.4.3", true)));
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+
+    let (base, handle) = start_server_with(Backend::LocalArchive(store)).await;
+    let resp = client()
+        .post(format!("{base}/dicomweb/studies"))
+        .header(
+            "Content-Type",
+            format!("multipart/related; type=\"application/dicom\"; boundary=\"{boundary}\""),
+        )
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status().as_u16(), 202, "some stored, some not");
+    let body: serde_json::Value = resp.json().await.unwrap();
+    let mut succeeded: Vec<String> = body["succeeded"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    succeeded.sort();
+    assert_eq!(succeeded, ["1.2.3.4.1", "1.2.3.4.3"]);
+    assert_eq!(body["failed"].as_array().unwrap().len(), 1);
+    assert_eq!(body["failed"][0].as_str(), Some("1.2.3.4.2"));
+    handle.abort();
+}
+
 /// Regression guard for the removed forced transcode: an Implicit-VR part
 /// must reach the backend with its **original** transfer syntax and
 /// byte-identical dataset (the old ingest re-encoded everything to

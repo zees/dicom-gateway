@@ -1175,11 +1175,38 @@ const DICOMWEB_TITLE = 'DICOMweb backend, wall time with at least one request in
   + '(parallel requests overlap, so the parts can add up to more than the backend time):\n'
   + DICOMWEB_PHASES.map(([, , name, hint]) => `${name}: ${hint}`).join('\n');
 
+// The DIMSE backend's phases, in the order an operation meets them: field,
+// short name for the table split, name in the breakdown, and what a large one
+// means.
+const DIMSE_PHASES = [
+  ['permit_us', 'permit', 'permit wait',
+    'Waiting for one of the backend\'s outbound-association slots: max_connections is too low, or other '
+    + 'operations hold them — a retrieve holds its slot for the whole transfer'],
+  ['associate_us', 'associate', 'associate',
+    'Connecting and negotiating the association, including the pauses before retrying a transient '
+    + 'A-ASSOCIATE-RJ. Nothing is pooled, so every operation pays it once'],
+  ['wait_us', 'wait', 'wait',
+    'Request sent, waiting for the PACS\'s first response: query planning, or the first instance being '
+    + 'fetched from its storage'],
+  ['stream_us', 'stream', 'stream',
+    'Awaiting further PDUs of a transfer: bandwidth from the PACS. The wait for the requester to take an '
+    + 'instance is delivery, not this'],
+  ['send_us', 'send', 'send',
+    'C-STORE datasets going out, each until its C-STORE-RSP: bandwidth to the PACS'],
+  ['resume_us', 'resume', 'resume',
+    'A result was ready; waiting for the request to be scheduled again to pick it up: the gateway is busy'],
+];
+
+const DIMSE_TITLE = 'DIMSE backend, wall time with at least one association in each phase '
+  + '(parallel associations overlap, so the parts can add up to more than the backend time):\n'
+  + DIMSE_PHASES.map(([, , name, hint]) => `${name}: ${hint}`).join('\n');
+
 /**
  * Backend time, with a split beneath: the archive's database / file /
- * thread-wait / resume, or the DICOMweb backend's non-zero phases.
+ * thread-wait / resume, or the non-zero phases of the DICOMweb or DIMSE
+ * backend.
  */
-function backendCell(us, archive, dicomweb) {
+function backendCell(us, archive, dicomweb, dimse) {
   const td = numCell(fmtUs(us));
   if (archive) {
     td.appendChild(el('span', 'phase-split',
@@ -1188,13 +1215,21 @@ function backendCell(us, archive, dicomweb) {
     td.title = 'Archive: database · file I/O · waiting for a worker thread · '
       + 'result ready, waiting for the request to resume';
   } else if (dicomweb) {
-    const parts = DICOMWEB_PHASES
-      .filter(([key]) => dicomweb[key] > 0)
-      .map(([key, short]) => `${short} ${fmtUs(dicomweb[key])}`);
-    if (parts.length) td.appendChild(el('span', 'phase-split', parts.join(' · ')));
+    td.appendChild(phaseSplit(DICOMWEB_PHASES, dicomweb));
     td.title = DICOMWEB_TITLE;
+  } else if (dimse) {
+    td.appendChild(phaseSplit(DIMSE_PHASES, dimse));
+    td.title = DIMSE_TITLE;
   }
   return td;
+}
+
+/** `associate 30 ms · wait 120 ms · stream 2.4 s`, leaving out the zeroes. */
+function phaseSplit(phases, values) {
+  const parts = phases
+    .filter(([key]) => values[key] > 0)
+    .map(([key, short]) => `${short} ${fmtUs(values[key])}`);
+  return el('span', 'phase-split', parts.join(' · '));
 }
 
 function outcomeCell(outcome) {
@@ -1448,7 +1483,7 @@ function renderPerfSummary(rows, windowKey) {
         file_us: st.mean_file_us,
         queue_us: st.mean_queue_us,
         resume_us: st.mean_resume_us,
-      }, st.dicomweb),
+      }, st.dicomweb, st.dimse),
       numCell(fmtUs(st.mean_gateway_us)),
       numCell(fmtUs(st.mean_delivery_us)),
       numCell(fmtUs(st.mean_first_us)),
@@ -1536,11 +1571,25 @@ function renderRequestSummary(summary, windowKey) {
   }
 }
 
-/** Inbound: a peer opened it. Outbound: the gateway opened it to deliver. */
-function directionCell(direction) {
+// What an outbound association was for, as the column shows it.
+const ASSOC_PURPOSE = {
+  backend: ['backend', 'opened by the DIMSE backend to serve an operation'],
+  destination: ['destination', 'opened by the gateway to a move or SEND-RS destination'],
+};
+
+/**
+ * Inbound: a peer opened it. Outbound: the gateway opened it, either to reach
+ * its backend or to deliver to a destination — told apart by `purpose`.
+ */
+function directionCell(direction, purpose) {
   const outbound = direction === 'out';
   const td = el('td', `col-dir ${outbound ? 'outgoing' : 'incoming'}`, outbound ? '↑ out' : '↓ in');
-  td.title = outbound ? 'opened by the gateway to a move destination' : 'opened by the peer';
+  td.title = outbound ? 'opened by the gateway' : 'opened by the peer';
+  const named = outbound && ASSOC_PURPOSE[purpose];
+  if (named) {
+    td.appendChild(el('span', 'assoc-purpose', named[0]));
+    td.title = named[1];
+  }
   return td;
 }
 
@@ -1569,7 +1618,7 @@ function renderPerfOps(ops) {
       peer,
       numCell(fmtUs(op.total_us)),
       numCell(op.receive_us ? fmtUs(op.receive_us) : '—'),
-      backendCell(op.backend_us, op.archive, op.dicomweb),
+      backendCell(op.backend_us, op.archive, op.dicomweb, op.dimse),
       numCell(fmtUs(op.gateway_us)),
       numCell(fmtUs(op.delivery_us)),
       numCell(fmtUs(op.first_us)),
@@ -1601,7 +1650,7 @@ function renderPerfAssocs(assocs) {
     const tr = el('tr');
     tr.append(
       el('td', 'col-time', fmtTime(a.unix_ms)),
-      directionCell(a.direction),
+      directionCell(a.direction, a.purpose),
       el('td', null, orDash(a.peer_aet)),
       el('td', null, a.peer_addr),
       numCell(fmtUs(a.total_us)),
@@ -1821,6 +1870,13 @@ function showPerfDetail(seq) {
     if (dw.bytes_in) rows.push(['Downloaded', transferText(dw.bytes_in, dw.download_us, 'while downloading')]);
     if (dw.bytes_out) rows.push(['Uploaded', transferText(dw.bytes_out, dw.upload_us, 'while uploading')]);
   }
+  const dim = op.dimse;
+  if (dim) {
+    rows.push(['Backend requests',
+      `${dim.associations} ${dim.associations === 1 ? 'association' : 'associations'}`]);
+    if (dim.bytes_in) rows.push(['Received', transferText(dim.bytes_in, dim.stream_us, 'while streaming')]);
+    if (dim.bytes_out) rows.push(['Sent', transferText(dim.bytes_out, dim.send_us, 'while sending')]);
+  }
 
   let requestsField = null;
   for (const [label, value] of rows) {
@@ -1834,7 +1890,7 @@ function showPerfDetail(seq) {
 
   renderBreakdown(op);
   document.getElementById('detail').hidden = false;
-  if (dw) loadOpRequests(op, requestsField);
+  if (dw || dim) loadOpRequests(op, requestsField);
 }
 
 /** `110 MB · 85 MB/s while downloading`. */
@@ -1872,7 +1928,7 @@ async function loadOpRequests(op, requestsField) {
   if (requestsField && !data.rows_dropped && !data.rows_evicted && data.rows.length) {
     const byKind = new Map();
     for (const row of data.rows) byKind.set(row.label, (byKind.get(row.label) || 0) + 1);
-    const retries = op.dicomweb.retries;
+    const retries = op.dicomweb ? op.dicomweb.retries : 0;
     requestsField.textContent = [...byKind].map(([label, n]) => `${n} ${label}`).join(' + ')
       + (retries ? ` · ${retries} ${retries === 1 ? 'retry' : 'retries'}` : '');
   }
@@ -1890,23 +1946,37 @@ async function loadOpRequests(op, requestsField) {
 // A request's outcome as the tab's outcome colours show it.
 const REQUEST_OUTCOME_CLASS = { ok: 'success', failed: 'failure', aborted: 'aborted' };
 
-// Waterfall segments: class and legend name, in the order they occur.
+// Waterfall segments: class, legend name, and the name for a DIMSE operation,
+// in the order they occur.
 const WATERFALL_SEGMENTS = [
-  ['queued', 'waiting for a connection'],
-  ['upload', 'upload'],
-  ['server', 'server'],
-  ['download', 'download'],
+  ['queued', 'waiting for a connection', 'permit and handshake'],
+  ['upload', 'upload', 'send'],
+  ['server', 'server', 'wait'],
+  ['download', 'download', 'stream'],
 ];
+
+// One DIMSE operation on one association, rather than one HTTP request: the
+// same segments stand for other things.
+const DIMSE_REQUEST_KINDS = new Set(['c_echo', 'c_find', 'c_get', 'c_move', 'c_store']);
+
+function segmentName(cls, dimse) {
+  const segment = WATERFALL_SEGMENTS.find(([c]) => c === cls);
+  return dimse ? segment[2] : segment[1];
+}
 
 /** The spans of one request on the operation's clock, as [class, from, to]. */
 function requestSegments(row) {
+  const dimse = DIMSE_REQUEST_KINDS.has(row.kind);
   const sent = row.sent_us === null ? row.done_us : row.sent_us;
   const headers = row.headers_us === null ? row.done_us : row.headers_us;
   // Building a request takes microseconds; only a real wait for a connection
-  // is worth a segment.
+  // — or, for DIMSE, for a permit and a handshake — is worth a segment.
   const segments = sent - row.queued_us >= 1000 ? [['queued', row.queued_us, sent]] : [];
   if (row.uploaded_us !== null) {
     segments.push(['upload', sent, row.uploaded_us], ['server', row.uploaded_us, headers]);
+  } else if (dimse && row.bytes_out > 0) {
+    // A C-STORE's first response is its C-STORE-RSP, so the whole of it is a send.
+    segments.push(['upload', sent, headers]);
   } else {
     segments.push(['server', sent, headers]);
   }
@@ -1933,10 +2003,11 @@ function renderRequestRows(box, op, data) {
       `Showing ${data.rows.length} of ${data.requests}: failed and retried ones first, then the slowest.`));
   }
 
+  const dimse = data.rows.every((row) => DIMSE_REQUEST_KINDS.has(row.kind));
   const legend = el('div', 'perf-legend');
   const present = new Set(data.rows.flatMap((row) => requestSegments(row).map(([cls]) => cls)));
-  for (const [cls, name] of WATERFALL_SEGMENTS) {
-    if (present.has(cls)) legend.appendChild(legendItem(`legend-swatch wf-${cls}`, name));
+  for (const [cls] of WATERFALL_SEGMENTS) {
+    if (present.has(cls)) legend.appendChild(legendItem(`legend-swatch wf-${cls}`, segmentName(cls, dimse)));
   }
   box.appendChild(legend);
 
@@ -1947,7 +2018,9 @@ function renderRequestRows(box, op, data) {
     ['Request', null, null],
     ['Status', null, null],
     ['Retries', 'num', null],
-    ['Headers', 'num', 'Response headers after the first attempt was sent'],
+    [dimse ? 'Response' : 'Headers', 'num', dimse
+      ? 'The PACS\'s first response after the request was sent'
+      : 'Response headers after the first attempt was sent'],
     ['Duration', 'num', 'From queued to read to the end'],
     ['Size', 'num', null],
   ]) {
@@ -1972,7 +2045,7 @@ function renderRequestRows(box, op, data) {
     }
     const timeline = el('td', 'wf-col');
     timeline.appendChild(track);
-    timeline.title = segments.map(([cls, from, to]) => `${WATERFALL_SEGMENTS.find(([c]) => c === cls)[1]} ${fmtUs(to - from)}`)
+    timeline.title = segments.map(([cls, from, to]) => `${segmentName(cls, dimse)} ${fmtUs(to - from)}`)
       .join(' · ') + ` — from ${fmtUs(row.queued_us)} after the operation started`;
 
     const request = el('td', 'req-path');
@@ -1980,7 +2053,11 @@ function renderRequestRows(box, op, data) {
     request.appendChild(el('span', 'req-url', shortPath(row.path)));
     request.title = `${row.method} ${row.path}`;
 
-    const statusText = row.status === null ? '—' : String(row.status);
+    const statusText = row.status === null
+      ? '—'
+      : DIMSE_REQUEST_KINDS.has(row.kind)
+        ? `0x${row.status.toString(16).toUpperCase().padStart(4, '0')}`
+        : String(row.status);
     const status = el('td', `outcome ${REQUEST_OUTCOME_CLASS[row.outcome]}`,
       row.error || (row.outcome === 'aborted' ? `${statusText} · not read to the end` : statusText));
     if (row.error) status.title = row.error;
@@ -2038,6 +2115,12 @@ function renderBreakdown(op) {
     // overlap, so these can add up to more than the backend wait above.
     for (const [key, , name, hint] of DICOMWEB_PHASES) {
       if (op.dicomweb[key] > 0) parts.push([name, op.dicomweb[key], hint, true]);
+    }
+  }
+  if (op.dimse) {
+    // As above, per association: a parallel retrieve overlaps them.
+    for (const [key, , name, hint] of DIMSE_PHASES) {
+      if (op.dimse[key] > 0) parts.push([name, op.dimse[key], hint, true]);
     }
   }
   parts.push(

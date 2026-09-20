@@ -48,7 +48,7 @@ use crate::{
         cstore::execute_cstore,
     },
     dimse::STORAGE_SOP_CLASSES,
-    perf::{AssocMeter, AssocOutcome, OpMeter},
+    perf::{AssocMeter, AssocOutcome, AssocPurpose, OpMeter},
     tui::{state::{TransferEntry, TransferProtocol}, GatewayState},
 };
 
@@ -359,7 +359,13 @@ impl CStoreTarget {
     /// from its first connect attempt until it is dropped.
     fn assoc_meter(&self) -> AssocMeter {
         let gateway = &self.gateway;
-        AssocMeter::outbound(Arc::clone(&gateway.perf), gateway.next_seq(), self.dest_addr.clone(), &self.dest_aet)
+        AssocMeter::outbound(
+            Arc::clone(&gateway.perf),
+            gateway.next_seq(),
+            self.dest_addr.clone(),
+            &self.dest_aet,
+            AssocPurpose::Destination,
+        )
     }
 }
 
@@ -967,6 +973,9 @@ mod tests {
             called_ae_title: "DEST-SCP".to_string(),
             max_connections: 1,
             acquire_timeout_secs: 300,
+            max_pdu_length: 262_144,
+            parallel_retrieve_threshold: 0,
+            retrieve_associations: 4,
             use_tls: Some(false),
             tls_server_name: None,
             tls_ca_cert: None,
@@ -1069,7 +1078,7 @@ mod tests {
                             pending_cmd.extend_from_slice(&pdv.data);
                             if pdv.is_last {
                                 let pc_id = pdv.presentation_context_id;
-                                if let Ok((sop_class, sop_instance, msg_id)) =
+                                if let Ok((sop_class, sop_instance, msg_id, _)) =
                                     parse_c_store_rq_command(&pending_cmd)
                                 {
                                     std::thread::sleep(delay);
