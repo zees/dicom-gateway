@@ -127,6 +127,14 @@ pub(super) struct AdminState {
     /// an attacker's origin cannot do — so the cross-origin protection holds
     /// whether or not anybody signs in.
     pub(super) open_csrf: Arc<String>,
+    /// Which run of the process this is, published by `/health`.
+    ///
+    /// A save restarts the instance, and the page that made it has to tell the
+    /// instance it is talking to apart from its successor. Liveness cannot: the
+    /// port is rebound faster than a poll can catch, so the gap is invisible.
+    /// An opaque value that changes with the process can, and being opaque it
+    /// says nothing — not even the uptime — to whoever asks.
+    pub(super) run: Arc<str>,
 }
 
 /// Start the admin listener.  Runs until `stop_rx` signals shutdown.
@@ -169,6 +177,7 @@ pub fn spawn(
         sessions,
         throttle: Arc::new(LoginThrottle::new()),
         open_csrf: Arc::new(auth::random_token()),
+        run: auth::random_token().into(),
     };
 
     tokio::spawn(async move {
@@ -586,8 +595,16 @@ async fn style_css() -> impl IntoResponse {
     )
 }
 
-async fn health() -> &'static str {
-    "ok"
+/// Liveness, plus which run of the process is answering.
+///
+/// The body stays `ok` for anything already watching this endpoint; the run
+/// goes in a header, where only something looking for it will find it.
+async fn health(State(state): State<AdminState>) -> Response {
+    (
+        [("x-instance-run", state.run.to_string())],
+        "ok",
+    )
+        .into_response()
 }
 
 // ── Live state ────────────────────────────────────────────────────────────────

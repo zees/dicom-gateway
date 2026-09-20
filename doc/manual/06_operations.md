@@ -115,6 +115,8 @@ A save:
 
 The gateway watches its own configuration file, so **saving restarts the instance**. Sessions do not survive that, so you sign in again; the page says so before you press Save.
 
+You do not have to reload the page yourself, and should not: the page waits out the restart on its own. It watches the instance's liveness endpoint until a different process answers, then returns to the tab you saved from — which, since the session is gone, means the sign-in page. If nothing has answered after two minutes it says so and offers a **Reload now** button; a gateway that does not come back has usually refused the new configuration for a reason only its log states, even though the form checked it before writing.
+
 JWT clients are added, removed and issued tokens under **Frontend → Authentication**, and C-MOVE destinations are added, edited and removed under **Frontend → DIMSE Frontend**. None of those buttons writes to the file; only Save does. The archive's allowed callers are shown but not editable here, under **Backend → Lists**, and are preserved verbatim by a save; edit those in `dicom-gateway-config` or in the file.
 
 Set `[admin] allow_config_write = false` to serve the form read-only.

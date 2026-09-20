@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use axum::{
     extract::{Extension, Query, State},
     http::StatusCode,
-    response::{Html, IntoResponse, Response},
+    response::{Html, IntoResponse, Redirect, Response},
     Form, Json,
 };
 use serde::{Deserialize, Serialize};
@@ -36,9 +36,27 @@ use super::server::{AdminState, ApiError};
 
 // ── The form ──────────────────────────────────────────────────────────────────
 
+/// What the redirect after a save carries back into the page.
+///
+/// All of it rides in the URL rather than in the response to the post, so that
+/// the page the operator is left on is a get they can reload. See `saved_url`.
+#[derive(Debug, Default, Deserialize)]
+pub struct ConfigView {
+    /// The run that wrote the file, when this get is the redirect after a save.
+    ///
+    /// Its presence is what marks the page as one waiting for a restart; its
+    /// value is what the page watches `/health` for a change from.
+    #[serde(default)]
+    saved: Option<String>,
+    /// The tab the save was made from, so the page comes back where it was.
+    #[serde(default)]
+    tab: Option<String>,
+}
+
 /// Load the file and render it.
 pub async fn get_config(
     State(state): State<AdminState>,
+    Query(view): Query<ConfigView>,
     session: Option<Extension<SessionInfo>>,
 ) -> Response {
     let path = &state.opts.config_path;
@@ -59,6 +77,14 @@ pub async fn get_config(
         }
     };
 
+    // The banner the save itself used to write.
+    let saved = view.saved.is_some().then(|| Banner {
+        kind: "ok",
+        text: "Saved. The instance is restarting — this page waits for it and \
+               reconnects on its own."
+            .to_string(),
+    });
+
     let (csrf, user) = identity(&state, session.as_deref());
     Html(config_page::render(
         &draft,
@@ -66,9 +92,9 @@ pub async fn get_config(
         &csrf,
         &user,
         !state.opts.allow_config_write,
-        None,
+        saved.as_ref(),
         &warnings(&draft),
-        None,
+        view.tab.as_deref(),
     ))
     .into_response()
 }
@@ -157,27 +183,30 @@ pub async fn post_config(
     match draft.write(&path) {
         Ok(()) => {
             info!(user = %user, path = %path_text, "Configuration written from the admin UI");
-            Html(config_page::render(
-                &draft,
-                &path_text,
-                &csrf,
-                &user,
-                false,
-                Some(&Banner {
-                    kind: "ok",
-                    text: "Saved. The instance is restarting; sign in again once it is back."
-                        .to_string(),
-                }),
-                &warnings(&draft),
-                fields.get("tab").map(String::as_str),
-            ))
-            .into_response()
+            // Post/Redirect/Get. Answering the save with a page would leave the
+            // browser standing on the result of a post, and the reload the
+            // operator presses while waiting for the restart would replay it —
+            // rewriting the file and restarting the instance a second time. A
+            // 303 makes that page a plain get, which a reload can only repeat.
+            Redirect::to(&saved_url(fields.get("tab").map(String::as_str), &state.run))
+                .into_response()
         }
         Err(e) => {
             warn!(user = %user, error = %format!("{e:#}"), "Configuration write failed");
             refuse(&state, &csrf, &user, &format!("Save failed: {e:#}"))
         }
     }
+}
+
+/// Where a successful save sends the browser: a get that renders the same page,
+/// with the tab to open and the run that is about to be replaced.
+fn saved_url(tab: Option<&str>, run: &str) -> String {
+    let mut query = form_urlencoded::Serializer::new(String::new());
+    query.append_pair("saved", run);
+    if let Some(tab) = tab.filter(|tab| !tab.is_empty()) {
+        query.append_pair("tab", tab);
+    }
+    format!("/config?{}", query.finish())
 }
 
 /// Whether the submitted form carries this session's CSRF token.
@@ -539,5 +568,24 @@ mod tests {
         // The traversal itself is stopped by canonicalising before this check;
         // what is left cannot climb out by prefix alone.
         assert!(!is_within(Path::new("/srv/gateway-other"), &roots));
+    }
+
+    #[test]
+    fn a_save_redirects_to_a_reloadable_url() {
+        // The run that wrote the file travels with it: the page waits for
+        // `/health` to stop naming it.
+        assert_eq!(saved_url(None, "abc123"), "/config?saved=abc123");
+        assert_eq!(saved_url(Some(""), "abc123"), "/config?saved=abc123");
+        assert_eq!(
+            saved_url(Some("backend.archive"), "abc123"),
+            "/config?saved=abc123&tab=backend.archive"
+        );
+    }
+
+    #[test]
+    fn a_tab_name_cannot_escape_the_query() {
+        // The tab comes back from the form, so it reaches the URL as a value
+        // rather than as more query of its own.
+        assert_eq!(saved_url(Some("a&b=c"), "r"), "/config?saved=r&tab=a%26b%3Dc");
     }
 }

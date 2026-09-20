@@ -324,7 +324,7 @@ pub fn render(
             r#"<div class="save-bar">
             <button type="submit" class="primary">Save</button>
             <span class="note">Saving rewrites the file and the instance restarts itself,
-            which signs you out.</span>
+            which signs you out. This page waits for it and reconnects.</span>
             </div>"#,
         );
     }
@@ -335,6 +335,16 @@ pub fn render(
         <p class="note" id="picker-path"></p>
         <ul class="picker-list" id="picker-list"></ul>
         <button type="button" id="picker-close">Cancel</button>
+    </div></div>"#);
+    // What the page raises over itself after a save, while it waits for the
+    // restarted instance to answer again. Always in the markup and hidden: the
+    // page that shows it is the plain get a save redirects to, so there is
+    // nothing here for the server to decide.
+    body.push_str(r#"<div class="modal" id="restart-wait" hidden><div class="modal-box restart-box">
+        <h3>Restarting</h3>
+        <p class="note" id="restart-state">Saved. Waiting for the instance to stop…</p>
+        <div class="restart-bar"></div>
+        <button type="button" id="restart-now" hidden>Reload now</button>
     </div></div>"#);
     body.push_str(r#"<script src="/assets/config.js"></script>"#);
 

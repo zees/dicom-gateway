@@ -228,6 +228,7 @@ pub(super) mod tests {
             sessions: Arc::new(Sessions::new(Duration::from_secs(60))),
             throttle: Arc::new(LoginThrottle::new()),
             open_csrf: Arc::new(OPEN_CSRF.to_string()),
+            run: "test-run".into(),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

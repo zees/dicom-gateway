@@ -474,6 +474,38 @@ button:hover { border-color: var(--accent); }
 .ctx-table .sop-uid { display: block; font-family: var(--mono); font-size: 11px; color: var(--muted); }
 .modal-box button { align-self: flex-end; }
 
+/* The overlay a save raises while it waits for the instance to come back. The
+   bar sweeps rather than filling: how long a restart takes is not known, and a
+   progress bar that claims to know would be lying. */
+.restart-box { max-width: 380px; }
+.restart-box .note { margin: 0; }
+
+.restart-bar {
+  height: 3px;
+  border-radius: 2px;
+  background: var(--border);
+  overflow: hidden;
+}
+
+.restart-bar::after {
+  content: "";
+  display: block;
+  width: 30%;
+  height: 100%;
+  border-radius: 2px;
+  background: var(--accent);
+  animation: restart-sweep 1.4s ease-in-out infinite;
+}
+
+@keyframes restart-sweep {
+  from { transform: translateX(-100%); }
+  to   { transform: translateX(333%); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .restart-bar::after { animation: none; width: 100%; }
+}
+
 /* ── Misc ────────────────────────────────────────────────────────────────── */
 
 .notice {
