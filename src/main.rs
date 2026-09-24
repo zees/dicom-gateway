@@ -12,6 +12,7 @@
  */
 mod admin;
 mod app_state;
+mod archive_browser;
 mod auth;
 mod config;
 mod error;
@@ -232,6 +233,7 @@ fn main() -> Result<()> {
             // config is moved into run_frontend below.  A refusal is logged by
             // `prepare` and leaves the gateway running.
             let admin_opts = admin::prepare(&config, &config_path);
+            let archive_browser_opts = archive_browser::prepare(&config);
 
             let rt = tokio::runtime::Runtime::new()?;
             let result = rt.block_on(async {
@@ -274,6 +276,15 @@ fn main() -> Result<()> {
 
                 if let Some(opts) = admin_opts {
                     admin::spawn(opts, Arc::clone(&gateway), stop_rx.clone());
+                }
+
+                if let Some(opts) = archive_browser_opts {
+                    archive_browser::spawn(
+                        opts,
+                        config::instance_name(&config_path),
+                        Arc::clone(&gateway),
+                        stop_rx.clone(),
+                    );
                 }
 
                 run_frontend(config, config::base_dir(&config_path), stop_rx, gateway).await

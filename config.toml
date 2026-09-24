@@ -52,6 +52,15 @@ accept_any_aet = false
 # Change-log entries to keep; 0 is unbounded. A client offline longer than this
 # window is told to do a full refresh rather than trust its cursor.
 #changes_retain = 100000
+# Archive browser: a page on its own port that searches the archive by patient
+# name or ID (QIDO-RS), shows patient → study → series → instance, and sends
+# the selected entry to a typed target — AET@host:port by C-STORE, or a
+# DICOMweb service root http(s)://host:port/path by STOW-RS.
+# A TEST FEATURE: there is no login and no TLS. Anyone who can reach the
+# address can read every study and send it anywhere the gateway can reach, so
+# keep it on loopback.
+#browser = false
+#browser_bind_addr = "127.0.0.1:8090"
 
 [[archive.allowed_callers]]
 #aet = "MODALITY1"

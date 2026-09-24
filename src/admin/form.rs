@@ -237,6 +237,10 @@ const DICOMWEB_FRONTEND: When = &[Clause::SelectIn("frontend.mode", &[1, 2])];
 const ARCHIVE_BACKEND: When = &[Clause::SelectIn("backend.mode", &[0])];
 const DICOMWEB_BACKEND: When = &[Clause::SelectIn("backend.mode", &[1])];
 const DIMSE_BACKEND: When = &[Clause::SelectIn("backend.mode", &[2])];
+const ARCHIVE_BROWSER: When = &[
+    Clause::SelectIn("backend.mode", &[0]),
+    Clause::Checked("archive.browser"),
+];
 
 /// TLS to the DICOMWeb backend, so its certificate fields are worth showing.
 const DICOMWEB_BACKEND_TLS: When = &[
@@ -603,6 +607,11 @@ pub fn sections(d: &ConfigDraft) -> Vec<Section> {
                 boolean("archive.changes", "Change feed", d.archive.changes, ""),
                 number("archive.changes_retain", "Change entries kept", &d.archive.changes_retain,
                     "0 keeps them all"),
+                boolean("archive.browser", "Archive browser", d.archive.browser,
+                    "a read-only QIDO-RS search page on its own port — no login: anyone who \
+                     can reach it sees every study"),
+                text("archive.browser_bind_addr", "Browser address", &d.archive.browser_bind_addr,
+                    "address:port").when(ARCHIVE_BROWSER),
             ],
             services: None,
         },
@@ -691,6 +700,8 @@ pub fn apply(d: &mut ConfigDraft, form: &HashMap<String, String>) {
     d.archive.accept_any_aet = b("archive.accept_any_aet");
     d.archive.allow_delete = b("archive.allow_delete");
     d.archive.changes = b("archive.changes");
+    d.archive.browser = b("archive.browser");
+    text_field!("archive.browser_bind_addr" => archive.browser_bind_addr);
 
     text_field!("dw_backend.endpoint" => dw_backend.endpoint);
     text_field!("dw_backend.path" => dw_backend.path);

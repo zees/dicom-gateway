@@ -37,6 +37,16 @@ pub(super) fn show_archive(ui: &mut egui::Ui, arc: &mut ArchiveEdit) {
                                 is told to do a full refresh.");
             ui.end_row();
         }
+        ui.label("Archive browser");
+        ui.checkbox(&mut arc.browser, "")
+            .on_hover_text("A read-only page searching the archive over QIDO-RS. \
+                            No login: anyone who can reach its address sees every study.");
+        ui.end_row();
+        if arc.browser {
+            ui.label("Browser address");
+            ui.add(egui::TextEdit::singleline(&mut arc.browser_bind_addr).desired_width(160.0));
+            ui.end_row();
+        }
     });
 }
 

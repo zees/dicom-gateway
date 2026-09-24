@@ -440,6 +440,17 @@ pub struct Config {
     pub fhir: Option<FhirConfig>,
 }
 
+impl Config {
+    /// The `[archive]` section when the archive browser is to be served: it is
+    /// switched on and there is a local archive for it to browse.
+    pub fn archive_browser(&self) -> Option<&ArchiveConfig> {
+        if self.backend.mode != BackendMode::Archive {
+            return None;
+        }
+        self.archive.as_ref().filter(|a| a.browser)
+    }
+}
+
 /// How much of the global pool a single peer may take.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PeerCap {
@@ -643,11 +654,33 @@ pub struct ArchiveConfig {
     /// disk cost is bounded by a number an operator can reason about.
     #[serde(default = "default_changes_retain")]
     pub changes_retain: u64,
+    /// Serve the archive browser: a read-only page that searches the archive
+    /// over QIDO-RS, on a listener of its own. Off by default.
+    ///
+    /// No login and no TLS yet — it is a test feature. Anyone who can reach
+    /// `browser_bind_addr` can read every patient's studies, which is why the
+    /// address is loopback unless changed.
+    #[serde(default)]
+    pub browser: bool,
+    #[serde(default = "default_browser_bind_addr")]
+    pub browser_bind_addr: String,
+}
+
+impl ArchiveConfig {
+    /// The archive browser's parsed listen address, or the parse error.
+    pub fn browser_socket_addr(&self) -> Result<std::net::SocketAddr> {
+        self.browser_bind_addr
+            .trim()
+            .parse()
+            .map_err(|e| anyhow!("Invalid [archive] browser_bind_addr {:?}: {e}", self.browser_bind_addr))
+    }
 }
 
 fn default_changes_retain() -> u64 {
     100_000
 }
+
+pub fn default_browser_bind_addr() -> String { "127.0.0.1:8090".to_string() }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct AllowedCaller {
@@ -1503,6 +1536,14 @@ fn listeners(config: &Config) -> Vec<Listener> {
         });
     }
 
+    if let Some(addr) = config.archive_browser().and_then(|a| a.browser_socket_addr().ok()) {
+        listeners.push(Listener {
+            what: "[archive] browser_bind_addr",
+            host: addr.ip().to_string(),
+            port: addr.port(),
+        });
+    }
+
     if let Some(dimse) = config.dimse_client.as_ref()
         && dimse.effective_retrieve_method() == Some(RetrieveMethod::CMove)
         && let Some(port) = dimse.move_listener_port()
@@ -1610,6 +1651,11 @@ pub fn validate(config: &Config) -> Result<()> {
         && let Some(dicomweb) = config.frontend.dicomweb.as_ref()
     {
         dicomweb.socket_addr()?;
+    }
+
+    // The archive browser's.
+    if let Some(archive) = config.archive_browser() {
+        archive.browser_socket_addr()?;
     }
 
     // The SCP's. Empty, it is bound as ":11112", which resolves to nothing.

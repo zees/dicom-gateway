@@ -51,6 +51,10 @@ pub struct StudyQueryParams {
     pub study_id: Option<String>,
     #[serde(rename = "StudyDescription", alias = "00081030")]
     pub study_description: Option<String>,
+    #[serde(rename = "limit")]
+    pub limit: Option<usize>,
+    #[serde(rename = "offset")]
+    pub offset: Option<usize>,
 }
 
 /// `GET /studies/{studyUID}/series?…`
@@ -71,6 +75,10 @@ pub struct SeriesQueryParams {
     pub series_time: Option<String>,
     #[serde(rename = "PerformedProcedureStepStartDate", alias = "00400244")]
     pub performed_procedure_step_start_date: Option<String>,
+    #[serde(rename = "limit")]
+    pub limit: Option<usize>,
+    #[serde(rename = "offset")]
+    pub offset: Option<usize>,
 }
 
 /// `GET /studies/{studyUID}/series/{seriesUID}/instances?…`
@@ -83,6 +91,53 @@ pub struct InstanceQueryParams {
     pub sop_instance_uid: Option<String>,
     #[serde(rename = "InstanceNumber", alias = "00200013")]
     pub instance_number: Option<String>,
+    #[serde(rename = "limit")]
+    pub limit: Option<usize>,
+    #[serde(rename = "offset")]
+    pub offset: Option<usize>,
+}
+
+// ─── Paging (PS3.18 §8.3.4.4) ─────────────────────────────────────────────────
+
+/// Which slice of the matches a search returns: `offset` skipped, then at most
+/// `limit`. Neither is a matching key, so neither reaches the C-FIND
+/// identifier; they are applied to the result list.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Page {
+    pub limit: Option<usize>,
+    pub offset: usize,
+}
+
+impl Page {
+    pub fn new(limit: Option<usize>, offset: Option<usize>) -> Self {
+        Self { limit, offset: offset.unwrap_or(0) }
+    }
+
+    /// Cut `items` to this page. `true` when matches beyond the page were
+    /// dropped — the case PS3.18 answers with a Warning header.
+    pub fn apply<T>(self, items: &mut Vec<T>) -> bool {
+        let total = items.len();
+        items.drain(..self.offset.min(total));
+        match self.limit {
+            Some(limit) if items.len() > limit => {
+                items.truncate(limit);
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+impl StudyQueryParams {
+    pub fn page(&self) -> Page { Page::new(self.limit, self.offset) }
+}
+
+impl SeriesQueryParams {
+    pub fn page(&self) -> Page { Page::new(self.limit, self.offset) }
+}
+
+impl InstanceQueryParams {
+    pub fn page(&self) -> Page { Page::new(self.limit, self.offset) }
 }
 
 // ─── Identifier builders ──────────────────────────────────────────────────────
@@ -368,6 +423,24 @@ mod tests {
         assert_eq!(p.sop_class_uid.as_deref(), Some("1.2.840.10008.5.1.4.1.1.2"));
         assert_eq!(p.sop_instance_uid.as_deref(), Some("9.9"));
         assert_eq!(p.instance_number.as_deref(), Some("7"));
+    }
+
+    #[test]
+    fn paging_params_parse_and_apply() {
+        let p: StudyQueryParams = parse("PatientID=*1*&limit=2&offset=1");
+        let mut items = vec![1, 2, 3, 4, 5];
+        assert!(p.page().apply(&mut items), "matches beyond the page were dropped");
+        assert_eq!(items, vec![2, 3]);
+    }
+
+    #[test]
+    fn a_page_that_holds_every_match_is_not_truncated() {
+        let mut items = vec![1, 2, 3];
+        assert!(!Page::new(Some(3), None).apply(&mut items));
+        assert_eq!(items, vec![1, 2, 3]);
+        let mut items = vec![1, 2, 3];
+        assert!(!Page::new(None, Some(5)).apply(&mut items));
+        assert!(items.is_empty());
     }
 
     #[test]

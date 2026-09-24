@@ -133,6 +133,9 @@ pub struct ArchiveEdit {
     pub changes: bool,
     /// Entry count; empty or unparseable falls back to the default on save.
     pub changes_retain: String,
+    /// Serve the archive browser on its own listener.
+    pub browser: bool,
+    pub browser_bind_addr: String,
 }
 
 #[derive(Default, Clone)]
@@ -372,6 +375,7 @@ impl ConfigDraft {
                 allow_delete: true,
                 changes: true,
                 changes_retain: "100000".to_string(),
+                browser_bind_addr: config::default_browser_bind_addr(),
                 ..Default::default()
             },
             dimse_client: DimseClientEdit {
@@ -583,6 +587,8 @@ impl ConfigDraft {
             self.archive.allow_delete = arc.allow_delete;
             self.archive.changes = arc.changes;
             self.archive.changes_retain = arc.changes_retain.to_string();
+            self.archive.browser = arc.browser;
+            self.archive.browser_bind_addr = arc.browser_bind_addr.clone();
             self.archive.allowed_callers = arc.allowed_callers.iter().map(|c| AllowedCallerEdit {
                 ip: c.ip.clone().unwrap_or_default(),
                 aet: c.aet.clone().unwrap_or_default(),
@@ -818,6 +824,8 @@ impl ConfigDraft {
                 set_value(t, "changes", self.archive.changes);
                 t["changes_retain"] =
                     value(self.archive.changes_retain.trim().parse::<i64>().unwrap_or(100_000));
+                set_value(t, "browser", self.archive.browser);
+                set_value(t, "browser_bind_addr", self.archive.browser_bind_addr.trim());
                 // allowed_callers
                 if self.archive.allowed_callers.is_empty() {
                     t.remove("allowed_callers");
