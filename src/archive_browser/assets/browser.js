@@ -398,10 +398,18 @@
         sopClassName(first(d, TAG.SOPClassUID)).then((n) => {
           name.textContent = n || first(d, TAG.SOPClassUID);
         });
+        const open = el('button', { type: 'button', class: 'small open', text: 'Content',
+          title: 'Show every attribute of this instance' });
+        open.addEventListener('click', (e) => {
+          e.stopPropagation();
+          focusNode(node);
+          showDump(node);
+        });
         return [
           el('span', { class: 'cell mono', text: `#${first(d, TAG.InstanceNumber) || '?'}` }),
           name,
           el('span', { class: 'cell grow mono muted', text: first(d, TAG.SOPInstanceUID) }),
+          open,
         ];
       }
     }
@@ -421,7 +429,9 @@
       if (e.target === toggle) toggleNode(node);
     });
     row.addEventListener('dblclick', (e) => {
-      if (e.target !== toggle) toggleNode(node);
+      if (e.target === toggle) return;
+      if (node.kind === 'instance') showDump(node);
+      else toggleNode(node);
     });
 
     updateNode(node);
@@ -617,7 +627,8 @@
         break;
       case 'Enter':
       case ' ':
-        toggleNode(node);
+        if (node.kind === 'instance') showDump(node);
+        else toggleNode(node);
         break;
       default:
         return;
@@ -715,6 +726,93 @@
         cell);
     });
     return el('table', { class: 'attrs' }, el('tbody', {}, rows));
+  }
+
+  // ── Instance content ──────────────────────────────────────────────────────
+  //
+  // Every attribute of one instance, as the gateway reads it from the stored
+  // file: tag, dictionary name, VR, VM and value, sequence items nested.
+
+  const dumpDialog = document.getElementById('dump');
+  const dumpInfo = document.getElementById('dump-info');
+  const dumpNotes = document.getElementById('dump-notes');
+  const dumpRows = document.getElementById('dump-rows');
+  const dumpFilter = document.getElementById('dump-filter');
+  let dumpGeneration = 0;
+
+  document.getElementById('dump-close').addEventListener('click', () => dumpDialog.close());
+  dumpDialog.addEventListener('close', () => {
+    if (selected && selected.li) selected.li.focus();
+  });
+  // A click on the backdrop lands on the dialog itself.
+  dumpDialog.addEventListener('click', (e) => {
+    if (e.target === dumpDialog) dumpDialog.close();
+  });
+
+  function dumpRow(row) {
+    const tr = el('tr', { class: row.tag === '(FFFE,E000)' ? 'item' : '' },
+      el('td', { class: 'tag' }),
+      el('td', { class: 'name', text: row.name }),
+      el('td', { class: 'vr', text: row.vr }),
+      el('td', { class: 'vm', text: row.vm }),
+      el('td', { class: 'value', text: row.value }));
+    const tag = tr.firstChild;
+    tag.textContent = row.tag;
+    tag.style.setProperty('padding-left', `${row.depth * 16}px`);
+    tr.dataset.search = `${row.tag} ${row.name} ${row.value}`.toLowerCase();
+    return tr;
+  }
+
+  function groupRow(title) {
+    return el('tr', { class: 'group' }, el('td', { colspan: '5', text: title }));
+  }
+
+  function applyDumpFilter() {
+    const needle = dumpFilter.value.trim().toLowerCase();
+    for (const tr of dumpRows.children) {
+      if (tr.classList.contains('group')) continue;
+      tr.hidden = needle !== '' && !tr.dataset.search.includes(needle);
+    }
+  }
+  dumpFilter.addEventListener('input', applyDumpFilter);
+
+  async function showDump(node) {
+    const gen = ++dumpGeneration;
+    const sop = first(node.data, TAG.SOPInstanceUID);
+    dumpInfo.textContent = sop;
+    dumpNotes.textContent = '';
+    dumpRows.replaceChildren(el('tr', {}, el('td', { colspan: '5' }, el('span', { class: 'spinner' }), ' Reading…')));
+    dumpFilter.value = '';
+    if (!dumpDialog.open) dumpDialog.showModal();
+    dumpFilter.focus();
+
+    let dump;
+    try {
+      const res = await fetch(`/api/instances/${encodeURIComponent(sop)}/dump`, {
+        headers: { Accept: 'application/json' },
+      });
+      dump = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(dump.error || `${res.status} ${res.statusText}`);
+    } catch (e) {
+      if (gen !== dumpGeneration) return;
+      dumpRows.replaceChildren(el('tr', {}, el('td', { colspan: '5', class: 'value', text: e.message })));
+      return;
+    }
+    if (gen !== dumpGeneration) return;
+
+    sopClassName(first(node.data, TAG.SOPClassUID)).then((name) => {
+      if (gen === dumpGeneration) {
+        dumpInfo.textContent = [name, sop, dump.transfer_syntax].filter(Boolean).join(' · ');
+      }
+    });
+    dumpNotes.textContent = dump.notes.join(' ');
+    const rows = [];
+    if (dump.meta.length) {
+      rows.push(groupRow('File Meta Information'), ...dump.meta.map(dumpRow));
+    }
+    rows.push(groupRow(`Dataset — ${plural(dump.rows.length, 'row')}`), ...dump.rows.map(dumpRow));
+    dumpRows.replaceChildren(...rows);
+    applyDumpFilter();
   }
 
   // ── Send ──────────────────────────────────────────────────────────────────

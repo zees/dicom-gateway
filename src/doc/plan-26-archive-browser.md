@@ -46,6 +46,7 @@ archive instance has no DICOMweb frontend at all.
 | QIDO core shared (`run_cfind` takes a `&Backend`), `limit`/`offset` + PS3.18 `Warning: 299` when cut | `src/dicomweb/server/qido/{handlers,params}.rs` |
 | Listener, host guard, QIDO routes (result cap 2000), SOP class names | `src/archive_browser/mod.rs` |
 | Send: target parsing, jobs, `POST /api/send`, `GET /api/send/{id}` | `src/archive_browser/send.rs` |
+| Instance content (tag, name, VR, VM, value) | `src/archive_browser/dump.rs` |
 | Page | `src/archive_browser/assets/{index.html,browser.js,browser.css}` |
 
 `limit`/`offset` are applied to the result list after the backend query, for
@@ -86,6 +87,16 @@ the status line offers to search again. A send reports such scopes as
 - `POST /api/send` needs a JSON body, so a cross-origin page cannot send it
   without a CORS preflight, which this listener never answers. A foreign
   `Origin` is refused as well.
+
+### Instance content
+
+An instance row's "Content" button (or Enter / double-click on it) opens a
+dialog listing every attribute as tag, name, VR, VM, value — the File Meta
+group first, sequence items nested below their sequence, with a filter field.
+`GET /api/instances/{sop}/dump` (`src/archive_browser/dump.rs`) reads the
+stored file and names the tags from the standard dictionary. Binary values
+show their size and first 16 bytes; text is cut at 512 characters; at most
+20 000 rows. A Part-10 file over 64 MB is read only up to its pixel data.
 
 ## Before this leaves loopback
 

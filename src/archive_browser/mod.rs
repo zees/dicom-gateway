@@ -30,6 +30,7 @@
 //! default, and while it is, only requests addressed to a loopback name are
 //! answered, so a web page cannot read the archive by DNS rebinding.
 
+mod dump;
 mod send;
 
 use std::{net::SocketAddr, sync::Arc};
@@ -188,6 +189,7 @@ fn router(state: BrowserState) -> Router {
         .route("/dicomweb/studies", get(search_studies))
         .route("/dicomweb/studies/{study}/series", get(search_series))
         .route("/dicomweb/studies/{study}/series/{series}/instances", get(search_instances))
+        .route("/api/instances/{sop}/dump", get(dump::get_dump))
         .route("/api/send", post(send::post_send))
         .route("/api/send/{id}", get(send::get_send))
         .layer(middleware::from_fn_with_state(state.clone(), check_host))

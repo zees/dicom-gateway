@@ -62,6 +62,28 @@
   </aside>
 </main>
 
+<dialog class="dump" id="dump" aria-labelledby="dump-title">
+  <div class="dump-head">
+    <div class="dump-title">
+      <h2 id="dump-title">Instance content</h2>
+      <span class="meta" id="dump-info"></span>
+    </div>
+    <label for="dump-filter" class="visually-hidden">Filter</label>
+    <input id="dump-filter" type="search" autocomplete="off" spellcheck="false"
+           placeholder="Filter by tag, name or value">
+    <button type="button" id="dump-close">Close</button>
+  </div>
+  <div class="dump-body">
+    <p class="dump-notes" id="dump-notes"></p>
+    <table class="dump-table">
+      <thead>
+        <tr><th>Tag</th><th>Name</th><th>VR</th><th>VM</th><th>Value</th></tr>
+      </thead>
+      <tbody id="dump-rows"></tbody>
+    </table>
+  </div>
+</dialog>
+
 <script src="/assets/browser.js"></script>
 </body>
 </html>

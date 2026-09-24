@@ -334,3 +334,80 @@ button:disabled { opacity: 0.5; cursor: default; border-color: var(--border); }
 .sends li.success .outcome { color: var(--ok); }
 .sends li.warning .outcome { color: var(--warn); }
 .sends li.failure .outcome { color: var(--error); }
+
+/* ── Instance content ────────────────────────────────────────────────────── */
+
+.row .open { flex: none; margin-left: 8px; }
+
+.dump {
+  width: min(1200px, calc(100vw - 32px));
+  height: min(88vh, 1000px);
+  padding: 0;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+.dump[open] { display: flex; flex-direction: column; }
+.dump::backdrop { background: rgb(0 0 0 / 0.4); }
+
+.dump-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border);
+}
+.dump-title { flex: 1 1 260px; min-width: 0; }
+.dump-title h2 { margin: 0; font-size: 15px; font-weight: 600; }
+.dump-title .meta {
+  display: block;
+  color: var(--muted);
+  font: 12px var(--mono);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dump-head input {
+  flex: 0 1 300px;
+  min-width: 0;
+  padding: 5px 10px;
+  font: inherit;
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.dump-body { flex: 1; overflow: auto; padding: 0 16px 16px; }
+.dump-notes { color: var(--warn); font-size: 12px; margin: 8px 0 0; }
+.dump-notes:empty { display: none; }
+
+.dump-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.dump-table th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  text-align: left;
+  font-weight: 600;
+  color: var(--muted);
+  background: var(--surface);
+  padding: 8px 8px 6px 0;
+  border-bottom: 1px solid var(--border);
+}
+.dump-table td { padding: 2px 8px 2px 0; vertical-align: top; border-bottom: 1px solid var(--bg); }
+.dump-table td.tag { font-family: var(--mono); color: var(--muted); white-space: nowrap; }
+.dump-table td.name { white-space: nowrap; }
+.dump-table td.vr, .dump-table td.vm { font-family: var(--mono); white-space: nowrap; }
+.dump-table td.value { font-family: var(--mono); overflow-wrap: anywhere; }
+.dump-table tr.item td { color: var(--muted); font-style: italic; }
+.dump-table tr.group td {
+  padding-top: 12px;
+  font-weight: 600;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  font-size: 11px;
+  border-bottom: 1px solid var(--border);
+}
