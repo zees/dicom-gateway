@@ -337,8 +337,6 @@ button:disabled { opacity: 0.5; cursor: default; border-color: var(--border); }
 
 /* ── Instance content ────────────────────────────────────────────────────── */
 
-.row .open { flex: none; margin-left: 8px; }
-
 .dump {
   width: min(1200px, calc(100vw - 32px));
   height: min(88vh, 1000px);
@@ -414,3 +412,31 @@ button:disabled { opacity: 0.5; cursor: default; border-color: var(--border); }
 
 button.danger { color: var(--error); }
 button.danger:hover:not(:disabled) { border-color: var(--error); }
+
+/* ── URL dialog ──────────────────────────────────────────────────────────── */
+
+.url-dialog {
+  width: min(760px, calc(100vw - 32px));
+  padding: 16px;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+.url-dialog::backdrop { background: rgb(0 0 0 / 0.4); }
+.url-dialog h2 { margin: 0 0 4px; font-size: 15px; font-weight: 600; }
+.url-what { margin: 0 0 12px; color: var(--muted); font-size: 13px; }
+.url-line { display: flex; gap: 8px; }
+.url-line input {
+  flex: 1;
+  min-width: 0;
+  padding: 6px 10px;
+  font: 12px var(--mono);
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+.url-note { margin: 10px 0 0; color: var(--muted); font-size: 12px; }
+.url-note:empty { display: none; }
+.url-actions { display: flex; justify-content: flex-end; margin-top: 14px; }

@@ -77,6 +77,48 @@ pub struct BrowserOptions {
     send: send::SendSettings,
     /// `[archive] allow_delete`, which governs the DICOMweb DELETE too.
     allow_delete: bool,
+    /// Where this instance serves WADO-RS, for the page's "Create URL".
+    wado: Option<WadoLink>,
+}
+
+/// This instance's WADO-RS endpoint, as a URL would name it.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+struct WadoLink {
+    scheme: &'static str,
+    /// `None` when the frontend listens on every interface: the page then
+    /// uses the host name it was itself opened with.
+    host: Option<String>,
+    port: u16,
+    path: String,
+    /// Whether a request needs a bearer token (`[auth]` is configured).
+    auth: bool,
+}
+
+/// The WADO-RS endpoint of the DICOMweb frontend, or `None` when this instance
+/// has none: DIMSE-only, or WADO switched off.
+fn wado_link(config: &Config) -> Option<WadoLink> {
+    use crate::config::{DicomWebService, FrontendMode};
+
+    if !matches!(config.frontend.mode, FrontendMode::DicomWeb | FrontendMode::Both) {
+        return None;
+    }
+    let dicomweb = config.frontend.dicomweb.as_ref()?;
+    if !dicomweb.service_enabled(DicomWebService::Wado) {
+        return None;
+    }
+    let addr = dicomweb.socket_addr().ok()?;
+    let host = match addr.ip() {
+        ip if ip.is_unspecified() => None,
+        std::net::IpAddr::V6(ip) => Some(format!("[{ip}]")),
+        ip => Some(ip.to_string()),
+    };
+    Some(WadoLink {
+        scheme: if config.frontend.dicomweb_tls_enabled() { "https" } else { "http" },
+        host,
+        port: addr.port(),
+        path: crate::dicomweb::server::normalize_mount_path(&dicomweb.path),
+        auth: config.auth.is_some(),
+    })
 }
 
 /// Resolve the listener's options, or `None` when the browser must not run.
@@ -87,6 +129,7 @@ pub fn prepare(config: &Config) -> Option<BrowserOptions> {
             addr,
             send: send::SendSettings::from_config(config),
             allow_delete: archive.allow_delete,
+            wado: wado_link(config),
         }),
         Err(e) => {
             error!(error = %e, "Archive browser not started");
@@ -102,6 +145,8 @@ struct BrowserState {
     send: Arc<send::SendSettings>,
     jobs: Arc<send::Jobs>,
     allow_delete: bool,
+    /// The page's WADO-RS link settings, as JSON for its `<meta>`.
+    wado_json: Arc<str>,
     /// `Host` values answered while bound to loopback; `None` answers any.
     allowed_hosts: Option<Arc<[String]>>,
 }
@@ -135,6 +180,7 @@ pub fn spawn(
         send: Arc::new(opts.send),
         jobs: Arc::default(),
         allow_delete: opts.allow_delete,
+        wado_json: serde_json::to_string(&opts.wado).unwrap_or_else(|_| "null".into()).into(),
         allowed_hosts,
     };
 
@@ -265,7 +311,8 @@ async fn index(State(state): State<BrowserState>) -> Html<String> {
     Html(
         include_str!("assets/index.html")
             .replace("{{instance}}", &html_escape(&state.instance))
-            .replace("{{allow_delete}}", if state.allow_delete { "true" } else { "false" }),
+            .replace("{{allow_delete}}", if state.allow_delete { "true" } else { "false" })
+            .replace("{{wado}}", &html_escape(&state.wado_json)),
     )
 }
 
@@ -400,6 +447,31 @@ mod tests {
         assert_eq!(capped(Page::default()).limit, Some(MAX_RESULTS));
         assert_eq!(capped(Page::new(Some(10), None)).limit, Some(10));
         assert_eq!(capped(Page::new(Some(10_000), Some(3))), Page::new(Some(MAX_RESULTS), Some(3)));
+    }
+
+    fn config(text: &str) -> Config {
+        toml::from_str(text).unwrap()
+    }
+
+    #[test]
+    fn the_wado_link_follows_the_dicomweb_frontend() {
+        let dimse_only = config("[frontend]\nmode = \"dimse\"\n[backend]\nmode = \"archive\"\n");
+        assert_eq!(wado_link(&dimse_only), None);
+
+        let everywhere = config(
+            "[frontend]\nmode = \"both\"\n[frontend.dicomweb]\nbind_addr = \"0.0.0.0:5136\"\npath = \"dicom-web/\"\n\
+             [backend]\nmode = \"archive\"\n",
+        );
+        assert_eq!(
+            wado_link(&everywhere),
+            Some(WadoLink { scheme: "http", host: None, port: 5136, path: "/dicom-web".into(), auth: false })
+        );
+
+        let no_wado = config(
+            "[frontend]\nmode = \"dicom_web\"\n[frontend.dicomweb]\nbind_addr = \"127.0.0.1:8080\"\n\
+             disabled_services = [\"wado\"]\n[backend]\nmode = \"archive\"\n",
+        );
+        assert_eq!(wado_link(&no_wado), None);
     }
 
     #[test]

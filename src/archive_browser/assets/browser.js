@@ -398,18 +398,10 @@
         sopClassName(first(d, TAG.SOPClassUID)).then((n) => {
           name.textContent = n || first(d, TAG.SOPClassUID);
         });
-        const open = el('button', { type: 'button', class: 'small open', text: 'Content',
-          title: 'Show every attribute of this instance' });
-        open.addEventListener('click', (e) => {
-          e.stopPropagation();
-          focusNode(node);
-          showDump(node);
-        });
         return [
           el('span', { class: 'cell mono', text: `#${first(d, TAG.InstanceNumber) || '?'}` }),
           name,
           el('span', { class: 'cell grow mono muted', text: first(d, TAG.SOPInstanceUID) }),
-          open,
         ];
       }
     }
@@ -899,6 +891,7 @@
     }
     sendButton.disabled = items.length === 0;
     deleteButton.disabled = items.length === 0;
+    updateUrlButton();
   }
 
   sendTarget.addEventListener('input', () => sendTarget.removeAttribute('aria-invalid'));
@@ -1104,6 +1097,74 @@
     renderDetail();
     updateSendBar();
   }
+
+  // ── Create URL ────────────────────────────────────────────────────────────
+  //
+  // The WADO-RS URL of the selected study, series or instance on this
+  // gateway's DICOMweb frontend. A patient has none: WADO-RS starts at studies.
+
+  const urlButton = document.getElementById('url-button');
+  const urlDialog = document.getElementById('url-dialog');
+  const urlWhat = document.getElementById('url-what');
+  const urlText = document.getElementById('url-text');
+  const urlCopy = document.getElementById('url-copy');
+  const urlNote = document.getElementById('url-note');
+  const wado = (() => {
+    try {
+      return JSON.parse(document.querySelector('meta[name="wado"]')?.content || 'null');
+    } catch {
+      return null;
+    }
+  })();
+
+  if (!wado) {
+    urlButton.title = 'This gateway serves no WADO-RS: it has no DICOMweb frontend, or WADO is switched off.';
+  }
+
+  function updateUrlButton() {
+    urlButton.disabled = !wado || !selected || selected.kind === 'patient' || sendItems(selected).length === 0;
+  }
+
+  function wadoUrl(node) {
+    const [item] = sendItems(node);
+    // A frontend on every interface is reached by the name this page was.
+    const host = wado.host ?? (location.hostname.includes(':') ? `[${location.hostname}]` : location.hostname);
+    let path = `${wado.path}/studies/${encodeURIComponent(item.study)}`;
+    if (item.series) path += `/series/${encodeURIComponent(item.series)}`;
+    if (item.instance) path += `/instances/${encodeURIComponent(item.instance)}`;
+    return `${wado.scheme}://${host}:${wado.port}${path}`;
+  }
+
+  urlButton.addEventListener('click', () => {
+    if (urlButton.disabled) return;
+    urlText.value = wadoUrl(selected);
+    urlWhat.textContent = describe(selected);
+    urlNote.textContent = wado.auth
+      ? 'The DICOMweb frontend requires a bearer token (Authorization: Bearer …) for this URL.'
+      : '';
+    urlCopy.textContent = 'Copy';
+    urlDialog.showModal();
+    urlText.select();
+  });
+
+  urlCopy.addEventListener('click', async () => {
+    urlText.select();
+    try {
+      await navigator.clipboard.writeText(urlText.value);
+      urlCopy.textContent = 'Copied';
+    } catch {
+      // No clipboard API (not a secure context): the older command still works.
+      urlCopy.textContent = document.execCommand('copy') ? 'Copied' : 'Press Ctrl+C';
+    }
+  });
+
+  document.getElementById('url-close').addEventListener('click', () => urlDialog.close());
+  urlDialog.addEventListener('click', (e) => {
+    if (e.target === urlDialog) urlDialog.close();
+  });
+  urlDialog.addEventListener('close', () => {
+    if (selected && selected.li) selected.li.focus();
+  });
 
   // ── Wiring ────────────────────────────────────────────────────────────────
 

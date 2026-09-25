@@ -931,16 +931,16 @@ button.primary {
 
 .clients .add { margin-top: 10px; }
 
-/* ── Service switches and C-MOVE destinations ────────────────────────────── */
+/* ── Sub-sections (service switches, archive browser), C-MOVE destinations ─ */
 
-.services,
+.subsection,
 .move-dests {
   margin-top: 18px;
   padding-top: 14px;
   border-top: 1px solid var(--border);
 }
 
-.services h3,
+.subsection h3,
 .move-dests h3 {
   margin: 0 0 4px;
   font-size: 13px;

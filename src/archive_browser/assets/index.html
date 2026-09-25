@@ -7,6 +7,7 @@
 <link rel="stylesheet" href="/assets/browser.css">
 <link rel="icon" href="data:,">
 <meta name="allow-delete" content="{{allow_delete}}">
+<meta name="wado" content="{{wado}}">
 </head>
 <body>
 
@@ -48,6 +49,8 @@
            title="C-STORE to AET@host:port, or STOW-RS to a DICOMweb service root">
     <datalist id="send-targets"></datalist>
     <button type="submit" id="send-button" disabled>Send</button>
+    <button type="button" id="url-button" disabled
+            title="The WADO-RS URL of the selected study, series or instance">Create URL</button>
     <button type="button" id="delete-button" class="danger" disabled hidden
             title="Remove the selected entry from the archive">Delete…</button>
   </form>
@@ -84,6 +87,20 @@
       </thead>
       <tbody id="dump-rows"></tbody>
     </table>
+  </div>
+</dialog>
+
+<dialog class="url-dialog" id="url-dialog" aria-labelledby="url-title">
+  <h2 id="url-title">WADO-RS URL</h2>
+  <p class="url-what" id="url-what"></p>
+  <div class="url-line">
+    <label for="url-text" class="visually-hidden">URL</label>
+    <input id="url-text" type="text" readonly spellcheck="false">
+    <button type="button" id="url-copy">Copy</button>
+  </div>
+  <p class="url-note" id="url-note"></p>
+  <div class="url-actions">
+    <button type="button" id="url-close">Close</button>
   </div>
 </dialog>
 

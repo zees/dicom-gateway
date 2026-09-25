@@ -303,8 +303,8 @@ pub fn render(
             render_field(&mut body, field, read_only, &values);
         }
         body.push_str("</div>");
-        if let Some(services) = &section.services {
-            render_services(&mut body, services, read_only, &values);
+        if let Some(subsection) = &section.subsection {
+            render_subsection(&mut body, subsection, read_only, &values);
         }
         if section.key == AUTH_KEY {
             render_clients(&mut body, draft, read_only);
@@ -504,20 +504,22 @@ fn render_clients(body: &mut String, draft: &ConfigDraft, read_only: bool) {
 /// eight fields, three of them paths with a Browse button, do not fit a line.
 /// Add and Remove work like the client buttons — a whole-form post that
 /// re-renders from the values on screen and writes nothing.
-/// An interface's service switches, as a section of their own below its
-/// fields — laid out like the C-MOVE destinations beneath the DIMSE Frontend.
-fn render_services(
+/// Fields under a heading of their own below a sub-tab's fields — an
+/// interface's service switches, the archive browser — laid out like the
+/// C-MOVE destinations beneath the DIMSE Frontend.
+fn render_subsection(
     body: &mut String,
-    services: &form::Services,
+    subsection: &form::Subsection,
     read_only: bool,
     values: &std::collections::HashMap<String, String>,
 ) {
     let _ = write!(
         body,
-        r#"<div class="services"><h3>Services</h3><p class="note">{note}</p><div class="fields-grid">"#,
-        note = escape(services.note)
+        r#"<div class="subsection"><h3>{title}</h3><p class="note">{note}</p><div class="fields-grid">"#,
+        title = escape(subsection.title),
+        note = escape(subsection.note)
     );
-    for field in &services.fields {
+    for field in &subsection.fields {
         render_field(body, field, read_only, values);
     }
     body.push_str("</div></div>");

@@ -154,7 +154,7 @@ async fn track_http_request(
     response
 }
 
-fn normalize_mount_path(path: &str) -> String {
+pub(crate) fn normalize_mount_path(path: &str) -> String {
     let trimmed = path.trim();
     if trimmed.is_empty() || trimmed == "/" {
         return "/dicomweb".to_string();

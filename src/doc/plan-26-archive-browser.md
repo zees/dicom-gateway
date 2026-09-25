@@ -104,10 +104,21 @@ show, or stored under a differently spelled name, go too; the confirmation
 states the count. A patient without an ID is the studies shown. After a
 delete the node leaves the tree, and so does a parent left without children.
 
+### Create URL
+
+"Create URL", between Send and Delete, is active on a study, series or
+instance and opens a dialog with its WADO-RS URL on this gateway's DICOMweb
+frontend (`{scheme}://{host}:{port}{path}/studies/…`) and a Copy button. The
+page learns the endpoint from a `<meta>` the server fills
+(`archive_browser::wado_link`): scheme from the frontend's TLS, port and mount
+path from `[frontend.dicomweb]`; a frontend bound to every interface is named
+by the host the page was opened with. The button stays disabled on a
+DIMSE-only instance or with WADO switched off, and the dialog notes when
+`[auth]` makes the URL need a bearer token.
+
 ### Instance content
 
-An instance row's "Content" button (or Enter / double-click on it) opens a
-dialog listing every attribute as tag, name, VR, VM, value — the File Meta
+Double-clicking an instance (or Enter on it) opens a dialog listing every attribute as tag, name, VR, VM, value — the File Meta
 group first, sequence items nested below their sequence, with a filter field.
 `GET /api/instances/{sop}/dump` (`src/archive_browser/dump.rs`) reads the
 stored file and names the tags from the standard dictionary. Binary values

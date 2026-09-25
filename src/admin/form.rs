@@ -169,20 +169,21 @@ pub struct Section {
     /// indices. A section with no rule needs no reason.
     pub reason: &'static str,
     pub fields: Vec<Field>,
-    /// The interface's service switches, shown as a section of their own below
-    /// the fields; `None` for everything that is not a DIMSE or DICOMweb interface.
-    pub services: Option<Services>,
+    /// A group of fields shown under a heading of its own below the others:
+    /// an interface's service switches, or the Archive's browser.
+    pub subsection: Option<Subsection>,
 }
 
 impl Section {
     /// Its own fields, then its service switches.
     pub fn all_fields(self) -> impl Iterator<Item = Field> {
-        self.fields.into_iter().chain(self.services.into_iter().flat_map(|s| s.fields))
+        self.fields.into_iter().chain(self.subsection.into_iter().flat_map(|s| s.fields))
     }
 }
 
-/// The service checkboxes of one interface, and what unticking one does.
-pub struct Services {
+/// Fields under a heading of their own inside a sub-tab.
+pub struct Subsection {
+    pub title: &'static str,
     pub note: &'static str,
     pub fields: Vec<Field>,
 }
@@ -386,7 +387,7 @@ pub fn sections(d: &ConfigDraft) -> Vec<Section> {
                 select("frontend.mode", "Mode", FRONTEND_MODES, d.frontend.mode,
                     "\"both\" requires the archive backend"),
             ],
-            services: None,
+            subsection: None,
         },
         Section {
             key: "frontend.dimse",
@@ -412,7 +413,8 @@ pub fn sections(d: &ConfigDraft) -> Vec<Section> {
                 number("scp.cmove_associations", "C-MOVE associations", &d.scp.cmove_associations,
                     "parallel C-STORE associations per C-MOVE; a destination may override it"),
             ],
-            services: Some(Services {
+            subsection: Some(Subsection {
+                title: "Services",
                 note: "Unticked services are not accepted at association negotiation, and are \
                        answered 0122H (SOP Class not supported) if requested anyway.",
                 fields: service_fields(&SCP_SERVICE_FIELDS, &DimseService::ALL,
@@ -435,7 +437,8 @@ pub fn sections(d: &ConfigDraft) -> Vec<Section> {
                     &d.frontend.max_concurrent_requests_per_client,
                     "blank shares the cap between clients; 0 disables it"),
             ],
-            services: Some(Services {
+            subsection: Some(Subsection {
+                title: "Services",
                 note: "Unticked services have no routes: they answer 404, or 405 where another \
                        method shares the path, and are left out of OPTIONS and the capabilities document.",
                 fields: service_fields(&DICOMWEB_FRONTEND_SERVICE_FIELDS,
@@ -466,7 +469,7 @@ pub fn sections(d: &ConfigDraft) -> Vec<Section> {
                 text("fhir.client_id", "Client ID", &d.fhir.client_id, "").when(FHIR_OAUTH),
                 secret("fhir.client_secret", "Client secret", &d.fhir.client_secret, "").when(FHIR_OAUTH),
             ],
-            services: None,
+            subsection: None,
         },
         Section {
             key: "frontend.auth",
@@ -481,7 +484,7 @@ pub fn sections(d: &ConfigDraft) -> Vec<Section> {
                 secret("auth.secret_key", "Signing key", &d.auth.secret_key,
                     "32 bytes of hex; generated on save when blank").when(AUTH_ON),
             ],
-            services: None,
+            subsection: None,
         },
         Section {
             key: "frontend.tls",
@@ -504,7 +507,7 @@ pub fn sections(d: &ConfigDraft) -> Vec<Section> {
                 select("frontend.tls_client_auth_dicomweb", "Client certs (DICOMWeb)",
                     FRONTEND_CLIENT_AUTH_MODES, d.frontend.tls_client_auth_dicomweb, ""),
             ],
-            services: None,
+            subsection: None,
         },
         Section {
             key: "backend.mode",
@@ -516,7 +519,7 @@ pub fn sections(d: &ConfigDraft) -> Vec<Section> {
             fields: vec![
                 select("backend.mode", "Mode", BACKEND_MODES, d.backend.mode, ""),
             ],
-            services: None,
+            subsection: None,
         },
         Section {
             key: "backend.dimse",
@@ -553,7 +556,8 @@ pub fn sections(d: &ConfigDraft) -> Vec<Section> {
                 path("dimse_client.tls_client_cert", "Client certificate", &d.dimse_client.tls_client_cert, "").when(DIMSE_BACKEND_TLS),
                 path("dimse_client.tls_client_key", "Client key", &d.dimse_client.tls_client_key, "").when(DIMSE_BACKEND_TLS),
             ],
-            services: Some(Services {
+            subsection: Some(Subsection {
+                title: "Services",
                 note: "The gateway never asks the PACS for an unticked service; an operation \
                        that needs one fails.",
                 fields: service_fields(&DIMSE_BACKEND_SERVICE_FIELDS, &DimseService::ALL,
@@ -584,7 +588,8 @@ pub fn sections(d: &ConfigDraft) -> Vec<Section> {
                 number("dw_backend.acquire_timeout_secs", "Acquire timeout",
                     &d.dw_backend.acquire_timeout_secs, "seconds"),
             ],
-            services: Some(Services {
+            subsection: Some(Subsection {
+                title: "Services",
                 note: "The gateway never asks the server for an unticked service; an operation \
                        that needs one fails.",
                 fields: service_fields(&DICOMWEB_BACKEND_SERVICE_FIELDS,
@@ -607,13 +612,20 @@ pub fn sections(d: &ConfigDraft) -> Vec<Section> {
                 boolean("archive.changes", "Change feed", d.archive.changes, ""),
                 number("archive.changes_retain", "Change entries kept", &d.archive.changes_retain,
                     "0 keeps them all"),
-                boolean("archive.browser", "Archive browser", d.archive.browser,
-                    "a read-only QIDO-RS search page on its own port — no login: anyone who \
-                     can reach it sees every study"),
-                text("archive.browser_bind_addr", "Browser address", &d.archive.browser_bind_addr,
-                    "address:port").when(ARCHIVE_BROWSER),
             ],
-            services: None,
+            subsection: Some(Subsection {
+                title: "Archive browser",
+                note: "A page on its own port that searches the archive by patient name or ID, \
+                       shows patient → study → series → instance, and can send, delete and \
+                       show the content of what it finds; deleting follows Allow delete \
+                       above. There is no login: anyone who can reach its address can read \
+                       and delete every study, so keep it on loopback.",
+                fields: vec![
+                    boolean("archive.browser", "Serve the browser", d.archive.browser, ""),
+                    text("archive.browser_bind_addr", "Address", &d.archive.browser_bind_addr,
+                        "address:port").when(ARCHIVE_BROWSER),
+                ],
+            }),
         },
         Section {
             key: "logging",
@@ -626,7 +638,7 @@ pub fn sections(d: &ConfigDraft) -> Vec<Section> {
                 select("log.level", "Level", LOG_LEVELS, d.log.level, ""),
                 boolean("log.file", "Write log files", d.log.file, ""),
             ],
-            services: None,
+            subsection: None,
         },
         Section {
             key: "logging.performance",
@@ -642,7 +654,7 @@ pub fn sections(d: &ConfigDraft) -> Vec<Section> {
                 .zip(PERF_OPERATIONS)
                 .map(|(name, op)| boolean(name, op.label, d.performance.is_recorded(op.id), ""))
                 .collect(),
-            services: None,
+            subsection: None,
         },
     ]
 }
