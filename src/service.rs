@@ -181,6 +181,7 @@ fn run_service(_arguments: Vec<OsString>) -> Result<()> {
         observer: crate::observe::observer(&config, &config_path),
     };
     let admin_opts = crate::admin::prepare(&config, &config_path);
+    let archive_browser_opts = crate::archive_browser::prepare(&config);
 
     let rt = tokio::runtime::Runtime::new()?;
     let result = rt.block_on(async move {
@@ -194,6 +195,14 @@ fn run_service(_arguments: Vec<OsString>) -> Result<()> {
         }
         if let Some(opts) = admin_opts {
             crate::admin::spawn(opts, std::sync::Arc::clone(&gateway), stop_rx.clone());
+        }
+        if let Some(opts) = archive_browser_opts {
+            crate::archive_browser::spawn(
+                opts,
+                crate::config::instance_name(&config_path),
+                std::sync::Arc::clone(&gateway),
+                stop_rx.clone(),
+            );
         }
         crate::run_frontend(config, crate::config::base_dir(&config_path), stop_rx, gateway).await
     });
