@@ -411,3 +411,6 @@ button:disabled { opacity: 0.5; cursor: default; border-color: var(--border); }
   font-size: 11px;
   border-bottom: 1px solid var(--border);
 }
+
+button.danger { color: var(--error); }
+button.danger:hover:not(:disabled) { border-color: var(--error); }

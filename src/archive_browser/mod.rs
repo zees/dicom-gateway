@@ -30,6 +30,7 @@
 //! default, and while it is, only requests addressed to a loopback name are
 //! answered, so a web page cannot read the archive by DNS rebinding.
 
+mod delete;
 mod dump;
 mod send;
 
@@ -74,13 +75,19 @@ const MAX_RESULTS: usize = 2000;
 pub struct BrowserOptions {
     addr: SocketAddr,
     send: send::SendSettings,
+    /// `[archive] allow_delete`, which governs the DICOMweb DELETE too.
+    allow_delete: bool,
 }
 
 /// Resolve the listener's options, or `None` when the browser must not run.
 pub fn prepare(config: &Config) -> Option<BrowserOptions> {
     let archive = config.archive_browser()?;
     match archive.browser_socket_addr() {
-        Ok(addr) => Some(BrowserOptions { addr, send: send::SendSettings::from_config(config) }),
+        Ok(addr) => Some(BrowserOptions {
+            addr,
+            send: send::SendSettings::from_config(config),
+            allow_delete: archive.allow_delete,
+        }),
         Err(e) => {
             error!(error = %e, "Archive browser not started");
             None
@@ -94,6 +101,7 @@ struct BrowserState {
     instance: Arc<str>,
     send: Arc<send::SendSettings>,
     jobs: Arc<send::Jobs>,
+    allow_delete: bool,
     /// `Host` values answered while bound to loopback; `None` answers any.
     allowed_hosts: Option<Arc<[String]>>,
 }
@@ -126,6 +134,7 @@ pub fn spawn(
         instance: instance.into(),
         send: Arc::new(opts.send),
         jobs: Arc::default(),
+        allow_delete: opts.allow_delete,
         allowed_hosts,
     };
 
@@ -190,6 +199,7 @@ fn router(state: BrowserState) -> Router {
         .route("/dicomweb/studies/{study}/series", get(search_series))
         .route("/dicomweb/studies/{study}/series/{series}/instances", get(search_instances))
         .route("/api/instances/{sop}/dump", get(dump::get_dump))
+        .route("/api/delete", post(delete::post_delete))
         .route("/api/send", post(send::post_send))
         .route("/api/send/{id}", get(send::get_send))
         .layer(middleware::from_fn_with_state(state.clone(), check_host))
@@ -252,7 +262,24 @@ async fn security_headers(req: Request, next: Next) -> Response {
 // ── Page ──────────────────────────────────────────────────────────────────────
 
 async fn index(State(state): State<BrowserState>) -> Html<String> {
-    Html(include_str!("assets/index.html").replace("{{instance}}", &html_escape(&state.instance)))
+    Html(
+        include_str!("assets/index.html")
+            .replace("{{instance}}", &html_escape(&state.instance))
+            .replace("{{allow_delete}}", if state.allow_delete { "true" } else { "false" }),
+    )
+}
+
+/// Whether a state-changing request comes from this page.
+///
+/// Its JSON body already needs a CORS preflight, which this listener never
+/// answers; a foreign `Origin` is refused as well, in case a browser ever lets
+/// one through.
+fn same_origin(headers: &axum::http::HeaderMap) -> bool {
+    let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
+        return true;
+    };
+    let host = headers.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or_default();
+    origin == format!("http://{host}")
 }
 
 fn html_escape(value: &str) -> String {

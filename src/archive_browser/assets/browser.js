@@ -898,6 +898,7 @@
       sendWhat.replaceChildren('Send ', el('b', { text: describe(selected) }), ' to');
     }
     sendButton.disabled = items.length === 0;
+    deleteButton.disabled = items.length === 0;
   }
 
   sendTarget.addEventListener('input', () => sendTarget.removeAttribute('aria-invalid'));
@@ -987,6 +988,122 @@
   }
 
   renderTargets();
+
+  // ── Delete ────────────────────────────────────────────────────────────────
+  //
+  // Removes the selected entry's files from the archive, as the non-standard
+  // DICOMweb DELETE does, and only where [archive] allow_delete permits it.
+
+  const deleteButton = document.getElementById('delete-button');
+  const allowDelete = document.querySelector('meta[name="allow-delete"]')?.content === 'true';
+  deleteButton.hidden = !allowDelete;
+
+  /**
+   * A patient is every study stored under its ID — not only the ones this
+   * search happened to find by name — so they are asked for afresh. A
+   * patient without an ID, or one whose ID QIDO would read as a pattern, is
+   * the studies shown.
+   */
+  async function patientStudies(node) {
+    const id = first(node.data, TAG.PatientID);
+    if (!id || /[*?\\]/.test(id)) return sendItems(node);
+    const { items } = await qido(request(`${BASE}/studies`, {}, { PatientID: id, limit: '2000' }));
+    return items
+      .filter((obj) => first(obj, TAG.PatientID) === id)
+      .map((obj) => ({ study: first(obj, TAG.StudyInstanceUID) }));
+  }
+
+  deleteButton.addEventListener('click', async () => {
+    const node = selected;
+    if (!node || !allowDelete) return;
+
+    let items;
+    try {
+      items = node.kind === 'patient' ? await patientStudies(node) : sendItems(node);
+    } catch (e) {
+      setStatus(el('span', { class: 'error', text: `Delete not started: ${e.message}` }));
+      return;
+    }
+    if (!items.length) return;
+
+    const what = node.kind === 'patient'
+      ? `patient ${personName(first(node.data, TAG.PatientName))}`
+        + ` (ID ${first(node.data, TAG.PatientID) || 'none'}) — ${plural(items.length, 'study', 'studies')}`
+      : describe(node);
+    if (!window.confirm(`Delete ${what} from the archive?\n\nThe files are removed. This cannot be undone.`)) {
+      return;
+    }
+
+    deleteButton.disabled = true;
+    setStatus(el('span', { class: 'spinner' }), ` Deleting ${what}…`);
+    let answer;
+    try {
+      const res = await fetch('/api/delete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({ items }),
+      });
+      answer = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(answer.error || `${res.status} ${res.statusText}`);
+    } catch (e) {
+      setStatus(el('span', { class: 'error', text: `Delete failed: ${e.message}` }));
+      updateSendBar();
+      return;
+    }
+
+    removeNode(node);
+    const gone = answer.not_found.length
+      ? ` ${plural(answer.not_found.length, 'entry', 'entries')} had already been removed.`
+      : '';
+    setStatus(`Deleted ${what}: ${plural(answer.deleted, 'instance')} removed.${gone}`);
+  });
+
+  /**
+   * Take a deleted node out of the tree. A parent left without children goes
+   * too — the archive holds no empty study or series — unless the server has
+   * more children of it than were loaded. Counts on the way up are dropped
+   * rather than shown wrong.
+   */
+  function removeNode(node) {
+    const parent = node.parent;
+    node.li.remove();
+    if (!parent) {
+      clearSelection();
+      const top = tree.querySelector(':scope > [role="treeitem"]');
+      if (top) {
+        focusNode(nodeOf.get(top));
+      } else {
+        treeEmpty.hidden = false;
+        treeEmpty.textContent = 'Nothing left from this search.';
+      }
+      return;
+    }
+    parent.children = parent.children.filter((c) => c !== node);
+    if (parent.children.length === 0 && !parent.more) {
+      removeNode(parent);
+      return;
+    }
+    for (let n = parent; n; n = n.parent) {
+      for (const kw of ['NumberOfStudyRelatedSeries', 'NumberOfStudyRelatedInstances',
+        'NumberOfSeriesRelatedInstances']) {
+        delete n.data[TAG[kw]];
+      }
+      refreshRow(n);
+    }
+    focusNode(parent);
+  }
+
+  function refreshRow(node) {
+    const row = node.li.querySelector(':scope > .row');
+    const toggle = row.firstChild;
+    row.replaceChildren(toggle, ...cells(node).filter(Boolean));
+  }
+
+  function clearSelection() {
+    selected = null;
+    renderDetail();
+    updateSendBar();
+  }
 
   // ── Wiring ────────────────────────────────────────────────────────────────
 

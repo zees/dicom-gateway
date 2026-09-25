@@ -46,6 +46,7 @@ archive instance has no DICOMweb frontend at all.
 | QIDO core shared (`run_cfind` takes a `&Backend`), `limit`/`offset` + PS3.18 `Warning: 299` when cut | `src/dicomweb/server/qido/{handlers,params}.rs` |
 | Listener, host guard, QIDO routes (result cap 2000), SOP class names | `src/archive_browser/mod.rs` |
 | Send: target parsing, jobs, `POST /api/send`, `GET /api/send/{id}` | `src/archive_browser/send.rs` |
+| Delete on every level | `src/archive_browser/delete.rs` |
 | Instance content (tag, name, VR, VM, value) | `src/archive_browser/dump.rs` |
 | Page | `src/archive_browser/assets/{index.html,browser.js,browser.css}` |
 
@@ -87,6 +88,21 @@ the status line offers to search again. A send reports such scopes as
 - `POST /api/send` needs a JSON body, so a cross-origin page cannot send it
   without a CORS preflight, which this listener never answers. A foreign
   `Origin` is refused as well.
+
+### Delete
+
+A "Delete…" button beside Send removes the selected patient, study, series or
+instance after a confirmation. `POST /api/delete`
+(`src/archive_browser/delete.rs`) calls `Backend::delete`, the same removal as
+the non-standard DICOMweb DELETE, so the change feed records it the same way.
+It is governed by the same `[archive] allow_delete`: when that is off, the
+button is not shown and the endpoint answers 405.
+
+A patient is **every study stored under its Patient ID**: the page re-queries
+`PatientID=<id>` (exact) before confirming, so studies the name search did not
+show, or stored under a differently spelled name, go too; the confirmation
+states the count. A patient without an ID is the studies shown. After a
+delete the node leaves the tree, and so does a parent left without children.
 
 ### Instance content
 

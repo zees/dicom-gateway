@@ -6,6 +6,7 @@
 <title>Archive browser · {{instance}}</title>
 <link rel="stylesheet" href="/assets/browser.css">
 <link rel="icon" href="data:,">
+<meta name="allow-delete" content="{{allow_delete}}">
 </head>
 <body>
 
@@ -47,6 +48,8 @@
            title="C-STORE to AET@host:port, or STOW-RS to a DICOMweb service root">
     <datalist id="send-targets"></datalist>
     <button type="submit" id="send-button" disabled>Send</button>
+    <button type="button" id="delete-button" class="danger" disabled hidden
+            title="Remove the selected entry from the archive">Delete…</button>
   </form>
   <ul class="sends" id="sends" aria-live="polite"></ul>
 </section>

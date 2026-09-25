@@ -33,7 +33,7 @@ use std::{
 use anyhow::{anyhow, bail, Result};
 use axum::{
     extract::{Path, State},
-    http::{header, HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
@@ -43,7 +43,7 @@ use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
 use crate::{
-    backend::{Backend, SendResult},
+    backend::{Backend, InstanceId, SendResult},
     config::{Config, DimseClientConfig, RetrieveMethod},
     dicomweb::client::stow::StowClient,
     perf::OpMeter,
@@ -226,7 +226,23 @@ impl ScopeItem {
         Ok((level, obj))
     }
 
-    fn describe(&self) -> String {
+    /// The same scope as the backend's retrieve and delete take it.
+    pub(super) fn instance_id(&self) -> Result<InstanceId> {
+        let (level, _) = self.scope()?;
+        let text = |v: &Option<String>| v.as_deref().unwrap_or_default().trim().to_string();
+        let study_uid = self.study.trim().to_string();
+        Ok(match level {
+            "IMAGE" => InstanceId::Instance {
+                study_uid,
+                series_uid: text(&self.series),
+                sop_uid: text(&self.instance),
+            },
+            "SERIES" => InstanceId::Series { study_uid, series_uid: text(&self.series) },
+            _ => InstanceId::Study { study_uid },
+        })
+    }
+
+    pub(super) fn describe(&self) -> String {
         match (&self.series, &self.instance) {
             (_, Some(sop)) => format!("instance {sop}"),
             (Some(series), None) => format!("series {series}"),
@@ -320,14 +336,8 @@ pub(super) async fn post_send(
     headers: HeaderMap,
     Json(req): Json<SendRequest>,
 ) -> Response {
-    // The JSON body already needs a CORS preflight, which this listener never
-    // answers; a foreign Origin is refused as well, in case a browser ever
-    // lets one through.
-    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
-        let host = headers.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or_default();
-        if origin != format!("http://{host}") {
-            return (StatusCode::FORBIDDEN, "foreign origin").into_response();
-        }
+    if !super::same_origin(&headers) {
+        return (StatusCode::FORBIDDEN, "foreign origin").into_response();
     }
 
     let target = match parse_target(&req.target) {
