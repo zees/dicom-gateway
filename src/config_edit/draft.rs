@@ -344,6 +344,8 @@ fn set_value(table: &mut Table, key: &str, v: impl Into<toml_edit::Value>) {
 /// Everything an editor holds about one configuration file.
 #[derive(Default)]
 pub struct ConfigDraft {
+    /// Top-level `name`; blank writes no key.
+    pub name: String,
     pub scp: ScpEdit,
     pub frontend: FrontendEdit,
     pub fhir: FhirEdit,
@@ -413,6 +415,8 @@ impl ConfigDraft {
 
     /// Fill this draft from a loaded configuration.
     pub fn from_config(&mut self, cfg: &Config) {
+        self.name = cfg.name.clone().unwrap_or_default();
+
         // SCP (nested under frontend)
         self.scp.ae_title = cfg.frontend.scp.ae_title.clone();
         self.scp.host = cfg.frontend.scp.host.clone();
@@ -678,6 +682,13 @@ impl ConfigDraft {
     pub fn apply(&mut self, doc: &mut DocumentMut) {
         // Remove legacy top-level [scp] if present
         doc.remove("scp");
+
+        // Top-level keys render ahead of every table, which is where TOML
+        // needs `name` to be for it not to land in the table above it.
+        match self.name.trim() {
+            "" => { doc.remove("name"); }
+            name => set_value(doc.as_table_mut(), "name", name),
+        }
 
         // [frontend]
         {
@@ -1169,6 +1180,22 @@ note = "keep me"
         assert_eq!(draft.backend.mode, 0, "archive");
         assert!(draft.archive.accept_any_aet);
         assert_eq!(draft.log.level, 2, "info");
+        assert_eq!(draft.name, "");
+    }
+
+    #[test]
+    fn the_name_is_written_ahead_of_every_table_and_removed_when_blank() {
+        let mut draft = draft_of(SAMPLE);
+        draft.name = "  Department gateway ".into();
+        let text = written(&mut draft, SAMPLE);
+        let name = text.find("name = \"Department gateway\"").expect("name written");
+        assert!(name < text.find('[').unwrap(), "name must precede the first table:\n{text}");
+        assert_eq!(draft_of(&text).name, "Department gateway");
+
+        let mut draft = draft_of(&text);
+        draft.name.clear();
+        let text = written(&mut draft, &text);
+        assert!(!text.contains("Department gateway"), "{text}");
     }
 
     /// The save an operator makes after clearing the field by accident. It has

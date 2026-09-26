@@ -410,6 +410,10 @@ pub struct FhirConfig {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Config {
+    /// A human name for this instance, shown on its web pages next to the
+    /// configuration file name. Top-level, so it has to precede every table.
+    #[serde(default)]
+    pub name: Option<String>,
     #[serde(default)]
     pub frontend: FrontendConfig,
     #[serde(default)]
@@ -1332,6 +1336,21 @@ pub fn instance_name(config_path: &Path) -> String {
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "dicom-gateway".to_string())
+}
+
+impl Config {
+    /// The configured `name`, trimmed; `None` when absent or blank.
+    pub fn display_name(&self) -> Option<String> {
+        self.name.as_deref().map(str::trim).filter(|n| !n.is_empty()).map(str::to_string)
+    }
+}
+
+/// The file name of a config path, as the web pages show it next to `name`.
+pub fn config_file_name(config_path: &Path) -> String {
+    config_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "config.toml".to_string())
 }
 
 /// Rewrite every instance-owned relative path so it is anchored at the config

@@ -212,6 +212,7 @@ pub(super) mod tests {
             gateway,
             opts: Arc::new(AdminOptions {
                 instance: "test".to_string(),
+                name: None,
                 addr: "127.0.0.1:0".parse().unwrap(),
                 scheme: "http",
                 tls: None,

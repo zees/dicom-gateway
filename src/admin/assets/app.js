@@ -168,8 +168,12 @@ function connect() {
 // ── Identity and configuration ──────────────────────────────────────────────
 
 function renderIdentity() {
-  const h = state.hello;
-  document.getElementById('instance').textContent = h.cfg.config_name || h.instance;
+  // The heading is the configured name, rendered by the server; the file name
+  // then moves into the meta line. Without a name the heading is the file.
+  const meta = document.getElementById('identity-meta');
+  if (!meta.dataset.configFile) {
+    document.getElementById('instance').textContent = state.hello.cfg.config_name || state.hello.instance;
+  }
   updateUptime();
 }
 
@@ -177,8 +181,9 @@ function updateUptime() {
   const h = state.hello;
   if (!h) return;
   const uptime = fmtDuration(Date.now() / 1000 - h.started_unix);
-  document.getElementById('identity-meta').textContent =
-    `v${h.version} · pid ${h.pid} · up ${uptime}`;
+  const meta = document.getElementById('identity-meta');
+  const file = meta.dataset.configFile ? `${meta.dataset.configFile} · ` : '';
+  meta.textContent = `${file}v${h.version} · pid ${h.pid} · up ${uptime}`;
 }
 
 /**

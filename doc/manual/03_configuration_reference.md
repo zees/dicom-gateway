@@ -10,6 +10,14 @@ See [Use Cases](use_cases/index.md) for complete per-scenario configuration exam
 
 ---
 
+## Top-level settings
+
+Must appear before the first `[table]` header.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `name` | string | — | Human name for this instance. The admin UI, its login and configuration pages, and the archive browser show it in the page title, in a `<meta name="application-name">` tag, and in the header next to the configuration file name |
+
 ## `[frontend]` — Frontend settings
 
 | Key | Type | Default | Description |

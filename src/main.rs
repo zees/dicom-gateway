@@ -281,7 +281,7 @@ fn main() -> Result<()> {
                 if let Some(opts) = archive_browser_opts {
                     archive_browser::spawn(
                         opts,
-                        config::instance_name(&config_path),
+                        &config_path,
                         Arc::clone(&gateway),
                         stop_rx.clone(),
                     );
@@ -715,10 +715,7 @@ fn build_scp_backend(
 // ── GatewayConfig builder ──────────────────────────────────────────────────────
 
 fn build_gateway_config(config: &config::Config, config_path: &Path) -> GatewayConfig {
-    let config_name = config_path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "config.toml".to_string());
+    let config_name = config::config_file_name(config_path);
     let dimse_scp = match config.frontend.mode {
         FrontendMode::Dimse | FrontendMode::Both => Some(format!(
             "{}@localhost:{}",

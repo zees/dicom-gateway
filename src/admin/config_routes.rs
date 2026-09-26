@@ -99,6 +99,7 @@ pub async fn get_config(
     Html(config_page::render(
         &draft,
         &path.display().to_string(),
+        state.opts.name.as_deref(),
         &csrf,
         &user,
         !state.opts.allow_config_write,
@@ -160,6 +161,7 @@ pub async fn post_config(
         return Html(config_page::render(
             &draft,
             &path_text,
+            state.opts.name.as_deref(),
             &csrf,
             &user,
             false,
@@ -177,6 +179,7 @@ pub async fn post_config(
         return Html(config_page::render(
             &draft,
             &path_text,
+            state.opts.name.as_deref(),
             &csrf,
             &user,
             false,
@@ -324,6 +327,7 @@ fn refuse(state: &AdminState, csrf: &str, user: &str, message: &str) -> Response
         Html(config_page::render(
             &draft,
             &path.display().to_string(),
+            state.opts.name.as_deref(),
             csrf,
             user,
             !state.opts.allow_config_write,

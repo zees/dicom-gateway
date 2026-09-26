@@ -124,17 +124,19 @@ pub enum Group {
     Frontend,
     Backend,
     Logging,
+    General,
 }
 
 impl Group {
     /// In tab-bar order.
-    pub const ALL: [Group; 3] = [Group::Frontend, Group::Backend, Group::Logging];
+    pub const ALL: [Group; 4] = [Group::Frontend, Group::Backend, Group::Logging, Group::General];
 
     pub fn title(self) -> &'static str {
         match self {
             Group::Frontend => "Frontend",
             Group::Backend => "Backend",
             Group::Logging => "Logging",
+            Group::General => "General",
         }
     }
 
@@ -144,6 +146,7 @@ impl Group {
             Group::Frontend => "frontend",
             Group::Backend => "backend",
             Group::Logging => "logging",
+            Group::General => "general",
         }
     }
 }
@@ -656,6 +659,19 @@ pub fn sections(d: &ConfigDraft) -> Vec<Section> {
                 .collect(),
             subsection: None,
         },
+        Section {
+            key: "general",
+            group: Group::General,
+            title: "General",
+            reason: "",
+            when: &[],
+            note: "",
+            fields: vec![
+                text("name", "Name", &d.name,
+                    "Shown on this instance's web pages next to the configuration file name"),
+            ],
+            subsection: None,
+        },
     ]
 }
 
@@ -679,6 +695,7 @@ pub fn apply(d: &mut ConfigDraft, form: &HashMap<String, String>) {
         };
     }
 
+    text_field!("name" => name);
     index_field!("frontend.mode", FRONTEND_MODES => frontend.mode);
     text_field!("scp.ae_title" => scp.ae_title);
     text_field!("scp.host" => scp.host);
@@ -1119,6 +1136,7 @@ mod relevance_tests {
             ["Mode", "DIMSE Backend", "DICOMWeb Backend", "Archive"]
         );
         assert_eq!(of(Group::Logging), ["Logging", "Performance"]);
+        assert_eq!(of(Group::General), ["General"]);
 
         // Grouped, not interleaved: the renderer emits one sub-nav per group by
         // filtering this list, so a stray section would land in the wrong bar.

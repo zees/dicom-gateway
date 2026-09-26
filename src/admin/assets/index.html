@@ -3,7 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>DICOM Gateway</title>
+<title>{{name}} — DICOM Gateway</title>
+<meta name="application-name" content="{{name}}">
 <link rel="stylesheet" href="/assets/style.css">
 <link rel="icon" href="data:,">
 <meta name="csrf-token" content="{{csrf}}">
@@ -13,8 +14,8 @@
 
 <header class="topbar">
   <div class="identity">
-    <h1 id="instance">DICOM Gateway</h1>
-    <span class="meta" id="identity-meta">connecting…</span>
+    <h1 id="instance">{{heading}}</h1>
+    <span class="meta" id="identity-meta" data-config-file="{{config_file}}">connecting…</span>
   </div>
   <div class="status">
     <span class="dot" id="conn-dot"></span>

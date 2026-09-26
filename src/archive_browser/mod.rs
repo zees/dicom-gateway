@@ -79,6 +79,8 @@ pub struct BrowserOptions {
     allow_delete: bool,
     /// Where this instance serves WADO-RS, for the page's "Create URL".
     wado: Option<WadoLink>,
+    /// The configuration's `name`, when it sets one.
+    name: Option<String>,
 }
 
 /// This instance's WADO-RS endpoint, as a URL would name it.
@@ -130,6 +132,7 @@ pub fn prepare(config: &Config) -> Option<BrowserOptions> {
             send: send::SendSettings::from_config(config),
             allow_delete: archive.allow_delete,
             wado: wado_link(config),
+            name: config.display_name(),
         }),
         Err(e) => {
             error!(error = %e, "Archive browser not started");
@@ -141,7 +144,10 @@ pub fn prepare(config: &Config) -> Option<BrowserOptions> {
 #[derive(Clone)]
 struct BrowserState {
     gateway: Arc<GatewayState>,
-    instance: Arc<str>,
+    /// What the page title calls this instance: its `name`, else its instance name.
+    title_name: Arc<str>,
+    /// `name · config.toml`, or just the file name when there is no name.
+    identity: Arc<str>,
     send: Arc<send::SendSettings>,
     jobs: Arc<send::Jobs>,
     allow_delete: bool,
@@ -168,7 +174,7 @@ impl BrowserState {
 /// to serve DICOM because a page could not start.
 pub fn spawn(
     opts: BrowserOptions,
-    instance: String,
+    config_path: &std::path::Path,
     gateway: Arc<GatewayState>,
     stop_rx: watch::Receiver<bool>,
 ) {
@@ -176,7 +182,12 @@ pub fn spawn(
     let allowed_hosts = addr.ip().is_loopback().then(|| loopback_hosts(addr.port()).into());
     let state = BrowserState {
         gateway,
-        instance: instance.into(),
+        title_name: opts.name.clone().unwrap_or_else(|| crate::config::instance_name(config_path)).into(),
+        identity: match &opts.name {
+            Some(name) => format!("{name} · {}", crate::config::config_file_name(config_path)),
+            None => crate::config::config_file_name(config_path),
+        }
+        .into(),
         send: Arc::new(opts.send),
         jobs: Arc::default(),
         allow_delete: opts.allow_delete,
@@ -310,7 +321,8 @@ async fn security_headers(req: Request, next: Next) -> Response {
 async fn index(State(state): State<BrowserState>) -> Html<String> {
     Html(
         include_str!("assets/index.html")
-            .replace("{{instance}}", &html_escape(&state.instance))
+            .replace("{{name}}", &html_escape(&state.title_name))
+            .replace("{{identity}}", &html_escape(&state.identity))
             .replace("{{allow_delete}}", if state.allow_delete { "true" } else { "false" })
             .replace("{{wado}}", &html_escape(&state.wado_json)),
     )

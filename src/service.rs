@@ -199,7 +199,7 @@ fn run_service(_arguments: Vec<OsString>) -> Result<()> {
         if let Some(opts) = archive_browser_opts {
             crate::archive_browser::spawn(
                 opts,
-                crate::config::instance_name(&config_path),
+                &config_path,
                 std::sync::Arc::clone(&gateway),
                 stop_rx.clone(),
             );

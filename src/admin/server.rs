@@ -72,6 +72,8 @@ fn is_public(path: &str) -> bool {
 #[derive(Debug, Clone)]
 pub struct AdminOptions {
     pub instance: String,
+    /// The configuration's `name`, when it sets one.
+    pub name: Option<String>,
     pub addr: SocketAddr,
     /// `"http"` or `"https"` — carried so the listener can log the URL it
     /// actually answers on, rather than an address whose scheme the operator
@@ -109,6 +111,21 @@ impl AdminOptions {
     /// marking them so on plain HTTP would stop the browser returning them.
     fn secure_cookies(&self) -> bool {
         self.scheme == "https"
+    }
+
+    /// What page titles call this instance: its `name`, else its instance name.
+    pub(super) fn title_name(&self) -> &str {
+        self.name.as_deref().unwrap_or(&self.instance)
+    }
+
+    /// What the page headers call this instance: `name · config.toml` when it
+    /// has a name, else just the configuration file name.
+    pub(super) fn identity_label(&self) -> String {
+        let file = crate::config::config_file_name(&self.config_path);
+        match &self.name {
+            Some(name) => format!("{name} · {file}"),
+            None => file,
+        }
     }
 }
 
@@ -443,8 +460,10 @@ struct LoginForm {
 }
 
 /// Render the login page with an optional message in its banner.
-fn login_html(message: &str) -> Html<String> {
-    let page = include_str!("assets/login.html");
+fn login_html(opts: &AdminOptions, message: &str) -> Html<String> {
+    let page = include_str!("assets/login.html")
+        .replace("{{name}}", &attr_escape(opts.title_name()))
+        .replace("{{identity}}", &attr_escape(&opts.identity_label()));
     let banner = if message.is_empty() {
         String::new()
     } else {
@@ -470,7 +489,7 @@ async fn login_page(State(state): State<AdminState>, headers: HeaderMap) -> Resp
         return Redirect::to("/").into_response();
     }
 
-    login_html("").into_response()
+    login_html(&state.opts, "").into_response()
 }
 
 async fn login_submit(
@@ -489,7 +508,7 @@ async fn login_submit(
         return (
             StatusCode::TOO_MANY_REQUESTS,
             [(header::RETRY_AFTER, wait.as_secs().max(1).to_string())],
-            login_html("Too many failed attempts. Try again later."),
+            login_html(&state.opts, "Too many failed attempts. Try again later."),
         )
             .into_response();
     }
@@ -499,7 +518,7 @@ async fn login_submit(
         warn!(peer = %ip, user = %form.username.trim(), "Admin login failed");
         return (
             StatusCode::UNAUTHORIZED,
-            login_html("Wrong user name or password."),
+            login_html(&state.opts, "Wrong user name or password."),
         )
             .into_response();
     }
@@ -554,10 +573,15 @@ async fn index(State(state): State<AdminState>, req: Request) -> Html<String> {
         Some(session) => (session.csrf.as_str(), session.user.as_str()),
         None => (state.open_csrf.as_str(), ""),
     };
+    let opts = &state.opts;
+    let file = crate::config::config_file_name(&opts.config_path);
     Html(
         include_str!("assets/index.html")
             .replace("{{csrf}}", &attr_escape(csrf))
-            .replace("{{user}}", &attr_escape(user)),
+            .replace("{{user}}", &attr_escape(user))
+            .replace("{{name}}", &attr_escape(opts.title_name()))
+            .replace("{{heading}}", &attr_escape(opts.name.as_deref().unwrap_or(&file)))
+            .replace("{{config_file}}", &attr_escape(if opts.name.is_some() { &file } else { "" })),
     )
 }
 

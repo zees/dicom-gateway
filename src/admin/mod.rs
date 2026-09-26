@@ -75,6 +75,7 @@ pub fn prepare(config: &Config, config_path: &Path) -> Option<AdminOptions> {
 
     Some(AdminOptions {
         instance: crate::config::instance_name(config_path),
+        name: config.display_name(),
         addr,
         scheme: config.admin.scheme(),
         tls,

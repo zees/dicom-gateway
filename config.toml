@@ -1,3 +1,6 @@
+# Name of this instance, shown on its web pages next to the file name.
+#name = "Test archive"
+
 [frontend]
 mode = "both"
 #mode = "dicom_web"

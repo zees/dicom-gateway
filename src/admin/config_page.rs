@@ -74,6 +74,8 @@ pub struct Banner {
 pub fn render(
     draft: &ConfigDraft,
     config_path: &str,
+    // The configuration's `name`, shown ahead of the path when it has one.
+    name: Option<&str>,
     csrf: &str,
     user: &str,
     read_only: bool,
@@ -89,13 +91,14 @@ pub fn render(
         r#"<header class="topbar">
   <div class="identity">
     <h1>Configuration</h1>
-    <span class="meta">{path}</span>
+    <span class="meta">{named}{path}</span>
   </div>
   <div class="status">
     <a href="/" class="link">← Dashboard</a>{signout}
   </div>
 </header>
 <main>"#,
+        named = name.map(|n| format!("{} · ", escape(n))).unwrap_or_default(),
         path = escape(config_path),
         signout = if user.is_empty() {
             String::new()
@@ -348,7 +351,8 @@ pub fn render(
     </div></div>"#);
     body.push_str(r#"<script src="/assets/config.js"></script>"#);
 
-    page(&body)
+    let instance = crate::config::instance_name(std::path::Path::new(config_path));
+    page(&body, name.unwrap_or(&instance))
 }
 
 fn render_field(
@@ -652,14 +656,16 @@ fn render_lists(body: &mut String, draft: &ConfigDraft, active: &str) {
     );
 }
 
-fn page(body: &str) -> String {
+fn page(body: &str, title_name: &str) -> String {
+    let title_name = escape(title_name);
     format!(
         r#"<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Configuration — DICOM Gateway</title>
+<title>Configuration — {title_name} — DICOM Gateway</title>
+<meta name="application-name" content="{title_name}">
 <link rel="stylesheet" href="/assets/style.css">
 <link rel="icon" href="data:,">
 </head>
@@ -676,7 +682,7 @@ mod tests {
     use super::*;
 
     fn page(draft: &ConfigDraft, active: Option<&str>) -> String {
-        render(draft, "/etc/gw/config.toml", "csrf", "ops", false, None, &[], active)
+        render(draft, "/etc/gw/config.toml", None, "csrf", "ops", false, None, &[], active)
     }
 
     /// Every key this module dispatches on has to name a real section.
