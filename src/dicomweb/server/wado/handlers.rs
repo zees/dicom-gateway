@@ -82,7 +82,7 @@ async fn retrieve_response(
     meter: OpMeter,
 ) -> Response {
     meter.scope_id(&id);
-    let mut rx = match meter.backend(state.backend.retrieve(&id, token, &crate::backend::RetrieveOptions::default())).await {
+    let mut rx = match meter.backend(state.backend.retrieve(&id, token, &crate::backend::RetrieveOptions { from_cache: true, ..Default::default() })).await {
         Ok(rx) => rx,
         Err(e) => {
             error!(error = %e, "WADO-RS retrieve failed");

@@ -15,12 +15,28 @@ The Studies Web Service (QIDO-RS, WADO-RS, STOW-RS) is implemented in both the U
 | Media Type | User Agent (client) | Origin Server (server) |
 |-----------|--------------------|-----------------------|
 | `application/dicom` | Sent (STOW-RS request parts) | Accepted (STOW-RS request parts); returned (WADO-RS response parts) |
-| `application/dicom+json` | Requested (QIDO-RS Accept header) | Returned (QIDO-RS responses) |
+| `application/dicom+json` | Requested (QIDO-RS Accept header, WADO-RS metadata) | Returned (QIDO-RS, WADO-RS metadata, STOW-RS responses); accepted (JSON STOW-RS parts) |
 | `multipart/related; type="application/dicom"` | Parsed (WADO-RS responses) | Returned (WADO-RS responses) |
+| `multipart/related; type="application/dicom+json"` | — | Accepted (JSON STOW-RS requests) |
+| `application/dicom+xml` | — | Not supported: 406 for `Accept`, 415 for a STOW-RS `Content-Type` |
 
 #### 5.3.2.1.2 DICOM Bulk Data Media Type
 
-Not implemented.
+Bulk data and frames are sent **as stored**; the gateway does not transcode.
+
+| Media Type | Origin Server |
+|-----------|---------------|
+| `application/octet-stream` | Native (uncompressed) bulk data and frames, labelled `transfer-syntax=1.2.840.10008.1.2.1`. Also compressed frames, when the `Accept` range carries `transfer-syntax=*` or the stored UID |
+| `image/jpeg` | JPEG Baseline, Extended and Lossless frames |
+| `image/jls` | JPEG-LS frames |
+| `image/jp2`, `image/jpx` | JPEG 2000 frames |
+| `image/jphc` | HTJ2K frames |
+| `image/dicom-rle` | RLE Lossless frames |
+| `video/mpeg`, `video/mp4` | MPEG-2 and MPEG-4 / HEVC pixel data |
+
+Each part's `Content-Type` carries `transfer-syntax=<uid>`. The default (no `Accept`, or `application/octet-stream` without `transfer-syntax`) means Explicit VR Little Endian; compressed data asked for that way is answered **406 Not Acceptable**, the body naming the stored transfer syntax. `*/*` receives the data as stored.
+
+Received in a JSON STOW-RS, native bulk data is `application/octet-stream`; compressed pixel data is one part per frame in its compressed media type, the transfer syntax taken from the part's `transfer-syntax` parameter, else the default of the media type.
 
 #### 5.3.2.1.3 Supported Rendered Media Types
 
@@ -60,7 +76,24 @@ The gateway exposes the following WADO-RS endpoints under the configured base pa
 | 204 No Content | No instances found for the requested scope |
 | 500 Internal Server Error | Backend retrieve failure |
 
-**Limitations:** Transfer syntax negotiation via the `Accept` header is not implemented. Metadata-only (`/metadata`), bulk data, and frame-level retrieval are not implemented.
+**Metadata, bulk data and frames** (PS3.18 §10.4), what browser viewers such as OHIF load:
+
+| Resource | HTTP Method | URL Pattern |
+|----------|-------------|-------------|
+| Study metadata | GET | `{path}/studies/{study}/metadata` |
+| Series metadata | GET | `{path}/studies/{study}/series/{series}/metadata` |
+| Instance metadata | GET | `{path}/studies/{study}/series/{series}/instances/{sop}/metadata` |
+| Bulk data | GET | `{path}/studies/{study}/series/{series}/instances/{sop}/bulkdata/{tag path}` |
+| Frames | GET | `{path}/studies/{study}/series/{series}/instances/{sop}/frames/{list}` |
+
+- `/metadata` returns `application/dicom+json`: a JSON array, one dataset per instance. Pixel data, float pixel data and every binary (OB, OD, OF, OL, OV, OW, UN) value longer than 1 KiB, at any depth, is a `BulkDataURI`; shorter binary values are `InlineBinary`. DS and IS are JSON numbers, so a value's formatting is not kept (`"1.50"` is `1.5`). Specific Character Set is sent as `ISO_IR 192`, since every JSON string is UTF-8. The array is streamed: once the first instance has been sent, a failure truncates the body without its closing `]`, so the client sees invalid JSON rather than a short array.
+- `BulkDataURI`s are absolute. Their base is `[frontend.dicomweb] public_url` when set, otherwise the listener's scheme, the request's `Host` and the mount path. A `Host` that is not `host[:port]` is answered 400.
+- The tag path of a bulk data URI is `7FE00010` at top level and `00540016/0/00181072` inside a sequence item (tag / item index / tag). A path that does not parse is 400, one that names no bulk value 404.
+- The frame list is comma-separated and 1-based: frame `0` is 400, a frame beyond NumberOfFrames 404. Native frames are sliced from the pixel data (Rows × Columns × SamplesPerPixel × BitsAllocated / 8 each); encapsulated frames are found through the Extended Offset Table, the Basic Offset Table, one fragment per frame, or — for a single frame — all fragments, in that order.
+- The bulk data of encapsulated pixel data is its frames, one part each.
+- Responses are `multipart/related`, one part per value or frame. A client asking for the single-part type itself (`Accept: application/octet-stream`) receives the bare value, as long as it is one part.
+
+Through a **DIMSE backend**, `/metadata` retrieves the whole scope by C-GET into a short-lived cache (`[dimse_client] retrieve_cache`), from which the bulk data and frame requests that follow are served, as is a WADO-RS retrieve of a scope `/metadata` retrieved completely. An entry is served only to requests with the same bearer token as the one that filled it. Without the cache these resources answer 501. Through the local archive, they are read from the stored file.
 
 ### 5.3.2.3 Store Transaction (STOW-RS)
 
@@ -83,6 +116,10 @@ The gateway accepts `POST {path}/studies` requests.
 
 Each part must be a complete DICOM Part 10 file (with File Meta Information). SOPClassUID, SOPInstanceUID, StudyInstanceUID, and SeriesInstanceUID are extracted from each file before forwarding to the backend.
 
+**JSON request:** `Content-Type: multipart/related; type="application/dicom+json"; boundary=<boundary>`
+
+JSON parts (`application/dicom+json`) each hold an array of datasets, or one dataset; the other parts are bulk data, named by `Content-Location` and matched to the datasets' `BulkDataURI`s (absolute, or relative to the request URL). An instance is converted to Part 10 as soon as all its bulk data has arrived, and stored like any other: Explicit VR Little Endian, or the transfer syntax of its compressed pixel data, encapsulated with an empty Basic Offset Table and one fragment per frame; Specific Character Set `ISO_IR 192`. An instance without SOP Class or SOP Instance UID, with bulk data missing, or whose native pixel data does not match Rows × Columns × … fails alone, with Failure Reason `C000`. Bulk data waiting for its dataset is limited to 1 GiB per request. Any other part type is answered **415**.
+
 **Response:**
 
 | HTTP Status | Condition |
@@ -92,7 +129,13 @@ Each part must be a complete DICOM Part 10 file (with File Meta Information). SO
 | 400 Bad Request | No parseable instances in request body, or missing boundary |
 | 409 Conflict | All instances failed to store |
 
-Response body: `application/json` object `{"succeeded": [...UIDs...], "failed": [...UIDs...]}`.
+Response body (PS3.18 §10.5.3), `application/dicom+json`:
+
+- (0008,1190) Retrieve URL of the study, when every stored instance is in one study;
+- (0008,1199) Referenced SOP Sequence: SOP Class UID, SOP Instance UID and Retrieve URL of each stored instance;
+- (0008,1198) Failed SOP Sequence: SOP Class UID, SOP Instance UID and (0008,1197) Failure Reason — `C000` for data that cannot be processed, `0110` for a backend failure, `A700` for a backend out of resources.
+
+Retrieve URLs are built like `BulkDataURI`s, and left out when the request's `Host` is unusable.
 
 **Limitations:** The `POST /studies/{studyInstanceUID}` variant is not implemented. XML media type (`application/dicom+xml`) is not accepted.
 

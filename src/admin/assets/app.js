@@ -1324,6 +1324,7 @@ function renderPerf() {
   // the associations that carried one any shorter.
   renderAssocSummary(report.assoc_summary[windowKey], report.out_assoc_summary[windowKey], shown('dimse'));
   renderRequestSummary(report.request_summary || [], windowKey);
+  renderRetrieveCache(report.retrieve_cache);
 
   const ops = perf.ops.filter(kindShown);
   renderPerfChart(ops);
@@ -1543,6 +1544,19 @@ function renderAssocSummary(inbound, outbound, dimseShown) {
  * The DICOMweb backend's requests by kind. Shown once any were recorded; the
  * protocol and operation filters do not apply — it is the backend's view.
  */
+/** The DIMSE backend's WADO-RS retrieve cache, when it has one. */
+function renderRetrieveCache(cache) {
+  const line = document.getElementById('perf-cache');
+  line.hidden = !cache;
+  if (!cache) return;
+  const asked = cache.hits + cache.misses;
+  line.textContent = `Retrieve cache: ${cache.instances} instance${cache.instances === 1 ? '' : 's'}, `
+    + `${fmtBytes(cache.bytes)} of ${fmtBytes(cache.max_bytes)}; `
+    + `${cache.hits} hit${cache.hits === 1 ? '' : 's'}, ${cache.misses} miss${cache.misses === 1 ? '' : 'es'}`
+    + (asked ? ` (${Math.round((100 * cache.hits) / asked)}% served from the cache)` : '')
+    + ' since start.';
+}
+
 function renderRequestSummary(summary, windowKey) {
   document.getElementById('perf-requests').hidden = !summary.length;
   if (!summary.length) return;

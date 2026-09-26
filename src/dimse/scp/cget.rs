@@ -30,7 +30,8 @@ use crate::perf::OpMeter;
 use crate::tui::GatewayState;
 use crate::tui::state::{TransferEntry, TransferProtocol};
 
-use super::mapping::{cget_uids, query_level};
+use super::mapping::{cget_uids, query_level, split_uid_list};
+use dicom_object::InMemDicomObject;
 use super::pdu::{
     decode_dataset, extract_transfer_uids, transcode_dataset,
     find_presentation_context, receive_cstore_rsp,
@@ -59,111 +60,105 @@ where
     let level = query_level(&identifier).unwrap_or_else(|| "STUDY".to_string());
     info!(msg_id = cmd.message_id, level = %level, "Processing C-GET-RQ");
 
-    let (study_uid, series_uid, sop_uid) = cget_uids(&identifier);
-    let study_uid = study_uid.ok_or_else(|| anyhow!("C-GET-RQ missing StudyInstanceUID"))?;
-
-    let id = match level.as_str() {
-        "SERIES" => InstanceId::Series {
-            study_uid,
-            series_uid: series_uid.ok_or_else(|| anyhow!("C-GET SERIES missing SeriesInstanceUID"))?,
-        },
-        "IMAGE" => InstanceId::Instance {
-            study_uid,
-            series_uid: series_uid.ok_or_else(|| anyhow!("C-GET IMAGE missing SeriesInstanceUID"))?,
-            sop_uid: sop_uid.ok_or_else(|| anyhow!("C-GET IMAGE missing SOPInstanceUID"))?,
-        },
-        other => {
-            if other != "STUDY" && other != "PATIENT" {
-                tracing::warn!(level = other, "Unknown QR level for C-GET; defaulting to STUDY");
-            }
-            InstanceId::Study { study_uid }
-        }
-    };
-
-    meter.scope_id(&id);
+    // A list of UIDs is one scope per UID, retrieved one after another into
+    // the same sub-operation counts.
+    let ids = split_uid_list(&identifier, &level)
+        .iter()
+        .map(|one| cget_scope(one, &level))
+        .collect::<Result<Vec<_>>>()?;
+    meter.scope_id(&match ids.as_slice() {
+        [InstanceId::Instance { study_uid, series_uid, .. }, _, ..] =>
+            InstanceId::Series { study_uid: study_uid.clone(), series_uid: series_uid.clone() },
+        [InstanceId::Series { study_uid, .. }, _, ..] => InstanceId::Study { study_uid: study_uid.clone() },
+        [first, ..] => first.clone(),
+        [] => unreachable!("split_uid_list returns at least the identifier"),
+    });
     // What the requester can receive is what its association accepted; a
     // DIMSE backend proposes exactly that to the PACS.
-    let options = RetrieveOptions { storage_classes: Some(requester_storage_classes(assoc)) };
-    let mut rx = meter.backend(backend.retrieve(&id, token, &options)).await
-        .map_err(|e| anyhow!("C-GET backend retrieve error: {e}"))?;
+    let options = RetrieveOptions { storage_classes: Some(requester_storage_classes(assoc)), ..Default::default() };
 
     let mut completed: u16 = 0;
     let mut failed: u16 = 0;
     let mut warnings: u16 = 0;
     let mut next_msg_id: u16 = cmd.message_id.wrapping_add(1);
 
-    while let Some(result) = meter.backend(rx.recv()).await {
-        let instance = match result {
-            Ok(i) => i,
-            Err(e) => {
-                error!(error = %e, "C-GET retrieve error");
-                failed = failed.saturating_add(crate::error::GatewayError::failed_instances(&e));
+    for id in &ids {
+        let mut rx = meter.backend(backend.retrieve(id, token, &options)).await
+            .map_err(|e| anyhow!("C-GET backend retrieve error: {e}"))?;
+
+        while let Some(result) = meter.backend(rx.recv()).await {
+            let instance = match result {
+                Ok(i) => i,
+                Err(e) => {
+                    error!(error = %e, "C-GET retrieve error");
+                    failed = failed.saturating_add(crate::error::GatewayError::failed_instances(&e));
+                    continue;
+                }
+            };
+            let InstanceData { sop_class_uid, sop_instance_uid, transfer_syntax, payload } = instance;
+            if find_presentation_context(assoc, &sop_class_uid).is_none() {
+                error!(sop_class = %sop_class_uid, sop_instance = %sop_instance_uid,
+                       "No presentation context for SOP class {}; the requester did not propose it", sop_class_uid);
+                gateway.sop_classes.record_not_offered(dest_aet, &sop_class_uid);
+                failed = failed.saturating_add(1);
+                let rsp = build_cget_rsp_command(
+                    &cmd.affected_sop_class, cmd.message_id, STATUS_PENDING,
+                    0, completed, failed, warnings,
+                );
+                tokio::task::block_in_place(|| meter.delivery(|| send_command(assoc, ctx_id, rsp)))?;
                 continue;
             }
-        };
-        let InstanceData { sop_class_uid, sop_instance_uid, transfer_syntax, payload } = instance;
-        if find_presentation_context(assoc, &sop_class_uid).is_none() {
-            error!(sop_class = %sop_class_uid, sop_instance = %sop_instance_uid,
-                   "No presentation context for SOP class {}; the requester did not propose it", sop_class_uid);
-            gateway.sop_classes.record_not_offered(dest_aet, &sop_class_uid);
-            failed = failed.saturating_add(1);
+            let (study_uid, series_uid) = match &payload {
+                crate::backend::Payload::Memory(bytes) => extract_transfer_uids(bytes, &transfer_syntax),
+                // Peeking at a file-backed dataset reads from disk.
+                crate::backend::Payload::File(_) => tokio::task::block_in_place(|| {
+                    payload
+                        .head(super::pdu::TRANSFER_UID_PROBE)
+                        .map(|head| extract_transfer_uids(&head, &transfer_syntax))
+                        .unwrap_or_default()
+                }),
+            };
+            let size = payload.len();
+            match tokio::task::block_in_place(|| {
+                do_cstore_subop_raw(
+                    assoc,
+                    &sop_class_uid,
+                    &sop_instance_uid,
+                    payload,
+                    &transfer_syntax,
+                    &mut next_msg_id,
+                    meter,
+                )
+            }) {
+                Ok(status) => {
+                    update_counters(status, &mut completed, &mut failed, &mut warnings);
+                    if status == 0x0000 || status & 0xF000 == 0xB000 {
+                        meter.instance(&sop_class_uid, &sop_instance_uid);
+                        meter.bytes(size);
+                        meter.first();
+                        gateway.push_outgoing(TransferEntry {
+                            seq: 0, // numbered on push
+                            sop_instance_uid,
+                            sop_class_uid,
+                            study_instance_uid: study_uid,
+                            series_instance_uid: series_uid,
+                            peer_aet: dest_aet.to_string(),
+                            peer_addr: dest_addr.to_string(),
+                            incoming: false,
+                            protocol: TransferProtocol::Dimse,
+                            time: std::time::SystemTime::now(),
+                        });
+                    }
+                }
+                Err(e) => { error!(error = %e, "C-STORE sub-op failed"); failed += 1; }
+            }
+
             let rsp = build_cget_rsp_command(
                 &cmd.affected_sop_class, cmd.message_id, STATUS_PENDING,
                 0, completed, failed, warnings,
             );
             tokio::task::block_in_place(|| meter.delivery(|| send_command(assoc, ctx_id, rsp)))?;
-            continue;
         }
-        let (study_uid, series_uid) = match &payload {
-            crate::backend::Payload::Memory(bytes) => extract_transfer_uids(bytes, &transfer_syntax),
-            // Peeking at a file-backed dataset reads from disk.
-            crate::backend::Payload::File(_) => tokio::task::block_in_place(|| {
-                payload
-                    .head(super::pdu::TRANSFER_UID_PROBE)
-                    .map(|head| extract_transfer_uids(&head, &transfer_syntax))
-                    .unwrap_or_default()
-            }),
-        };
-        let size = payload.len();
-        match tokio::task::block_in_place(|| {
-            do_cstore_subop_raw(
-                assoc,
-                &sop_class_uid,
-                &sop_instance_uid,
-                payload,
-                &transfer_syntax,
-                &mut next_msg_id,
-                meter,
-            )
-        }) {
-            Ok(status) => {
-                update_counters(status, &mut completed, &mut failed, &mut warnings);
-                if status == 0x0000 || status & 0xF000 == 0xB000 {
-                    meter.instance(&sop_class_uid, &sop_instance_uid);
-                    meter.bytes(size);
-                    meter.first();
-                    gateway.push_outgoing(TransferEntry {
-                        seq: 0, // numbered on push
-                        sop_instance_uid,
-                        sop_class_uid,
-                        study_instance_uid: study_uid,
-                        series_instance_uid: series_uid,
-                        peer_aet: dest_aet.to_string(),
-                        peer_addr: dest_addr.to_string(),
-                        incoming: false,
-                        protocol: TransferProtocol::Dimse,
-                        time: std::time::SystemTime::now(),
-                    });
-                }
-            }
-            Err(e) => { error!(error = %e, "C-STORE sub-op failed"); failed += 1; }
-        }
-
-        let rsp = build_cget_rsp_command(
-            &cmd.affected_sop_class, cmd.message_id, STATUS_PENDING,
-            0, completed, failed, warnings,
-        );
-        tokio::task::block_in_place(|| meter.delivery(|| send_command(assoc, ctx_id, rsp)))?;
     }
 
     let final_status = if failed == 0 && warnings == 0 {
@@ -181,6 +176,29 @@ where
     );
     tokio::task::block_in_place(|| meter.delivery(|| send_command(assoc, ctx_id, rsp)))?;
     Ok(final_status)
+}
+
+/// The retrieve scope one C-GET identifier names at `level`.
+fn cget_scope(identifier: &InMemDicomObject, level: &str) -> Result<InstanceId> {
+    let (study_uid, series_uid, sop_uid) = cget_uids(identifier);
+    let study_uid = study_uid.ok_or_else(|| anyhow!("C-GET-RQ missing StudyInstanceUID"))?;
+    Ok(match level {
+        "SERIES" => InstanceId::Series {
+            study_uid,
+            series_uid: series_uid.ok_or_else(|| anyhow!("C-GET SERIES missing SeriesInstanceUID"))?,
+        },
+        "IMAGE" => InstanceId::Instance {
+            study_uid,
+            series_uid: series_uid.ok_or_else(|| anyhow!("C-GET IMAGE missing SeriesInstanceUID"))?,
+            sop_uid: sop_uid.ok_or_else(|| anyhow!("C-GET IMAGE missing SOPInstanceUID"))?,
+        },
+        other => {
+            if other != "STUDY" && other != "PATIENT" {
+                tracing::warn!(level = other, "Unknown QR level for C-GET; defaulting to STUDY");
+            }
+            InstanceId::Study { study_uid }
+        }
+    })
 }
 
 /// Storage classes the requester accepted contexts for: everything accepted

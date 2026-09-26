@@ -188,38 +188,19 @@ fn headers_dto(headers: &[(&'static str, String)]) -> Vec<HeaderDto> {
 }
 
 /// An `Accept` or `Content-Type` value as media ranges with the parameters
-/// DICOMweb negotiates on. Quoted commas are not expected in either.
+/// DICOMweb negotiates on.
 fn media_ranges(value: &str) -> Vec<MediaRangeDto> {
-    value
-        .split(',')
-        .filter_map(|range| {
-            let mut parts = range.split(';');
-            let media_type = parts.next()?.trim();
-            if media_type.is_empty() {
-                return None;
+    crate::dicomweb::media::media_ranges(value)
+        .into_iter()
+        .map(|r| {
+            let name = r.transfer_syntax.as_deref().map(transfer_syntax_name).unwrap_or_default();
+            MediaRangeDto {
+                media_type: r.media_type,
+                part_type: r.part_type,
+                transfer_syntax_name: (!name.is_empty()).then_some(name),
+                transfer_syntax: r.transfer_syntax,
+                q: r.q,
             }
-            let mut dto = MediaRangeDto {
-                media_type: media_type.to_string(),
-                part_type: None,
-                transfer_syntax: None,
-                transfer_syntax_name: None,
-                q: None,
-            };
-            for param in parts {
-                let Some((key, val)) = param.split_once('=') else { continue };
-                let val = val.trim().trim_matches('"').to_string();
-                match key.trim().to_ascii_lowercase().as_str() {
-                    "type" => dto.part_type = Some(val),
-                    "transfer-syntax" => {
-                        let name = transfer_syntax_name(&val);
-                        dto.transfer_syntax_name = (!name.is_empty()).then_some(name);
-                        dto.transfer_syntax = Some(val);
-                    }
-                    "q" => dto.q = Some(val),
-                    _ => {}
-                }
-            }
-            Some(dto)
         })
         .collect()
 }

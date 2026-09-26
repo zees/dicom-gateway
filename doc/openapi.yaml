@@ -215,12 +215,16 @@ paths:
             schema:
               type: object
               description: >
-                Multipart body where each part is a DICOM file.
-                The Content-Type header must include
-                `type="application/dicom"` and a `boundary` parameter.
+                Multipart body. With `type="application/dicom"` each part is
+                a DICOM Part 10 file. With `type="application/dicom+json"`
+                the JSON parts (`application/dicom+json`) hold arrays of
+                datasets and the other parts are their bulk data, named by
+                `Content-Location` and matched to the datasets'
+                `BulkDataURI`s; each instance is converted to Part 10 before
+                it is stored. Any other `type` is answered 415.
             encoding:
               part:
-                contentType: application/dicom
+                contentType: application/dicom, application/dicom+json, application/octet-stream
       responses:
         "200":
           description: All instances stored successfully
@@ -244,6 +248,8 @@ paths:
             application/dicom+json:
               schema:
                 $ref: "#/components/schemas/StowResponse"
+        "415":
+          description: The multipart `type` is neither application/dicom nor application/dicom+json
         "500":
           $ref: "#/components/responses/InternalServerError"
 
@@ -522,6 +528,140 @@ paths:
           description: Deletion disabled or unsupported by the backend
         "500":
           $ref: "#/components/responses/InternalServerError"
+
+  /studies/{studyInstanceUID}/metadata:
+    get:
+      summary: Metadata of every instance in a study
+      tags: [WADO-RS]
+      parameters:
+        - $ref: "#/components/parameters/StudyInstanceUIDPath"
+      responses:
+        "200":
+          $ref: "#/components/responses/Metadata"
+        "204":
+          description: No instances in scope
+        "406":
+          description: The Accept header admits no JSON
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+
+  /studies/{studyInstanceUID}/series/{seriesInstanceUID}/metadata:
+    get:
+      summary: Metadata of every instance in a series
+      tags: [WADO-RS]
+      parameters:
+        - $ref: "#/components/parameters/StudyInstanceUIDPath"
+        - $ref: "#/components/parameters/SeriesInstanceUIDPath"
+      responses:
+        "200":
+          $ref: "#/components/responses/Metadata"
+        "204":
+          description: No instances in scope
+        "406":
+          description: The Accept header admits no JSON
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+
+  /studies/{studyInstanceUID}/series/{seriesInstanceUID}/instances/{sopInstanceUID}/metadata:
+    get:
+      summary: Metadata of one instance
+      tags: [WADO-RS]
+      parameters:
+        - $ref: "#/components/parameters/StudyInstanceUIDPath"
+        - $ref: "#/components/parameters/SeriesInstanceUIDPath"
+        - $ref: "#/components/parameters/SOPInstanceUIDPath"
+      responses:
+        "200":
+          $ref: "#/components/responses/Metadata"
+        "204":
+          description: No such instance
+        "406":
+          description: The Accept header admits no JSON
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+
+  /studies/{studyInstanceUID}/series/{seriesInstanceUID}/instances/{sopInstanceUID}/bulkdata/{tagPath}:
+    get:
+      summary: One bulk data value of an instance
+      description: >
+        The target of a `BulkDataURI` from `/metadata`. Encapsulated pixel
+        data is returned as its frames, one part each.
+      tags: [WADO-RS]
+      parameters:
+        - $ref: "#/components/parameters/StudyInstanceUIDPath"
+        - $ref: "#/components/parameters/SeriesInstanceUIDPath"
+        - $ref: "#/components/parameters/SOPInstanceUIDPath"
+        - name: tagPath
+          in: path
+          required: true
+          description: >
+            `7FE00010` at top level; `00540016/0/00181072` inside a sequence
+            item (tag / item index / tag).
+          schema:
+            type: string
+      responses:
+        "200":
+          $ref: "#/components/responses/BulkData"
+        "400":
+          description: Not a tag path
+        "404":
+          description: No such instance, or no bulk data at that path
+        "406":
+          $ref: "#/components/responses/BulkNotAcceptable"
+        "501":
+          description: Through a DIMSE backend without `[dimse_client] retrieve_cache`
+
+  /studies/{studyInstanceUID}/series/{seriesInstanceUID}/instances/{sopInstanceUID}/frames/{frameList}:
+    get:
+      summary: Frames of an instance's pixel data, as stored
+      tags: [WADO-RS]
+      parameters:
+        - $ref: "#/components/parameters/StudyInstanceUIDPath"
+        - $ref: "#/components/parameters/SeriesInstanceUIDPath"
+        - $ref: "#/components/parameters/SOPInstanceUIDPath"
+        - name: frameList
+          in: path
+          required: true
+          description: Comma-separated frame numbers, starting at 1
+          schema:
+            type: string
+            example: "1,2,3"
+      responses:
+        "200":
+          $ref: "#/components/responses/BulkData"
+        "400":
+          description: A frame number is 0 or not a number
+        "404":
+          description: No such instance or frame
+        "406":
+          $ref: "#/components/responses/BulkNotAcceptable"
+        "501":
+          description: Through a DIMSE backend without `[dimse_client] retrieve_cache`
+
+  /bulkdata-relay/{rest}:
+    get:
+      summary: Bulk data of a DICOMweb backend, relayed (non-standard)
+      description: >
+        `/metadata` passed through from a DICOMweb backend has every
+        `BulkDataURI` on the backend's `base_url` rewritten to this route,
+        so a browser never needs to reach the backend. The request is sent
+        to `base_url` + `rest` with the caller's token and answered as the
+        backend answered. `rest` with an empty, `.` or `..` segment is 400.
+        Only a DICOMweb backend has such URIs; every other backend answers 404.
+      tags: [WADO-RS]
+      parameters:
+        - name: rest
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The backend's answer
+        "400":
+          description: The path climbs out of the backend's base URL
+        "404":
+          description: Not a DICOMweb backend, or not found there
 
   /studies/send-requests/{transactionUID}:
     post:
@@ -1086,16 +1226,22 @@ components:
 
     StowResponse:
       type: object
-      description: STOW-RS response dataset (PS3.18 §6.6.1.3)
+      description: STOW-RS response dataset (PS3.18 §10.5.3)
       properties:
         "00081190":
-          description: Retrieve URL
+          description: Retrieve URL of the study, when every stored instance is in one
           type: object
         "00081198":
-          description: Failed SOP Sequence
+          description: >
+            Failed SOP Sequence: SOP Class UID (0008,1150), SOP Instance UID
+            (0008,1155) and Failure Reason (0008,1197) of each instance not
+            stored — C000 (data cannot be processed), 0110 (backend failure),
+            A700 (backend out of resources)
           type: object
         "00081199":
-          description: Referenced SOP Sequence
+          description: >
+            Referenced SOP Sequence: SOP Class UID, SOP Instance UID and
+            Retrieve URL (0008,1190) of each stored instance
           type: object
 
     SendResult:
@@ -1214,6 +1360,32 @@ components:
         not required and has no effect in that mode.
 
   responses:
+    Metadata:
+      description: >
+        A JSON array, one DICOM JSON dataset per instance. Pixel data and
+        binary values longer than 1 KiB are `BulkDataURI`s; DS and IS are
+        numbers; Specific Character Set is ISO_IR 192. Streamed: a failure
+        after the first instance truncates the array without its `]`.
+      content:
+        application/dicom+json:
+          schema:
+            $ref: "#/components/schemas/DicomDatasetArray"
+    BulkData:
+      description: >
+        `multipart/related`, one part per value or frame, each labelled with
+        its media type and `transfer-syntax`. Native data is
+        `application/octet-stream`; compressed frames are sent as stored, in
+        their own media type or as octet-stream when asked for with
+        `transfer-syntax=*`. `Accept: application/octet-stream` alone
+        receives a single value bare.
+      content:
+        multipart/related: {}
+        application/octet-stream: {}
+    BulkNotAcceptable:
+      description: >
+        The data is compressed and the Accept header asks for Explicit VR
+        Little Endian octet-stream, which the gateway does not transcode to;
+        the body names the stored transfer syntax.
     Unauthorized:
       description: Missing or invalid Bearer token (only returned in archive mode with [auth] configured)
       content:

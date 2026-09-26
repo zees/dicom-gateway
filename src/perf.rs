@@ -66,6 +66,9 @@ pub enum OpKind {
     WadoStudy,
     WadoSeries,
     WadoInstance,
+    WadoMetadata,
+    WadoBulkdata,
+    WadoFrames,
     Stow,
     Delete,
     SendRs,
@@ -75,7 +78,7 @@ pub enum OpKind {
 
 impl OpKind {
     /// Every kind, in declaration order, so `ALL[kind.index()] == kind`.
-    pub const ALL: [OpKind; 16] = [
+    pub const ALL: [OpKind; 19] = [
         OpKind::CEcho,
         OpKind::CFind,
         OpKind::CGet,
@@ -87,6 +90,9 @@ impl OpKind {
         OpKind::WadoStudy,
         OpKind::WadoSeries,
         OpKind::WadoInstance,
+        OpKind::WadoMetadata,
+        OpKind::WadoBulkdata,
+        OpKind::WadoFrames,
         OpKind::Stow,
         OpKind::Delete,
         OpKind::SendRs,
@@ -115,6 +121,9 @@ impl OpKind {
             OpKind::WadoStudy => "wado_study",
             OpKind::WadoSeries => "wado_series",
             OpKind::WadoInstance => "wado_instance",
+            OpKind::WadoMetadata => "wado_metadata",
+            OpKind::WadoBulkdata => "wado_bulkdata",
+            OpKind::WadoFrames => "wado_frames",
             OpKind::Stow => "stow",
             OpKind::Delete => "delete",
             OpKind::SendRs => "send_rs",
@@ -136,6 +145,9 @@ impl OpKind {
             OpKind::WadoStudy => "WADO-RS study",
             OpKind::WadoSeries => "WADO-RS series",
             OpKind::WadoInstance => "WADO-RS instance",
+            OpKind::WadoMetadata => "WADO-RS metadata",
+            OpKind::WadoBulkdata => "WADO-RS bulk data",
+            OpKind::WadoFrames => "WADO-RS frames",
             OpKind::Stow => "STOW-RS",
             OpKind::Delete => "DELETE",
             OpKind::SendRs => "SEND-RS",
@@ -2073,6 +2085,11 @@ impl OutboundAssocs {
         Self(Some(Arc::new((perf, next_id))))
     }
 
+    /// The recorder these associations are filed with.
+    pub fn recorder(&self) -> Option<&Arc<PerfRecorder>> {
+        self.0.as_deref().map(|(perf, _)| perf)
+    }
+
     /// A meter for an association about to be requested from `peer_aet` at
     /// `peer_addr`. Dropping it files the row, so every way out of the drive
     /// leaves one.
@@ -2596,6 +2613,8 @@ pub struct PerfRecorder {
     /// Per [`OpKind::index`]: switched off by `[performance] exclude`.
     excluded_in_config: [AtomicBool; OpKind::ALL.len()],
     inner: Mutex<Inner>,
+    /// The DIMSE backend's retrieve cache, reported with the aggregates.
+    retrieve_cache: std::sync::OnceLock<std::sync::Weak<crate::backend::RetrieveCache>>,
 }
 
 impl Default for PerfRecorder {
@@ -2611,7 +2630,13 @@ impl PerfRecorder {
             recorded: std::array::from_fn(|_| AtomicBool::new(true)),
             excluded_in_config: std::array::from_fn(|_| AtomicBool::new(false)),
             inner: Mutex::new(Inner::new(0)),
+            retrieve_cache: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Report `cache`'s state with every report from now on.
+    pub fn watch_retrieve_cache(&self, cache: &Arc<crate::backend::RetrieveCache>) {
+        let _ = self.retrieve_cache.set(Arc::downgrade(cache));
     }
 
     /// Apply `[performance] exclude` at startup. Returns the entries that name
@@ -2848,6 +2873,7 @@ impl PerfRecorder {
                     excluded_in_config: self.excluded_in_config[kind.index()].load(Ordering::Relaxed),
                 })
                 .collect(),
+            retrieve_cache: self.retrieve_cache.get().and_then(std::sync::Weak::upgrade).map(|c| c.stats()),
         }
     }
 }

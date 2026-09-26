@@ -186,6 +186,41 @@ pub fn query_level(identifier: &InMemDicomObject) -> Option<String> {
         .map(|s| s.trim().to_string())
 }
 
+// ── UID lists ────────────────────────────────────────────────────────────────
+
+/// A retrieve identifier whose unique key is a list of UIDs — allowed at
+/// every level (PS3.4 C.4.2.2.1, C.4.3.2.1), and what a split C-GET sends —
+/// as one identifier per UID. Anything else comes back as it is.
+///
+/// Read as one value, a list names no instance, so the retrieve would find
+/// nothing and still report success.
+pub fn split_uid_list(identifier: &InMemDicomObject, level: &str) -> Vec<InMemDicomObject> {
+    let key = match level.trim().to_ascii_uppercase().as_str() {
+        "SERIES" => TAG_SERIES_INSTANCE_UID,
+        "IMAGE" | "INSTANCE" => TAG_SOP_INSTANCE_UID,
+        _ => TAG_STUDY_INSTANCE_UID,
+    };
+    let uids: Vec<String> = match identifier.element(key).ok().and_then(|e| e.value().to_multi_str().ok()) {
+        Some(values) => values
+            .iter()
+            .flat_map(|v| v.split('\\'))
+            .map(|uid| uid.trim().trim_end_matches('\0').to_string())
+            .filter(|uid| !uid.is_empty())
+            .collect(),
+        None => Vec::new(),
+    };
+    if uids.len() <= 1 {
+        return vec![identifier.clone()];
+    }
+    uids.into_iter()
+        .map(|uid| {
+            let mut one = identifier.clone();
+            one.put(DataElement::new(key, VR::UI, PrimitiveValue::from(uid)));
+            one
+        })
+        .collect()
+}
+
 // ── C-GET identifier UID extraction ──────────────────────────────────────────
 
 /// Extract `(StudyInstanceUID, SeriesInstanceUID, SOPInstanceUID)` from a
@@ -380,6 +415,25 @@ mod tests {
         let (study, series, _) = cget_uids(&obj);
         assert_eq!(study.as_deref(), Some("1.2.3"));
         assert!(series.is_none());
+    }
+
+    #[test]
+    fn a_uid_list_splits_into_one_identifier_per_uid() {
+        let obj = obj_with(&[
+            (TAG_STUDY_INSTANCE_UID, VR::UI, "1.2.3"),
+            (TAG_SERIES_INSTANCE_UID, VR::UI, "1.2.3.4"),
+            (TAG_SOP_INSTANCE_UID, VR::UI, "1.2.3.4.5\\1.2.3.4.6\\ 1.2.3.4.7\0"),
+        ]);
+        let split = split_uid_list(&obj, "IMAGE");
+        let sops: Vec<_> = split.iter().map(|o| cget_uids(o).2.unwrap()).collect();
+        assert_eq!(sops, ["1.2.3.4.5", "1.2.3.4.6", "1.2.3.4.7"]);
+        assert!(split.iter().all(|o| cget_uids(o).1.as_deref() == Some("1.2.3.4")), "the other keys are kept");
+
+        // The list is the level's own key only.
+        let series = obj_with(&[(TAG_STUDY_INSTANCE_UID, VR::UI, "1.2.3"), (TAG_SERIES_INSTANCE_UID, VR::UI, "1.1\\1.2")]);
+        assert_eq!(split_uid_list(&series, "SERIES").len(), 2);
+        assert_eq!(split_uid_list(&series, "STUDY").len(), 1);
+        assert_eq!(split_uid_list(&obj_with(&[(TAG_STUDY_INSTANCE_UID, VR::UI, "1.2.3")]), "STUDY").len(), 1);
     }
 
     #[test]

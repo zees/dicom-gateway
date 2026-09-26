@@ -225,6 +225,20 @@ pub struct PerfReportDto {
     pub request_summary: Vec<RequestSummaryDto>,
     /// Every operation kind, recorded or not — what the tab's menu offers.
     pub kinds: Vec<PerfKindDto>,
+    /// The DIMSE backend's WADO-RS retrieve cache, when it has one.
+    #[serde(default)]
+    pub retrieve_cache: Option<RetrieveCacheDto>,
+}
+
+/// The DIMSE backend's retrieve cache now: what it holds and how often it
+/// answered. Hits and misses count requests, not instances.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct RetrieveCacheDto {
+    pub instances: usize,
+    pub bytes: u64,
+    pub max_bytes: u64,
+    pub hits: u64,
+    pub misses: u64,
 }
 
 /// One recordable operation kind and whether it is currently recorded.

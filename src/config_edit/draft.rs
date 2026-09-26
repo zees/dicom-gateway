@@ -68,6 +68,10 @@ pub struct FrontendEdit {
     /// Empty string = key absent, i.e. derive a quarter of `max_concurrent_requests`;
     /// `0` disables the per-client cap.
     pub max_concurrent_requests_per_client: String,
+    /// `public_url`; empty = key absent, BulkDataURIs built from the request.
+    pub public_url: String,
+    /// `cors_allowed_origins`, one origin per line; empty = no CORS.
+    pub cors_allowed_origins: String,
     pub tls_version_mode: usize, // 0=tls13 1=tls13_fallback_tls12 2=tls12
     pub tls_dimse_enabled: bool,
     pub tls_dicomweb_enabled: bool,
@@ -171,6 +175,11 @@ pub struct DimseClientEdit {
     pub auth_token: String,
     /// One UID per line, as for [`ScpEdit::extra_sop_classes`].
     pub extra_sop_classes: String,
+    /// The WADO-RS retrieve cache (`retrieve_cache*`).
+    pub retrieve_cache: bool,
+    pub retrieve_cache_max_bytes: String,
+    pub retrieve_cache_idle_secs: String,
+    pub retrieve_cache_max_age_secs: String,
     pub services: ServiceSwitches,
 }
 
@@ -386,6 +395,10 @@ impl ConfigDraft {
                 max_pdu: "262144".into(),
                 parallel_retrieve_threshold: "50".into(),
                 retrieve_associations: "4".into(),
+                retrieve_cache: true,
+                retrieve_cache_max_bytes: (4u64 << 30).to_string(),
+                retrieve_cache_idle_secs: "600".into(),
+                retrieve_cache_max_age_secs: "3600".into(),
                 ..Default::default()
             },
             log: LogEdit { level: 2, ..Default::default() },
@@ -450,6 +463,10 @@ impl ConfigDraft {
         self.frontend.services = cfg.frontend.dicomweb.as_ref()
             .map(|c| ServiceSwitches::of(&c.disabled_services, DicomWebService::id))
             .unwrap_or_default();
+        self.frontend.public_url = cfg.frontend.dicomweb
+            .as_ref().and_then(|c| c.public_url.clone()).unwrap_or_default();
+        self.frontend.cors_allowed_origins = cfg.frontend.dicomweb
+            .as_ref().map(|c| c.cors_allowed_origins.join("\n")).unwrap_or_default();
         self.frontend.tls_version_mode = match cfg.frontend.tls_version_mode {
             FrontendTlsVersionMode::Tls13 => 0,
             FrontendTlsVersionMode::Tls13WithFallback12 => 1,
@@ -624,6 +641,10 @@ impl ConfigDraft {
             self.dimse_client.tls_client_key = dc.tls_client_key.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
             self.dimse_client.auth_token = dc.auth_token.clone().unwrap_or_default();
             self.dimse_client.extra_sop_classes = dc.extra_sop_classes.join("\n");
+            self.dimse_client.retrieve_cache = dc.retrieve_cache;
+            self.dimse_client.retrieve_cache_max_bytes = dc.retrieve_cache_max_bytes.to_string();
+            self.dimse_client.retrieve_cache_idle_secs = dc.retrieve_cache_idle_secs.to_string();
+            self.dimse_client.retrieve_cache_max_age_secs = dc.retrieve_cache_max_age_secs.to_string();
             self.dimse_client.services = ServiceSwitches::of(&dc.disabled_services, DimseService::id);
         }
 
@@ -743,6 +764,8 @@ impl ConfigDraft {
                     "max_concurrent_requests_per_client",
                     &self.frontend.max_concurrent_requests_per_client,
                 );
+                set_optional_str(dt, "public_url", &self.frontend.public_url);
+                set_uid_list(dt, "cors_allowed_origins", &self.frontend.cors_allowed_origins);
                 self.frontend.services.write(dt);
             } else {
                 t.remove("dicomweb");
@@ -911,6 +934,14 @@ impl ConfigDraft {
                 }
                 set_optional_str(t, "auth_token", &self.dimse_client.auth_token);
                 set_uid_list(t, "extra_sop_classes", &self.dimse_client.extra_sop_classes);
+                set_value(t, "retrieve_cache", self.dimse_client.retrieve_cache);
+                for (key, text) in [
+                    ("retrieve_cache_max_bytes", &self.dimse_client.retrieve_cache_max_bytes),
+                    ("retrieve_cache_idle_secs", &self.dimse_client.retrieve_cache_idle_secs),
+                    ("retrieve_cache_max_age_secs", &self.dimse_client.retrieve_cache_max_age_secs),
+                ] {
+                    set_optional_int(t, key, text);
+                }
                 self.dimse_client.services.write(t);
             }
             _ => { doc.remove("dimse_client"); }
@@ -1434,6 +1465,27 @@ note = "keep me"
         draft.scp.max_assoc_per_peer = "4".to_string();
         let out = written(&mut draft, SAMPLE);
         assert!(out.contains("max_associations_per_peer = 4"), "{out}");
+    }
+
+    #[test]
+    fn public_url_cors_origins_and_the_retrieve_cache_round_trip() {
+        let mut draft = draft_of(SAMPLE);
+        assert!(draft.dimse_client.retrieve_cache, "on by default, as in the gateway");
+        draft.frontend.public_url = " https://pacs.example.org/dicomweb ".to_string();
+        draft.frontend.cors_allowed_origins = "http://localhost:3000\nhttp://viewer:8080".to_string();
+        draft.backend.mode = 2;
+        draft.dimse_client.retrieve_cache = false;
+        draft.dimse_client.retrieve_cache_idle_secs = "60".to_string();
+        draft.dimse_client.host = "pacs".to_string();
+        draft.dimse_client.port = "104".to_string();
+        let out = written(&mut draft, SAMPLE);
+        assert!(out.contains(r#"cors_allowed_origins = ["http://localhost:3000", "http://viewer:8080"]"#), "{out}");
+        let reread = draft_of(&out);
+        assert_eq!(reread.frontend.public_url, "https://pacs.example.org/dicomweb");
+        assert_eq!(reread.frontend.cors_allowed_origins, "http://localhost:3000\nhttp://viewer:8080");
+        assert!(!reread.dimse_client.retrieve_cache);
+        assert_eq!(reread.dimse_client.retrieve_cache_idle_secs, "60");
+        assert_eq!(reread.dimse_client.retrieve_cache_max_age_secs, "3600");
     }
 
     #[test]

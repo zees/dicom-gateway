@@ -651,17 +651,23 @@ async fn stow_stores_an_instance_while_the_body_is_still_arriving() {
 
     let resp = request.await.unwrap().unwrap();
     assert_eq!(resp.status().as_u16(), 200);
+    assert_eq!(resp.headers()["content-type"], "application/dicom+json");
     let body: serde_json::Value = resp.json().await.unwrap();
-    let mut succeeded: Vec<String> = body["succeeded"]
+    assert_eq!(sop_uids(&body["00081199"]), ["1.2.3.4.1", "1.2.3.4.2"]);
+    assert!(body.get("00081198").is_none(), "no Failed SOP Sequence");
+    handle.abort();
+}
+
+/// The SOP Instance UIDs of a Referenced or Failed SOP Sequence, sorted.
+fn sop_uids(sequence: &serde_json::Value) -> Vec<String> {
+    let mut uids: Vec<String> = sequence["Value"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|v| v.as_str().unwrap().to_string())
+        .map(|item| item["00081155"]["Value"][0].as_str().unwrap().to_string())
         .collect();
-    succeeded.sort();
-    assert_eq!(succeeded, ["1.2.3.4.1", "1.2.3.4.2"]);
-    assert!(body["failed"].as_array().unwrap().is_empty());
-    handle.abort();
+    uids.sort();
+    uids
 }
 
 /// One instance the backend cannot store fails alone: the others are stored and
@@ -700,16 +706,11 @@ async fn stow_reports_a_failing_instance_alone() {
 
     assert_eq!(resp.status().as_u16(), 202, "some stored, some not");
     let body: serde_json::Value = resp.json().await.unwrap();
-    let mut succeeded: Vec<String> = body["succeeded"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| v.as_str().unwrap().to_string())
-        .collect();
-    succeeded.sort();
-    assert_eq!(succeeded, ["1.2.3.4.1", "1.2.3.4.3"]);
-    assert_eq!(body["failed"].as_array().unwrap().len(), 1);
-    assert_eq!(body["failed"][0].as_str(), Some("1.2.3.4.2"));
+    assert_eq!(sop_uids(&body["00081199"]), ["1.2.3.4.1", "1.2.3.4.3"]);
+    assert_eq!(sop_uids(&body["00081198"]), ["1.2.3.4.2"]);
+    assert_eq!(body["00081198"]["Value"][0]["00081197"]["Value"][0], 0x0110, "a processing failure");
+    let retrieve = body["00081199"]["Value"][0]["00081190"]["Value"][0].as_str().unwrap();
+    assert!(retrieve.starts_with(&format!("{base}/dicomweb/studies/")), "{retrieve}");
     handle.abort();
 }
 
@@ -1457,6 +1458,8 @@ async fn requests_below_the_cap_are_untouched() {
         max_concurrent_requests: 8,
         max_concurrent_requests_per_client: None,
         disabled_services: Vec::new(),
+        public_url: None,
+        cors_allowed_origins: Vec::new(),
     })
     .expect("a positive cap yields limits");
 

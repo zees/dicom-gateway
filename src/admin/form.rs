@@ -284,7 +284,7 @@ const AUTH_ON: When = &[Clause::Checked("auth.enabled")];
 ///
 /// Spelled out because field names are `&'static str`; a test pins each to
 /// `performance.<id>` so the two lists cannot drift.
-const PERF_FIELDS: [&str; 16] = [
+const PERF_FIELDS: [&str; 19] = [
     "performance.c_echo",
     "performance.c_find",
     "performance.c_get",
@@ -296,6 +296,9 @@ const PERF_FIELDS: [&str; 16] = [
     "performance.wado_study",
     "performance.wado_series",
     "performance.wado_instance",
+    "performance.wado_metadata",
+    "performance.wado_bulkdata",
+    "performance.wado_frames",
     "performance.stow",
     "performance.delete",
     "performance.send_rs",
@@ -439,6 +442,11 @@ pub fn sections(d: &ConfigDraft) -> Vec<Section> {
                 number("frontend.max_concurrent_requests_per_client", "Max per client",
                     &d.frontend.max_concurrent_requests_per_client,
                     "blank shares the cap between clients; 0 disables it"),
+                text("frontend.public_url", "Public URL", &d.frontend.public_url,
+                    "the URL clients reach this service at, mount path included — needed behind a \
+                     reverse proxy for WADO-RS metadata; blank uses the request's Host"),
+                list("frontend.cors_allowed_origins", "CORS origins", &d.frontend.cors_allowed_origins,
+                    "one origin per line, e.g. http://localhost:3000 for a browser viewer; blank sends no CORS headers"),
             ],
             subsection: Some(Subsection {
                 title: "Services",
@@ -552,6 +560,17 @@ pub fn sections(d: &ConfigDraft) -> Vec<Section> {
                     .when(&[Clause::SelectIn("backend.mode", &[2]), Clause::SelectIn("dimse_client.retrieve_method", &[1])]),
                 list("dimse_client.extra_sop_classes", "Extra SOP classes", &d.dimse_client.extra_sop_classes,
                     "one UID per line — private storage classes to propose besides the built-in set"),
+                boolean("dimse_client.retrieve_cache", "Retrieve cache", d.dimse_client.retrieve_cache,
+                    "keep what WADO-RS metadata retrieved for the frame requests that follow; needed for metadata, bulk data and frames"),
+                number("dimse_client.retrieve_cache_max_bytes", "Cache size", &d.dimse_client.retrieve_cache_max_bytes,
+                    "bytes; least recently used evicted beyond it")
+                    .when(&[Clause::SelectIn("backend.mode", &[2]), Clause::Checked("dimse_client.retrieve_cache")]),
+                number("dimse_client.retrieve_cache_idle_secs", "Cache idle expiry", &d.dimse_client.retrieve_cache_idle_secs,
+                    "seconds after last use")
+                    .when(&[Clause::SelectIn("backend.mode", &[2]), Clause::Checked("dimse_client.retrieve_cache")]),
+                number("dimse_client.retrieve_cache_max_age_secs", "Cache max age", &d.dimse_client.retrieve_cache_max_age_secs,
+                    "seconds after the retrieve, whatever the use")
+                    .when(&[Clause::SelectIn("backend.mode", &[2]), Clause::Checked("dimse_client.retrieve_cache")]),
                 secret("dimse_client.auth_token", "Bearer token", &d.dimse_client.auth_token, ""),
                 boolean("dimse_client.use_tls", "Use TLS", d.dimse_client.use_tls, ""),
                 text("dimse_client.tls_server_name", "Server name", &d.dimse_client.tls_server_name, "").when(DIMSE_BACKEND_TLS),
@@ -712,6 +731,8 @@ pub fn apply(d: &mut ConfigDraft, form: &HashMap<String, String>) {
     text_field!("frontend.path" => frontend.path);
     text_field!("frontend.max_concurrent_requests" => frontend.max_concurrent_requests);
     text_field!("frontend.max_concurrent_requests_per_client" => frontend.max_concurrent_requests_per_client);
+    text_field!("frontend.public_url" => frontend.public_url);
+    text_field!("frontend.cors_allowed_origins" => frontend.cors_allowed_origins);
 
     text_field!("frontend.tls_cert" => frontend.tls_cert);
     text_field!("frontend.tls_key" => frontend.tls_key);
@@ -757,6 +778,10 @@ pub fn apply(d: &mut ConfigDraft, form: &HashMap<String, String>) {
     text_field!("dimse_client.move_port" => dimse_client.move_port);
     text_field!("dimse_client.auth_token" => dimse_client.auth_token);
     text_field!("dimse_client.extra_sop_classes" => dimse_client.extra_sop_classes);
+    d.dimse_client.retrieve_cache = b("dimse_client.retrieve_cache");
+    text_field!("dimse_client.retrieve_cache_max_bytes" => dimse_client.retrieve_cache_max_bytes);
+    text_field!("dimse_client.retrieve_cache_idle_secs" => dimse_client.retrieve_cache_idle_secs);
+    text_field!("dimse_client.retrieve_cache_max_age_secs" => dimse_client.retrieve_cache_max_age_secs);
     text_field!("dimse_client.tls_server_name" => dimse_client.tls_server_name);
     text_field!("dimse_client.tls_ca_cert" => dimse_client.tls_ca_cert);
     text_field!("dimse_client.tls_client_cert" => dimse_client.tls_client_cert);

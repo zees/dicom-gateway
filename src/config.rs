@@ -291,6 +291,18 @@ pub struct DicomWebFrontendConfig {
     /// document leave them out.
     #[serde(default)]
     pub disabled_services: Vec<DicomWebService>,
+    /// The URL clients reach this DICOMweb service at, mount path included
+    /// (e.g. `https://pacs.example.org/dicomweb`). `BulkDataURI`s in WADO-RS
+    /// `/metadata` are built on it. Needed behind a reverse proxy; without it
+    /// they are built from the listener's scheme and the request's `Host`.
+    #[serde(default)]
+    pub public_url: Option<String>,
+    /// Origins allowed to call the DICOMweb routes from a browser (CORS),
+    /// e.g. `["http://localhost:3000"]` for an OHIF viewer on its own port.
+    /// Only listed origins are answered; there is no wildcard. Empty (the
+    /// default) sends no CORS headers at all.
+    #[serde(default)]
+    pub cors_allowed_origins: Vec<String>,
 }
 
 impl DicomWebFrontendConfig {
@@ -820,6 +832,25 @@ pub struct DimseClientConfig {
     /// disabled it uses the other of C-GET and C-MOVE.
     #[serde(default)]
     pub disabled_services: Vec<DimseService>,
+    /// Keep what WADO-RS `/metadata` retrieved, so the bulk data and frame
+    /// requests a viewer sends next are served without a second C-GET. The
+    /// cache lives in `{instance_dir}/retrieve-cache/`, is wiped at every
+    /// start and stop, and serves an entry only to the token that filled it.
+    /// Without it `/metadata`, bulk data and frames are not offered through
+    /// this backend. Default: true.
+    #[serde(default = "default_true")]
+    pub retrieve_cache: bool,
+    /// Largest total size of the cached files; the least recently used are
+    /// evicted beyond it. Default: 4 GiB.
+    #[serde(default = "default_retrieve_cache_max_bytes")]
+    pub retrieve_cache_max_bytes: u64,
+    /// Seconds after its last use a cached instance expires. Default: 600.
+    #[serde(default = "default_retrieve_cache_idle_secs")]
+    pub retrieve_cache_idle_secs: u64,
+    /// Seconds after its retrieve a cached instance expires whatever its use,
+    /// bounding how stale it can be relative to the PACS. Default: 3600.
+    #[serde(default = "default_retrieve_cache_max_age_secs")]
+    pub retrieve_cache_max_age_secs: u64,
 }
 
 impl DimseClientConfig {
@@ -1251,6 +1282,9 @@ pub const PERF_OPERATIONS: &[PerfOperation] = &[
     PerfOperation { id: "wado_study", label: "WADO-RS study" },
     PerfOperation { id: "wado_series", label: "WADO-RS series" },
     PerfOperation { id: "wado_instance", label: "WADO-RS instance" },
+    PerfOperation { id: "wado_metadata", label: "WADO-RS metadata" },
+    PerfOperation { id: "wado_bulkdata", label: "WADO-RS bulk data" },
+    PerfOperation { id: "wado_frames", label: "WADO-RS frames" },
     PerfOperation { id: "stow", label: "STOW-RS" },
     PerfOperation { id: "delete", label: "DELETE" },
     PerfOperation { id: "send_rs", label: "SEND-RS" },
@@ -1280,6 +1314,9 @@ impl Default for PerformanceConfig {
 // ── Defaults ──────────────────────────────────────────────────────────────────
 
 fn default_perf_exclude() -> Vec<String> { vec!["changes".to_string()] }
+fn default_retrieve_cache_max_bytes() -> u64 { 4 << 30 }
+fn default_retrieve_cache_idle_secs() -> u64 { 600 }
+fn default_retrieve_cache_max_age_secs() -> u64 { 3600 }
 fn default_ae_title() -> String { "DICOM-GATEWAY".to_string() }
 fn default_host() -> String { "0.0.0.0".to_string() }
 fn default_port() -> u16 { 11112 }

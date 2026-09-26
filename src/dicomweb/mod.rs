@@ -13,5 +13,8 @@
 //! DICOMWeb sub-modules: client (backend) and server (frontend).
 
 pub mod client;
+pub mod json;
+pub mod media;
 pub(crate) mod part10;
+pub mod part10_read;
 pub mod server;

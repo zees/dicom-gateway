@@ -53,6 +53,10 @@ fn mock_cfg(port: u16) -> DimseClientConfig {
         move_port: None,
         extra_sop_classes: Vec::new(),
         disabled_services: Vec::new(),
+        retrieve_cache: false,
+        retrieve_cache_max_bytes: 0,
+        retrieve_cache_idle_secs: 0,
+        retrieve_cache_max_age_secs: 0,
     }
 }
 

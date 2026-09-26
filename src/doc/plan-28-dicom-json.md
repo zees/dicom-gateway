@@ -1,6 +1,7 @@
 # Plan 28 — DICOM JSON: WADO-RS metadata, bulk data, frames and JSON STOW-RS
 
-> *Status: plan written 2026-09-26, nothing built.*
+> *Status: Phases 1–6 built 2026-09-26 on branch `dicom-json`, uncommitted;
+> Phase 7 measured on Linux only. See [Implementation notes](#implementation-notes).*
 
 ## Motivation
 
@@ -377,3 +378,61 @@ On a scratch instance, not the live `~/app/DICOMGateway` ones:
 - `POST /studies/{study}` (STOW-RS to a given study).
 - Caching for C-GET/C-MOVE through the DIMSE frontend.
 - A persistent (restart-surviving) retrieve cache.
+
+## Implementation notes
+
+Built 2026-09-26. Where the code differs from the plan above, or found
+something the plan did not know:
+
+- **B5** is inherent methods on `Backend` (`metadata`, `bulkdata`, `frames`,
+  `relay_bulkdata`), not `BackendTrait` methods: `Backend` is the trait's only
+  implementation.
+- **B3** does not stop at the pixel data for nested values: `dicom-parser`'s
+  `skip` reads through a value rather than seeking, so a large binary value
+  *before* the pixel data is still read once. The top-level pixel data is
+  never read; its fragments are located with direct item-header reads.
+  Deflated and big-endian files are decoded whole instead.
+- **B1:** Specific Character Set is sent as `ISO_IR 192` (as `dcm2json`
+  does), since JSON strings are UTF-8. An empty sequence is written as
+  `{"vr":"SQ"}` (as dcmtk does) and read back as zero items; `dicom-json`
+  alone would drop it. `serde_json` needs `float_roundtrip`, or FD values
+  come back one ULP off.
+- **B4:** `*/*` receives compressed frames as stored; so does
+  octet-stream with `transfer-syntax=*` (what OHIF sends), labelled
+  octet-stream.
+- **Phase 3 is not reachable:** the gateway refuses a DICOMweb frontend with
+  a DICOMweb backend (`main.rs`, "not supported with the DICOMWeb HTTP
+  frontend"). The pass-through and `/bulkdata-relay` are built and tested with
+  a wiremock backend only. Verification step 4 cannot be run until that mode
+  exists.
+- **Phase 4:** the "serve a complete cached scope" shortcut is opt-in via
+  `RetrieveOptions::from_cache`, set only by WADO-RS, so C-GET/C-MOVE through
+  the DIMSE frontend never use the cache. An empty retrieve is not cached as a
+  complete scope. Without `retrieve_cache`, the three resources answer 501.
+- **Phase 5:** bulk parts waiting for their dataset are *not* held against
+  the `ReadAheadBudget` — they are freed only when their instance is complete,
+  so waiting on the budget could never end. They have their own 1 GiB cap per
+  request. Compressed multi-frame pixel data is accepted as one part per frame
+  sharing a `Content-Location`, in frame order.
+- **Phase 7 (Linux, debug build):** study-level `/metadata` of a 160-instance
+  CT study takes 0.52 s, first byte after 4 ms. No metadata cache needed
+  there; the Windows test machine is unmeasured.
+
+Verification on a scratch instance (2026-09-26): steps 2, 3, 5 and 6 pass —
+`/metadata` of 298 instances matches `dcm2json` apart from `dcm2json`'s
+6-digit float printing, 334 bulk values byte-identical, compressed frames
+equal to the stored fragments; through the DIMSE backend one C-GET per
+series, then 944 frame requests as cache hits, a second token a second
+C-GET, a small cap evicting and re-retrieving; JSON STOW of CT, SEG, RT Dose,
+RT Struct, RT Plan, Parametric Map, Raw Data and Key Object Selection stores datasets identical to the
+originals up to DS formatting. Step 1 (OHIF) not run; step 4 impossible (see
+above).
+
+Found on the way and fixed (2026-09-26, same branch): the gateway's own C-GET
+SCP read an IMAGE-level SOP Instance UID *list* (`a\b\c`, which plan 25's
+split retrieve sends) as one UID, found nothing, and answered success with
+zero instances; C-MOVE the same. Both now retrieve one scope per UID
+(`split_uid_list` in `src/dimse/scp/mapping.rs`). Also a split retrieve with
+`max_connections = 1` failed after `acquire_timeout_secs`: every split worker
+asked for a permit beside the operation's own. The first worker now runs on
+the operation's permit, and extra ones start only with a permit free at once.

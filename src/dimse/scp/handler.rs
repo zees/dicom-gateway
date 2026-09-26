@@ -810,6 +810,10 @@ mod tests {
             move_port: None,
             extra_sop_classes: Vec::new(),
             disabled_services: Vec::new(),
+            retrieve_cache: false,
+            retrieve_cache_max_bytes: 0,
+            retrieve_cache_idle_secs: 0,
+            retrieve_cache_max_age_secs: 0,
         }
     }
 
@@ -1946,7 +1950,7 @@ mod tests {
         let expected = [CT_STORAGE, MR_STORAGE, RT_DOSE_STORAGE].map(String::from).to_vec();
         assert_eq!(
             *retrieve_options.lock().unwrap(),
-            [crate::backend::RetrieveOptions { storage_classes: Some(expected) }],
+            [crate::backend::RetrieveOptions { storage_classes: Some(expected), ..Default::default() }],
             "verification, Q/R and the refused private context are not storage classes it can receive",
         );
         let refused = gateway.sop_classes.refused();
@@ -2029,14 +2033,25 @@ mod tests {
         dir: &std::path::Path,
         extra: &[&str],
     ) -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
+        let instances = [instance_in_series(CT_STORAGE, "1.2.3.4.1"), instance_in_series(PRIVATE_STORAGE, "1.2.3.4.5")];
+        archive_pacs_holding(dir, extra, &instances).await
+    }
+
+    /// [`archive_pacs`] holding `instances` instead.
+    async fn archive_pacs_holding(
+        dir: &std::path::Path,
+        extra: &[&str],
+        instances: &[InstanceData],
+    ) -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let path = dir.to_path_buf();
         let store = tokio::task::spawn_blocking(move || crate::archive::ArchiveStore::open(path))
             .await.unwrap().unwrap();
         let backend = Arc::new(Backend::LocalArchive(Arc::new(store)));
-        backend.store(&instance_in_series(CT_STORAGE, "1.2.3.4.1"), None).await.unwrap();
-        backend.store(&instance_in_series(PRIVATE_STORAGE, "1.2.3.4.5"), None).await.unwrap();
+        for instance in instances {
+            backend.store(instance, None).await.unwrap();
+        }
 
         let cfg = Arc::new(config_accepting(extra, false));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2093,6 +2108,46 @@ mod tests {
         let (uids, errors) = retrieve_series(&relay).await;
         assert_eq!(uids, ["1.2.3.4.1", "1.2.3.4.5"], "{errors:?}");
         assert_eq!(connections.load(Ordering::SeqCst), 4, "the learned class is proposed up front");
+    }
+
+    /// A split retrieve asks for instances by UID lists; the gateway's own
+    /// SCP must retrieve each UID, not read the list as one UID and report
+    /// success with nothing sent.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_split_retrieve_from_the_gateway_scp_gets_every_instance() {
+        let dir = tempfile::tempdir().unwrap();
+        let sops: Vec<String> = (1..=7).map(|i| format!("1.2.3.4.{i}")).collect();
+        let instances: Vec<_> = sops.iter().map(|sop| instance_in_series(CT_STORAGE, sop)).collect();
+        let (port, _) = archive_pacs_holding(dir.path(), &[], &instances).await;
+        let mut cfg = scu_cfg(port);
+        cfg.parallel_retrieve_threshold = 2;
+        cfg.retrieve_associations = 3;
+        cfg.max_connections = 4;
+        let relay = Backend::dimse(cfg, None).expect("DIMSE backend");
+
+        let (uids, errors) = retrieve_series(&relay).await;
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(uids, sops, "every instance of the split arrives");
+    }
+
+    /// With one connection a split retrieve runs on the operation's own
+    /// permit instead of waiting for a second one that can never come free.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_split_retrieve_works_within_a_single_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let sops: Vec<String> = (1..=5).map(|i| format!("1.2.3.4.{i}")).collect();
+        let instances: Vec<_> = sops.iter().map(|sop| instance_in_series(CT_STORAGE, sop)).collect();
+        let (port, _) = archive_pacs_holding(dir.path(), &[], &instances).await;
+        let mut cfg = scu_cfg(port);
+        cfg.parallel_retrieve_threshold = 2;
+        cfg.retrieve_associations = 3;
+        cfg.max_connections = 1;
+        cfg.acquire_timeout_secs = 3;
+        let relay = Backend::dimse(cfg, None).expect("DIMSE backend");
+
+        let (uids, errors) = retrieve_series(&relay).await;
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(uids, sops);
     }
 
     #[tokio::test(flavor = "multi_thread")]

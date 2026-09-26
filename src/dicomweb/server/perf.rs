@@ -71,7 +71,13 @@ pub(super) fn classify(method: &Method, route: &str, fhir_mount: Option<&str>) -
     };
     let get = *method == Method::GET;
 
-    if route.ends_with("/instances/{sop_uid}") {
+    if route.ends_with("/metadata") {
+        get.then_some(OpKind::WadoMetadata)
+    } else if route.contains("/bulkdata/") || route.contains("/bulkdata-relay/") {
+        get.then_some(OpKind::WadoBulkdata)
+    } else if route.contains("/frames/") {
+        get.then_some(OpKind::WadoFrames)
+    } else if route.ends_with("/instances/{sop_uid}") {
         retrieve_or_delete(OpKind::WadoInstance)
     } else if route.ends_with("/series/{series_uid}") {
         retrieve_or_delete(OpKind::WadoSeries)
@@ -243,6 +249,20 @@ mod tests {
             Some(OpKind::Delete),
         );
         assert_eq!(c(Method::GET, "/dicomweb/changes"), Some(OpKind::Changes));
+        assert_eq!(c(Method::GET, "/dicomweb/studies/{study_uid}/metadata"), Some(OpKind::WadoMetadata));
+        assert_eq!(
+            c(Method::GET, "/dicomweb/studies/{study_uid}/series/{series_uid}/instances/{sop_uid}/metadata"),
+            Some(OpKind::WadoMetadata),
+        );
+        assert_eq!(
+            c(Method::GET, "/dicomweb/studies/{study_uid}/series/{series_uid}/instances/{sop_uid}/bulkdata/{*path}"),
+            Some(OpKind::WadoBulkdata),
+        );
+        assert_eq!(c(Method::GET, "/dicomweb/bulkdata-relay/{*rest}"), Some(OpKind::WadoBulkdata));
+        assert_eq!(
+            c(Method::GET, "/dicomweb/studies/{study_uid}/series/{series_uid}/instances/{sop_uid}/frames/{frames}"),
+            Some(OpKind::WadoFrames),
+        );
         assert_eq!(c(Method::GET, "/fhir/Patient/{id}"), Some(OpKind::Fhir));
 
         assert_eq!(c(Method::OPTIONS, "/dicomweb/studies"), None);

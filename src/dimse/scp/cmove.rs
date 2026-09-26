@@ -29,7 +29,7 @@ use crate::perf::OpMeter;
 use crate::push::{execute_push, PushDelivery};
 use crate::tui::GatewayState;
 
-use super::mapping::query_level;
+use super::mapping::{query_level, split_uid_list};
 use super::pdu::{decode_dataset, send_command};
 
 #[allow(clippy::too_many_arguments)]
@@ -125,6 +125,10 @@ where
             .unwrap_or_default(),
         // The backend's service switches describe the PACS, not this peer.
         disabled_services: Vec::new(),
+        retrieve_cache: false,
+        retrieve_cache_max_bytes: 0,
+        retrieve_cache_idle_secs: 0,
+        retrieve_cache_max_age_secs: 0,
     };
 
     let originator_aet = assoc.peer_ae_title().trim().to_string();
@@ -137,11 +141,11 @@ where
         associations: cmove_associations(&config.frontend.scp, &dest_cfg),
     };
 
-    // Use the C-MOVE identifier as a single scope entry.  execute_push calls
-    // backend.retrieve() once with the scope extracted from the identifier,
-    // which expands to all instances within that study / series / instance.
-    // Every finished sub-operation is reported with a pending C-MOVE-RSP.
-    let matches = [identifier];
+    // One scope entry per UID of the identifier's unique key (usually just
+    // one). execute_push calls backend.retrieve() for each, which expands to
+    // all instances within that study / series / instance. Every finished
+    // sub-operation is reported with a pending C-MOVE-RSP.
+    let matches = split_uid_list(&identifier, &level);
     let mut requestor_gone = false;
     let result = execute_push(backend, &matches, &level, delivery, token, meter, |progress| {
         if requestor_gone {

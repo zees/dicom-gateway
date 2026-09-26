@@ -66,6 +66,11 @@ pub struct AppState {
     /// `disabled_services`).
     /// Handlers clone the `Arc`, not the JSON.
     pub capabilities: Arc<serde_json::Value>,
+    /// `[frontend.dicomweb] public_url`: the base of the `BulkDataURI`s
+    /// `/metadata` sends. `None` builds them from the request.
+    pub public_url: Option<String>,
+    /// `[frontend.dicomweb] cors_allowed_origins`; empty sends no CORS headers.
+    pub cors_allowed_origins: Vec<String>,
 }
 
 impl AppState {
@@ -87,6 +92,8 @@ impl AppState {
             changes_enabled: false,
             disabled_services: Vec::new(),
             capabilities: Arc::new(crate::dicomweb::server::http::handlers::build_capabilities(false, &[])),
+            public_url: None,
+            cors_allowed_origins: Vec::new(),
         }
     }
 
@@ -101,6 +108,16 @@ impl AppState {
 
     pub fn with_fhir_endpoint(mut self, url: Option<String>) -> Self {
         self.fhir_dicomweb_endpoint = url;
+        self
+    }
+
+    pub fn with_public_url(mut self, url: Option<String>) -> Self {
+        self.public_url = url.map(|u| u.trim().trim_end_matches('/').to_string()).filter(|u| !u.is_empty());
+        self
+    }
+
+    pub fn with_cors_allowed_origins(mut self, origins: Vec<String>) -> Self {
+        self.cors_allowed_origins = origins;
         self
     }
 

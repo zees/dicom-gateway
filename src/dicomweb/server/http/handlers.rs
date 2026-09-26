@@ -51,12 +51,20 @@ pub fn build_capabilities(changes_enabled: bool, disabled: &[DicomWebService]) -
                 ]
             },
             "WADO-RS": {
-                "description": "Retrieve Studies, Series, and Instances",
-                "mimeTypes": ["multipart/related; type=\"application/dicom\""]
+                "description": "Retrieve Studies, Series, and Instances, their metadata, bulk data and frames",
+                "mimeTypes": [
+                    "multipart/related; type=\"application/dicom\"",
+                    "application/dicom+json",
+                    "multipart/related; type=\"application/octet-stream\""
+                ],
+                "resources": ["study", "series", "instance", "metadata", "bulkdata", "frames"]
             },
             "STOW-RS": {
                 "description": "Store Instances",
-                "mimeTypes": ["multipart/related; type=\"application/dicom\""]
+                "mimeTypes": [
+                    "multipart/related; type=\"application/dicom\"",
+                    "multipart/related; type=\"application/dicom+json\""
+                ]
             },
             "SEND-RS": {
                 "description": "Server-side push to a STOW-RS destination (Supplement 248)",
@@ -177,6 +185,11 @@ pub async fn options_instances(State(state): State<Arc<AppState>>, headers: Head
 /// `OPTIONS /dicomweb/studies/{study_uid}/series/{series_uid}/instances/{sop_uid}`
 pub async fn options_instance_uid(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     options_response(&state, allow_retrieve_resource(&state), &headers)
+}
+
+/// `OPTIONS` of the WADO-RS metadata, bulk data and frames resources.
+pub async fn options_wado_get(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    options_response(&state, allow(&state, &[("GET", Some(DicomWebService::Wado))]), &headers)
 }
 
 /// `OPTIONS /dicomweb/studies/send-requests/{tx_uid}`

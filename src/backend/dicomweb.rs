@@ -35,6 +35,62 @@ use crate::dimse::scp::mapping::{
 
 use super::{FindQuery, InstanceData, InstanceId, ScopeInventory};
 
+/// Path segment under which rewritten `BulkDataURI`s reach the relay.
+pub const BULKDATA_RELAY: &str = "/bulkdata-relay";
+
+/// WADO-RS `/metadata`, passed through with every `BulkDataURI` on the
+/// backend's origin rewritten to go through the gateway, so a browser never
+/// needs to reach the backend itself.
+pub(super) async fn metadata(
+    wado: &WadoClient,
+    id: &InstanceId,
+    token: Option<&str>,
+    uris: &crate::dicomweb::json::BulkUris,
+) -> Result<mpsc::Receiver<Result<serde_json::Value>>> {
+    let items = wado.metadata(id, token).await?;
+    let (tx, rx) = mpsc::channel(items.len().max(1));
+    for mut item in items {
+        rewrite_bulk_uris(&mut item, wado.base_url(), uris.base());
+        let _ = tx.try_send(Ok(item));
+    }
+    Ok(rx)
+}
+
+/// Point each `BulkDataURI` under `backend_base` at `{own_base}/bulkdata-relay`.
+/// URIs anywhere else — some cloud archives keep bulk data on a storage host —
+/// are left as they are, and logged once.
+pub(crate) fn rewrite_bulk_uris(value: &mut serde_json::Value, backend_base: &str, own_base: &str) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static FOREIGN_LOGGED: AtomicBool = AtomicBool::new(false);
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, v) in map.iter_mut() {
+                if key == "BulkDataURI"
+                    && let serde_json::Value::String(uri) = v
+                {
+                    match uri.strip_prefix(backend_base).filter(|rest| rest.starts_with('/')) {
+                        Some(rest) => *uri = format!("{own_base}{BULKDATA_RELAY}{rest}"),
+                        None => {
+                            if !FOREIGN_LOGGED.swap(true, Ordering::Relaxed) {
+                                warn!(uri = %uri, backend = %backend_base,
+                                      "DICOMweb backend gives BulkDataURIs outside its base_url; they are passed on unchanged");
+                            }
+                        }
+                    }
+                } else {
+                    rewrite_bulk_uris(v, backend_base, own_base);
+                }
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                rewrite_bulk_uris(item, backend_base, own_base);
+            }
+        }
+        _ => {}
+    }
+}
+
 const STUDY_UID_TAG: Tag = Tag(0x0020, 0x000D);
 const SERIES_UID_TAG: Tag = Tag(0x0020, 0x000E);
 const SOP_INSTANCE_UID_TAG: Tag = Tag(0x0008, 0x0018);

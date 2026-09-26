@@ -29,7 +29,10 @@ use crate::{
     perf::BackendPhases,
 };
 
-use super::{FindQuery, InstanceData, InstanceId, ScopeInventory};
+use super::{FindQuery, InstanceData, InstanceId, InstanceUids, ScopeInventory};
+use crate::dicomweb::json::{BulkUris, TagPath};
+use crate::dicomweb::part10_read::{self, BulkValue, InstanceMeta};
+use crate::error::GatewayError;
 
 pub(super) async fn echo(store: &Arc<ArchiveStore>) -> Result<()> {
     let store = Arc::clone(store);
@@ -132,6 +135,111 @@ pub(super) async fn retrieve(
         timing.handoff();
     });
     Ok(rx)
+}
+
+/// The rows of a retrieve scope.
+async fn scope_rows(store: &Arc<ArchiveStore>, id: &InstanceId, phases: &BackendPhases) -> Result<Vec<StoredInstance>> {
+    let store = Arc::clone(store);
+    let id = id.clone();
+    let timing = phases.clone();
+    phases
+        .spawn_blocking(move || {
+            timing.db(|| match &id {
+                InstanceId::Study { study_uid } => store.get_instances_for_study(study_uid),
+                InstanceId::Series { series_uid, .. } => store.get_instances_for_series(series_uid),
+                InstanceId::Instance { sop_uid, .. } => store.get_instance(sop_uid),
+            })
+        })
+        .await?
+}
+
+/// WADO-RS `/metadata`: each instance's DICOM JSON, built from its file with
+/// the bulk values left in it. Files are read as many at a time as a
+/// retrieve reads them, and handed on in index order.
+pub(super) async fn metadata(
+    store: &Arc<ArchiveStore>,
+    id: &InstanceId,
+    uris: &BulkUris,
+) -> Result<mpsc::Receiver<Result<serde_json::Value>>> {
+    let phases = BackendPhases::archive();
+    let stored = scope_rows(store, id, &phases).await?;
+    let (tx, rx) = mpsc::channel(READ_AHEAD_INSTANCES);
+    let uris = uris.clone();
+    let timing = phases.clone();
+    let reads = futures_util::stream::iter(stored)
+        .map(move |si| {
+            let timing = phases.clone();
+            let uris = uris.clone();
+            phases.spawn_detached(move || {
+                let meta = timing.file(|| part10_read::read_metadata(&si.file_path, &si.transfer_syntax))?;
+                Ok(instance_json(&meta, &uris, &si.sop_instance_uid))
+            })
+        })
+        .buffered(READS_IN_FLIGHT);
+    tokio::spawn(async move {
+        let mut reads = std::pin::pin!(reads);
+        while let Some(read) = reads.next().await {
+            let result = read.unwrap_or_else(|e| Err(anyhow!("Archive read task failed: {e}")));
+            timing.handoff();
+            if tx.send(result).await.is_err() {
+                break;
+            }
+        }
+        timing.handoff();
+    });
+    Ok(rx)
+}
+
+/// An instance's JSON, its `BulkDataURI`s under its own UIDs.
+pub(crate) fn instance_json(meta: &InstanceMeta, uris: &BulkUris, sop_uid: &str) -> serde_json::Value {
+    let study = meta.uid(dicom_core::Tag(0x0020, 0x000D)).unwrap_or_default();
+    let series = meta.uid(dicom_core::Tag(0x0020, 0x000E)).unwrap_or_default();
+    meta.to_json(&uris.instance(&study, &series, sop_uid))
+}
+
+/// Read one instance's metadata, failing with 404 unless it exists under
+/// the study and series of the request.
+async fn instance_meta(store: &Arc<ArchiveStore>, id: &InstanceUids) -> Result<(InstanceMeta, BackendPhases)> {
+    let phases = BackendPhases::archive();
+    let rows = scope_rows(store, &id.id(), &phases).await?;
+    let si = rows
+        .into_iter()
+        .next()
+        .ok_or_else(|| GatewayError::NotFound(format!("no instance {}", id.sop_uid)))?;
+    let timing = phases.clone();
+    let meta = phases
+        .spawn_blocking(move || timing.file(|| part10_read::read_metadata(&si.file_path, &si.transfer_syntax)))
+        .await??;
+    let study = meta.uid(dicom_core::Tag(0x0020, 0x000D)).unwrap_or_default();
+    let series = meta.uid(dicom_core::Tag(0x0020, 0x000E)).unwrap_or_default();
+    if study != id.study_uid || series != id.series_uid {
+        return Err(GatewayError::NotFound(format!(
+            "instance {} is not in study {} / series {}",
+            id.sop_uid, id.study_uid, id.series_uid
+        ))
+        .into());
+    }
+    Ok((meta, phases))
+}
+
+/// Time the reads of what is sent as this operation's file work.
+fn timed(mut value: BulkValue, phases: &BackendPhases) -> BulkValue {
+    for part in &mut value.parts {
+        for payload in part.iter_mut() {
+            *payload = std::mem::take(payload).timed_by(phases.clone());
+        }
+    }
+    value
+}
+
+pub(super) async fn bulkdata(store: &Arc<ArchiveStore>, id: &InstanceUids, path: &TagPath) -> Result<BulkValue> {
+    let (meta, phases) = instance_meta(store, id).await?;
+    Ok(timed(meta.read_bulk(path)?, &phases))
+}
+
+pub(super) async fn frames(store: &Arc<ArchiveStore>, id: &InstanceUids, frames: &[u32]) -> Result<BulkValue> {
+    let (meta, phases) = instance_meta(store, id).await?;
+    Ok(timed(meta.read_frames(frames)?, &phases))
 }
 
 /// Instance files one retrieve reads at the same time. Opening a file is slow

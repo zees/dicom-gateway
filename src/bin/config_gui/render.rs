@@ -354,6 +354,28 @@ impl eframe::App for ConfigApp {
                                 );
                             });
                             ui.end_row();
+                            ui.label("Public URL");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.draft.frontend.public_url)
+                                    .hint_text("https://pacs.example.org/dicomweb"),
+                            )
+                            .on_hover_text(
+                                "The URL clients reach this DICOMweb service at, mount path \
+                                 included. WADO-RS metadata builds its BulkDataURIs on it; needed \
+                                 behind a reverse proxy. Blank = from the request's Host.",
+                            );
+                            ui.end_row();
+                            ui.label("CORS origins");
+                            ui.add(
+                                egui::TextEdit::multiline(&mut self.draft.frontend.cors_allowed_origins)
+                                    .desired_rows(2)
+                                    .hint_text("http://localhost:3000"),
+                            )
+                            .on_hover_text(
+                                "Origins of browser viewers (e.g. OHIF) allowed to call the \
+                                 DICOMweb routes, one per line. Blank = no CORS headers.",
+                            );
+                            ui.end_row();
                         });
                     }
 
