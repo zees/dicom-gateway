@@ -25,8 +25,9 @@ use std::collections::HashMap;
 
 use crate::config::{DicomWebService, DimseService, PERF_OPERATIONS};
 use dicom_gateway::config_edit::draft::{
-    ClientAuthEdit, ConfigDraft, MoveDestEdit, ServiceSwitches, AUTH_MODES, BACKEND_MODES, FHIR_MODES, FRONTEND_CLIENT_AUTH_MODES, FRONTEND_MODES,
-    FRONTEND_TLS_VERSION_MODE_LABELS, LOG_LEVELS, RETRIEVE_METHODS,
+    ClientAuthEdit, ConfigDraft, MoveDestEdit, ServiceSwitches, AUTH_MODES, BACKEND_ENCODINGS, BACKEND_MODES, FHIR_MODES,
+    FRONTEND_CLIENT_AUTH_MODES, FRONTEND_ENCODINGS, FRONTEND_MODES, FRONTEND_TLS_VERSION_MODE_LABELS, LOG_LEVELS,
+    RETRIEVE_METHODS,
 };
 
 /// One condition on another control's value.
@@ -447,6 +448,10 @@ pub fn sections(d: &ConfigDraft) -> Vec<Section> {
                      reverse proxy for WADO-RS metadata; blank uses the request's Host"),
                 list("frontend.cors_allowed_origins", "CORS origins", &d.frontend.cors_allowed_origins,
                     "one origin per line, e.g. http://localhost:3000 for a browser viewer; blank sends no CORS headers"),
+                select("frontend.encoding", "Encoding", FRONTEND_ENCODINGS, d.frontend.encoding,
+                    "what the frontend serves and accepts: binary is Part-10 (WADO-RS instances, STOW-RS of \
+                     application/dicom); json is DICOM JSON (metadata, bulk data, frames, JSON STOW-RS). \
+                     QIDO-RS is JSON either way"),
             ],
             subsection: Some(Subsection {
                 title: "Services",
@@ -607,6 +612,10 @@ pub fn sections(d: &ConfigDraft) -> Vec<Section> {
                     &d.dw_backend.parallel_retrieve_threshold, "blank disables parallel retrieval"),
                 number("dw_backend.max_parallel_connections", "Max parallel connections",
                     &d.dw_backend.max_parallel_connections, ""),
+                select("dw_backend.encoding", "Encoding", BACKEND_ENCODINGS, d.dw_backend.encoding,
+                    "binary exchanges Part-10 as it is; json retrieves via metadata and bulk data and \
+                     stores via JSON STOW-RS, converting each instance — not byte-identical \
+                     (DS formatting, character set)"),
                 number("dw_backend.acquire_timeout_secs", "Acquire timeout",
                     &d.dw_backend.acquire_timeout_secs, "seconds"),
             ],
@@ -733,6 +742,7 @@ pub fn apply(d: &mut ConfigDraft, form: &HashMap<String, String>) {
     text_field!("frontend.max_concurrent_requests_per_client" => frontend.max_concurrent_requests_per_client);
     text_field!("frontend.public_url" => frontend.public_url);
     text_field!("frontend.cors_allowed_origins" => frontend.cors_allowed_origins);
+    index_field!("frontend.encoding", FRONTEND_ENCODINGS => frontend.encoding);
 
     text_field!("frontend.tls_cert" => frontend.tls_cert);
     text_field!("frontend.tls_key" => frontend.tls_key);
@@ -764,6 +774,7 @@ pub fn apply(d: &mut ConfigDraft, form: &HashMap<String, String>) {
     text_field!("dw_backend.max_parallel_connections" => dw_backend.max_parallel_connections);
     text_field!("dw_backend.acquire_timeout_secs" => dw_backend.acquire_timeout_secs);
     d.dw_backend.use_tls = b("dw_backend.use_tls");
+    index_field!("dw_backend.encoding", BACKEND_ENCODINGS => dw_backend.encoding);
 
     text_field!("dimse_client.host" => dimse_client.host);
     text_field!("dimse_client.port" => dimse_client.port);

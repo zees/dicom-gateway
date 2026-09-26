@@ -283,7 +283,7 @@ async fn parse_json_instances(
         let mut i = 0;
         while i < pending.len() {
             let ready = pending[i].refs.iter().all(|(uri, parts)| {
-                bulk.get(uri).is_some_and(|b| b.media_type == "application/octet-stream" || b.parts.len() >= *parts)
+                bulk.get(uri).is_some_and(|b| b.is_native() || b.parts.len() >= *parts)
             });
             if !(ready || finished) {
                 i += 1;
@@ -291,7 +291,7 @@ async fn parse_json_instances(
             }
             let PendingJson { value, refs } = pending.remove(i);
             let lookup = |uri: &str| bulk.get(&resolve(uri)).cloned();
-            match crate::dicomweb::json::from_json(value.clone(), lookup).and_then(to_instance) {
+            match crate::dicomweb::json::from_json(value.clone(), lookup).and_then(crate::dicomweb::json::FromJson::into_instance) {
                 Ok(data) => {
                     for (uri, _) in &refs {
                         if let Some(part) = bulk.remove(uri) {
@@ -318,36 +318,6 @@ async fn parse_json_instances(
         }
     }
     Ok(handed_on)
-}
-
-/// A dataset converted from JSON as the backends take it.
-fn to_instance(parsed: crate::dicomweb::json::FromJson) -> anyhow::Result<InstanceData> {
-    use dicom_transfer_syntax_registry::{TransferSyntaxIndex, TransferSyntaxRegistry};
-    let uid = |tag| {
-        parsed
-            .dataset
-            .element(tag)
-            .ok()
-            .and_then(|e| e.to_str().ok())
-            .map(|s| s.trim_end_matches(['\0', ' ']).to_string())
-            .filter(|s| !s.is_empty())
-    };
-    let sop_class_uid = uid(dicom_core::Tag(0x0008, 0x0016)).ok_or_else(|| anyhow::anyhow!("no SOP Class UID"))?;
-    let sop_instance_uid = uid(dicom_core::Tag(0x0008, 0x0018)).ok_or_else(|| anyhow::anyhow!("no SOP Instance UID"))?;
-    let ts = TransferSyntaxRegistry
-        .get(&parsed.transfer_syntax)
-        .ok_or_else(|| anyhow::anyhow!("unknown transfer syntax {}", parsed.transfer_syntax))?;
-    let mut bytes = Vec::new();
-    parsed
-        .dataset
-        .write_dataset_with_ts(&mut bytes, ts)
-        .map_err(|e| anyhow::anyhow!("cannot encode the dataset: {e}"))?;
-    Ok(InstanceData {
-        sop_class_uid,
-        sop_instance_uid,
-        transfer_syntax: parsed.transfer_syntax,
-        payload: bytes.into(),
-    })
 }
 
 /// The STOW-RS response (PS3.18 §10.5.3): the Referenced SOP Sequence of what
@@ -443,6 +413,16 @@ pub async fn store_instances(
                 .into_response();
         }
     };
+    // `[frontend.dicomweb] encoding` may leave only one of the two.
+    let allowed = if json { state.encoding.json() } else { state.encoding.binary() };
+    if !allowed {
+        let (other, this) = if json { ("application/dicom", "application/dicom+json") } else { ("application/dicom+json", "application/dicom") };
+        return (
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            format!("This frontend takes {other} parts only, not {this}\n"),
+        )
+            .into_response();
+    }
     // Where the response's Retrieve URLs point; they are left out when the
     // request does not say.
     let base = bulk_uris(&state, &headers, &uri, scheme, &mount).ok().map(|u| u.base().to_string());

@@ -1259,6 +1259,7 @@ mod tests {
             max_parallel_connections: 4,
             acquire_timeout_secs: 300,
             disabled_services: Vec::new(),
+            encoding: Default::default(),
         };
         let http = crate::dicomweb::client::build_http_client(&cfg).unwrap();
         let backend = Backend::DicomWeb {
@@ -1674,6 +1675,7 @@ mod tests {
             max_parallel_connections: 4,
             acquire_timeout_secs: 300,
             disabled_services: Vec::new(),
+            encoding: Default::default(),
         };
         let http = crate::dicomweb::client::build_http_client(&cfg).unwrap();
         let backend = Backend::DicomWeb {

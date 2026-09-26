@@ -467,7 +467,7 @@ impl BackendTrait for Backend {
         match self {
             Backend::DicomWeb { config, stow, .. } => {
                 dicomweb_allows(config, DicomWebService::Stow)?;
-                dicomweb::store(stow, instance, token).await
+                dicomweb::store(config, stow, instance, token).await
             }
             Backend::Dimse { config, pool, assocs, .. } => {
                 dimse_allows(config, DimseService::CStore)?;

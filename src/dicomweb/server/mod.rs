@@ -188,6 +188,8 @@ pub fn build_router(
         on(DicomWebService::Stow),
         on(DicomWebService::SendRs),
     );
+    // Metadata, bulk data and frames are the JSON side of WADO-RS.
+    let wado_json = wado && state.encoding.json();
 
     let dicomweb_routes = Router::new()
         // ── Capabilities (PS3.18 §8.9) ───────────────────────────────────────
@@ -215,26 +217,26 @@ pub fn build_router(
         options(http::handlers::options_instance_uid));
     // ── WADO-RS metadata, bulk data, frames (PS3.18 §10.4) ───────────────────
     let dicomweb_routes = add_route(dicomweb_routes, "/studies/{study_uid}/metadata",
-        [(wado, get(wado::bulk::metadata_study))],
+        [(wado_json, get(wado::bulk::metadata_study))],
         options(http::handlers::options_wado_get));
     let dicomweb_routes = add_route(dicomweb_routes, "/studies/{study_uid}/series/{series_uid}/metadata",
-        [(wado, get(wado::bulk::metadata_series))],
+        [(wado_json, get(wado::bulk::metadata_series))],
         options(http::handlers::options_wado_get));
     let dicomweb_routes = add_route(dicomweb_routes,
         "/studies/{study_uid}/series/{series_uid}/instances/{sop_uid}/metadata",
-        [(wado, get(wado::bulk::metadata_instance))],
+        [(wado_json, get(wado::bulk::metadata_instance))],
         options(http::handlers::options_wado_get));
     let dicomweb_routes = add_route(dicomweb_routes,
         "/studies/{study_uid}/series/{series_uid}/instances/{sop_uid}/bulkdata/{*path}",
-        [(wado, get(wado::bulk::bulkdata))],
+        [(wado_json, get(wado::bulk::bulkdata))],
         options(http::handlers::options_wado_get));
     let dicomweb_routes = add_route(dicomweb_routes,
         "/studies/{study_uid}/series/{series_uid}/instances/{sop_uid}/frames/{frames}",
-        [(wado, get(wado::bulk::frames))],
+        [(wado_json, get(wado::bulk::frames))],
         options(http::handlers::options_wado_get));
     // BulkDataURIs of a DICOMweb backend, rewritten to come through here.
     let dicomweb_routes = add_route(dicomweb_routes, "/bulkdata-relay/{*rest}",
-        [(wado, get(wado::bulk::bulkdata_relay))],
+        [(wado_json, get(wado::bulk::bulkdata_relay))],
         options(http::handlers::options_wado_get));
     // ── SEND-RS (Supplement 248) ────────────────────────────────────────────
     let dicomweb_routes = add_route(dicomweb_routes, "/studies/send-requests/{tx_uid}",

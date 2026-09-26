@@ -22,7 +22,7 @@ use axum::{
 };
 use tracing::{info, warn};
 
-use crate::{backend::BackendTrait, config::DicomWebService, AppState};
+use crate::{backend::BackendTrait, config::{DicomWebService, FrontendEncoding}, AppState};
 
 /// PS3.18 Annex H — Capabilities Representation, returned for OPTIONS requests
 /// when the client sends `Accept: application/dicom+json`.
@@ -36,7 +36,14 @@ use crate::{backend::BackendTrait, config::DicomWebService, AppState};
 ///
 /// A service in `disabled` is left out the same way: the document describes
 /// the routes that are actually registered.
-pub fn build_capabilities(changes_enabled: bool, disabled: &[DicomWebService]) -> serde_json::Value {
+///
+/// `encoding` leaves out the media types and resources the frontend does not
+/// serve.
+pub fn build_capabilities(
+    changes_enabled: bool,
+    disabled: &[DicomWebService],
+    encoding: FrontendEncoding,
+) -> serde_json::Value {
     let mut doc = serde_json::json!({
         "studies": {
             "QIDO-RS": {
@@ -72,6 +79,23 @@ pub fn build_capabilities(changes_enabled: bool, disabled: &[DicomWebService]) -
             }
         }
     });
+
+    let keep = |mime: &serde_json::Value| {
+        let mime = mime.as_str().unwrap_or_default();
+        let json = mime.contains("dicom+json") || mime.contains("octet-stream");
+        if json { encoding.json() } else { encoding.binary() }
+    };
+    for service in ["WADO-RS", "STOW-RS"] {
+        if let Some(types) = doc["studies"][service]["mimeTypes"].as_array_mut() {
+            types.retain(keep);
+        }
+    }
+    if let Some(resources) = doc["studies"]["WADO-RS"]["resources"].as_array_mut() {
+        resources.retain(|r| {
+            let json = matches!(r.as_str(), Some("metadata" | "bulkdata" | "frames"));
+            if json { encoding.json() } else { encoding.binary() }
+        });
+    }
 
     if let Some(studies) = doc["studies"].as_object_mut() {
         for service in disabled {

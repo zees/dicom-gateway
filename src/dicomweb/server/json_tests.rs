@@ -363,6 +363,11 @@ async fn without_origins_there_are_no_cors_headers() {
 // ── DICOMweb backend pass-through ────────────────────────────────────────────
 
 fn dicomweb_state(base_url: &str) -> AppState {
+    // As main.rs runs a relay: the token is passed on, not checked.
+    AppState::new(dicomweb_backend(base_url, Default::default()), gateway(), None, 3600).with_enforce_auth(false)
+}
+
+fn dicomweb_backend(base_url: &str, encoding: crate::config::BackendEncoding) -> Backend {
     let cfg = crate::config::DicomWebConfig {
         base_url: base_url.to_string(),
         use_tls: Some(false),
@@ -375,6 +380,7 @@ fn dicomweb_state(base_url: &str) -> AppState {
         max_parallel_connections: 20,
         acquire_timeout_secs: 300,
         disabled_services: Vec::new(),
+        encoding,
     };
     let http = crate::dicomweb::client::build_http_client(&cfg).unwrap();
     use crate::dicomweb::client::{qido::QidoClient, stow::StowClient, wado::WadoClient};
@@ -387,8 +393,7 @@ fn dicomweb_state(base_url: &str) -> AppState {
         retrieve_pool: crate::limits::FairPool::new(20, cfg.acquire_timeout()),
         listings: Default::default(),
     };
-    // As main.rs runs a relay: the token is passed on, not checked.
-    AppState::new(backend, gateway(), None, 3600).with_enforce_auth(false)
+    backend
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -607,4 +612,101 @@ async fn stow_refuses_xml_parts() {
         .await
         .unwrap();
     assert_eq!(resp.status(), 415);
+}
+
+// ── [frontend.dicomweb] encoding ─────────────────────────────────────────────
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_binary_only_frontend_offers_no_json() {
+    use crate::config::FrontendEncoding;
+    let a = archive_with(|s| s.with_encoding(FrontendEncoding::Binary)).await;
+    stow_fixtures(&a.base).await;
+    let status = |url: String| async move { client().get(url).send().await.unwrap().status().as_u16() };
+    assert_eq!(status(format!("{}{SERIES}/metadata", a.base)).await, 404);
+    assert_eq!(status(format!("{}{SERIES}/instances/1.1/frames/1", a.base)).await, 404);
+    assert_eq!(status(format!("{}{SERIES}/instances/1.1", a.base)).await, 200);
+    let (json_status, _) = json_stow(&a.base, json_stow_body(serde_json::json!([ct_dataset("7.7.1.9", "p", 1)]), &[])).await;
+    assert_eq!(json_status, 415);
+    let caps: serde_json::Value = client().get(format!("{}/dicomweb/capabilities", a.base))
+        .send().await.unwrap().json().await.unwrap();
+    assert!(!caps["studies"]["WADO-RS"]["resources"].as_array().unwrap().iter().any(|r| r == "metadata"));
+    assert!(!caps.to_string().contains("dicom+json\\\""), "no JSON STOW or metadata type advertised: {caps}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_json_only_frontend_refuses_part10() {
+    use crate::config::FrontendEncoding;
+    let a = archive_with(|s| s.with_encoding(FrontendEncoding::Json)).await;
+    // Binary STOW is refused, JSON STOW stores.
+    let native = {
+        let mut obj = image("1.1", 1);
+        obj.put(DataElement::new(PIXEL_DATA, VR::OW, PrimitiveValue::from(native_pixels(1))));
+        part10(&obj, EXPLICIT)
+    };
+    let boundary = "B0undary";
+    let mut body = format!("--{boundary}\r\nContent-Type: application/dicom\r\n\r\n").into_bytes();
+    body.extend_from_slice(&native);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    let resp = client()
+        .post(format!("{}/dicomweb/studies", a.base))
+        .header("Content-Type", format!("multipart/related; type=\"application/dicom\"; boundary={boundary}"))
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 415);
+    let (status, response) = json_stow(
+        &a.base,
+        json_stow_body(serde_json::json!([ct_dataset("7.7.1.1", "px", 1)]), &[("px", "application/octet-stream", &native_pixels(1))]),
+    )
+    .await;
+    assert_eq!(status, 200, "{response}");
+    let base = format!("{}/dicomweb/studies/7.7/series/7.7.1", a.base);
+    assert_eq!(client().get(format!("{base}/instances/7.7.1.1")).send().await.unwrap().status(), 406);
+    assert_eq!(client().get(format!("{base}/metadata")).send().await.unwrap().status(), 200);
+}
+
+// ── [dicomweb] encoding = "json" ─────────────────────────────────────────────
+
+/// A DICOMweb backend speaking JSON, pointed at an archive frontend: an
+/// instance stored through it and retrieved back is the dataset that went in.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_json_dicomweb_backend_stores_and_retrieves_through_metadata_and_bulk_data() {
+    use crate::backend::{BackendTrait, InstanceId};
+    let a = archive().await;
+    let backend = &dicomweb_backend(&format!("{}/dicomweb", a.base), crate::config::BackendEncoding::Json);
+
+    // A multi-frame native image and a JPEG-LS one, stored as JSON.
+    let mut native = image("1.1", 3);
+    native.put(DataElement::new(PIXEL_DATA, VR::OW, PrimitiveValue::from(native_pixels(3))));
+    let mut jls = image("1.2", 1);
+    jls.put(crate::dicomweb::part10_read::encapsulated(vec![b"\xFF\xD8jls!".to_vec()], vec![]));
+    for (obj, ts) in [(&native, EXPLICIT), (&jls, JLS)] {
+        let file = part10(obj, ts);
+        let instance = crate::dicomweb::part10::parse_part(file.into()).unwrap();
+        backend.store(&instance, None).await.unwrap();
+    }
+    // The archive got them as JSON STOW: native as Explicit LE, JPEG-LS kept.
+    let rows = a.store.get_instances_for_series("1.2.3.4").unwrap();
+    let mut syntaxes: Vec<_> = rows.iter().map(|r| (r.sop_instance_uid.clone(), r.transfer_syntax.clone())).collect();
+    syntaxes.sort();
+    assert_eq!(syntaxes, [("1.1".to_string(), EXPLICIT.to_string()), ("1.2".to_string(), JLS.to_string())]);
+
+    let id = InstanceId::Series { study_uid: "1.2.3".into(), series_uid: "1.2.3.4".into() };
+    let mut rx = backend.retrieve(&id, None, &Default::default()).await.unwrap();
+    let mut got = Vec::new();
+    while let Some(item) = rx.recv().await {
+        got.push(item.unwrap());
+    }
+    got.sort_by(|x, y| x.sop_instance_uid.cmp(&y.sop_instance_uid));
+    assert_eq!(got.len(), 2);
+    assert_eq!(got[1].transfer_syntax, JLS, "compressed pixel data keeps its syntax");
+    let decode = |i: &crate::backend::InstanceData| {
+        crate::dicomweb::part10_read::InstanceMeta::from_bytes(&i.payload.bytes().unwrap(), &i.transfer_syntax).unwrap()
+    };
+    let back = decode(&got[0]);
+    assert_eq!(back.read_frames(&[2]).unwrap().parts[0][0].bytes().unwrap().as_ref(), &[2u8; 8]);
+    assert_eq!(back.uid(Tag(0x0010, 0x0010)).as_deref(), Some("Doe^Jane"));
+    let frame = decode(&got[1]).read_frames(&[1]).unwrap().parts[0][0].bytes().unwrap();
+    assert_eq!(&frame[..6], b"\xFF\xD8jls!");
 }

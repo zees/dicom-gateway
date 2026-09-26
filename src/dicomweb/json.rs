@@ -385,6 +385,20 @@ pub struct BulkPart {
     pub transfer_syntax: Option<String>,
 }
 
+impl BulkPart {
+    /// Uncompressed data. Octet-stream is, unless its `transfer-syntax` names
+    /// a compressed syntax — how a server answering `transfer-syntax=*`
+    /// labels frames it sends as stored.
+    pub fn is_native(&self) -> bool {
+        is_native_media(&self.media_type)
+            && self
+                .transfer_syntax
+                .as_deref()
+                .filter(|ts| *ts != "*")
+                .is_none_or(|ts| crate::dicomweb::part10_read::media_type_for_syntax(ts).1)
+    }
+}
+
 /// Every `BulkDataURI` of a JSON dataset, at any depth.
 pub fn bulk_refs(value: &Value) -> Vec<BulkRef> {
     let mut out = Vec::new();
@@ -426,6 +440,36 @@ pub struct FromJson {
 
 pub const EXPLICIT_VR_LE: &str = "1.2.840.10008.1.2.1";
 
+impl FromJson {
+    /// The dataset encoded as the backends take it.
+    pub fn into_instance(self) -> Result<crate::backend::InstanceData> {
+        use dicom_transfer_syntax_registry::{TransferSyntaxIndex, TransferSyntaxRegistry};
+        let uid = |tag| {
+            self.dataset
+                .element(tag)
+                .ok()
+                .and_then(|e| e.to_str().ok())
+                .map(|s| s.trim_end_matches(['\0', ' ']).to_string())
+                .filter(|s| !s.is_empty())
+        };
+        let sop_class_uid = uid(Tag(0x0008, 0x0016)).ok_or_else(|| anyhow!("no SOP Class UID"))?;
+        let sop_instance_uid = uid(Tag(0x0008, 0x0018)).ok_or_else(|| anyhow!("no SOP Instance UID"))?;
+        let ts = TransferSyntaxRegistry
+            .get(&self.transfer_syntax)
+            .ok_or_else(|| anyhow!("unknown transfer syntax {}", self.transfer_syntax))?;
+        let mut bytes = Vec::new();
+        self.dataset
+            .write_dataset_with_ts(&mut bytes, ts)
+            .map_err(|e| anyhow!("cannot encode the dataset: {e}"))?;
+        Ok(crate::backend::InstanceData {
+            sop_class_uid,
+            sop_instance_uid,
+            transfer_syntax: self.transfer_syntax,
+            payload: bytes.into(),
+        })
+    }
+}
+
 /// Build a dataset from one DICOM JSON object.
 ///
 /// `resolve` answers each `BulkDataURI` with its bytes; an unresolved URI
@@ -450,7 +494,7 @@ pub fn from_json(mut value: Value, mut resolve: impl FnMut(&str) -> Option<BulkP
             top_level.push((tag, r.vr, part));
         } else {
             // Nested bulk data is small; it goes back in as InlineBinary.
-            if part.parts.len() != 1 || !is_native_media(&part.media_type) {
+            if part.parts.len() != 1 || !part.is_native() {
                 bail!("bulk data {} inside a sequence must be one native part", r.path);
             }
             let elem = nested_element_mut(&mut value, tag, &steps)
@@ -468,7 +512,7 @@ pub fn from_json(mut value: Value, mut resolve: impl FnMut(&str) -> Option<BulkP
         dicom_json::from_value(value).context("not a valid DICOM JSON dataset")?;
 
     for (tag, vr, part) in top_level {
-        if is_native_media(&part.media_type) {
+        if part.is_native() {
             let bytes = concat_parts(&part.parts);
             if tag == PIXEL_DATA {
                 check_native_length(&dataset, bytes.len())?;

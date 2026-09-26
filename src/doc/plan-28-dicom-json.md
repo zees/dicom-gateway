@@ -436,3 +436,12 @@ zero instances; C-MOVE the same. Both now retrieve one scope per UID
 `max_connections = 1` failed after `acquire_timeout_secs`: every split worker
 asked for a permit beside the operation's own. The first worker now runs on
 the operation's permit, and extra ones start only with a permit free at once.
+
+**Encoding switches (added 2026-09-26, at Christof's request).**
+`[frontend.dicomweb] encoding = "both" | "binary" | "json"` limits what the
+frontend serves and accepts. `[dicomweb] encoding = "binary" | "json"` lets a
+DICOMweb backend retrieve through `/metadata` + bulk data and store through
+JSON STOW-RS. This relaxes Decision 1 for that backend only: storage stays
+Part-10, but instances cross that one link as JSON and are converted on the
+way (not byte-identical). Both are in the web config editor; the desktop
+editor does not show them yet.

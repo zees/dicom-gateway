@@ -22,7 +22,7 @@ use futures_util::future::{BoxFuture, FutureExt, Shared};
 use tokio::sync::mpsc;
 use tracing::warn;
 
-use crate::config::{DicomWebConfig, DicomWebService};
+use crate::config::{BackendEncoding, DicomWebConfig, DicomWebService};
 use crate::error::GatewayError;
 use crate::limits::{FairPool, PoolError};
 use crate::perf::{self, BackendRequest, RequestKind};
@@ -246,6 +246,9 @@ pub(super) async fn retrieve(
     id: &InstanceId,
     token: Option<&str>,
 ) -> Result<mpsc::Receiver<Result<InstanceData>>> {
+    if config.encoding == BackendEncoding::Json {
+        return wado.retrieve_json(id, token).await;
+    }
     // Parallel path: for large series, pre-fetch instance UIDs via QIDO
     // and issue concurrent instance-level WADO-RS GETs.
     // The instance list comes from QIDO-RS; without it only the serial path is left.
@@ -293,12 +296,15 @@ pub(super) async fn retrieve(
 }
 
 pub(super) async fn store(
+    config: &DicomWebConfig,
     stow: &Arc<StowClient>,
     instance: &InstanceData,
     token: Option<&str>,
 ) -> Result<()> {
-    stow.store_instance(instance, token).await?;
-    Ok(())
+    match config.encoding {
+        BackendEncoding::Binary => stow.store_instance(instance, token).await,
+        BackendEncoding::Json => stow.store_instance_json(instance, token).await,
+    }
 }
 
 /// Retrieve a set of instances in parallel, each via a dedicated WADO-RS instance-level GET.
@@ -398,6 +404,7 @@ mod tests {
             max_parallel_connections: 4,
             acquire_timeout_secs: 300,
             disabled_services: Vec::new(),
+            encoding: Default::default(),
         }
     }
 

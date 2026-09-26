@@ -138,6 +138,7 @@ send_rs_url = "https://remote.pacs.example.org/wado/studies"
 | Max concurrent requests per client | `frontend.dicomweb.max_concurrent_requests_per_client` | integer | elastic | In-flight HTTP requests per source IP. Omitted = `max_concurrent_requests` divided by the number of clients connected, so a lone client may use the whole budget; a number sets a fixed ceiling; `0` disables the per-client cap |
 | Public URL | `frontend.dicomweb.public_url` | string | — | URL clients reach the service at, mount path included; base of `BulkDataURI`s and STOW-RS Retrieve URLs. Omitted = listener scheme + request `Host` + base path |
 | CORS origins | `frontend.dicomweb.cors_allowed_origins` | array of strings | `[]` | Browser origins answered with CORS headers; no wildcard; empty = no CORS |
+| Encoding | `frontend.dicomweb.encoding` | string | `"both"` | `"both"`, `"binary"` (Part-10 only: no metadata/bulk data/frames, JSON STOW-RS 415) or `"json"` (DICOM JSON only: WADO-RS instance retrieve 406, binary STOW-RS 415) |
 
 **User Agent (backend client — `backend.mode = "dicomweb"`):**
 
@@ -152,6 +153,7 @@ send_rs_url = "https://remote.pacs.example.org/wado/studies"
 | Parallel retrieve threshold | `dicomweb.parallel_retrieve_threshold` | integer | Instances in a series needed to switch to parallel instance-level WADO-RS GETs; absent = always serial |
 | Max parallel connections | `dicomweb.max_parallel_connections` | integer | Process-wide cap on concurrent WADO-RS GETs across all parallel retrieves (default `20`); the pool is divided between the retrieves in flight |
 | Acquire timeout | `dicomweb.acquire_timeout_secs` | integer | Seconds a retrieve waits for a free WADO-RS connection before failing (default `300`; `0` waits indefinitely) |
+| Encoding | `dicomweb.encoding` | string | `"binary"` (default): Part-10 WADO-RS/STOW-RS; `"json"`: retrieve via metadata + bulk data, store via JSON STOW-RS, each instance converted (not byte-identical) |
 
 #### 6.3.2.2 Store Transaction (STOW-RS) Configuration
 

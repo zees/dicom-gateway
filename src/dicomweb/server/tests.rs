@@ -1460,6 +1460,7 @@ async fn requests_below_the_cap_are_untouched() {
         disabled_services: Vec::new(),
         public_url: None,
         cors_allowed_origins: Vec::new(),
+        encoding: Default::default(),
     })
     .expect("a positive cap yields limits");
 

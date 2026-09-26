@@ -82,8 +82,9 @@ pub struct InstanceMeta {
     pub bulk: BulkSet,
     pub locations: HashMap<TagPath, BulkLocation>,
     pub transfer_syntax: String,
-    /// The whole file, open; bulk values are slices of it.
-    file: FileSlice,
+    /// The whole file, open; bulk values are slices of it. `None` for a
+    /// dataset decoded from memory, whose bulk values are all in memory.
+    file: Option<FileSlice>,
 }
 
 /// A bulk value or a set of frames, ready to send: each part is sent as the
@@ -126,8 +127,28 @@ impl InstanceMeta {
     }
 
     /// The open file the metadata was read from.
+    ///
+    /// # Panics
+    /// For a dataset decoded from memory, which has none.
     pub fn file(&self) -> &FileSlice {
-        &self.file
+        self.file.as_ref().expect("read from a file")
+    }
+
+    /// A dataset already decoded, its bulk values held in memory.
+    pub fn from_dataset(dataset: InMemDicomObject, transfer_syntax: String) -> Self {
+        let bulk = bulk_set_of(&dataset);
+        let locations = memory_locations(&dataset, &bulk);
+        InstanceMeta { dataset, bulk, locations, transfer_syntax, file: None }
+    }
+
+    /// Decode a bare dataset (no File Meta group) in `ts_uid`.
+    pub fn from_bytes(dataset: &[u8], ts_uid: &str) -> Result<Self> {
+        let ts = TransferSyntaxRegistry
+            .get(ts_uid)
+            .ok_or_else(|| anyhow!("unknown transfer syntax {ts_uid}"))?;
+        let obj = InMemDicomObject::read_dataset_with_ts(io::Cursor::new(dataset), ts)
+            .map_err(|e| anyhow!("Failed to decode dataset ({ts_uid}): {e}"))?;
+        Ok(Self::from_dataset(obj, ts_uid.to_string()))
     }
 
     /// The instance as DICOM JSON.
@@ -166,7 +187,7 @@ pub fn read_metadata(path: &Path, ts_hint: &str) -> Result<InstanceMeta> {
     if lazy {
         match read_lazy(reader_file, &whole, dataset_start, &ts_uid) {
             Ok((dataset, bulk, locations)) => {
-                return Ok(InstanceMeta { dataset, bulk, locations, transfer_syntax: ts_uid, file: whole });
+                return Ok(InstanceMeta { dataset, bulk, locations, transfer_syntax: ts_uid, file: Some(whole) });
             }
             Err(e) => tracing::warn!(error = %e, file = %path.display(), "Token-level metadata read failed; decoding the whole file"),
         }
@@ -375,10 +396,14 @@ fn read_whole(whole: FileSlice, start: u64, ts_uid: String) -> Result<InstanceMe
     let bytes = whole.tail(start).read(0, whole.len() as usize)?;
     let dataset = InMemDicomObject::read_dataset_with_ts(io::Cursor::new(&bytes[..]), ts)
         .map_err(|e| anyhow!("Failed to decode dataset ({ts_uid}): {e}"))?;
-    let bulk = bulk_set_of(&dataset);
+    Ok(InstanceMeta { file: Some(whole), ..InstanceMeta::from_dataset(dataset, ts_uid) })
+}
+
+/// Where each bulk value of a decoded dataset is: in memory.
+fn memory_locations(dataset: &InMemDicomObject, bulk: &BulkSet) -> HashMap<TagPath, BulkLocation> {
     let mut locations = HashMap::new();
-    for path in &bulk {
-        if let Some(elem) = element_at(&dataset, path) {
+    for path in bulk {
+        if let Some(elem) = element_at(dataset, path) {
             let location = match elem.value() {
                 DicomValue::PixelSequence(seq) => BulkLocation::MemoryFragments {
                     offset_table: seq.offset_table().to_vec(),
@@ -390,7 +415,7 @@ fn read_whole(whole: FileSlice, start: u64, ts_uid: String) -> Result<InstanceMe
             locations.insert(path.clone(), location);
         }
     }
-    Ok(InstanceMeta { dataset, bulk, locations, transfer_syntax: ts_uid, file: whole })
+    locations
 }
 
 fn element_at<'a>(obj: &'a InMemDicomObject, path: &TagPath) -> Option<&'a dicom_object::mem::InMemElement> {
@@ -447,7 +472,7 @@ impl InstanceMeta {
             .ok_or_else(|| GatewayError::NotFound(format!("no bulk data at {path}")))?;
         match location {
             BulkLocation::Native { offset, len } => {
-                Ok(self.native(vec![vec![Payload::File(self.file.slice(*offset, *len))]]))
+                Ok(self.native(vec![vec![Payload::File(self.file().slice(*offset, *len))]]))
             }
             BulkLocation::Memory(bytes) => Ok(self.native(vec![vec![Payload::Memory(bytes.clone())]])),
             BulkLocation::Encapsulated { .. } | BulkLocation::MemoryFragments { .. } => {
@@ -472,7 +497,7 @@ impl InstanceMeta {
                 let frame_len = self.native_frame_len(count, *len)?;
                 let parts = frames
                     .iter()
-                    .map(|&f| vec![Payload::File(self.file.slice(offset + u64::from(f - 1) * frame_len, frame_len))])
+                    .map(|&f| vec![Payload::File(self.file().slice(offset + u64::from(f - 1) * frame_len, frame_len))])
                     .collect();
                 Ok(self.native(parts))
             }
@@ -497,7 +522,7 @@ impl InstanceMeta {
                     .map(|&f| {
                         map[f as usize - 1]
                             .iter()
-                            .map(|&i| Payload::File(self.file.slice(fragments[i].offset, fragments[i].len)))
+                            .map(|&i| Payload::File(self.file().slice(fragments[i].offset, fragments[i].len)))
                             .collect()
                     })
                     .collect();
@@ -540,7 +565,7 @@ impl InstanceMeta {
     fn extended_offsets(&self) -> Result<Option<Vec<u64>>> {
         let path = TagPath::top(EXTENDED_OFFSET_TABLE);
         let bytes: Vec<u8> = match self.locations.get(&path) {
-            Some(BulkLocation::Native { offset, len }) => self.file.read_vec(*offset, *len as usize)?,
+            Some(BulkLocation::Native { offset, len }) => self.file().read_vec(*offset, *len as usize)?,
             Some(BulkLocation::Memory(bytes)) => bytes.to_vec(),
             Some(_) => return Ok(None),
             None => match self.dataset.element(EXTENDED_OFFSET_TABLE) {

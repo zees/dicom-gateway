@@ -149,6 +149,36 @@ pub fn negotiate_bulk(
     })
 }
 
+/// The parts of a whole `multipart/related` body, each with its
+/// `Content-Type`; a body of any other type is one part of that type.
+pub fn split_multipart(content_type: &str, body: bytes::Bytes) -> Result<Vec<(Option<MediaRange>, bytes::Bytes)>, String> {
+    let outer = media_ranges(content_type).into_iter().next();
+    let Some(boundary) = outer.as_ref().filter(|r| r.media_type == "multipart/related").and_then(|r| r.boundary.clone()) else {
+        return Ok(vec![(outer, body)]);
+    };
+    let delim = format!("--{boundary}");
+    let finder = memchr::memmem::Finder::new(delim.as_bytes());
+    let starts: Vec<usize> = finder.find_iter(&body).collect();
+    let mut parts = Vec::new();
+    for pair in starts.windows(2) {
+        let start = pair[0] + delim.len();
+        if body[start..].starts_with(b"--") {
+            break;
+        }
+        // The part ends with the CRLF before the next delimiter.
+        let end = pair[1].saturating_sub(2).max(start);
+        let part = body.slice(start..end);
+        let head_end = memchr::memmem::find(&part, b"\r\n\r\n").ok_or("a part has no header end")?;
+        let head = String::from_utf8_lossy(&part[..head_end]);
+        let part_type = head
+            .lines()
+            .find_map(|l| l.split_once(':').filter(|(k, _)| k.trim().eq_ignore_ascii_case("content-type")))
+            .and_then(|(_, v)| media_ranges(v).into_iter().next());
+        parts.push((part_type, part.slice(head_end + 4..)));
+    }
+    Ok(parts)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -156,6 +186,20 @@ mod tests {
     const OCTET: &str = "application/octet-stream";
     const EXPLICIT: &str = "1.2.840.10008.1.2.1";
     const JLS: &str = "1.2.840.10008.1.2.4.80";
+
+    #[test]
+    fn multipart_bodies_split_into_typed_parts() {
+        let body = bytes::Bytes::from_static(
+            b"--B\r\nContent-Type: image/jls; transfer-syntax=1.2.840.10008.1.2.4.80\r\n\r\nab\r\n--B\r\ncontent-type: application/octet-stream\r\n\r\n\r\n\r\n--B--\r\n",
+        );
+        let parts = split_multipart("multipart/related; type=\"image/jls\"; boundary=B", body).unwrap();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].0.as_ref().unwrap().transfer_syntax.as_deref(), Some(JLS));
+        assert_eq!(parts[0].1.as_ref(), b"ab");
+        assert_eq!(parts[1].1.as_ref(), b"\r\n", "a body may itself hold CRLFs");
+        let single = split_multipart("application/octet-stream", bytes::Bytes::from_static(b"xyz")).unwrap();
+        assert_eq!(single[0].1.as_ref(), b"xyz");
+    }
 
     #[test]
     fn accept_lists_parse_into_media_ranges() {

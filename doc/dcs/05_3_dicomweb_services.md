@@ -42,6 +42,10 @@ Received in a JSON STOW-RS, native bulk data is `application/octet-stream`; comp
 
 Not implemented.
 
+#### 5.3.2.1.4 Encoding switches
+
+`[frontend.dicomweb] encoding` limits the Origin Server to Part-10 (`"binary"`: no metadata, bulk data or frames, JSON STOW-RS 415) or to DICOM JSON (`"json"`: WADO-RS instance retrieve 406, binary STOW-RS 415); the default `"both"` offers both. `[dicomweb] encoding = "json"` makes the User Agent retrieve through `…/metadata` and bulk data and store through JSON STOW-RS, converting each instance to and from Part-10 (default `"binary"`).
+
 ### 5.3.2.2 Retrieve Transaction (WADO-RS)
 
 #### 5.3.2.2.1 User Agent

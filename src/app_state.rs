@@ -20,7 +20,7 @@ use tokio::sync::RwLock;
 
 use crate::{
     backend::{Backend, SendResult, SendStatus},
-    config::{AuthConfig, DicomWebService},
+    config::{AuthConfig, DicomWebService, FrontendEncoding},
     tui::GatewayState,
 };
 
@@ -71,6 +71,9 @@ pub struct AppState {
     pub public_url: Option<String>,
     /// `[frontend.dicomweb] cors_allowed_origins`; empty sends no CORS headers.
     pub cors_allowed_origins: Vec<String>,
+    /// `[frontend.dicomweb] encoding`: which of Part-10 and DICOM JSON the
+    /// frontend serves and accepts.
+    pub encoding: FrontendEncoding,
 }
 
 impl AppState {
@@ -91,9 +94,10 @@ impl AppState {
             allow_delete: false,
             changes_enabled: false,
             disabled_services: Vec::new(),
-            capabilities: Arc::new(crate::dicomweb::server::http::handlers::build_capabilities(false, &[])),
+            capabilities: Arc::new(crate::dicomweb::server::http::handlers::build_capabilities(false, &[], FrontendEncoding::default())),
             public_url: None,
             cors_allowed_origins: Vec::new(),
+            encoding: FrontendEncoding::default(),
         }
     }
 
@@ -118,6 +122,13 @@ impl AppState {
 
     pub fn with_cors_allowed_origins(mut self, origins: Vec<String>) -> Self {
         self.cors_allowed_origins = origins;
+        self
+    }
+
+    /// Serve and accept only `encoding`; the capabilities document follows.
+    pub fn with_encoding(mut self, encoding: FrontendEncoding) -> Self {
+        self.encoding = encoding;
+        self.rebuild_capabilities();
         self
     }
 
@@ -147,6 +158,7 @@ impl AppState {
         self.capabilities = Arc::new(crate::dicomweb::server::http::handlers::build_capabilities(
             self.changes_enabled,
             &self.disabled_services,
+            self.encoding,
         ));
     }
 

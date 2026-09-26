@@ -30,8 +30,8 @@ use anyhow::{Context, Result};
 use toml_edit::{value, Array, DocumentMut, Item, Table};
 
 use crate::config::{
-    self, BackendMode, Config, DicomWebService, DimseService, FhirMode, FrontendClientAuthMode,
-    FrontendMode, FrontendTlsVersionMode, RetrieveMethod,
+    self, BackendEncoding, BackendMode, Config, DicomWebService, DimseService, FhirMode,
+    FrontendClientAuthMode, FrontendEncoding, FrontendMode, FrontendTlsVersionMode, RetrieveMethod,
 };
 
 use super::{
@@ -72,6 +72,8 @@ pub struct FrontendEdit {
     pub public_url: String,
     /// `cors_allowed_origins`, one origin per line; empty = no CORS.
     pub cors_allowed_origins: String,
+    /// Index into [`FRONTEND_ENCODINGS`]; 0 = both, the default.
+    pub encoding: usize,
     pub tls_version_mode: usize, // 0=tls13 1=tls13_fallback_tls12 2=tls12
     pub tls_dimse_enabled: bool,
     pub tls_dicomweb_enabled: bool,
@@ -125,6 +127,8 @@ pub struct DicomWebBackendEdit {
     pub parallel_retrieve_threshold: String,
     pub max_parallel_connections: String,
     pub acquire_timeout_secs: String,
+    /// Index into [`BACKEND_ENCODINGS`]; 0 = binary, the default.
+    pub encoding: usize,
     pub services: ServiceSwitches,
 }
 
@@ -310,6 +314,10 @@ pub const FRONTEND_TLS_VERSION_MODE_LABELS: &[&str] = &[
 pub const FRONTEND_CLIENT_AUTH_MODES: &[&str] = &["off", "optional", "required"];
 pub const BACKEND_MODES: &[&str] = &["archive", "dicom_web", "dimse"];
 pub const RETRIEVE_METHODS: &[&str] = &["c_get", "c_move"];
+/// `[frontend.dicomweb] encoding`, in the order of [`FrontendEncoding::ALL`].
+pub const FRONTEND_ENCODINGS: &[&str] = &["both", "binary", "json"];
+/// `[dicomweb] encoding`, in the order of [`BackendEncoding::ALL`].
+pub const BACKEND_ENCODINGS: &[&str] = &["binary", "json"];
 pub const LOG_LEVELS: &[&str] = &["trace", "debug", "info", "warn", "error"];
 
 
@@ -467,6 +475,9 @@ impl ConfigDraft {
             .as_ref().and_then(|c| c.public_url.clone()).unwrap_or_default();
         self.frontend.cors_allowed_origins = cfg.frontend.dicomweb
             .as_ref().map(|c| c.cors_allowed_origins.join("\n")).unwrap_or_default();
+        self.frontend.encoding = cfg.frontend.dicomweb.as_ref()
+            .and_then(|c| FrontendEncoding::ALL.iter().position(|e| *e == c.encoding))
+            .unwrap_or(0);
         self.frontend.tls_version_mode = match cfg.frontend.tls_version_mode {
             FrontendTlsVersionMode::Tls13 => 0,
             FrontendTlsVersionMode::Tls13WithFallback12 => 1,
@@ -597,6 +608,9 @@ impl ConfigDraft {
             .as_ref()
             .map(|c| c.acquire_timeout_secs.to_string())
             .unwrap_or_else(|| "300".to_string());
+        self.dw_backend.encoding = cfg.dicomweb.as_ref()
+            .and_then(|c| BackendEncoding::ALL.iter().position(|e| *e == c.encoding))
+            .unwrap_or(0);
         self.dw_backend.services = cfg.dicomweb.as_ref()
             .map(|c| ServiceSwitches::of(&c.disabled_services, DicomWebService::id))
             .unwrap_or_default();
@@ -766,6 +780,10 @@ impl ConfigDraft {
                 );
                 set_optional_str(dt, "public_url", &self.frontend.public_url);
                 set_uid_list(dt, "cors_allowed_origins", &self.frontend.cors_allowed_origins);
+                match FRONTEND_ENCODINGS.get(self.frontend.encoding) {
+                    Some(&encoding) if self.frontend.encoding > 0 => set_value(dt, "encoding", encoding),
+                    _ => { dt.remove("encoding"); }
+                }
                 self.frontend.services.write(dt);
             } else {
                 t.remove("dicomweb");
@@ -841,6 +859,10 @@ impl ConfigDraft {
                     t.remove("parallel_retrieve_threshold");
                     t.remove("max_parallel_connections");
                     t.remove("acquire_timeout_secs");
+                }
+                match BACKEND_ENCODINGS.get(self.dw_backend.encoding) {
+                    Some(&encoding) if self.dw_backend.encoding > 0 => set_value(t, "encoding", encoding),
+                    _ => { t.remove("encoding"); }
                 }
                 self.dw_backend.services.write(t);
             }
@@ -1481,11 +1503,36 @@ note = "keep me"
         let out = written(&mut draft, SAMPLE);
         assert!(out.contains(r#"cors_allowed_origins = ["http://localhost:3000", "http://viewer:8080"]"#), "{out}");
         let reread = draft_of(&out);
+        assert!(!out.contains("encoding"), "defaults write no key: {out}");
         assert_eq!(reread.frontend.public_url, "https://pacs.example.org/dicomweb");
         assert_eq!(reread.frontend.cors_allowed_origins, "http://localhost:3000\nhttp://viewer:8080");
         assert!(!reread.dimse_client.retrieve_cache);
         assert_eq!(reread.dimse_client.retrieve_cache_idle_secs, "60");
         assert_eq!(reread.dimse_client.retrieve_cache_max_age_secs, "3600");
+    }
+
+    #[test]
+    fn encodings_round_trip_and_the_defaults_write_no_key() {
+        let mut draft = draft_of(SAMPLE);
+        assert_eq!((draft.frontend.encoding, draft.dw_backend.encoding), (0, 0), "both / binary");
+        draft.frontend.encoding = 2;
+        let out = written(&mut draft, SAMPLE);
+        assert!(out.contains(r#"encoding = "json""#), "{out}");
+        assert_eq!(draft_of(&out).frontend.encoding, 2);
+
+        draft.backend.mode = 1;
+        draft.dw_backend.endpoint = "http://pacs:8042".to_string();
+        draft.dw_backend.encoding = 1;
+        let out = written(&mut draft, SAMPLE);
+        let reread = draft_of(&out);
+        assert_eq!(reread.dw_backend.encoding, 1, "{out}");
+        let parsed: Config = toml::from_str(&out).unwrap();
+        assert_eq!(parsed.dicomweb.unwrap().encoding, BackendEncoding::Json);
+
+        draft.frontend.encoding = 0;
+        draft.dw_backend.encoding = 0;
+        let out = written(&mut draft, &out);
+        assert!(!out.contains("encoding ="), "{out}");
     }
 
     #[test]

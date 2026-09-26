@@ -407,6 +407,7 @@ pub async fn run_frontend(
                     .with_changes(changes_enabled)
                     .with_public_url(fe_cfg.public_url.clone())
                     .with_cors_allowed_origins(fe_cfg.cors_allowed_origins.clone())
+                    .with_encoding(fe_cfg.encoding)
                     .with_enforce_auth(is_archive),
             );
             // Independent of [fhir]: the change feed is the pull complement for
@@ -462,6 +463,7 @@ pub async fn run_frontend(
                 .with_changes(arc_cfg.changes)
                 .with_public_url(fe_cfg.public_url.clone())
                 .with_cors_allowed_origins(fe_cfg.cors_allowed_origins.clone())
+                    .with_encoding(fe_cfg.encoding)
                 .with_enforce_auth(true),
             );
             if arc_cfg.changes {

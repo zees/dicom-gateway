@@ -149,6 +149,67 @@ impl DimseService {
     }
 }
 
+/// Which instance encodings the DICOMweb frontend serves and accepts
+/// (`[frontend.dicomweb] encoding`). QIDO-RS is JSON whatever this says.
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FrontendEncoding {
+    /// Part-10 and DICOM JSON alike.
+    #[default]
+    Both,
+    /// Part-10 only: WADO-RS instance retrieve and binary STOW-RS. Metadata,
+    /// bulk data and frames are not offered, and a JSON STOW-RS is refused.
+    Binary,
+    /// DICOM JSON only: metadata, bulk data, frames and JSON STOW-RS. A
+    /// WADO-RS instance retrieve is answered 406, a binary STOW-RS 415.
+    Json,
+}
+
+impl FrontendEncoding {
+    pub const ALL: [FrontendEncoding; 3] = [Self::Both, Self::Binary, Self::Json];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Both => "both",
+            Self::Binary => "binary",
+            Self::Json => "json",
+        }
+    }
+
+    pub fn binary(self) -> bool {
+        self != Self::Json
+    }
+
+    pub fn json(self) -> bool {
+        self != Self::Binary
+    }
+}
+
+/// How the gateway exchanges instances with a DICOMweb backend
+/// (`[dicomweb] encoding`).
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BackendEncoding {
+    /// WADO-RS and STOW-RS with Part-10 parts, byte for byte.
+    #[default]
+    Binary,
+    /// WADO-RS metadata plus bulk data, and JSON STOW-RS. Each instance is
+    /// converted between DICOM JSON and Part-10 on the way, which is not
+    /// byte-identical: DS/IS formatting and the character set change.
+    Json,
+}
+
+impl BackendEncoding {
+    pub const ALL: [BackendEncoding; 2] = [Self::Binary, Self::Json];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Binary => "binary",
+            Self::Json => "json",
+        }
+    }
+}
+
 /// A DICOMweb service, as named in `disabled_services` of `[frontend.dicomweb]`
 /// and `[dicomweb]`. SEND-RS is a frontend service only.
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
@@ -303,6 +364,9 @@ pub struct DicomWebFrontendConfig {
     /// default) sends no CORS headers at all.
     #[serde(default)]
     pub cors_allowed_origins: Vec<String>,
+    /// `"both"` (the default), `"binary"` or `"json"`: see [`FrontendEncoding`].
+    #[serde(default)]
+    pub encoding: FrontendEncoding,
 }
 
 impl DicomWebFrontendConfig {
@@ -618,6 +682,9 @@ pub struct DicomWebConfig {
     /// without it. SEND-RS is not a backend service.
     #[serde(default)]
     pub disabled_services: Vec<DicomWebService>,
+    /// `"binary"` (the default) or `"json"`: see [`BackendEncoding`].
+    #[serde(default)]
+    pub encoding: BackendEncoding,
 }
 
 fn default_max_parallel_connections() -> usize {
@@ -3036,6 +3103,7 @@ mode = "foobar""#).is_err());
             max_parallel_connections: 20,
             acquire_timeout_secs: 300,
             disabled_services: Vec::new(),
+            encoding: Default::default(),
         };
         assert!(cfg.use_tls_enabled());
     }
@@ -3054,6 +3122,7 @@ mode = "foobar""#).is_err());
             max_parallel_connections: 20,
             acquire_timeout_secs: 300,
             disabled_services: Vec::new(),
+            encoding: Default::default(),
         };
         assert!(!cfg.use_tls_enabled());
     }
@@ -3072,6 +3141,7 @@ mode = "foobar""#).is_err());
             max_parallel_connections: 20,
             acquire_timeout_secs: 300,
             disabled_services: Vec::new(),
+            encoding: Default::default(),
         };
         assert!(cfg.use_tls_enabled());
     }
