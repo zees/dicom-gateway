@@ -5,6 +5,7 @@ use dicom_object::InMemDicomObject;
 
 use crate::app_state::AppState;
 use crate::backend::{Backend, InstanceData};
+use crate::config::DicomWebService;
 use crate::tui::state::{GatewayConfig, GatewayState};
 
 use super::{build_router, RequestLimits};
@@ -25,7 +26,41 @@ async fn start_test_server(
         retrieve_result: Arc::new(Mutex::new(retrieve_result)),
         store_calls: Arc::clone(&store_calls),
         retrieve_stream: Arc::new(Mutex::new(None)),
+        retrieve_options: Default::default(),
+        inventory: None,
     };
+    let (base_url, handle) = start_server_with(backend).await;
+    (base_url, handle, store_calls)
+}
+
+/// A test backend whose find fails and whose first retrieve yields `first`.
+fn failing_backend(first: Option<anyhow::Result<InstanceData>>) -> Backend {
+    let stream = first.map(|item| {
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        tx.try_send(item).unwrap();
+        rx
+    });
+    Backend::Test {
+        echo_ok: true,
+        find_result: Arc::new(Mutex::new(vec![])),
+        find_fail: true,
+        retrieve_result: Arc::new(Mutex::new(vec![])),
+        store_calls: Arc::new(Mutex::new(vec![])),
+        retrieve_stream: Arc::new(Mutex::new(stream)),
+        retrieve_options: Default::default(),
+        inventory: None,
+    }
+}
+
+async fn start_server_with(backend: Backend) -> (String, tokio::task::JoinHandle<()>) {
+    start_server_disabling(backend, vec![]).await
+}
+
+/// A server with `disabled` switched off, as `[frontend.dicomweb] disabled_services` would.
+async fn start_server_disabling(
+    backend: Backend,
+    disabled: Vec<DicomWebService>,
+) -> (String, tokio::task::JoinHandle<()>) {
     let gateway = GatewayState::new(GatewayConfig {
         config_name: "test".to_string(),
         dimse_scp: None,
@@ -40,8 +75,10 @@ async fn start_test_server(
         auth_enabled: false,
         fhir_frontend_path: None,
         fhir_remote_endpoint: None,
+        sop_classes_learned: false,
+        sop_classes_negotiation: false,
     });
-    let state = Arc::new(AppState::new(backend, gateway, None, 3600));
+    let state = Arc::new(AppState::new(backend, gateway, None, 3600).with_disabled_services(disabled));
     let router = build_router(state, "/dicomweb", None, None);
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -57,7 +94,7 @@ async fn start_test_server(
         .unwrap();
     });
 
-    (base_url, handle, store_calls)
+    (base_url, handle)
 }
 
 fn client() -> reqwest::Client {
@@ -100,6 +137,29 @@ async fn qido_studies_returns_json_array_with_results() {
     assert_eq!(resp.status().as_u16(), 200);
     let body: serde_json::Value = resp.json().await.unwrap();
     assert_eq!(body.as_array().unwrap().len(), 2);
+    handle.abort();
+}
+
+#[tokio::test]
+async fn qido_relay_backend_failure_is_a_bad_gateway() {
+    let (base, handle) = start_server_with(failing_backend(None)).await;
+    let resp = client().get(format!("{base}/dicomweb/studies")).send().await.unwrap();
+    assert_eq!(resp.status().as_u16(), 502);
+    assert!(!resp.text().await.unwrap().contains("Configuration error"));
+    handle.abort();
+}
+
+#[tokio::test]
+async fn wado_busy_backend_is_service_unavailable_with_retry_after() {
+    let busy = Err(crate::error::GatewayError::BackendBusy("all 10 in use".into()).into());
+    let (base, handle) = start_server_with(failing_backend(Some(busy))).await;
+    let resp = client()
+        .get(format!("{base}/dicomweb/studies/1.2.3/series/1.2.3.4/instances/1.2.3.4.5"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 503);
+    assert_eq!(resp.headers().get("retry-after").unwrap(), "1");
     handle.abort();
 }
 
@@ -161,6 +221,37 @@ async fn wado_retrieve_study_empty_returns_no_content() {
     handle.abort();
 }
 
+/// A file-backed payload (a large instance from the archive) is streamed into
+/// the response from its file, byte for byte.
+#[tokio::test]
+async fn wado_streams_a_file_backed_payload() {
+    use std::io::Write;
+
+    let dataset: Vec<u8> = (0..(3 << 20) + 7).map(|i| (i % 251) as u8).collect();
+    let mut tmp = tempfile::NamedTempFile::new().unwrap();
+    tmp.write_all(b"PART10-HEADER-STANDIN").unwrap();
+    tmp.write_all(&dataset).unwrap();
+    let file = std::fs::File::open(tmp.path()).unwrap();
+    let payload = crate::backend::Payload::File(crate::backend::FileSlice::new(file, 21, dataset.len() as u64));
+    let instances = vec![InstanceData {
+        sop_class_uid: CT_STORAGE.to_string(),
+        sop_instance_uid: "1.2.3.4.5".to_string(),
+        transfer_syntax: IMPLICIT_VR_LE.to_string(),
+        payload,
+    }];
+    let (base, handle, _) = start_test_server(true, vec![], instances).await;
+    let resp = client()
+        .get(format!("{base}/dicomweb/studies/1.2.3/series/1.2.3.4/instances/1.2.3.4.5"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    let body = resp.bytes().await.unwrap();
+    assert!(body.ends_with(b"--\r\n"), "response must be complete");
+    assert!(memchr::memmem::find(&body, &dataset).is_some(), "dataset must be in the body verbatim");
+    handle.abort();
+}
+
 #[tokio::test]
 async fn wado_retrieve_instance_returns_multipart_response() {
     let dataset: &[u8] = b"raw_dataset_bytes_marker";
@@ -168,7 +259,7 @@ async fn wado_retrieve_instance_returns_multipart_response() {
         sop_class_uid: CT_STORAGE.to_string(),
         sop_instance_uid: "1.2.3.4.5".to_string(),
         transfer_syntax: IMPLICIT_VR_LE.to_string(),
-        bytes: dataset.to_vec().into(),
+        payload: dataset.to_vec().into(),
     }];
     let (base, handle, _) = start_test_server(true, vec![], instances).await;
     let resp = client()
@@ -477,6 +568,151 @@ async fn stow_valid_dicom_instance_stored_successfully() {
     handle.abort();
 }
 
+/// A DICOM part of `sop_uid`, as a STOW-RS body carries it.
+fn dicom_part(sop_uid: &str, with_study_uid: bool) -> Vec<u8> {
+    use dicom_core::{DataElement, PrimitiveValue, Tag, VR};
+    use dicom_object::meta::FileMetaTableBuilder;
+
+    let mut obj = InMemDicomObject::new_empty();
+    obj.put(DataElement::new(Tag(0x0008, 0x0016), VR::UI, PrimitiveValue::from(CT_STORAGE)));
+    obj.put(DataElement::new(Tag(0x0008, 0x0018), VR::UI, PrimitiveValue::from(sop_uid)));
+    obj.put(DataElement::new(Tag(0x0020, 0x000E), VR::UI, PrimitiveValue::from("1.2.3.4")));
+    if with_study_uid {
+        obj.put(DataElement::new(Tag(0x0020, 0x000D), VR::UI, PrimitiveValue::from("1.2.3")));
+    }
+    let file_obj = obj
+        .with_meta(
+            FileMetaTableBuilder::new()
+                .media_storage_sop_class_uid(CT_STORAGE)
+                .media_storage_sop_instance_uid(sop_uid)
+                .transfer_syntax(IMPLICIT_VR_LE),
+        )
+        .unwrap();
+    let mut bytes = Vec::new();
+    file_obj.write_all(&mut bytes).unwrap();
+    bytes
+}
+
+/// The multipart framing around one part.
+fn multipart_part(boundary: &str, dicom: &[u8]) -> Vec<u8> {
+    let mut out = format!("--{boundary}\r\nContent-Type: application/dicom\r\n\r\n").into_bytes();
+    out.extend_from_slice(dicom);
+    out.extend_from_slice(b"\r\n");
+    out
+}
+
+/// An instance is stored while the client is still uploading the next one: the
+/// body is no longer buffered whole before the first C-STORE leaves.
+#[tokio::test]
+async fn stow_stores_an_instance_while_the_body_is_still_arriving() {
+    use std::time::Duration;
+
+    let boundary = "DICOMStreamBoundary";
+    let (base, handle, store_calls) = start_test_server(true, vec![], vec![]).await;
+
+    // The first chunk carries the whole first part and the start of the second,
+    // so the multipart reader can see where the first one ends.
+    let mut first = multipart_part(boundary, &dicom_part("1.2.3.4.1", true));
+    first.extend_from_slice(
+        format!("--{boundary}\r\nContent-Type: application/dicom\r\n\r\n").as_bytes(),
+    );
+    let (chunks, body) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(1);
+    chunks.send(Ok(first)).await.unwrap();
+
+    let ct = format!("multipart/related; type=\"application/dicom\"; boundary=\"{boundary}\"");
+    let request = tokio::spawn(
+        client()
+            .post(format!("{base}/dicomweb/studies"))
+            .header("Content-Type", ct)
+            .body(reqwest::Body::wrap_stream(futures_util::stream::unfold(
+                body,
+                |mut chunks| async move { chunks.recv().await.map(|chunk| (chunk, chunks)) },
+            )))
+            .send(),
+    );
+
+    // The first instance must reach the backend before the rest of the body is
+    // even sent. Before streaming, the handler waited for the closing boundary.
+    let stored_first = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if !store_calls.lock().unwrap().is_empty() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(stored_first.is_ok(), "the first instance was not stored until the body ended");
+
+    let mut rest = dicom_part("1.2.3.4.2", true);
+    rest.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    chunks.send(Ok(rest)).await.unwrap();
+    drop(chunks);
+
+    let resp = request.await.unwrap().unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    let mut succeeded: Vec<String> = body["succeeded"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    succeeded.sort();
+    assert_eq!(succeeded, ["1.2.3.4.1", "1.2.3.4.2"]);
+    assert!(body["failed"].as_array().unwrap().is_empty());
+    handle.abort();
+}
+
+/// One instance the backend cannot store fails alone: the others are stored and
+/// the response names both lists, as it did before the store was streamed.
+#[tokio::test]
+async fn stow_reports_a_failing_instance_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(
+        tokio::task::spawn_blocking({
+            let dir = dir.path().to_path_buf();
+            move || crate::archive::ArchiveStore::open(dir)
+        })
+        .await
+        .unwrap()
+        .unwrap(),
+    );
+
+    let boundary = "DICOMPartialBoundary";
+    let mut body = multipart_part(boundary, &dicom_part("1.2.3.4.1", true));
+    // No StudyInstanceUID: the archive refuses this one and only this one.
+    body.extend_from_slice(&multipart_part(boundary, &dicom_part("1.2.3.4.2", false)));
+    body.extend_from_slice(&multipart_part(boundary, &dicom_part("1.2.3.4.3", true)));
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+
+    let (base, handle) = start_server_with(Backend::LocalArchive(store)).await;
+    let resp = client()
+        .post(format!("{base}/dicomweb/studies"))
+        .header(
+            "Content-Type",
+            format!("multipart/related; type=\"application/dicom\"; boundary=\"{boundary}\""),
+        )
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status().as_u16(), 202, "some stored, some not");
+    let body: serde_json::Value = resp.json().await.unwrap();
+    let mut succeeded: Vec<String> = body["succeeded"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    succeeded.sort();
+    assert_eq!(succeeded, ["1.2.3.4.1", "1.2.3.4.3"]);
+    assert_eq!(body["failed"].as_array().unwrap().len(), 1);
+    assert_eq!(body["failed"][0].as_str(), Some("1.2.3.4.2"));
+    handle.abort();
+}
+
 /// Regression guard for the removed forced transcode: an Implicit-VR part
 /// must reach the backend with its **original** transfer syntax and
 /// byte-identical dataset (the old ingest re-encoded everything to
@@ -535,7 +771,7 @@ async fn stow_preserves_original_transfer_syntax_and_bytes() {
     let calls = store_calls.lock().unwrap();
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].transfer_syntax, IMPLICIT_VR_LE, "original TS must be preserved");
-    assert_eq!(calls[0].bytes, expected_dataset, "dataset must pass through verbatim");
+    assert_eq!(calls[0].payload.bytes().unwrap(), expected_dataset, "dataset must pass through verbatim");
     handle.abort();
 }
 
@@ -555,7 +791,7 @@ async fn wado_streams_first_part_before_backend_completes() {
         sop_class_uid: CT_STORAGE.to_string(),
         sop_instance_uid: uid.to_string(),
         transfer_syntax: IMPLICIT_VR_LE.to_string(),
-        bytes: bytes::Bytes::from_static(payload),
+        payload: bytes::Bytes::from_static(payload).into(),
     };
 
     tokio::spawn(async move {
@@ -574,6 +810,8 @@ async fn wado_streams_first_part_before_backend_completes() {
         retrieve_result: Arc::new(Mutex::new(vec![])),
         store_calls,
         retrieve_stream: Arc::new(Mutex::new(Some(rx))),
+        retrieve_options: Default::default(),
+        inventory: None,
     };
     let gateway = GatewayState::new(GatewayConfig {
         config_name: "test".to_string(),
@@ -589,6 +827,8 @@ async fn wado_streams_first_part_before_backend_completes() {
         auth_enabled: false,
         fhir_frontend_path: None,
         fhir_remote_endpoint: None,
+        sop_classes_learned: false,
+        sop_classes_negotiation: false,
     });
     let state = Arc::new(AppState::new(backend, gateway, None, 3600));
     let router = build_router(state, "/dicomweb", None, None);
@@ -677,6 +917,8 @@ async fn start_archive_server(
         auth_enabled: false,
         fhir_frontend_path: None,
         fhir_remote_endpoint: None,
+        sop_classes_learned: false,
+        sop_classes_negotiation: false,
     });
     if changes {
         let (tx, rx) = tokio::sync::broadcast::channel(256);
@@ -869,6 +1111,8 @@ async fn start_fhir_test_server(
         auth_enabled: false,
         fhir_frontend_path: Some(fhir_mount.to_string()),
         fhir_remote_endpoint: None,
+        sop_classes_learned: false,
+        sop_classes_negotiation: false,
     });
     let state = Arc::new(AppState::new(backend, gateway, None, 3600));
     let router = build_router(state, "/dicomweb", Some(fhir_mount), None);
@@ -1121,6 +1365,8 @@ async fn start_limited_server(
         retrieve_result: Arc::new(Mutex::new(Vec::new())),
         store_calls: Arc::new(Mutex::new(Vec::new())),
         retrieve_stream: Arc::new(Mutex::new(None)),
+        retrieve_options: Default::default(),
+        inventory: None,
     };
     let gateway = GatewayState::new(GatewayConfig {
         config_name: "test".to_string(),
@@ -1136,6 +1382,8 @@ async fn start_limited_server(
         auth_enabled: false,
         fhir_frontend_path: None,
         fhir_remote_endpoint: None,
+        sop_classes_learned: false,
+        sop_classes_negotiation: false,
     });
     let state = Arc::new(AppState::new(backend, gateway, None, 3600));
     let router = build_router(state, "/dicomweb", None, Some(limits));
@@ -1208,6 +1456,7 @@ async fn requests_below_the_cap_are_untouched() {
         send_request_ttl_secs: 3600,
         max_concurrent_requests: 8,
         max_concurrent_requests_per_client: None,
+        disabled_services: Vec::new(),
     })
     .expect("a positive cap yields limits");
 
@@ -1532,5 +1781,70 @@ async fn changes_reports_truncated_when_the_recorder_dropped_events() {
     // The marker is past a cursor already beyond it.
     let (_, body) = get_json(format!("{base}/dicomweb/changes?since=2")).await;
     assert_eq!(body["truncated"], false);
+    handle.abort();
+}
+
+// ── Disabled services ────────────────────────────────────────────────────────
+
+fn test_backend() -> Backend {
+    Backend::Test {
+        echo_ok: true,
+        find_result: Arc::new(Mutex::new(vec![])),
+        find_fail: false,
+        retrieve_result: Arc::new(Mutex::new(vec![])),
+        store_calls: Arc::new(Mutex::new(vec![])),
+        retrieve_stream: Arc::new(Mutex::new(None)),
+        retrieve_options: Default::default(),
+        inventory: None,
+    }
+}
+
+#[tokio::test]
+async fn a_disabled_service_is_answered_like_a_server_without_it() {
+    let (base, handle) = start_server_disabling(test_backend(), vec![DicomWebService::Stow]).await;
+    let studies = format!("{base}/dicomweb/studies");
+
+    // QIDO-RS shares the path, so STOW-RS is a method not allowed there.
+    let stow = client().post(&studies).send().await.unwrap();
+    assert_eq!(stow.status().as_u16(), 405);
+    let qido = client().get(&studies).send().await.unwrap();
+    assert_eq!(qido.status().as_u16(), 200);
+
+    let options = client().request(reqwest::Method::OPTIONS, &studies).send().await.unwrap();
+    let allow = options.headers().get("allow").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    assert_eq!(allow, "GET, OPTIONS");
+
+    let caps: serde_json::Value =
+        client().get(format!("{base}/dicomweb/capabilities")).send().await.unwrap().json().await.unwrap();
+    assert!(caps["studies"].get("STOW-RS").is_none(), "{caps}");
+    assert!(caps["studies"].get("QIDO-RS").is_some(), "{caps}");
+    handle.abort();
+}
+
+#[tokio::test]
+async fn a_path_left_without_services_is_not_there_at_all() {
+    let disabled = vec![DicomWebService::Qido, DicomWebService::Stow, DicomWebService::SendRs];
+    let (base, handle) = start_server_disabling(test_backend(), disabled).await;
+    for (method, url) in [
+        (reqwest::Method::GET, format!("{base}/dicomweb/studies")),
+        (reqwest::Method::OPTIONS, format!("{base}/dicomweb/studies")),
+        (reqwest::Method::GET, format!("{base}/dicomweb/studies/1.2.3/series")),
+        (reqwest::Method::POST, format!("{base}/dicomweb/studies/send-requests/1.2.3.tx.0")),
+    ] {
+        let resp = client().request(method.clone(), &url).send().await.unwrap();
+        assert_eq!(resp.status().as_u16(), 404, "{method} {url}");
+    }
+    handle.abort();
+}
+
+#[tokio::test]
+async fn retrieve_resources_without_wado_offer_only_what_is_left() {
+    let (base, handle) = start_server_disabling(test_backend(), vec![DicomWebService::Wado]).await;
+    let study = format!("{base}/dicomweb/studies/1.2.3");
+    let get = client().get(&study).send().await.unwrap();
+    assert_eq!(get.status().as_u16(), 405, "DELETE keeps the path registered");
+    let options = client().request(reqwest::Method::OPTIONS, &study).send().await.unwrap();
+    let allow = options.headers().get("allow").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    assert_eq!(allow, "OPTIONS", "deletion is off in the test state too");
     handle.abort();
 }

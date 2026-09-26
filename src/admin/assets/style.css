@@ -267,6 +267,22 @@ button:hover { border-color: var(--accent); }
 
 .grid tbody tr:last-child td { border-bottom: none; }
 
+#assoc-table tbody tr[data-id] { cursor: pointer; }
+#assoc-table tr.closed td { color: var(--muted); }
+
+#http-requests h2 { margin-top: 24px; }
+#http-table { table-layout: fixed; }
+#http-table col[data-col="kind"]     { width: 150px; }
+#http-table col[data-col="peer"]     { width: 170px; }
+#http-table col[data-col="status"]   { width: 64px; }
+#http-table col[data-col="duration"] { width: 84px; }
+#http-table col[data-col="bytes"]    { width: 84px; }
+#http-table col[data-col="state"]    { width: 150px; }
+#http-table tbody tr[data-id] { cursor: pointer; }
+#http-table tr.closed td { color: var(--muted); }
+#http-table tr td.status-error { color: var(--error); }
+#http-table tr td.status-warn { color: var(--warn); }
+
 .grid td.empty, .grid tr.empty td {
   color: var(--muted);
   font-family: inherit;
@@ -432,7 +448,63 @@ button:hover { border-color: var(--accent); }
 }
 
 .modal-box h3 { margin: 0; font-size: 14px; }
+.modal-box.wide { max-width: 960px; }
+
+.detail-contexts { display: flex; flex-direction: column; gap: 14px; }
+.detail-contexts[hidden] { display: none; }
+.detail-contexts h4 { margin: 0 0 6px; font-size: 12px; font-weight: 600; }
+
+.ctx-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.ctx-table th {
+  text-align: left;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+  padding: 0 8px 4px;
+  border-bottom: 1px solid var(--border);
+}
+.ctx-table td {
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+.ctx-table .num { text-align: right; width: 3em; font-family: var(--mono); }
+.ctx-table.pairs td:first-child { white-space: nowrap; }
+.ctx-table .sop-uid { display: block; font-family: var(--mono); font-size: 11px; color: var(--muted); }
 .modal-box button { align-self: flex-end; }
+
+/* The overlay a save raises while it waits for the instance to come back. The
+   bar sweeps rather than filling: how long a restart takes is not known, and a
+   progress bar that claims to know would be lying. */
+.restart-box { max-width: 380px; }
+.restart-box .note { margin: 0; }
+
+.restart-bar {
+  height: 3px;
+  border-radius: 2px;
+  background: var(--border);
+  overflow: hidden;
+}
+
+.restart-bar::after {
+  content: "";
+  display: block;
+  width: 30%;
+  height: 100%;
+  border-radius: 2px;
+  background: var(--accent);
+  animation: restart-sweep 1.4s ease-in-out infinite;
+}
+
+@keyframes restart-sweep {
+  from { transform: translateX(-100%); }
+  to   { transform: translateX(333%); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .restart-bar::after { animation: none; width: 100%; }
+}
 
 /* ── Misc ────────────────────────────────────────────────────────────────── */
 
@@ -558,6 +630,7 @@ body.centered {
 
 .field input[type="text"],
 .field input[type="password"],
+.field textarea,
 .field select {
   font: inherit;
   font-size: 13px;
@@ -858,6 +931,50 @@ button.primary {
 
 .clients .add { margin-top: 10px; }
 
+/* ── Sub-sections (service switches, archive browser), C-MOVE destinations ─ */
+
+.subsection,
+.move-dests {
+  margin-top: 18px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+}
+
+.subsection h3,
+.move-dests h3 {
+  margin: 0 0 4px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.move-dest {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 10px 12px 12px;
+  margin-top: 10px;
+}
+
+.move-dest-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.move-dest-head h4 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  font-family: var(--mono);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.move-dests .add { margin-top: 10px; }
+
 /* A token is shown once; make it unmistakable and easy to select. */
 .banner.token {
   border: 1px solid var(--ok);
@@ -1157,12 +1274,19 @@ button.primary {
   white-space: nowrap;
 }
 
+/* What an outbound association was for, beneath its direction. */
+.assoc-purpose {
+  display: block;
+  font-size: 10px;
+  color: var(--muted);
+}
+
 .breakdown-row.sub .breakdown-label { padding-left: 12px; }
 .breakdown-row.sub .breakdown-bar { background: var(--muted); }
 
 .breakdown-row {
   display: grid;
-  grid-template-columns: 88px minmax(0, 1fr) max-content;
+  grid-template-columns: 112px minmax(0, 1fr) max-content;
   align-items: center;
   gap: 10px;
   font-size: 12px;
@@ -1185,3 +1309,59 @@ button.primary {
 }
 
 .breakdown-value { font-family: var(--mono); text-align: right; }
+
+/* Backend requests of one operation, with a waterfall on its timeline. */
+.detail-requests { display: flex; flex-direction: column; gap: 6px; }
+.detail-requests[hidden] { display: none; }
+.detail-requests h4 { margin: 0; font-size: 12px; font-weight: 600; }
+.detail-requests .perf-note { margin: 0; }
+
+.req-table td { vertical-align: middle; }
+.req-table .num { width: auto; white-space: nowrap; }
+.req-table .wf-col { width: 180px; min-width: 120px; }
+.req-table td.req-path {
+  max-width: 320px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.req-kind { color: var(--muted); }
+.req-url { font-family: var(--mono); font-size: 11px; }
+
+.wf-track {
+  position: relative;
+  height: 8px;
+  border-radius: 2px;
+  background: var(--bg);
+}
+
+/* The surface-coloured edge is the gap between touching segments. */
+.wf-seg {
+  position: absolute;
+  top: 0;
+  height: 100%;
+  min-width: 2px;
+  box-sizing: border-box;
+  border-right: 2px solid var(--surface);
+  border-radius: 2px;
+}
+/* Nothing follows the last segment, so it keeps its colour however thin. */
+.wf-seg:last-child { border-right: 0; min-width: 3px; }
+.wf-queued   { background: var(--muted); opacity: 0.45; }
+.wf-upload   { background: var(--series-fhir); }
+.wf-server   { background: var(--series-dimse); }
+.wf-download { background: var(--series-dicomweb); }
+
+.legend-swatch {
+  width: 12px;
+  height: 8px;
+  border-radius: 2px;
+}
+
+/* ── SOP Classes tab ─────────────────────────────────────────────────── */
+
+.sop-table td.uid {
+  font-family: var(--mono);
+  white-space: nowrap;
+}
+.sop-table td.muted { color: var(--muted, inherit); font-style: italic; }

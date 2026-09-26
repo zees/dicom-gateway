@@ -1,8 +1,9 @@
 /*
  * DICOM Gateway admin UI — the configuration form.
  *
- * The page arrives complete from the server. This runs the three things a form
- * post cannot: the connectivity probes, the path picker, and signing out.
+ * The page arrives complete from the server. This runs the four things a form
+ * post cannot: the connectivity probes, the path picker, signing out, and
+ * waiting out the restart a save sets off.
  */
 
 'use strict';
@@ -139,6 +140,97 @@ if (logout) {
     await fetch('/logout', { method: 'POST', headers: { 'X-CSRF-Token': csrf } });
     window.location.href = '/login';
   });
+}
+
+// ── Waiting out a restart ───────────────────────────────────────────────────
+//
+// A save answers with a redirect, so this page is always a plain get and a
+// reload can never replay the write. What the operator used to reload *for* —
+// reaching a working page once the instance has come back — happens here
+// instead.
+//
+// What it watches is `/health`, which needs no session and so can be asked
+// across the restart. Not for liveness, though: the successor rebinds the port
+// faster than any poll can catch, so the gap between the two processes is
+// invisible and waiting for one would wait forever. It watches the run id the
+// endpoint reports instead. The redirect carried the id of the process that
+// wrote the file; the moment `/health` names a different one, the instance
+// answering is the new one and the page can go back to it.
+
+const RESTART = {
+  /** How often to ask `/health`. */
+  every: 400,
+  /** How long to wait for the successor before giving up and saying so. */
+  budget: 120000,
+};
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * The run id `/health` reports, or null while nothing is answering.
+ *
+ * A running instance that does not report one at all is treated as a stranger
+ * rather than as the old process: better to reconnect a moment early than to
+ * sit on a page whose instance is long gone.
+ */
+async function runningId() {
+  try {
+    const res = await fetch('/health', { cache: 'no-store' });
+    if (!res.ok) return null;
+    return res.headers.get('x-instance-run') || 'unknown';
+  } catch (e) {
+    // Refused, reset, or unresolvable: nothing is answering yet.
+    return null;
+  }
+}
+
+async function waitForRestart(was, tab) {
+  const box = document.getElementById('restart-wait');
+  const state = document.getElementById('restart-state');
+  const manual = document.getElementById('restart-now');
+  if (!box) return;
+
+  // `replace`, not `assign`: going Back to the `?saved=` URL would only start
+  // this wait over against an instance that is long since up.
+  const target = tab ? `/config?tab=${encodeURIComponent(tab)}` : '/config';
+  const reconnect = () => window.location.replace(target);
+
+  box.hidden = false;
+  manual.addEventListener('click', reconnect);
+
+  let stopped = false;
+  const deadline = Date.now() + RESTART.budget;
+
+  while (Date.now() < deadline) {
+    const now = await runningId();
+
+    if (now === null) {
+      // The old process has let go of the port. Worth saying, because this is
+      // the part of a restart that takes a visible moment.
+      if (!stopped) {
+        stopped = true;
+        state.textContent = 'The instance is starting again…';
+      }
+    } else if (now !== was) {
+      // A restart empties the in-memory session table, so this lands on the
+      // sign-in page — but by way of `/config`, which remembers the tab.
+      reconnect();
+      return;
+    }
+
+    await sleep(RESTART.every);
+  }
+
+  state.textContent = 'The instance has not come back in two minutes. '
+    + 'It may have refused the new configuration — check the service log.';
+  manual.hidden = false;
+}
+
+const saved = new URLSearchParams(window.location.search);
+if (saved.has('saved')) {
+  waitForRestart(saved.get('saved'), saved.get('tab') || '');
 }
 
 // ── Tabs and relevance ──────────────────────────────────────────────────────

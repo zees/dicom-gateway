@@ -59,11 +59,6 @@ pub struct AdminLink {
 pub struct Live {
     pub pid: u32,
     pub version: String,
-    pub scp_assocs: usize,
-    pub http_active: u32,
-    pub archive_active: u32,
-    pub scu_active: u32,
-    pub dw_backend_active: u32,
 }
 
 #[derive(Clone)]
@@ -165,11 +160,6 @@ mod tests {
             live: reachable.then(|| Live {
                 pid: 42,
                 version: "0.9.0".into(),
-                scp_assocs: 0,
-                http_active: 0,
-                archive_active: 0,
-                scu_active: 0,
-                dw_backend_active: 0,
             }),
             summary: None,
             admin: None,

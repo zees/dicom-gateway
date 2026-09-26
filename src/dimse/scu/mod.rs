@@ -14,9 +14,11 @@ pub mod client;
 pub mod cfind;
 pub mod cget;
 pub mod cmove;
+pub mod contexts;
 pub mod cstore;
 pub mod echo;
 pub mod encode;
+pub mod move_listener;
 
 #[cfg(test)]
 mod tests;

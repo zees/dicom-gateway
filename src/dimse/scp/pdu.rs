@@ -15,6 +15,7 @@
 use std::{io::{Read, Write}, time::Instant};
 
 use anyhow::{anyhow, Context, Result};
+use bytes::Bytes;
 use dicom_core::{header::Header, DataElement, PrimitiveValue, Tag, VR};
 use dicom_encoding::transfer_syntax::TransferSyntaxIndex;
 use dicom_object::InMemDicomObject;
@@ -253,6 +254,53 @@ where
     Ok(())
 }
 
+/// Leading bytes of a file-backed dataset read to find its Study and Series
+/// Instance UIDs; both sit near the start of a dataset.
+pub(crate) const TRANSFER_UID_PROBE: usize = 1 << 20;
+
+/// [`send_data_chunked`] for a payload that may still be in its file. The file
+/// is read a block at a time and cut into PDVs as they go out, so a
+/// file-backed instance never sits in memory whole.
+pub(super) fn send_payload_chunked<S>(
+    assoc: &mut ServerAssociation<S>,
+    ctx_id: u8,
+    payload: &crate::backend::Payload,
+    max_pdu_length: usize,
+) -> Result<()>
+where
+    S: Read + Write + CloseSocket,
+    ServerAssociation<S>: SyncAssociation<S>,
+{
+    let file = match payload {
+        crate::backend::Payload::Memory(bytes) => {
+            return send_data_chunked(assoc, ctx_id, bytes.clone(), max_pdu_length);
+        }
+        crate::backend::Payload::File(file) => file,
+    };
+    let chunk_size = max_pdu_length.saturating_sub(6).max(512);
+    let total = file.len();
+    if total == 0 {
+        return send_data(assoc, ctx_id, vec![]);
+    }
+    let mut pos = 0u64;
+    while pos < total {
+        let block = file
+            .read_vec(pos, crate::backend::FILE_CHUNK.max(chunk_size))
+            .map_err(|e| anyhow!("Failed to read instance file: {e}"))?;
+        pos += block.len() as u64;
+        let mut pdvs = block.chunks(chunk_size).peekable();
+        while let Some(pdv) = pdvs.next() {
+            let is_last = pos == total && pdvs.peek().is_none();
+            assoc.send(&Pdu::PData { data: vec![PDataValue {
+                presentation_context_id: ctx_id, value_type: PDataValueType::Data,
+                is_last, data: pdv.to_vec(),
+            }] }).map_err(|e| anyhow!("Failed to send data PDV chunk: {}", e))?;
+        }
+    }
+    debug!(ctx_id, total_bytes = total, "Sent chunked data PDVs from file");
+    Ok(())
+}
+
 // ── Dataset codec ─────────────────────────────────────────────────────────────
 
 pub(crate) fn decode_dataset(data: &[u8], ts_uid: &str) -> Result<InMemDicomObject> {
@@ -268,6 +316,33 @@ pub(crate) fn decode_dataset(data: &[u8], ts_uid: &str) -> Result<InMemDicomObje
                 .map_err(|e| anyhow!("Failed to decode dataset (fallback TS): {}", e))
         }
     }
+}
+
+/// Pixel Data (7FE0,0010).
+const PIXEL_DATA: Tag = Tag(0x7FE0, 0x0010);
+
+/// Re-encode a dataset from transfer syntax `from` to `to` — the one an
+/// association accepted for it. The bytes pass through untouched when the
+/// two are the same.
+///
+/// Only the encoding changes, never the pixel data: pixel data compressed
+/// under `from`, or that would have to be under `to`, is refused rather than
+/// its fragments written under a syntax that does not allow them. A dataset
+/// without pixel data transcodes between any two syntaxes.
+pub(crate) fn transcode_dataset(bytes: Bytes, from: &str, to: &str) -> Result<Bytes> {
+    if from == to {
+        return Ok(bytes);
+    }
+    let obj = decode_dataset(&bytes, from).context("transcode failed")?;
+    let encapsulated = |ts: &str| {
+        TransferSyntaxRegistry.get(ts).is_some_and(|ts| ts.is_encapsulated_pixel_data())
+    };
+    if (encapsulated(from) || encapsulated(to)) && obj.element_opt(PIXEL_DATA).ok().flatten().is_some() {
+        return Err(anyhow!(
+            "transcode failed: pixel data would need to be decompressed or compressed ({from} to {to})"
+        ));
+    }
+    Ok(encode_dataset(&obj, to).context("transcode failed")?.into())
 }
 
 pub(crate) fn encode_dataset(obj: &InMemDicomObject, ts_uid: &str) -> Result<Vec<u8>> {
@@ -513,6 +588,66 @@ mod tests {
             PrimitiveValue::from(vec![0u8; 1_000_000]),
         ));
         encode_dataset(&obj, EXPLICIT_VR_LE).expect("encode dataset")
+    }
+
+    const JPEG_BASELINE: &str = "1.2.840.10008.1.2.4.50";
+
+    /// A dataset whose pixel data is compressed: one JPEG fragment.
+    fn encapsulated_image() -> Vec<u8> {
+        use dicom_core::value::{PixelFragmentSequence, Value};
+        let mut obj = InMemDicomObject::new_empty();
+        obj.put(uid_elem(STUDY_UID, "1.2.3"));
+        obj.put(DataElement::new(
+            PIXEL_DATA,
+            VR::OB,
+            Value::PixelSequence(PixelFragmentSequence::new(vec![], vec![vec![0xFF, 0xD8, 0xFF, 0xD9]])),
+        ));
+        encode_dataset(&obj, JPEG_BASELINE).expect("encode dataset")
+    }
+
+    #[test]
+    fn transcoding_between_native_syntaxes_reencodes_the_dataset() {
+        let implicit = transcode_dataset(dataset_with_uids_and_pixel_data().into(), EXPLICIT_VR_LE, IMPLICIT_VR_LE)
+            .unwrap();
+        let obj = decode_dataset(&implicit, IMPLICIT_VR_LE).unwrap();
+        assert_eq!(obj.element(STUDY_UID).unwrap().to_str().unwrap(), "1.2.3");
+        assert_eq!(obj.element(PIXEL_DATA).unwrap().to_bytes().unwrap().len(), 1_000_000);
+    }
+
+    #[test]
+    fn the_same_syntax_passes_the_bytes_through_untouched() {
+        let bytes = Bytes::from(encapsulated_image());
+        let out = transcode_dataset(bytes.clone(), JPEG_BASELINE, JPEG_BASELINE).unwrap();
+        assert_eq!(out.as_ptr(), bytes.as_ptr());
+    }
+
+    /// Re-encoding would write the JPEG fragments under a syntax that does
+    /// not allow them: an invalid dataset the destination would store.
+    #[test]
+    fn compressed_pixel_data_is_never_rewritten_under_a_native_syntax() {
+        for to in [EXPLICIT_VR_LE, IMPLICIT_VR_LE] {
+            let err = transcode_dataset(encapsulated_image().into(), JPEG_BASELINE, to).unwrap_err();
+            assert!(err.to_string().contains("decompressed or compressed"), "{err}");
+        }
+    }
+
+    #[test]
+    fn native_pixel_data_is_never_labelled_compressed() {
+        let err = transcode_dataset(dataset_with_uids_and_pixel_data().into(), EXPLICIT_VR_LE, JPEG_BASELINE)
+            .unwrap_err();
+        assert!(err.to_string().contains("decompressed or compressed"), "{err}");
+    }
+
+    /// Without pixel data a compressed syntax is just Explicit VR LE, so the
+    /// dataset transcodes like any other.
+    #[test]
+    fn a_dataset_without_pixel_data_transcodes_from_a_compressed_syntax() {
+        let mut obj = InMemDicomObject::new_empty();
+        obj.put(uid_elem(STUDY_UID, "1.2.3"));
+        let bytes = encode_dataset(&obj, JPEG_BASELINE).unwrap();
+        let implicit = transcode_dataset(bytes.into(), JPEG_BASELINE, IMPLICIT_VR_LE).unwrap();
+        let obj = decode_dataset(&implicit, IMPLICIT_VR_LE).unwrap();
+        assert_eq!(obj.element(STUDY_UID).unwrap().to_str().unwrap(), "1.2.3");
     }
 
     #[test]

@@ -128,7 +128,10 @@ fn run_service(_arguments: Vec<OsString>) -> Result<()> {
         ))
         .map_err(|e| anyhow!("Failed to set service status StartPending: {}", e))?;
 
-    let config = crate::config::load(&config_path)?;
+    // Parsed, not yet checked: `validate` runs once logging is up, below, so a
+    // refusal lands in the instance's log file. The SCM shows a service that
+    // would not start; only the log says why.
+    let config = crate::config::parse_file(&config_path)?;
 
     let gateway_cfg = crate::build_gateway_config(&config, &config_path);
     let gateway = crate::tui::GatewayState::new(gateway_cfg);
@@ -145,6 +148,16 @@ fn run_service(_arguments: Vec<OsString>) -> Result<()> {
     for id in unknown_perf_kinds {
         tracing::warn!(entry = %id, "Unknown operation kind in [performance] exclude; ignored");
     }
+
+    if let Err(e) = crate::config::validate(&config) {
+        tracing::error!(
+            config = %config_path.display(),
+            error = %format!("{e:#}"),
+            "Refusing to start: the configuration is not one the gateway can run"
+        );
+        return Err(e);
+    }
+
     info!(
         version = env!("CARGO_PKG_VERSION"),
         instance = %instance,
@@ -167,6 +180,8 @@ fn run_service(_arguments: Vec<OsString>) -> Result<()> {
         allow_control: config.observe.allow_control,
         observer: crate::observe::observer(&config, &config_path),
     };
+    let admin_opts = crate::admin::prepare(&config, &config_path);
+    let archive_browser_opts = crate::archive_browser::prepare(&config);
 
     let rt = tokio::runtime::Runtime::new()?;
     let result = rt.block_on(async move {
@@ -178,7 +193,18 @@ fn run_service(_arguments: Vec<OsString>) -> Result<()> {
                 stop_rx.clone(),
             );
         }
-        crate::run_frontend(config, stop_rx, gateway).await
+        if let Some(opts) = admin_opts {
+            crate::admin::spawn(opts, std::sync::Arc::clone(&gateway), stop_rx.clone());
+        }
+        if let Some(opts) = archive_browser_opts {
+            crate::archive_browser::spawn(
+                opts,
+                &config_path,
+                std::sync::Arc::clone(&gateway),
+                stop_rx.clone(),
+            );
+        }
+        crate::run_frontend(config, crate::config::base_dir(&config_path), stop_rx, gateway).await
     });
 
     // Flush the archive WAL before the process exits, matching the foreground path.

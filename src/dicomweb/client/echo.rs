@@ -13,6 +13,30 @@
 use anyhow::{anyhow, Result};
 
 use crate::config::DicomWebConfig;
+use crate::perf::{BackendRequest, RequestKind};
+
+/// Send one probe, timed for the Performance tab. Only the status matters, so
+/// the request is done once the headers are in.
+async fn probe(
+    base: &str,
+    method: &'static str,
+    url: &str,
+    req: reqwest::RequestBuilder,
+) -> reqwest::Result<reqwest::Response> {
+    let mut request = BackendRequest::current(RequestKind::Echo);
+    request.target(method, base, url, &[]);
+    match request.attempt(req.send()).await {
+        Ok(resp) => {
+            request.responded(resp.status().as_u16());
+            request.complete();
+            Ok(resp)
+        }
+        Err(e) => {
+            request.failed(super::describe(&e));
+            Err(e)
+        }
+    }
+}
 
 pub async fn echo_dicomweb(cfg: &DicomWebConfig, client: &reqwest::Client) -> Result<()> {
     let base = cfg.base_url.trim_end_matches('/');
@@ -26,13 +50,17 @@ pub async fn echo_dicomweb(cfg: &DicomWebConfig, client: &reqwest::Client) -> Re
 
     // OPTIONS on the base URL: the DICOMweb capabilities probe (PS3.18 §8.9).
     // Some archives implement this but expose neither /health nor HEAD.
-    let options_status = match bearer(
-        client
-            .request(reqwest::Method::OPTIONS, base)
-            .header("Accept", "application/dicom+json"),
+    let options_status = match probe(
+        base,
+        "OPTIONS",
+        base,
+        bearer(
+            client
+                .request(reqwest::Method::OPTIONS, base)
+                .header("Accept", "application/dicom+json"),
+        ),
     )
-        .send()
-        .await
+    .await
     {
         Ok(resp) if resp.status().is_success() => return Ok(()),
         Ok(resp) => resp.status().to_string(),
@@ -40,8 +68,7 @@ pub async fn echo_dicomweb(cfg: &DicomWebConfig, client: &reqwest::Client) -> Re
     };
 
     let health_url = format!("{}/health", base);
-    let health_resp = bearer(client.get(&health_url))
-        .send()
+    let health_resp = probe(base, "GET", &health_url, bearer(client.get(&health_url)))
         .await
         .map_err(|e| anyhow!("DICOMWeb /health request failed: {}", e))?;
 
@@ -50,8 +77,7 @@ pub async fn echo_dicomweb(cfg: &DicomWebConfig, client: &reqwest::Client) -> Re
     }
 
     let head_url = base.to_string();
-    let head_resp = bearer(client.head(&head_url))
-        .send()
+    let head_resp = probe(base, "HEAD", &head_url, bearer(client.head(&head_url)))
         .await
         .map_err(|e| anyhow!("DICOMWeb HEAD request failed: {}", e))?;
 
@@ -85,6 +111,7 @@ mod tests {
             parallel_retrieve_threshold: None,
             max_parallel_connections: 20,
             acquire_timeout_secs: 300,
+            disabled_services: Vec::new(),
         }
     }
 

@@ -41,6 +41,7 @@ The gateway is configured via a TOML file (default: `config.toml`). Run with `--
 | Max associations | `frontend.scp.max_associations` | integer | `10` | Max concurrent inbound associations |
 | Max associations per peer | `frontend.scp.max_associations_per_peer` | integer | elastic | Max concurrent associations from one source IP. Omitted = `max_associations` divided by the number of peers connected, so a lone caller may use the whole pool; a number sets a fixed ceiling; `0` disables the cap |
 | Association idle timeout | `frontend.scp.idle_timeout_secs` | integer | `300` | Close an association after this many seconds without inbound data; `0` disables |
+| C-MOVE associations | `frontend.scp.cmove_associations` | integer | `5` | Max parallel C-STORE associations a C-MOVE opens to its destination; extra ones open only while instances queue up; `0` behaves as `1` |
 
 ### 6.2.7 Query/Retrieve Service Configuration
 
@@ -54,6 +55,9 @@ The gateway is configured via a TOML file (default: `config.toml`). Run with `--
 | Called AE title | `dimse_client.called_ae_title` | string | — | AE title of the upstream PACS |
 | Max connections | `dimse_client.max_connections` | integer | `10` | Max concurrent outbound associations |
 | Acquire timeout | `dimse_client.acquire_timeout_secs` | integer | `300` | Seconds an operation waits for a free outbound association before failing; `0` waits indefinitely |
+| Max PDU length | `dimse_client.max_pdu_length` | integer | `262144` | Maximum PDU size in bytes the gateway accepts on an association it opens; also applies to the C-MOVE sub-operation listener |
+| Parallel retrieve threshold | `dimse_client.parallel_retrieve_threshold` | integer | `50` | Instances in a retrieve scope from which the retrieve is split over several C-GET associations; `0` keeps one |
+| Retrieve associations | `dimse_client.retrieve_associations` | integer | `4` | C-GET associations one split retrieve may use at once |
 | Retrieve method | `dimse_client.retrieve_method` | string | `"c_get"` | `"c_get"` or `"c_move"` |
 | Move AE title | `dimse_client.move_aet` | string | — | Local AE title for C-MOVE listener (required when `retrieve_method = "c_move"`) |
 | Move port | `dimse_client.move_port` | integer | — | Local TCP port for C-MOVE listener (optional if encoded in `move_aet` via `RET<port>`) |
@@ -77,6 +81,7 @@ At least one of (`host` + `port`) or `send_rs_url` must be present per entry.
 | TLS CA cert | `tls_ca_cert` | path | No | Custom PEM CA certificate |
 | TLS client cert | `tls_client_cert` | path | No | PEM client certificate for mTLS |
 | TLS client key | `tls_client_key` | path | No | PEM private key for mTLS |
+| Max associations | `max_associations` | integer | No | Max parallel C-STORE associations to this destination; overrides `frontend.scp.cmove_associations` |
 
 Example — destination reachable only via DIMSE C-STORE (current behaviour, unchanged):
 

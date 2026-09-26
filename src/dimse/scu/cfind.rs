@@ -69,7 +69,8 @@ fn build_cfind_rq(sop_class: &str, message_id: u16) -> Vec<u8> {
 fn collect_pdata<S: Read + Write + CloseSocket>(assoc: &mut ClientAssociation<S>, want: PDataValueType) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
     loop {
-        match assoc.receive().map_err(|e| GatewayError::Dimse(e.to_string()))? {
+        let received = crate::perf::dimse::receiving(|| assoc.receive());
+        match received.map_err(|e| GatewayError::Dimse(e.to_string()))? {
             Pdu::PData { data } => {
                 for item in data {
                     if item.value_type == want {
@@ -138,6 +139,7 @@ pub fn execute_cfind<S: Read + Write + CloseSocket>(
             data: identifier_bytes,
         }],
     })?;
+    crate::perf::dimse::requested();
 
     let ts_uid = assoc
         .presentation_contexts()

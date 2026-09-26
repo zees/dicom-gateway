@@ -12,6 +12,7 @@
  */
 mod admin;
 mod app_state;
+mod archive_browser;
 mod auth;
 mod config;
 mod error;
@@ -35,7 +36,7 @@ pub use app_state::AppState;
 use anyhow::{anyhow, Result};
 use clap::{Parser, Subcommand};
 use std::{path::{Path, PathBuf}, sync::{atomic::{AtomicBool, Ordering}, Arc}};
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 use tracing_subscriber::{fmt, EnvFilter, Layer, layer::SubscriberExt, util::SubscriberInitExt};
 use x509_parser::{extensions::GeneralName, prelude::parse_x509_certificate};
 
@@ -164,7 +165,10 @@ fn main() -> Result<()> {
         return admin::passwd::run(name);
     }
 
-    let config = config::load(&config_path)?;
+    // Parsed, not yet checked: `config::validate` runs below, once logging is
+    // up, so a refusal is written where an operator looks for it instead of
+    // only to a stderr a service manager throws away.
+    let config = config::parse_file(&config_path)?;
 
     let use_tui = tui::is_tty() && !cli.no_tui;
 
@@ -178,6 +182,15 @@ fn main() -> Result<()> {
     // A typo in what to measure must not keep the gateway from serving.
     for id in unknown_perf_kinds {
         warn!(entry = %id, "Unknown operation kind in [performance] exclude; ignored");
+    }
+
+    if let Err(e) = config::validate(&config) {
+        error!(
+            config = %config_path.display(),
+            error = %format!("{e:#}"),
+            "Refusing to start: the configuration is not one the gateway can run"
+        );
+        return Err(e);
     }
 
     match cli.command.unwrap_or(Command::Run) {
@@ -220,6 +233,7 @@ fn main() -> Result<()> {
             // config is moved into run_frontend below.  A refusal is logged by
             // `prepare` and leaves the gateway running.
             let admin_opts = admin::prepare(&config, &config_path);
+            let archive_browser_opts = archive_browser::prepare(&config);
 
             let rt = tokio::runtime::Runtime::new()?;
             let result = rt.block_on(async {
@@ -264,7 +278,16 @@ fn main() -> Result<()> {
                     admin::spawn(opts, Arc::clone(&gateway), stop_rx.clone());
                 }
 
-                run_frontend(config, stop_rx, gateway).await
+                if let Some(opts) = archive_browser_opts {
+                    archive_browser::spawn(
+                        opts,
+                        &config_path,
+                        Arc::clone(&gateway),
+                        stop_rx.clone(),
+                    );
+                }
+
+                run_frontend(config, config::base_dir(&config_path), stop_rx, gateway).await
             });
 
             // Wait for the TUI thread to finish terminal cleanup before exiting.
@@ -317,12 +340,14 @@ enum AdminCommand {
 
 pub async fn run_frontend(
     config: config::Config,
+    instance_dir: PathBuf,
     stop_rx: tokio::sync::watch::Receiver<bool>,
     gateway: Arc<GatewayState>,
 ) -> Result<()> {
+    log_disabled_services(&config);
     let result = match config.frontend.mode {
         FrontendMode::Dimse => {
-            let backend = Arc::new(build_scp_backend(&config, &gateway)?);
+            let backend = Arc::new(build_scp_backend(&config, &instance_dir, &gateway)?);
             info!("Frontend: DIMSE SCP");
             dimse::scp::run(config, backend, stop_rx, Arc::clone(&gateway)).await
         }
@@ -333,15 +358,14 @@ pub async fn run_frontend(
                 BackendMode::Dimse => {
                     let dimse_cfg = config.dimse_client.clone()
                         .ok_or_else(|| anyhow!("[dimse_client] section missing"))?;
-                    let max_conn = dimse_cfg.max_connections;
                     info!(host = %dimse_cfg.host, port = dimse_cfg.port,
                           max_connections = dimse_cfg.max_connections,
                           acquire_timeout_secs = dimse_cfg.acquire_timeout_secs,
                           "Backend: DIMSE SCU");
-                    Backend::Dimse {
-                        config: Arc::new(dimse_cfg),
-                        semaphore: Arc::new(tokio::sync::Semaphore::new(max_conn)),
-                    }
+                    let backend = Backend::dimse(dimse_cfg, Some(&instance_dir))?
+                        .recording_assocs(gateway.outbound_assocs());
+                    share_learned_sop_classes(&backend, &gateway);
+                    backend
                 }
                 BackendMode::Archive => {
                     let arc_cfg = config.archive.as_ref()
@@ -377,6 +401,7 @@ pub async fn run_frontend(
                 && config.archive.as_ref().is_some_and(|a| a.changes);
             let state = Arc::new(
                 AppState::new(backend, Arc::clone(&gateway), config.auth.clone(), ttl)
+                    .with_disabled_services(fe_cfg.disabled_services.clone())
                     .with_fhir_endpoint(fhir_dicomweb_endpoint)
                     .with_allow_delete(allow_delete)
                     .with_changes(changes_enabled)
@@ -429,6 +454,7 @@ pub async fn run_frontend(
                     config.auth.clone(),
                     fe_cfg.send_request_ttl_secs,
                 )
+                .with_disabled_services(fe_cfg.disabled_services.clone())
                 .with_fhir_endpoint(fhir_dicomweb_endpoint)
                 .with_allow_delete(arc_cfg.allow_delete)
                 .with_changes(arc_cfg.changes)
@@ -459,6 +485,14 @@ pub async fn run_frontend(
             ).map(|_| ())
         }
     };
+
+    // Said out loud here rather than left to whatever the caller does with the
+    // error: a frontend that fails on the way up (a port already taken, an
+    // address that will not parse) otherwise ends the process with the log
+    // file's last line being "starting", which reads like a silent death.
+    if let Err(e) = &result {
+        error!(error = %format!("{e:#}"), "Frontend stopped with an error");
+    }
 
     // Frontends have stopped; flush the archive WAL into the main DB so the
     // database is left clean on every entry point — including the Windows
@@ -559,8 +593,72 @@ fn start_change_recorder(
     archive::start_change_recorder_task(Arc::clone(store), rx, retain);
 }
 
+/// Name the services switched off on the interfaces this instance runs, so a
+/// log read later shows which scenario it was running.
+fn log_disabled_services(config: &config::Config) {
+    use config::{disabled_labels, DicomWebService, DimseService};
+
+    let dimse = |s: &[DimseService]| disabled_labels(s, DimseService::label);
+    let dicomweb = |s: &[DicomWebService]| disabled_labels(s, DicomWebService::label);
+    let interfaces = [
+        (
+            "DIMSE frontend",
+            (config.frontend.mode != FrontendMode::DicomWeb)
+                .then(|| dimse(&config.frontend.scp.disabled_services))
+                .flatten(),
+        ),
+        (
+            "DICOMweb frontend",
+            config.frontend.dicomweb.as_ref()
+                .filter(|_| config.frontend.mode != FrontendMode::Dimse)
+                .and_then(|fe| dicomweb(&fe.disabled_services)),
+        ),
+        (
+            "DIMSE backend",
+            config.dimse_client.as_ref()
+                .filter(|_| config.backend.mode == BackendMode::Dimse)
+                .and_then(|dc| dimse(&dc.disabled_services)),
+        ),
+        (
+            "DICOMweb backend",
+            config.dicomweb.as_ref()
+                .filter(|_| config.backend.mode == BackendMode::DicomWeb)
+                .and_then(|dw| dicomweb(&dw.disabled_services)),
+        ),
+    ];
+    for (interface, disabled) in interfaces {
+        if let Some(disabled) = disabled {
+            warn!(interface, disabled = %disabled, "Services disabled by configuration");
+        }
+    }
+    if let Some(dc) = config.dimse_client.as_ref().filter(|_| config.backend.mode == BackendMode::Dimse) {
+        match dc.effective_retrieve_method() {
+            None => warn!("DIMSE backend: C-GET and C-MOVE are both disabled; retrieves will fail"),
+            Some(method) if method != dc.retrieve_method => warn!(
+                configured = ?dc.retrieve_method, used = ?method,
+                "DIMSE backend: retrieve_method is disabled; retrieving with the other"
+            ),
+            Some(_) => {}
+        }
+    }
+}
+
+/// Hand the admin UI a DIMSE backend's learned SOP classes, when it retrieves
+/// by C-GET — the only retrieve that learns them.
+fn share_learned_sop_classes(backend: &Backend, gateway: &GatewayState) {
+    if let Backend::Dimse { config, learned, .. } = backend
+        && matches!(config.effective_retrieve_method(), Some(config::RetrieveMethod::CGet))
+    {
+        gateway.set_learned_sop_classes(Arc::clone(learned));
+    }
+}
+
 /// Build the backend for the DIMSE SCP frontend from config.
-fn build_scp_backend(config: &config::Config, gateway: &Arc<GatewayState>) -> Result<Backend> {
+fn build_scp_backend(
+    config: &config::Config,
+    instance_dir: &Path,
+    gateway: &Arc<GatewayState>,
+) -> Result<Backend> {
     match config.backend.mode {
         BackendMode::DicomWeb => {
             let dw = config.dicomweb.as_ref()
@@ -585,6 +683,7 @@ fn build_scp_backend(config: &config::Config, gateway: &Arc<GatewayState>) -> Re
                     dw.max_parallel_connections,
                     dw.acquire_timeout(),
                 ),
+                listings: Default::default(),
             })
         }
         BackendMode::Dimse => {
@@ -594,10 +693,10 @@ fn build_scp_backend(config: &config::Config, gateway: &Arc<GatewayState>) -> Re
                   max_connections = dmc.max_connections,
                   acquire_timeout_secs = dmc.acquire_timeout_secs,
                   "Backend: DIMSE SCU");
-            Ok(Backend::Dimse {
-                config: Arc::new(dmc.clone()),
-                semaphore: Arc::new(tokio::sync::Semaphore::new(dmc.max_connections)),
-            })
+            let backend = Backend::dimse(dmc.clone(), Some(instance_dir))?
+                .recording_assocs(gateway.outbound_assocs());
+            share_learned_sop_classes(&backend, gateway);
+            Ok(backend)
         }
         BackendMode::Archive => {
             let arc_cfg = config.archive.as_ref()
@@ -616,10 +715,7 @@ fn build_scp_backend(config: &config::Config, gateway: &Arc<GatewayState>) -> Re
 // ── GatewayConfig builder ──────────────────────────────────────────────────────
 
 fn build_gateway_config(config: &config::Config, config_path: &Path) -> GatewayConfig {
-    let config_name = config_path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "config.toml".to_string());
+    let config_name = config::config_file_name(config_path);
     let dimse_scp = match config.frontend.mode {
         FrontendMode::Dimse | FrontendMode::Both => Some(format!(
             "{}@localhost:{}",
@@ -671,6 +767,8 @@ fn build_gateway_config(config: &config::Config, config_path: &Path) -> GatewayC
     let dicomweb_tls = has_tls_material && config.frontend.dicomweb_tls_enabled();
     let frontend_tls_cert = build_frontend_tls_cert_info(config);
 
+    let sop_classes_negotiation = dimse_scp.is_some();
+
     GatewayConfig {
         config_name,
         dimse_scp,
@@ -685,6 +783,10 @@ fn build_gateway_config(config: &config::Config, config_path: &Path) -> GatewayC
         dicomweb_backend,
         archive,
         auth_enabled: config.auth.is_some() && config.backend.mode == BackendMode::Archive,
+        sop_classes_learned: config.backend.mode == BackendMode::Dimse
+            && config.dimse_client.as_ref()
+                .is_some_and(|c| matches!(c.effective_retrieve_method(), Some(config::RetrieveMethod::CGet))),
+        sop_classes_negotiation,
     }
 }
 

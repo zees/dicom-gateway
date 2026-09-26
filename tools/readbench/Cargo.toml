@@ -1,0 +1,18 @@
+# Standalone on purpose: `[workspace]` stops Cargo searching upward, so this
+# builds without resolving the gateway's dependency tree. Nothing but std is
+# needed, which is the point — it has to build on any box worth measuring,
+# including one with no GUI development headers for the tray/config binaries.
+[package]
+name = "readbench"
+version = "0.1.0"
+edition = "2021"
+description = "Phase-split benchmark of the archive's per-instance file read path"
+license = "AGPL-3.0-only"
+publish = false
+
+[workspace]
+
+[dependencies]
+
+[profile.release]
+opt-level = 2

@@ -34,7 +34,7 @@ use super::{
     client::STUDY_ROOT_GET,
     encode::{
         build_c_get_rq, build_c_store_rsp, parse_c_store_rq_command, parse_command_field,
-        parse_command_response,
+        parse_command_response, parse_failed_suboperations,
     },
 };
 use crate::error::{GatewayError, Result};
@@ -49,6 +49,24 @@ pub struct CGetResult {
     pub transfer_syntax_uid: String,
     /// Raw dataset bytes in `transfer_syntax_uid` encoding (no Part 10 preamble).
     pub dataset_bytes: Vec<u8>,
+}
+
+/// How a C-GET ended, as the PACS's final C-GET-RSP reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CGetOutcome {
+    /// Final status: `0x0000`, `0xB000`, `0xFE00`, or a failure.
+    pub status: u16,
+    /// Number of Failed Sub-operations (0000,1022), read whatever the status.
+    pub failed: u16,
+    /// Instances received on this C-GET.
+    pub received: usize,
+}
+
+impl CGetOutcome {
+    /// Success, warning or cancel — the PACS did what it could.
+    pub fn completed(&self) -> bool {
+        matches!(self.status, 0x0000 | 0xFE00) || self.status & 0xF000 == 0xB000
+    }
 }
 
 // ─── PC lookup ───────────────────────────────────────────────────────────────
@@ -98,7 +116,8 @@ fn collect_pdata<S: Read + Write + CloseSocket>(
     spillover.extend(leftover);
 
     loop {
-        match assoc.receive().map_err(|e| GatewayError::Dimse(e.to_string()))? {
+        let received = crate::perf::dimse::receiving(|| assoc.receive());
+        match received.map_err(|e| GatewayError::Dimse(e.to_string()))? {
             Pdu::PData { data } => {
                 let mut done = false;
                 for item in data {
@@ -143,10 +162,13 @@ pub fn execute_cget<S: Read + Write + CloseSocket>(
     identifier_bytes: Vec<u8>,
 ) -> Result<Vec<CGetResult>> {
     let mut results = Vec::new();
-    execute_cget_with(assoc, pc_id, message_id, identifier_bytes, &mut |r| {
+    let outcome = execute_cget_with(assoc, pc_id, message_id, identifier_bytes, &mut |r| {
         results.push(r);
         true
     })?;
+    if !outcome.completed() {
+        return Err(GatewayError::DimseStatus(outcome.status));
+    }
     Ok(results)
 }
 
@@ -159,13 +181,19 @@ pub fn execute_cget<S: Read + Write + CloseSocket>(
 ///
 /// `identifier_bytes` must be a pre-encoded Implicit VR LE dataset containing
 /// QueryRetrieveLevel and the relevant UID(s).
+///
+/// Returns the final status and the number of sub-operations the PACS reports
+/// as failed — instances that were never sent. A failure status is returned,
+/// not raised: when every sub-operation fails the PACS answers with one, and
+/// the failed count is what the caller needs to recover. Only a broken
+/// exchange is an error.
 pub fn execute_cget_with<S: Read + Write + CloseSocket>(
     assoc: &mut ClientAssociation<S>,
     pc_id: u8,
     message_id: u16,
     identifier_bytes: Vec<u8>,
     on_instance: &mut dyn FnMut(CGetResult) -> bool,
-) -> Result<()> {
+) -> Result<CGetOutcome> {
     let cmd = build_c_get_rq(STUDY_ROOT_GET, message_id);
     debug!(pc_id, message_id, len = cmd.len(), "Sending C-GET-RQ command");
 
@@ -187,8 +215,11 @@ pub fn execute_cget_with<S: Read + Write + CloseSocket>(
             data: identifier_bytes,
         }],
     })?;
+    crate::perf::dimse::requested();
 
     let mut count = 0usize;
+    let failed: u16;
+    let status: u16;
     let mut spillover: Vec<PDataValue> = Vec::new();
 
     loop {
@@ -200,13 +231,14 @@ pub fn execute_cget_with<S: Read + Write + CloseSocket>(
         match cmd_field {
             // C-STORE-RQ — PACS is pushing an instance back to us
             0x0001 => {
-                let (sop_class, sop_instance, store_msg_id) =
+                let (sop_class, sop_instance, store_msg_id, _) =
                     parse_c_store_rq_command(&cmd_bytes)
                         .map_err(|e| GatewayError::DicomParse(e.to_string()))?;
                 debug!(sop_instance = %sop_instance, "Receiving C-STORE-RQ sub-operation");
 
                 let (data_pc_id, dataset_bytes) =
                     collect_pdata(assoc, PDataValueType::Data, &mut spillover)?;
+                crate::perf::dimse::received(dataset_bytes.len());
 
                 let ts_uid = assoc
                     .presentation_contexts()
@@ -242,18 +274,27 @@ pub fn execute_cget_with<S: Read + Write + CloseSocket>(
 
             // C-GET-RSP
             0x8010 => {
-                let (status, _) = parse_command_response(&cmd_bytes)
+                let (rsp_status, has_dataset) = parse_command_response(&cmd_bytes)
                     .map_err(|e| GatewayError::DicomParse(e.to_string()))?;
-                debug!(status = format!("0x{status:04X}"), "C-GET-RSP");
-                match status {
-                    0xFF00 | 0xFF01 => continue,
-                    0x0000 => break,
-                    0xB000 => { warn!("C-GET completed with warnings (0xB000)"); break; }
-                    _ => {
-                        warn!(status = format!("0x{status:04X}"), "C-GET non-success status");
-                        return Err(GatewayError::DimseStatus(status));
-                    }
+                debug!(status = format!("0x{rsp_status:04X}"), has_dataset, "C-GET-RSP");
+                if has_dataset {
+                    // Left unread, the identifier would be taken for the next
+                    // command — or linger unread before the release.
+                    let (_, identifier) = collect_pdata(assoc, PDataValueType::Data, &mut spillover)?;
+                    log_failed_instance_list(assoc, pc_id, &identifier);
                 }
+                if matches!(rsp_status, 0xFF00 | 0xFF01) {
+                    continue;
+                }
+                status = rsp_status;
+                failed = parse_failed_suboperations(&cmd_bytes)
+                    .map_err(|e| GatewayError::DicomParse(e.to_string()))?;
+                match status {
+                    0x0000 => {}
+                    0xB000 => warn!(failed, "C-GET completed with warnings (0xB000)"),
+                    _ => warn!(status = format!("0x{status:04X}"), failed, "C-GET non-success status"),
+                }
+                break;
             }
 
             other => {
@@ -263,6 +304,31 @@ pub fn execute_cget_with<S: Read + Write + CloseSocket>(
         }
     }
 
-    debug!(count, "C-GET complete");
-    Ok(())
+    debug!(count, failed, "C-GET complete");
+    Ok(CGetOutcome { status, failed, received: count })
+}
+
+/// Log the Failed SOP Instance UID List (0008,0058) a C-GET-RSP identifier
+/// may carry. It names no SOP class, so it is of no use beyond the log.
+fn log_failed_instance_list<S: Read + Write + CloseSocket>(
+    assoc: &ClientAssociation<S>,
+    pc_id: u8,
+    identifier: &[u8],
+) {
+    let ts = assoc
+        .presentation_contexts()
+        .iter()
+        .find(|pc| pc.id == pc_id)
+        .map(|pc| pc.transfer_syntax.as_str())
+        .unwrap_or("1.2.840.10008.1.2");
+    let uids = crate::dimse::scp::pdu::decode_dataset(identifier, ts).ok().and_then(|obj| {
+        obj.element_opt(dicom_core::Tag(0x0008, 0x0058))
+            .ok()
+            .flatten()
+            .and_then(|e| e.to_str().ok().map(|s| s.trim_end_matches('\0').to_string()))
+    });
+    match uids {
+        Some(list) => debug!(failed_sop_instances = %list, "C-GET-RSP names failed instances"),
+        None => debug!(len = identifier.len(), "C-GET-RSP carries an identifier"),
+    }
 }

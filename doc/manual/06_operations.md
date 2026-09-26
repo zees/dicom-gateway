@@ -37,6 +37,7 @@ The page is organised in tabs:
 | Transfers | The last 200 instances in each direction, merged into one list newest-first, filterable to one direction. Click a row for the UIDs and peer. Drag a column edge in the heading to resize it; double-click the edge to reset. |
 | Associations | Open DIMSE associations with their current command and age. |
 | Performance | Timings of recent operations and associations: summaries, a latency chart and per-request breakdowns. Every column is explained in [Performance Tab](07_performance_tab.md). |
+| SOP Classes | Storage SOP classes the DIMSE backend learned and the recoveries behind them, classes the DIMSE frontend refused, and classes C-GET requesters did not propose — greyed out without a DIMSE frontend or a DIMSE backend retrieving by C-GET. See [SOP Classes Tab](08_sop_classes_tab.md). |
 | Log | The in-memory log ring, filterable by level. |
 | TLS | The frontend certificate — greyed out when none is configured. |
 | Subscriptions | FHIR subscriptions — greyed out without the archive backend. |
@@ -58,7 +59,7 @@ The page updates about once a second over server-sent events, and reconnects on 
 Two limits are worth knowing before relying on it:
 
 - **A stopped instance serves no page.** The UI lives inside the gateway process, so first-time setup and diagnosing an instance that will not start still belong to `dicom-gateway-config` or the log files.
-- **Leaving loopback has requirements.** A non-loopback `bind_addr` needs `admin.tls_cert`/`admin.tls_key` and at least one `[[admin.users]]` account, or the listener refuses to start; see `[admin]` in the configuration reference.
+- **Leaving loopback has requirements.** A non-loopback `bind_addr` needs `admin.tls_cert`/`admin.tls_key` and at least one `[[admin.users]]` account, or the listener refuses to start; see `[admin]` in the configuration reference. On a closed test network, `allow_network_without_login = true` waives the account and `allow_network_without_tls = true` waives TLS.
 
 ### Finding an instance's UI
 
@@ -66,7 +67,7 @@ Because each instance serves its own page on its own port, something has to keep
 
 Each row shows its instance's URL beside the ports it occupies, and a **Web UI** button opens it in the browser. The button is disabled, with the reason in its tooltip, when the instance has no `[admin] enabled = true`, when it is not running, or when its `[admin]` section would be refused at startup — so a configuration that will not come up says so in the tray rather than only in that instance's log.
 
-A wildcard `bind_addr` such as `0.0.0.0:8443` is offered as `http://127.0.0.1:8443/`: a wildcard is an address to listen on, not one to browse to. Note that it still counts as leaving loopback, and so still needs TLS and an account.
+A wildcard `bind_addr` such as `0.0.0.0:8443` is offered as `http://127.0.0.1:8443/`: a wildcard is an address to listen on, not one to browse to. Note that it still counts as leaving loopback, and so still needs TLS and an account unless those are waived.
 
 ### Assigning the ports
 
@@ -114,7 +115,9 @@ A save:
 
 The gateway watches its own configuration file, so **saving restarts the instance**. Sessions do not survive that, so you sign in again; the page says so before you press Save.
 
-Repeating entries — allowed callers, C-MOVE destinations — are shown but not editable here, under **Backend → Lists**, and are preserved verbatim by a save. Edit those in `dicom-gateway-config` or in the file. JWT clients are the exception: they are added, removed and issued tokens under **Frontend → Authentication**.
+You do not have to reload the page yourself, and should not: the page waits out the restart on its own. It watches the instance's liveness endpoint until a different process answers, then returns to the tab you saved from — which, since the session is gone, means the sign-in page. If nothing has answered after two minutes it says so and offers a **Reload now** button; a gateway that does not come back has usually refused the new configuration for a reason only its log states, even though the form checked it before writing.
+
+JWT clients are added, removed and issued tokens under **Frontend → Authentication**, and C-MOVE destinations are added, edited and removed under **Frontend → DIMSE Frontend**. None of those buttons writes to the file; only Save does. The archive's allowed callers are shown but not editable here, under **Backend → Lists**, and are preserved verbatim by a save; edit those in `dicom-gateway-config` or in the file.
 
 Set `[admin] allow_config_write = false` to serve the form read-only.
 
@@ -149,6 +152,24 @@ The same data is available without a browser: `GET /api/snapshot` returns the sn
 | `error` | Fatal or near-fatal errors only |
 
 Log entries include timestamp, level, AE title, peer address, DIMSE command, and relevant UIDs.
+
+### Presentation contexts and recovery
+
+With a DIMSE backend, these lines show what the gateway proposed to the PACS and what it had to fetch again:
+
+| Level | Message | Means |
+|---|---|---|
+| `info` | `C-GET storage negotiation` `contexts=15 source=requester` | A C-GET for a DIMSE requester proposes that requester's own storage classes. |
+| `info` | `C-GET storage negotiation` `contexts=90 source=base learned=1` | Any other C-GET proposes the built-in list, `extra_sop_classes` and the learned classes. |
+| `info` | `execute_push: C-STORE storage negotiation` `source=listed` or `base` | A C-MOVE or SEND-RS delivery proposes the classes the backend listed, or the base list. |
+| `warn` | `Presentation context limit reached; SOP classes not proposed` | An association would have needed more than 128 contexts; the classes named were left out. |
+| `info` | `C-GET recovery of instances whose SOP class was not proposed` | The PACS failed sub-operations for classes the gateway had not proposed; `missing`, `recovered` and `still_failed` say how that ended. |
+| `info` | `Learned SOP class; proposed up front from now on` | A recovered class joins the base list for this PACS. |
+| `info` | `C-GET failed sub-operations of proposed SOP classes; nothing to recover` | The PACS failed instances of classes that were proposed: its own failures, reported as they are. |
+| `warn` | `C-GET failed sub-operations; recovery not possible, …` | The inventory C-FIND failed, or the PACS returned no SOP Class UID. |
+| `info` | `PACS refused a C-GET for a list of instances; asking for each one` | The PACS does not support UID lists; the recovery asks per instance. |
+| `error` | `No presentation context for SOP class …; the requester did not propose it` | A C-GET requester to this gateway cannot receive that class. |
+| `warn` | `Learned SOP classes file is unreadable; starting empty` | `learned-sop-classes.json` is damaged; it is rewritten on the next change. |
 
 ### Log to file
 
@@ -227,6 +248,21 @@ GET http://localhost:8080/dicomweb/health
 ```
 
 Returns `200 OK` with a JSON status object when the backend is reachable, or `503 Service Unavailable` when the backend echo fails. Useful for load-balancer health probes.
+
+---
+
+## Error responses
+
+When the backend cannot serve a DICOMweb request (QIDO-RS, WADO-RS), the status says why, and the body carries the underlying error message:
+
+| Status | Meaning |
+|---|---|
+| `502 Bad Gateway` | The server the gateway relays to failed or could not be reached: a PACS refusing the connection, a DIMSE failure, an unexpected status from a DICOMweb server. |
+| `503 Service Unavailable` | The backend is busy for now: the outbound connection pool stayed full for `acquire_timeout_secs`, the PACS kept refusing associations at its limit, or the DICOMweb server kept shedding requests after the gateway's own retries. Sent with `Retry-After: 1`, like the frontend's own load shedding. |
+| `504 Gateway Timeout` | The backend did not answer in time, for example a PACS that accepts the TCP connection but sends no A-ASSOCIATE response within 30 s. |
+| `500 Internal Server Error` | The local archive itself failed. |
+
+A DIMSE client sees a backend failure as a failed C-FIND, C-GET or C-MOVE (status `0xC000`). When the PACS behind the gateway fails only some sub-operations of a retrieve, the count is passed on: a DIMSE client gets warning status `0xB000` with those instances counted as failed, and a WADO-RS response ends without its closing boundary.
 
 ---
 

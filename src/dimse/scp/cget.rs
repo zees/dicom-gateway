@@ -17,13 +17,14 @@ use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
 use dicom_ul::association::{server::ServerAssociation, CloseSocket, SyncAssociation};
+use dicom_ul::pdu::PresentationContextResultReason;
 use tracing::{debug, error, info};
 
-use crate::backend::{Backend, BackendTrait, InstanceData, InstanceId};
+use crate::backend::{Backend, BackendTrait, InstanceData, InstanceId, RetrieveOptions};
 use crate::dimse::{
     build_cget_rsp_command, build_cstore_rq_command, DimseCommand,
     STATUS_FAILURE_CANNOT_UNDERSTAND, STATUS_PENDING, STATUS_SUCCESS,
-    STATUS_WARNING_SUBOP_INCOMPLETE,
+    STATUS_WARNING_SUBOP_INCOMPLETE, VERIFICATION_SOP_CLASS,
 };
 use crate::perf::OpMeter;
 use crate::tui::GatewayState;
@@ -31,9 +32,9 @@ use crate::tui::state::{TransferEntry, TransferProtocol};
 
 use super::mapping::{cget_uids, query_level};
 use super::pdu::{
-    decode_dataset, encode_dataset, extract_transfer_uids,
+    decode_dataset, extract_transfer_uids, transcode_dataset,
     find_presentation_context, receive_cstore_rsp,
-    send_command, send_data_chunked,
+    send_command,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -80,7 +81,10 @@ where
     };
 
     meter.scope_id(&id);
-    let mut rx = meter.backend(backend.retrieve(&id, token)).await
+    // What the requester can receive is what its association accepted; a
+    // DIMSE backend proposes exactly that to the PACS.
+    let options = RetrieveOptions { storage_classes: Some(requester_storage_classes(assoc)) };
+    let mut rx = meter.backend(backend.retrieve(&id, token, &options)).await
         .map_err(|e| anyhow!("C-GET backend retrieve error: {e}"))?;
 
     let mut completed: u16 = 0;
@@ -91,17 +95,42 @@ where
     while let Some(result) = meter.backend(rx.recv()).await {
         let instance = match result {
             Ok(i) => i,
-            Err(e) => { error!(error = %e, "C-GET retrieve error"); failed += 1; continue; }
+            Err(e) => {
+                error!(error = %e, "C-GET retrieve error");
+                failed = failed.saturating_add(crate::error::GatewayError::failed_instances(&e));
+                continue;
+            }
         };
-        let InstanceData { sop_class_uid, sop_instance_uid, transfer_syntax, bytes } = instance;
-        let (study_uid, series_uid) = extract_transfer_uids(&bytes, &transfer_syntax);
-        let size = bytes.len() as u64;
+        let InstanceData { sop_class_uid, sop_instance_uid, transfer_syntax, payload } = instance;
+        if find_presentation_context(assoc, &sop_class_uid).is_none() {
+            error!(sop_class = %sop_class_uid, sop_instance = %sop_instance_uid,
+                   "No presentation context for SOP class {}; the requester did not propose it", sop_class_uid);
+            gateway.sop_classes.record_not_offered(dest_aet, &sop_class_uid);
+            failed = failed.saturating_add(1);
+            let rsp = build_cget_rsp_command(
+                &cmd.affected_sop_class, cmd.message_id, STATUS_PENDING,
+                0, completed, failed, warnings,
+            );
+            tokio::task::block_in_place(|| meter.delivery(|| send_command(assoc, ctx_id, rsp)))?;
+            continue;
+        }
+        let (study_uid, series_uid) = match &payload {
+            crate::backend::Payload::Memory(bytes) => extract_transfer_uids(bytes, &transfer_syntax),
+            // Peeking at a file-backed dataset reads from disk.
+            crate::backend::Payload::File(_) => tokio::task::block_in_place(|| {
+                payload
+                    .head(super::pdu::TRANSFER_UID_PROBE)
+                    .map(|head| extract_transfer_uids(&head, &transfer_syntax))
+                    .unwrap_or_default()
+            }),
+        };
+        let size = payload.len();
         match tokio::task::block_in_place(|| {
             do_cstore_subop_raw(
                 assoc,
                 &sop_class_uid,
                 &sop_instance_uid,
-                bytes,
+                payload,
                 &transfer_syntax,
                 &mut next_msg_id,
                 meter,
@@ -114,7 +143,7 @@ where
                     meter.bytes(size);
                     meter.first();
                     gateway.push_outgoing(TransferEntry {
-                        seq: gateway.next_seq(),
+                        seq: 0, // numbered on push
                         sop_instance_uid,
                         sop_class_uid,
                         study_instance_uid: study_uid,
@@ -154,14 +183,37 @@ where
     Ok(final_status)
 }
 
-/// Send one C-STORE sub-op using raw bytes, transcoding only if the stored
-/// transfer syntax differs from the negotiated one.
+/// Storage classes the requester accepted contexts for: everything accepted
+/// but Verification and the query/retrieve and worklist models.
+fn requester_storage_classes<S>(assoc: &ServerAssociation<S>) -> Vec<String>
+where
+    S: Read + Write + CloseSocket,
+{
+    let mut classes: Vec<String> = Vec::new();
+    for pc in assoc.presentation_contexts() {
+        let uid = pc.abstract_syntax.trim_end_matches('\0').trim();
+        let service = uid == VERIFICATION_SOP_CLASS
+            || uid.starts_with("1.2.840.10008.5.1.4.1.2.")
+            || uid.starts_with("1.2.840.10008.5.1.4.31");
+        if pc.reason == PresentationContextResultReason::Acceptance
+            && !service
+            && !classes.iter().any(|c| c == uid)
+        {
+            classes.push(uid.to_string());
+        }
+    }
+    classes
+}
+
+/// Send one C-STORE sub-op, transcoding only if the stored transfer syntax
+/// differs from the negotiated one. A file-backed payload that needs no
+/// transcoding is read from its file as its PDVs are sent.
 /// Must be called inside block_in_place.
 fn do_cstore_subop_raw<S>(
     assoc: &mut ServerAssociation<S>,
     sop_class_uid: &str,
     sop_instance_uid: &str,
-    raw: bytes::Bytes,
+    raw: crate::backend::Payload,
     stored_ts: &str,
     next_msg_id: &mut u16,
     meter: &OpMeter,
@@ -173,11 +225,10 @@ where
     let (store_ctx_id, negotiated_ts) = find_presentation_context(assoc, sop_class_uid)
         .ok_or_else(|| anyhow!("No presentation context for SOP class {}", sop_class_uid))?;
 
-    let dataset_bytes = if stored_ts == negotiated_ts {
+    let dataset = if stored_ts == negotiated_ts {
         raw
     } else {
-        let object = decode_dataset(&raw, stored_ts)?;
-        encode_dataset(&object, &negotiated_ts)?.into()
+        crate::backend::Payload::from(transcode_dataset(raw.bytes()?, stored_ts, &negotiated_ts)?)
     };
 
     let msg_id = *next_msg_id;
@@ -187,13 +238,14 @@ where
     let send_max_pdu = assoc.requestor_max_pdu_length();
 
     debug!(sop_instance = %sop_instance_uid, ctx_id = store_ctx_id,
-           ts = %negotiated_ts, bytes = dataset_bytes.len(), "Sending C-STORE-RQ");
+           ts = %negotiated_ts, bytes = dataset.len(), "Sending C-STORE-RQ");
 
     // Transcoding above is the gateway's own work; only the exchange with the
-    // requester counts as delivery.
+    // requester counts as delivery — including reads of a file-backed dataset,
+    // which happen as it is sent.
     let status = meter.delivery(|| -> Result<u16> {
         send_command(assoc, store_ctx_id, store_cmd)?;
-        send_data_chunked(assoc, store_ctx_id, dataset_bytes, send_max_pdu as usize)?;
+        super::pdu::send_payload_chunked(assoc, store_ctx_id, &dataset, send_max_pdu as usize)?;
         receive_cstore_rsp(assoc)
     })?;
     debug!(status, "C-STORE-RSP received");

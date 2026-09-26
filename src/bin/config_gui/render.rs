@@ -274,6 +274,38 @@ impl eframe::App for ConfigApp {
                                 ui.label("seconds");
                             });
                             ui.end_row();
+                            ui.label("Extra SOP classes");
+                            ui.add(
+                                egui::TextEdit::multiline(&mut self.draft.scp.extra_sop_classes)
+                                    .desired_rows(2)
+                                    .hint_text("one UID per line"),
+                            )
+                            .on_hover_text(
+                                "Private (vendor) storage SOP Class UIDs to accept on top of the \
+                                 built-in set. They also decide which classes a C-GET requester \
+                                 can retrieve.",
+                            );
+                            ui.end_row();
+                            ui.label("Unknown SOP classes");
+                            ui.checkbox(&mut self.draft.scp.accept_unknown_sop_classes, "Accept any")
+                                .on_hover_text(
+                                    "Accept every abstract syntax a peer proposes, listed or not. \
+                                     Services the gateway does not implement are then refused per \
+                                     request instead of at negotiation.",
+                                );
+                            ui.end_row();
+                            ui.label("C-MOVE associations");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.draft.scp.cmove_associations)
+                                    .desired_width(50.0)
+                                    .hint_text("5"),
+                            )
+                            .on_hover_text(
+                                "Parallel C-STORE associations a C-MOVE opens to its destination. \
+                                 Extra associations open only while instances queue up. A move \
+                                 destination may override it.",
+                            );
+                            ui.end_row();
                         });
                         // Allowed callers live in [archive] in the TOML but are an SCP access-control concern
                         if self.draft.backend.mode == 0 {
@@ -450,6 +482,17 @@ impl eframe::App for ConfigApp {
                                                     dest.tls_client_key = p.display().to_string();
                                                 }
                                         });
+                                        ui.end_row();
+                                        ui.label("C-MOVE associations");
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut dest.max_associations)
+                                                .desired_width(50.0)
+                                                .hint_text("default"),
+                                        )
+                                        .on_hover_text(
+                                            "Parallel C-STORE associations to this destination. \
+                                             Blank uses the SCP's C-MOVE associations.",
+                                        );
                                         ui.end_row();
                                     });
                                 });

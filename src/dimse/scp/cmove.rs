@@ -17,13 +17,13 @@ use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
 use dicom_ul::association::{Association, server::ServerAssociation, CloseSocket, SyncAssociation};
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::backend::Backend;
-use crate::config::{Config, DimseClientConfig, MoveDestinationConfig, RetrieveMethod};
+use crate::config::{cmove_associations, Config, DimseClientConfig, MoveDestinationConfig, RetrieveMethod};
 use crate::dimse::{
     build_cmove_rsp_command, DimseCommand,
-    STATUS_FAILURE_CANNOT_UNDERSTAND, STATUS_SUCCESS, STATUS_WARNING_SUBOP_INCOMPLETE,
+    STATUS_FAILURE_CANNOT_UNDERSTAND, STATUS_PENDING, STATUS_SUCCESS, STATUS_WARNING_SUBOP_INCOMPLETE,
 };
 use crate::perf::OpMeter;
 use crate::push::{execute_push, PushDelivery};
@@ -47,7 +47,7 @@ pub(super) async fn handle_cmove<S>(
     meter: &OpMeter,
 ) -> Result<u16>
 where
-    S: Read + Write + CloseSocket,
+    S: Read + Write + CloseSocket + Send,
     ServerAssociation<S>: SyncAssociation<S>,
 {
     let destination = cmd.move_destination.trim().to_string();
@@ -77,6 +77,7 @@ where
             tls_ca_cert: None,
             tls_client_cert: None,
             tls_client_key: None,
+            max_associations: None,
         }
     } else {
         config
@@ -103,6 +104,9 @@ where
         called_ae_title: dest_aet.clone(),
         max_connections: 1,
         acquire_timeout_secs: 300,
+        max_pdu_length: 262_144,
+        parallel_retrieve_threshold: 0,
+        retrieve_associations: 4,
         use_tls: Some(dest_cfg.tls_server_name.is_some()),
         tls_server_name: dest_cfg.tls_server_name.clone(),
         tls_ca_cert: dest_cfg.tls_ca_cert.clone(),
@@ -114,6 +118,13 @@ where
         retrieve_method: RetrieveMethod::CGet,
         move_aet: None,
         move_port: None,
+        // Private classes the operator listed for the PACS: a backend that
+        // cannot list the classes it holds may still deliver them.
+        extra_sop_classes: config.dimse_client.as_ref()
+            .map(|dc| dc.extra_sop_classes.clone())
+            .unwrap_or_default(),
+        // The backend's service switches describe the PACS, not this peer.
+        disabled_services: Vec::new(),
     };
 
     let originator_aet = assoc.peer_ae_title().trim().to_string();
@@ -123,13 +134,29 @@ where
         move_originator: Some((originator_aet, cmd.message_id)),
         dest_aet: dest_aet.clone(),
         dest_addr,
+        associations: cmove_associations(&config.frontend.scp, &dest_cfg),
     };
 
     // Use the C-MOVE identifier as a single scope entry.  execute_push calls
     // backend.retrieve() once with the scope extracted from the identifier,
     // which expands to all instances within that study / series / instance.
+    // Every finished sub-operation is reported with a pending C-MOVE-RSP.
     let matches = [identifier];
-    let result = execute_push(backend, &matches, &level, delivery, token, meter, |_| {}).await;
+    let mut requestor_gone = false;
+    let result = execute_push(backend, &matches, &level, delivery, token, meter, |progress| {
+        if requestor_gone {
+            return;
+        }
+        let rsp = build_cmove_rsp_command(
+            &cmd.affected_sop_class, cmd.message_id, STATUS_PENDING,
+            progress.remaining, progress.completed, progress.failed, progress.warning,
+        );
+        if let Err(e) = tokio::task::block_in_place(|| meter.delivery(|| send_command(assoc, ctx_id, rsp))) {
+            // The final response fails the same way, and the handler aborts.
+            warn!(msg_id = cmd.message_id, error = %e, "C-MOVE: pending response failed; sending no more");
+            requestor_gone = true;
+        }
+    }).await;
 
     // Apply C-MOVE terminal status rules (PS3.4 Table C.4-2).
     // "No sub-operations" (completed=0, failed=0) is SUCCESS for C-MOVE,

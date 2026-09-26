@@ -7,8 +7,8 @@
 | Parameter | Value |
 |-----------|-------|
 | Maximum PDU size (receive) | 262144 bytes (configurable via `frontend.scp.max_pdu_length`) |
-| Maximum PDU size (send – SCU) | 65535 bytes |
-| Asynchronous operations | Not supported |
+| Maximum PDU size (receive – SCU) | 262144 bytes (configurable via `dimse_client.max_pdu_length`) |
+| Asynchronous operations | Not supported. A retrieve of many instances is instead split over several C-GET associations (`dimse_client.parallel_retrieve_threshold`, `dimse_client.retrieve_associations`). |
 | Extended Negotiation | Not supported; extended negotiation items from the SCU are silently ignored |
 | User Identity Negotiation | Not supported |
 | Implementation Class UID | Delegated to `dicom-ul` library (no explicitly registered UID) |
@@ -92,7 +92,7 @@ The SCU backend is invoked by the BackendTrait interface. For each invocation, i
 |-----------|-------|
 | Calling AE title | Configurable (`dimse_client.calling_ae_title`) |
 | Called AE title | Configurable (`dimse_client.called_ae_title`) |
-| Max PDU size | 65535 bytes |
+| Max PDU size (receive) | 262144 bytes (configurable via `dimse_client.max_pdu_length`); it also bounds the C-STORE PDUs a PACS sends back on a C-GET association, and applies to the C-MOVE sub-operation listener |
 
 #### 7.2.2.3 Association Initiation
 

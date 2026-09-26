@@ -33,6 +33,7 @@ use crate::error::{GatewayError, Result};
 
 /// Find the presentation-context ID accepted for `abstract_syntax`, or `None`
 /// if the PACS rejected it.
+#[cfg(test)]
 pub fn find_pc_for_abstract_syntax<S: Read + Write + CloseSocket>(
     assoc: &ClientAssociation<S>,
     abstract_syntax: &str,
@@ -60,6 +61,11 @@ pub fn execute_cstore<S: Read + Write + CloseSocket>(
     message_id: u16,
     move_originator: Option<(&str, u16)>,
 ) -> Result<()> {
+    // The dataset going out and its C-STORE-RSP are one phase: what the peer
+    // costs to send to. The command PDU before it is a few dozen bytes.
+    let _sending = crate::perf::dimse::sending_span();
+    crate::perf::dimse::sent(dataset_bytes.len());
+
     let cmd = build_c_store_rq(sop_class, sop_instance, message_id, move_originator);
     debug!(
         pc_id,

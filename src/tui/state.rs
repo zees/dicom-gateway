@@ -16,10 +16,12 @@ use std::{
         atomic::{AtomicU32, AtomicU64, Ordering},
         Arc, Mutex, OnceLock,
     },
-    time::{Instant, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
-use crate::{archive::ArchiveStore, perf::PerfRecorder};
+use crate::{archive::ArchiveStore, backend::LearnedClasses, perf::PerfRecorder};
+
+use super::{http_requests::HttpRequestLog, sop_classes::SopClassCounters};
 
 // ── DIMSE SCP per-association state ───────────────────────────────────────────
 
@@ -52,7 +54,68 @@ pub struct ScpAssocEntry {
     pub peer_addr: String,
     pub peer_aet:  String,
     pub op:        ScpOp,
+    /// The most recent operation other than `Idle` — what a closed
+    /// association is listed with.
+    pub last_op:   ScpOp,
+    /// Operations carried so far.
+    pub ops:       u32,
+    /// What was negotiated; `None` until the association is established.
+    pub details:   Option<Arc<AssocDetails>>,
     pub started:   Instant,
+}
+
+/// What an inbound association negotiated, kept for the admin UI's
+/// association detail view.
+#[derive(Clone, Debug, Default)]
+pub struct AssocDetails {
+    pub called_aet:              String,
+    pub tls:                     bool,
+    /// Largest PDU the peer accepts.
+    pub requestor_max_pdu:       u32,
+    /// Largest PDU the gateway accepts.
+    pub acceptor_max_pdu:        u32,
+    /// e.g. `JWT`; the credential itself is never kept.
+    pub user_identity:           Option<&'static str>,
+    pub contexts:                Vec<NegotiatedContext>,
+    /// SCU/SCP role selections the peer proposed; the gateway confirms them all.
+    pub roles:                   Vec<RoleSelection>,
+}
+
+#[derive(Clone, Debug)]
+pub struct NegotiatedContext {
+    pub id:              u8,
+    pub abstract_syntax: String,
+    /// The chosen transfer syntax; `None` when the context was rejected.
+    pub transfer_syntax: Option<String>,
+    /// `accepted`, `user_rejection`, `no_reason`, `abstract_syntax_not_supported`
+    /// or `transfer_syntaxes_not_supported`.
+    pub result:          &'static str,
+}
+
+#[derive(Clone, Debug)]
+pub struct RoleSelection {
+    pub sop_class_uid: String,
+    pub scu:           bool,
+    pub scp:           bool,
+}
+
+/// How long a closed association stays listed. Most last well under a second,
+/// far too short to ever be seen in a list of open ones.
+pub const CLOSED_ASSOC_RETENTION: Duration = Duration::from_secs(5 * 60);
+
+/// Caps the closed list under a burst of associations.
+const MAX_CLOSED_ASSOCS: usize = 500;
+
+#[derive(Clone, Debug)]
+pub struct ClosedScpAssoc {
+    pub id:        u64,
+    pub peer_addr: String,
+    pub peer_aet:  String,
+    pub last_op:   ScpOp,
+    pub ops:       u32,
+    pub details:   Option<Arc<AssocDetails>>,
+    pub duration:  Duration,
+    pub closed:    Instant,
 }
 
 // ── Transfer history entries ──────────────────────────────────────────────────
@@ -156,6 +219,11 @@ pub struct GatewayConfig {
     pub archive: Option<String>,
     /// True when `[auth]` is configured (JWT authentication enforced).
     pub auth_enabled: bool,
+    /// The SOP Classes tab's learned-class sections apply: a DIMSE backend
+    /// retrieving by C-GET.
+    pub sop_classes_learned: bool,
+    /// Its negotiation sections apply: a DIMSE frontend.
+    pub sop_classes_negotiation: bool,
 }
 
 // ── FHIR subscription event ───────────────────────────────────────────────────
@@ -174,6 +242,11 @@ pub struct SubscriptionEvent {
 pub struct GatewayState {
     pub cfg:               GatewayConfig,
     pub scp_assocs:        Mutex<Vec<ScpAssocEntry>>,
+    /// Recently closed inbound associations, oldest first, kept for
+    /// [`CLOSED_ASSOC_RETENTION`].
+    pub closed_scp_assocs: Mutex<VecDeque<ClosedScpAssoc>>,
+    /// Inbound DICOMweb and FHIR requests, for the Associations tab.
+    pub http_requests:     HttpRequestLog,
     pub http_active:       AtomicU32,
     pub scu_active:        AtomicU32,
     pub dw_backend_active: AtomicU32,
@@ -181,7 +254,7 @@ pub struct GatewayState {
     pub logs:              Mutex<VecDeque<LogLine>>,
     pub incoming:          Mutex<VecDeque<TransferEntry>>,
     pub outgoing:          Mutex<VecDeque<TransferEntry>>,
-    pub next_id:           AtomicU64,
+    pub next_id:           Arc<AtomicU64>,
     /// Separate from `next_id` so log traffic does not punch gaps in the
     /// transfer sequence numbers the UI displays.
     pub next_log_seq:      AtomicU64,
@@ -192,6 +265,10 @@ pub struct GatewayState {
     pub archive_store:     OnceLock<Arc<ArchiveStore>>,
     /// Operation and association timings for the admin Performance tab.
     pub perf:              Arc<PerfRecorder>,
+    /// Storage classes the DIMSE frontend refused or could not send back.
+    pub sop_classes:       SopClassCounters,
+    /// Set once at startup when the backend is DIMSE retrieving by C-GET.
+    pub learned_sop_classes: OnceLock<Arc<LearnedClasses>>,
 }
 
 impl GatewayState {
@@ -199,6 +276,8 @@ impl GatewayState {
         Arc::new(Self {
             cfg,
             scp_assocs:        Mutex::new(Vec::new()),
+            closed_scp_assocs: Mutex::new(VecDeque::new()),
+            http_requests:     HttpRequestLog::default(),
             http_active:       AtomicU32::new(0),
             scu_active:        AtomicU32::new(0),
             dw_backend_active: AtomicU32::new(0),
@@ -206,17 +285,24 @@ impl GatewayState {
             logs:              Mutex::new(VecDeque::with_capacity(1000)),
             incoming:          Mutex::new(VecDeque::new()),
             outgoing:          Mutex::new(VecDeque::new()),
-            next_id:           AtomicU64::new(1),
+            next_id:           Arc::new(AtomicU64::new(1)),
             next_log_seq:      AtomicU64::new(1),
             subscription_tx:   std::sync::OnceLock::new(),
             archive_store:     OnceLock::new(),
             perf:              Arc::new(PerfRecorder::new()),
+            sop_classes:       SopClassCounters::default(),
+            learned_sop_classes: OnceLock::new(),
         })
     }
 
     /// Register the archive store with the gateway state. No-op on second call.
     pub fn set_archive_store(&self, store: Arc<ArchiveStore>) {
         let _ = self.archive_store.set(store);
+    }
+
+    /// Register the DIMSE backend's learned SOP classes. No-op on second call.
+    pub fn set_learned_sop_classes(&self, learned: Arc<LearnedClasses>) {
+        let _ = self.learned_sop_classes.set(learned);
     }
 
     /// Send a subscription event to all registered listeners.
@@ -228,8 +314,10 @@ impl GatewayState {
     }
 
     pub fn push_log(&self, level: LogLevel, message: String) {
-        let seq = self.next_log_seq.fetch_add(1, Ordering::Relaxed);
         let mut logs = self.logs.lock().unwrap_or_else(|e| e.into_inner());
+        // Numbered under the lock, so lines enter the ring in sequence order: a
+        // snapshot's cursor never passes a line that is not in the ring yet.
+        let seq = self.next_log_seq.fetch_add(1, Ordering::Relaxed);
         if logs.len() >= 1000 {
             logs.pop_front();
         }
@@ -246,16 +334,36 @@ impl GatewayState {
         logs.push_back(LogLine { seq, level, message, time });
     }
 
+    /// Record an incoming transfer, numbering it — whatever `entry.seq` says.
     pub fn push_incoming(&self, entry: TransferEntry) {
-        let mut q = self.incoming.lock().unwrap_or_else(|e| e.into_inner());
-        if q.len() >= 200 {
-            q.pop_front();
-        }
-        q.push_back(entry);
+        self.push_transfer(&self.incoming, entry, true);
     }
 
+    /// Record an outgoing transfer, numbering it — whatever `entry.seq` says.
     pub fn push_outgoing(&self, entry: TransferEntry) {
-        let mut q = self.outgoing.lock().unwrap_or_else(|e| e.into_inner());
+        self.push_transfer(&self.outgoing, entry, true);
+    }
+
+    /// Append an incoming transfer that originated in another process (the
+    /// `attach` client replaying a snapshot), preserving its sequence.
+    pub fn push_incoming_with_seq(&self, entry: TransferEntry) {
+        self.push_transfer(&self.incoming, entry, false);
+    }
+
+    /// Outgoing counterpart of [`Self::push_incoming_with_seq`].
+    pub fn push_outgoing_with_seq(&self, entry: TransferEntry) {
+        self.push_transfer(&self.outgoing, entry, false);
+    }
+
+    /// Numbered under the queue's lock, so entries enter it in sequence order.
+    /// Together with the snapshot reading both queues under both locks, a
+    /// client's cursor never passes an entry it has not been sent — as it
+    /// could when parallel C-STORE workers numbered first and pushed later.
+    fn push_transfer(&self, queue: &Mutex<VecDeque<TransferEntry>>, mut entry: TransferEntry, number: bool) {
+        let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+        if number {
+            entry.seq = self.next_seq();
+        }
         if q.len() >= 200 {
             q.pop_front();
         }
@@ -264,6 +372,13 @@ impl GatewayState {
 
     pub fn next_seq(&self) -> u64 {
         self.next_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// What a backend needs to file the associations it opens: this state's
+    /// recorder and its association-id sequence, so a backend association is
+    /// numbered from the same sequence as an inbound one.
+    pub fn outbound_assocs(&self) -> crate::perf::OutboundAssocs {
+        crate::perf::OutboundAssocs::new(Arc::clone(&self.perf), Arc::clone(&self.next_id))
     }
 
     /// Register a new inbound DIMSE association. The returned guard removes the
@@ -284,6 +399,9 @@ impl GatewayState {
                 peer_addr,
                 peer_aet: String::new(),
                 op: ScpOp::Idle,
+                last_op: ScpOp::Idle,
+                ops: 0,
+                details: None,
                 started: Instant::now(),
             });
         ScpAssocGuard { state: Arc::clone(self), id }
@@ -330,9 +448,20 @@ impl ScpAssocGuard {
             }
     }
 
+    pub fn set_details(&self, details: AssocDetails) {
+        if let Ok(mut g) = self.state.scp_assocs.lock()
+            && let Some(e) = g.iter_mut().find(|e| e.id == self.id) {
+                e.details = Some(Arc::new(details));
+            }
+    }
+
     pub fn set_op(&self, op: ScpOp) {
         if let Ok(mut g) = self.state.scp_assocs.lock()
             && let Some(e) = g.iter_mut().find(|e| e.id == self.id) {
+                if op != ScpOp::Idle {
+                    e.last_op = op.clone();
+                    e.ops += 1;
+                }
                 e.op = op;
             }
     }
@@ -340,8 +469,40 @@ impl ScpAssocGuard {
 
 impl Drop for ScpAssocGuard {
     fn drop(&mut self) {
-        if let Ok(mut g) = self.state.scp_assocs.lock() {
-            g.retain(|e| e.id != self.id);
+        let entry = {
+            let mut g = self.state.scp_assocs.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(pos) = g.iter().position(|e| e.id == self.id) else { return };
+            g.remove(pos)
+        };
+        let now = Instant::now();
+        let mut closed = self
+            .state
+            .closed_scp_assocs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        prune_closed(&mut closed, now);
+        if closed.len() >= MAX_CLOSED_ASSOCS {
+            closed.pop_front();
         }
+        closed.push_back(ClosedScpAssoc {
+            id: entry.id,
+            peer_addr: entry.peer_addr,
+            peer_aet: entry.peer_aet,
+            last_op: entry.last_op,
+            ops: entry.ops,
+            details: entry.details,
+            duration: now.saturating_duration_since(entry.started),
+            closed: now,
+        });
+    }
+}
+
+/// Drops closed associations older than [`CLOSED_ASSOC_RETENTION`].
+pub fn prune_closed(closed: &mut VecDeque<ClosedScpAssoc>, now: Instant) {
+    while closed
+        .front()
+        .is_some_and(|c| now.saturating_duration_since(c.closed) > CLOSED_ASSOC_RETENTION)
+    {
+        closed.pop_front();
     }
 }

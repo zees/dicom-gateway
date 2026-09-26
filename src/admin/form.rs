@@ -23,9 +23,9 @@
 
 use std::collections::HashMap;
 
-use crate::config::PERF_OPERATIONS;
+use crate::config::{DicomWebService, DimseService, PERF_OPERATIONS};
 use dicom_gateway::config_edit::draft::{
-    ClientAuthEdit, ConfigDraft, AUTH_MODES, BACKEND_MODES, FHIR_MODES, FRONTEND_CLIENT_AUTH_MODES, FRONTEND_MODES,
+    ClientAuthEdit, ConfigDraft, MoveDestEdit, ServiceSwitches, AUTH_MODES, BACKEND_MODES, FHIR_MODES, FRONTEND_CLIENT_AUTH_MODES, FRONTEND_MODES,
     FRONTEND_TLS_VERSION_MODE_LABELS, LOG_LEVELS, RETRIEVE_METHODS,
 };
 
@@ -75,7 +75,7 @@ pub fn holds(when: When, values: &HashMap<String, String>) -> bool {
 pub fn values(d: &ConfigDraft) -> HashMap<String, String> {
     sections(d)
         .into_iter()
-        .flat_map(|section| section.fields)
+        .flat_map(|section| section.all_fields())
         .map(|field| (field.name.to_string(), field.value))
         .collect()
 }
@@ -83,6 +83,8 @@ pub fn values(d: &ConfigDraft) -> HashMap<String, String> {
 /// How one field is presented and parsed.
 pub enum Kind {
     Text,
+    /// Multi-line text, one entry per line.
+    List,
     /// Text plus a "browse" affordance rooted at the instance's own directories.
     Path,
     Number,
@@ -122,17 +124,19 @@ pub enum Group {
     Frontend,
     Backend,
     Logging,
+    General,
 }
 
 impl Group {
     /// In tab-bar order.
-    pub const ALL: [Group; 3] = [Group::Frontend, Group::Backend, Group::Logging];
+    pub const ALL: [Group; 4] = [Group::Frontend, Group::Backend, Group::Logging, Group::General];
 
     pub fn title(self) -> &'static str {
         match self {
             Group::Frontend => "Frontend",
             Group::Backend => "Backend",
             Group::Logging => "Logging",
+            Group::General => "General",
         }
     }
 
@@ -142,6 +146,7 @@ impl Group {
             Group::Frontend => "frontend",
             Group::Backend => "backend",
             Group::Logging => "logging",
+            Group::General => "general",
         }
     }
 }
@@ -167,10 +172,31 @@ pub struct Section {
     /// indices. A section with no rule needs no reason.
     pub reason: &'static str,
     pub fields: Vec<Field>,
+    /// A group of fields shown under a heading of its own below the others:
+    /// an interface's service switches, or the Archive's browser.
+    pub subsection: Option<Subsection>,
+}
+
+impl Section {
+    /// Its own fields, then its service switches.
+    pub fn all_fields(self) -> impl Iterator<Item = Field> {
+        self.fields.into_iter().chain(self.subsection.into_iter().flat_map(|s| s.fields))
+    }
+}
+
+/// Fields under a heading of their own inside a sub-tab.
+pub struct Subsection {
+    pub title: &'static str,
+    pub note: &'static str,
+    pub fields: Vec<Field>,
 }
 
 fn text(name: &'static str, label: &'static str, value: &str, hint: &'static str) -> Field {
     Field { name, label, kind: Kind::Text, value: value.to_string(), hint, when: &[] }
+}
+
+fn list(name: &'static str, label: &'static str, value: &str, hint: &'static str) -> Field {
+    Field { name, label, kind: Kind::List, value: value.to_string(), hint, when: &[] }
 }
 
 fn path(name: &'static str, label: &'static str, value: &str, hint: &'static str) -> Field {
@@ -215,6 +241,10 @@ const DICOMWEB_FRONTEND: When = &[Clause::SelectIn("frontend.mode", &[1, 2])];
 const ARCHIVE_BACKEND: When = &[Clause::SelectIn("backend.mode", &[0])];
 const DICOMWEB_BACKEND: When = &[Clause::SelectIn("backend.mode", &[1])];
 const DIMSE_BACKEND: When = &[Clause::SelectIn("backend.mode", &[2])];
+const ARCHIVE_BROWSER: When = &[
+    Clause::SelectIn("backend.mode", &[0]),
+    Clause::Checked("archive.browser"),
+];
 
 /// TLS to the DICOMWeb backend, so its certificate fields are worth showing.
 const DICOMWEB_BACKEND_TLS: When = &[
@@ -273,6 +303,79 @@ const PERF_FIELDS: [&str; 16] = [
     "performance.fhir",
 ];
 
+/// One checkbox per service of each interface, in the order of
+/// [`DimseService::ALL`], [`DicomWebService::FRONTEND`] and
+/// [`DicomWebService::BACKEND`]. Spelled out for the same reason as
+/// [`PERF_FIELDS`], and pinned by a test the same way.
+const SCP_SERVICE_FIELDS: [&str; 5] = [
+    "scp.service.c_echo",
+    "scp.service.c_find",
+    "scp.service.c_get",
+    "scp.service.c_move",
+    "scp.service.c_store",
+];
+const DICOMWEB_FRONTEND_SERVICE_FIELDS: [&str; 4] = [
+    "frontend.service.qido",
+    "frontend.service.wado",
+    "frontend.service.stow",
+    "frontend.service.send_rs",
+];
+const DIMSE_BACKEND_SERVICE_FIELDS: [&str; 5] = [
+    "dimse_client.service.c_echo",
+    "dimse_client.service.c_find",
+    "dimse_client.service.c_get",
+    "dimse_client.service.c_move",
+    "dimse_client.service.c_store",
+];
+const DICOMWEB_BACKEND_SERVICE_FIELDS: [&str; 3] = [
+    "dw_backend.service.qido",
+    "dw_backend.service.wado",
+    "dw_backend.service.stow",
+];
+
+/// Checkboxes for the services of one interface, ticked while enabled.
+fn service_fields<T: Copy>(
+    names: &[&'static str],
+    services: &[T],
+    id: fn(T) -> &'static str,
+    label: fn(T) -> &'static str,
+    switches: &ServiceSwitches,
+) -> Vec<Field> {
+    names
+        .iter()
+        .zip(services)
+        .map(|(name, service)| {
+            let hint = service_hint(name);
+            boolean(name, label(*service), switches.is_enabled(id(*service)), hint)
+        })
+        .collect()
+}
+
+/// What switching a service off does beyond the obvious, where it is not.
+fn service_hint(name: &str) -> &'static str {
+    match name {
+        "scp.service.c_store" => "storage classes stay negotiable while C-GET is on",
+        "dimse_client.service.c_find" => "also stops the C-GET recovery of undelivered instances",
+        "dimse_client.service.c_get" | "dimse_client.service.c_move" =>
+            "with the retrieve method off, the other one is used",
+        "dw_backend.service.qido" => "retrieves are then serial, never parallel",
+        _ => "",
+    }
+}
+
+/// Copy the submitted service checkboxes into `switches`.
+fn apply_services<T: Copy>(
+    switches: &mut ServiceSwitches,
+    names: &[&str],
+    services: &[T],
+    id: fn(T) -> &'static str,
+    form: &HashMap<String, String>,
+) {
+    for (name, service) in names.iter().zip(services) {
+        switches.set_enabled(id(*service), form.contains_key(*name));
+    }
+}
+
 /// Every editable field, grouped as the page lays them out.
 pub fn sections(d: &ConfigDraft) -> Vec<Section> {
     vec![
@@ -287,6 +390,7 @@ pub fn sections(d: &ConfigDraft) -> Vec<Section> {
                 select("frontend.mode", "Mode", FRONTEND_MODES, d.frontend.mode,
                     "\"both\" requires the archive backend"),
             ],
+            subsection: None,
         },
         Section {
             key: "frontend.dimse",
@@ -304,7 +408,21 @@ pub fn sections(d: &ConfigDraft) -> Vec<Section> {
                 number("scp.max_assoc_per_peer", "Max per peer", &d.scp.max_assoc_per_peer,
                     "blank shares the pool between peers; 0 disables the cap"),
                 number("scp.idle_timeout_secs", "Idle timeout", &d.scp.idle_timeout_secs, "seconds"),
+                list("scp.extra_sop_classes", "Extra SOP classes", &d.scp.extra_sop_classes,
+                    "one UID per line — private storage classes to accept besides the built-in set"),
+                boolean("scp.accept_unknown_sop_classes", "Accept unknown SOP classes",
+                    d.scp.accept_unknown_sop_classes,
+                    "accept every proposed abstract syntax; unsupported services are refused per request"),
+                number("scp.cmove_associations", "C-MOVE associations", &d.scp.cmove_associations,
+                    "parallel C-STORE associations per C-MOVE; a destination may override it"),
             ],
+            subsection: Some(Subsection {
+                title: "Services",
+                note: "Unticked services are not accepted at association negotiation, and are \
+                       answered 0122H (SOP Class not supported) if requested anyway.",
+                fields: service_fields(&SCP_SERVICE_FIELDS, &DimseService::ALL,
+                    DimseService::id, DimseService::label, &d.scp.services),
+            }),
         },
         Section {
             key: "frontend.dicomweb",
@@ -322,6 +440,14 @@ pub fn sections(d: &ConfigDraft) -> Vec<Section> {
                     &d.frontend.max_concurrent_requests_per_client,
                     "blank shares the cap between clients; 0 disables it"),
             ],
+            subsection: Some(Subsection {
+                title: "Services",
+                note: "Unticked services have no routes: they answer 404, or 405 where another \
+                       method shares the path, and are left out of OPTIONS and the capabilities document.",
+                fields: service_fields(&DICOMWEB_FRONTEND_SERVICE_FIELDS,
+                    &DicomWebService::FRONTEND, DicomWebService::id, DicomWebService::label,
+                    &d.frontend.services),
+            }),
         },
         Section {
             key: "frontend.fhir",
@@ -346,6 +472,7 @@ pub fn sections(d: &ConfigDraft) -> Vec<Section> {
                 text("fhir.client_id", "Client ID", &d.fhir.client_id, "").when(FHIR_OAUTH),
                 secret("fhir.client_secret", "Client secret", &d.fhir.client_secret, "").when(FHIR_OAUTH),
             ],
+            subsection: None,
         },
         Section {
             key: "frontend.auth",
@@ -360,6 +487,7 @@ pub fn sections(d: &ConfigDraft) -> Vec<Section> {
                 secret("auth.secret_key", "Signing key", &d.auth.secret_key,
                     "32 bytes of hex; generated on save when blank").when(AUTH_ON),
             ],
+            subsection: None,
         },
         Section {
             key: "frontend.tls",
@@ -382,6 +510,7 @@ pub fn sections(d: &ConfigDraft) -> Vec<Section> {
                 select("frontend.tls_client_auth_dicomweb", "Client certs (DICOMWeb)",
                     FRONTEND_CLIENT_AUTH_MODES, d.frontend.tls_client_auth_dicomweb, ""),
             ],
+            subsection: None,
         },
         Section {
             key: "backend.mode",
@@ -393,6 +522,7 @@ pub fn sections(d: &ConfigDraft) -> Vec<Section> {
             fields: vec![
                 select("backend.mode", "Mode", BACKEND_MODES, d.backend.mode, ""),
             ],
+            subsection: None,
         },
         Section {
             key: "backend.dimse",
@@ -409,12 +539,19 @@ pub fn sections(d: &ConfigDraft) -> Vec<Section> {
                 number("dimse_client.max_connections", "Max connections", &d.dimse_client.max_connections, ""),
                 number("dimse_client.acquire_timeout_secs", "Acquire timeout",
                     &d.dimse_client.acquire_timeout_secs, "seconds"),
+                number("dimse_client.max_pdu", "Max PDU length", &d.dimse_client.max_pdu, "bytes"),
+                number("dimse_client.parallel_retrieve_threshold", "Parallel retrieve from",
+                    &d.dimse_client.parallel_retrieve_threshold, "instances (0 = never)"),
+                number("dimse_client.retrieve_associations", "Retrieve associations",
+                    &d.dimse_client.retrieve_associations, ""),
                 select("dimse_client.retrieve_method", "Retrieve method", RETRIEVE_METHODS,
                     d.dimse_client.retrieve_method, ""),
                 text("dimse_client.move_aet", "C-MOVE destination AE", &d.dimse_client.move_aet, "")
                     .when(&[Clause::SelectIn("backend.mode", &[2]), Clause::SelectIn("dimse_client.retrieve_method", &[1])]),
                 number("dimse_client.move_port", "C-MOVE listen port", &d.dimse_client.move_port, "")
                     .when(&[Clause::SelectIn("backend.mode", &[2]), Clause::SelectIn("dimse_client.retrieve_method", &[1])]),
+                list("dimse_client.extra_sop_classes", "Extra SOP classes", &d.dimse_client.extra_sop_classes,
+                    "one UID per line — private storage classes to propose besides the built-in set"),
                 secret("dimse_client.auth_token", "Bearer token", &d.dimse_client.auth_token, ""),
                 boolean("dimse_client.use_tls", "Use TLS", d.dimse_client.use_tls, ""),
                 text("dimse_client.tls_server_name", "Server name", &d.dimse_client.tls_server_name, "").when(DIMSE_BACKEND_TLS),
@@ -422,6 +559,13 @@ pub fn sections(d: &ConfigDraft) -> Vec<Section> {
                 path("dimse_client.tls_client_cert", "Client certificate", &d.dimse_client.tls_client_cert, "").when(DIMSE_BACKEND_TLS),
                 path("dimse_client.tls_client_key", "Client key", &d.dimse_client.tls_client_key, "").when(DIMSE_BACKEND_TLS),
             ],
+            subsection: Some(Subsection {
+                title: "Services",
+                note: "The gateway never asks the PACS for an unticked service; an operation \
+                       that needs one fails.",
+                fields: service_fields(&DIMSE_BACKEND_SERVICE_FIELDS, &DimseService::ALL,
+                    DimseService::id, DimseService::label, &d.dimse_client.services),
+            }),
         },
         Section {
             key: "backend.dicomweb",
@@ -447,6 +591,14 @@ pub fn sections(d: &ConfigDraft) -> Vec<Section> {
                 number("dw_backend.acquire_timeout_secs", "Acquire timeout",
                     &d.dw_backend.acquire_timeout_secs, "seconds"),
             ],
+            subsection: Some(Subsection {
+                title: "Services",
+                note: "The gateway never asks the server for an unticked service; an operation \
+                       that needs one fails.",
+                fields: service_fields(&DICOMWEB_BACKEND_SERVICE_FIELDS,
+                    &DicomWebService::BACKEND, DicomWebService::id, DicomWebService::label,
+                    &d.dw_backend.services),
+            }),
         },
         Section {
             key: "backend.archive",
@@ -464,6 +616,19 @@ pub fn sections(d: &ConfigDraft) -> Vec<Section> {
                 number("archive.changes_retain", "Change entries kept", &d.archive.changes_retain,
                     "0 keeps them all"),
             ],
+            subsection: Some(Subsection {
+                title: "Archive browser",
+                note: "A page on its own port that searches the archive by patient name or ID, \
+                       shows patient → study → series → instance, and can send, delete and \
+                       show the content of what it finds; deleting follows Allow delete \
+                       above. There is no login: anyone who can reach its address can read \
+                       and delete every study, so keep it on loopback.",
+                fields: vec![
+                    boolean("archive.browser", "Serve the browser", d.archive.browser, ""),
+                    text("archive.browser_bind_addr", "Address", &d.archive.browser_bind_addr,
+                        "address:port").when(ARCHIVE_BROWSER),
+                ],
+            }),
         },
         Section {
             key: "logging",
@@ -476,6 +641,7 @@ pub fn sections(d: &ConfigDraft) -> Vec<Section> {
                 select("log.level", "Level", LOG_LEVELS, d.log.level, ""),
                 boolean("log.file", "Write log files", d.log.file, ""),
             ],
+            subsection: None,
         },
         Section {
             key: "logging.performance",
@@ -491,6 +657,20 @@ pub fn sections(d: &ConfigDraft) -> Vec<Section> {
                 .zip(PERF_OPERATIONS)
                 .map(|(name, op)| boolean(name, op.label, d.performance.is_recorded(op.id), ""))
                 .collect(),
+            subsection: None,
+        },
+        Section {
+            key: "general",
+            group: Group::General,
+            title: "General",
+            reason: "",
+            when: &[],
+            note: "",
+            fields: vec![
+                text("name", "Name", &d.name,
+                    "Shown on this instance's web pages next to the configuration file name"),
+            ],
+            subsection: None,
         },
     ]
 }
@@ -515,6 +695,7 @@ pub fn apply(d: &mut ConfigDraft, form: &HashMap<String, String>) {
         };
     }
 
+    text_field!("name" => name);
     index_field!("frontend.mode", FRONTEND_MODES => frontend.mode);
     text_field!("scp.ae_title" => scp.ae_title);
     text_field!("scp.host" => scp.host);
@@ -523,6 +704,9 @@ pub fn apply(d: &mut ConfigDraft, form: &HashMap<String, String>) {
     text_field!("scp.max_assoc" => scp.max_assoc);
     text_field!("scp.max_assoc_per_peer" => scp.max_assoc_per_peer);
     text_field!("scp.idle_timeout_secs" => scp.idle_timeout_secs);
+    text_field!("scp.extra_sop_classes" => scp.extra_sop_classes);
+    d.scp.accept_unknown_sop_classes = b("scp.accept_unknown_sop_classes");
+    text_field!("scp.cmove_associations" => scp.cmove_associations);
 
     text_field!("frontend.bind_addr" => frontend.bind_addr);
     text_field!("frontend.path" => frontend.path);
@@ -545,6 +729,8 @@ pub fn apply(d: &mut ConfigDraft, form: &HashMap<String, String>) {
     d.archive.accept_any_aet = b("archive.accept_any_aet");
     d.archive.allow_delete = b("archive.allow_delete");
     d.archive.changes = b("archive.changes");
+    d.archive.browser = b("archive.browser");
+    text_field!("archive.browser_bind_addr" => archive.browser_bind_addr);
 
     text_field!("dw_backend.endpoint" => dw_backend.endpoint);
     text_field!("dw_backend.path" => dw_backend.path);
@@ -564,9 +750,13 @@ pub fn apply(d: &mut ConfigDraft, form: &HashMap<String, String>) {
     text_field!("dimse_client.called_aet" => dimse_client.called_aet);
     text_field!("dimse_client.max_connections" => dimse_client.max_connections);
     text_field!("dimse_client.acquire_timeout_secs" => dimse_client.acquire_timeout_secs);
+    text_field!("dimse_client.max_pdu" => dimse_client.max_pdu);
+    text_field!("dimse_client.parallel_retrieve_threshold" => dimse_client.parallel_retrieve_threshold);
+    text_field!("dimse_client.retrieve_associations" => dimse_client.retrieve_associations);
     text_field!("dimse_client.move_aet" => dimse_client.move_aet);
     text_field!("dimse_client.move_port" => dimse_client.move_port);
     text_field!("dimse_client.auth_token" => dimse_client.auth_token);
+    text_field!("dimse_client.extra_sop_classes" => dimse_client.extra_sop_classes);
     text_field!("dimse_client.tls_server_name" => dimse_client.tls_server_name);
     text_field!("dimse_client.tls_ca_cert" => dimse_client.tls_ca_cert);
     text_field!("dimse_client.tls_client_cert" => dimse_client.tls_client_cert);
@@ -599,43 +789,108 @@ pub fn apply(d: &mut ConfigDraft, form: &HashMap<String, String>) {
         d.performance.set_recorded(op.id, b(name));
     }
 
+    apply_services(&mut d.scp.services, &SCP_SERVICE_FIELDS, &DimseService::ALL, DimseService::id, form);
+    apply_services(&mut d.frontend.services, &DICOMWEB_FRONTEND_SERVICE_FIELDS,
+        &DicomWebService::FRONTEND, DicomWebService::id, form);
+    apply_services(&mut d.dimse_client.services, &DIMSE_BACKEND_SERVICE_FIELDS,
+        &DimseService::ALL, DimseService::id, form);
+    apply_services(&mut d.dw_backend.services, &DICOMWEB_BACKEND_SERVICE_FIELDS,
+        &DicomWebService::BACKEND, DicomWebService::id, form);
+
     apply_clients(d, form);
+    apply_move_destinations(d, form);
 }
 
 /// Prefix of the repeating JWT client fields: `auth.client.<row>.<field>`.
 pub const CLIENT_PREFIX: &str = "auth.client";
 
-/// Rebuild the JWT client list from the submitted rows.
+/// Prefix of the repeating C-MOVE destination fields: `move_dest.<row>.<field>`.
+pub const MOVE_DEST_PREFIX: &str = "move_dest";
+
+/// Hidden field rendered with every repeating list, rows or not.
 ///
-/// The rows are read by position until one is missing, so the list the operator
-/// sees is the list that is saved — including the removal of a row, which
-/// simply stops being submitted.
-fn apply_clients(d: &mut ConfigDraft, form: &HashMap<String, String>) {
-    // A form that carries no client rows at all is one that was not rendered
-    // with them (a probe post, say), and must not be read as "delete them".
-    if !form.keys().any(|k| k.starts_with(CLIENT_PREFIX)) {
-        return;
+/// Without it, a list emptied on screen posts nothing at all, which reads
+/// exactly like a form that was never rendered with the list — so removing the
+/// last entry and saving would quietly bring it back from the file.
+pub fn list_marker(prefix: &str) -> String {
+    format!("{prefix}.listed")
+}
+
+/// The submitted rows of one repeating list, each as its fields in order.
+///
+/// `None` when the form carries neither the list's marker nor any of its rows:
+/// that form was not rendered with the list (a probe post, say), and must not
+/// be read as "delete them all". The rows are read by position until one is
+/// missing, so the list the operator sees is the list that is saved —
+/// including the removal of a row, which simply stops being submitted.
+fn submitted_rows<const N: usize>(
+    form: &HashMap<String, String>,
+    prefix: &str,
+    fields: [&str; N],
+) -> Option<Vec<[String; N]>> {
+    let row_start = format!("{prefix}.");
+    if !form.keys().any(|k| k.starts_with(&row_start)) {
+        return None;
     }
 
-    let mut clients = Vec::new();
+    let mut rows = Vec::new();
     for row in 0.. {
-        let field = |name: &str| form.get(&format!("{CLIENT_PREFIX}.{row}.{name}"));
-        let (ae_title, description, token_hash) = (
-            field("ae_title"),
-            field("description"),
-            field("token_hash"),
-        );
-        if ae_title.is_none() && description.is_none() && token_hash.is_none() {
+        let values = fields.map(|name| form.get(&format!("{prefix}.{row}.{name}")).cloned());
+        if values.iter().all(Option::is_none) {
             break;
         }
-        clients.push(ClientAuthEdit {
-            ae_title: ae_title.cloned().unwrap_or_default(),
-            description: description.cloned().unwrap_or_default(),
-            token_hash: token_hash.cloned().unwrap_or_default(),
-        });
+        rows.push(values.map(Option::unwrap_or_default));
     }
+    Some(rows)
+}
 
-    d.auth.clients = clients;
+/// Rebuild the JWT client list from the submitted rows.
+fn apply_clients(d: &mut ConfigDraft, form: &HashMap<String, String>) {
+    let Some(rows) = submitted_rows(form, CLIENT_PREFIX, ["ae_title", "description", "token_hash"])
+    else {
+        return;
+    };
+    d.auth.clients = rows
+        .into_iter()
+        .map(|[ae_title, description, token_hash]| ClientAuthEdit { ae_title, description, token_hash })
+        .collect();
+}
+
+/// Rebuild the C-MOVE destination list from the submitted rows.
+fn apply_move_destinations(d: &mut ConfigDraft, form: &HashMap<String, String>) {
+    let Some(rows) = submitted_rows(
+        form,
+        MOVE_DEST_PREFIX,
+        [
+            "ae_title",
+            "host",
+            "port",
+            "tls_server_name",
+            "tls_ca_cert",
+            "tls_client_cert",
+            "tls_client_key",
+            "max_associations",
+        ],
+    ) else {
+        return;
+    };
+    d.move_destinations = rows
+        .into_iter()
+        .map(
+            |[ae_title, host, port, tls_server_name, tls_ca_cert, tls_client_cert, tls_client_key, max_associations]| {
+                MoveDestEdit {
+                    ae_title,
+                    host,
+                    port,
+                    tls_server_name,
+                    tls_ca_cert,
+                    tls_client_cert,
+                    tls_client_key,
+                    max_associations,
+                }
+            },
+        )
+        .collect();
 }
 
 #[cfg(test)]
@@ -651,7 +906,7 @@ mod tests {
         // coincidentally already holding what we set.
         let mut form = HashMap::new();
         for section in sections(&before) {
-            for field in section.fields {
+            for field in section.all_fields() {
                 let submitted = match field.kind {
                     Kind::Bool => "on".to_string(),
                     Kind::Select(labels) => (labels.len() - 1).to_string(),
@@ -665,7 +920,7 @@ mod tests {
         apply(&mut before, &form);
 
         for section in sections(&before) {
-            for field in section.fields {
+            for field in section.all_fields() {
                 let expected = form.get(field.name).expect("every field was submitted");
                 match field.kind {
                     Kind::Bool => assert_eq!(field.value, "true", "{} was not applied", field.name),
@@ -681,6 +936,40 @@ mod tests {
         for (name, op) in PERF_FIELDS.iter().zip(PERF_OPERATIONS) {
             assert_eq!(*name, format!("performance.{}", op.id));
         }
+    }
+
+    #[test]
+    fn service_fields_follow_the_service_tables() {
+        let pin = |names: &[&str], prefix: &str, ids: Vec<&str>| {
+            assert_eq!(names.len(), ids.len(), "{prefix}");
+            for (name, id) in names.iter().zip(ids) {
+                assert_eq!(*name, format!("{prefix}.service.{id}"));
+            }
+        };
+        let dimse = DimseService::ALL.iter().map(|s| s.id()).collect::<Vec<_>>();
+        pin(&SCP_SERVICE_FIELDS, "scp", dimse.clone());
+        pin(&DIMSE_BACKEND_SERVICE_FIELDS, "dimse_client", dimse);
+        pin(&DICOMWEB_FRONTEND_SERVICE_FIELDS, "frontend",
+            DicomWebService::FRONTEND.iter().map(|s| s.id()).collect());
+        pin(&DICOMWEB_BACKEND_SERVICE_FIELDS, "dw_backend",
+            DicomWebService::BACKEND.iter().map(|s| s.id()).collect());
+    }
+
+    #[test]
+    fn an_unticked_service_is_disabled_and_a_ticked_one_enabled() {
+        let mut draft = ConfigDraft::new();
+        draft.dw_backend.services.disabled = vec!["wado".to_string()];
+        let mut form = HashMap::new();
+        for name in SCP_SERVICE_FIELDS.iter().chain(&DICOMWEB_BACKEND_SERVICE_FIELDS) {
+            form.insert(name.to_string(), "on".to_string());
+        }
+        form.remove("scp.service.c_get");
+        form.remove("dw_backend.service.stow");
+
+        apply(&mut draft, &form);
+
+        assert_eq!(draft.scp.services.disabled, ["c_get"]);
+        assert_eq!(draft.dw_backend.services.disabled, ["stow"], "WADO-RS ticked back on");
     }
 
     #[test]
@@ -753,7 +1042,7 @@ mod relevance_tests {
                 continue;
             }
             enabled_tabs.push(section.key);
-            for field in section.fields {
+            for field in section.all_fields() {
                 if holds(field.when, &values) {
                     shown_fields.push(field.name);
                 }
@@ -847,6 +1136,7 @@ mod relevance_tests {
             ["Mode", "DIMSE Backend", "DICOMWeb Backend", "Archive"]
         );
         assert_eq!(of(Group::Logging), ["Logging", "Performance"]);
+        assert_eq!(of(Group::General), ["General"]);
 
         // Grouped, not interleaved: the renderer emits one sub-nav per group by
         // filtering this list, so a stray section would land in the wrong bar.
@@ -1101,5 +1391,77 @@ mod client_tests {
 
         assert_eq!(d.auth.clients.len(), 2);
         assert!(d.auth.clients.iter().all(|c| c.ae_title != "STRAY"));
+    }
+
+    /// Removing the last client leaves no rows to post, only the marker — and
+    /// that has to save as an empty list, not bring the client back.
+    #[test]
+    fn the_marker_alone_empties_the_list() {
+        let mut d = ConfigDraft::new();
+        apply(&mut d, &form_with(&[("GONE", "", "hash")]));
+
+        let mut form = HashMap::new();
+        form.insert(list_marker(CLIENT_PREFIX), "1".to_string());
+        apply(&mut d, &form);
+
+        assert!(d.auth.clients.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod move_dest_tests {
+    use super::*;
+
+    fn row(i: usize, field: &str) -> String {
+        format!("{MOVE_DEST_PREFIX}.{i}.{field}")
+    }
+
+    #[test]
+    fn destination_rows_round_trip() {
+        let mut form = HashMap::new();
+        form.insert(list_marker(MOVE_DEST_PREFIX), "1".to_string());
+        form.insert(row(0, "ae_title"), "WORKSTATION".to_string());
+        form.insert(row(0, "host"), "10.0.0.5".to_string());
+        form.insert(row(0, "port"), "11112".to_string());
+        form.insert(row(0, "tls_ca_cert"), "/etc/gw/ca.pem".to_string());
+        form.insert(row(0, "max_associations"), "3".to_string());
+        form.insert(row(1, "ae_title"), "VIEWER".to_string());
+
+        let mut d = ConfigDraft::new();
+        apply(&mut d, &form);
+
+        assert_eq!(d.move_destinations.len(), 2);
+        let first = &d.move_destinations[0];
+        assert_eq!(first.ae_title, "WORKSTATION");
+        assert_eq!(first.host, "10.0.0.5");
+        assert_eq!(first.port, "11112");
+        assert_eq!(first.tls_ca_cert, "/etc/gw/ca.pem");
+        assert_eq!(first.tls_client_key, "");
+        assert_eq!(first.max_associations, "3");
+        assert_eq!(d.move_destinations[1].ae_title, "VIEWER");
+        assert_eq!(d.move_destinations[1].max_associations, "");
+    }
+
+    #[test]
+    fn a_form_without_the_list_leaves_it_alone() {
+        let mut d = ConfigDraft::new();
+        d.move_destinations.push(MoveDestEdit { ae_title: "KEEP".into(), ..Default::default() });
+
+        apply(&mut d, &HashMap::new());
+
+        assert_eq!(d.move_destinations.len(), 1);
+        assert_eq!(d.move_destinations[0].ae_title, "KEEP");
+    }
+
+    #[test]
+    fn the_marker_alone_empties_the_list() {
+        let mut d = ConfigDraft::new();
+        d.move_destinations.push(MoveDestEdit { ae_title: "GONE".into(), ..Default::default() });
+
+        let mut form = HashMap::new();
+        form.insert(list_marker(MOVE_DEST_PREFIX), "1".to_string());
+        apply(&mut d, &form);
+
+        assert!(d.move_destinations.is_empty());
     }
 }

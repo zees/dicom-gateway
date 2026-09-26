@@ -28,8 +28,11 @@ pub mod auth;
 mod config_page;
 mod config_routes;
 mod form;
+mod http_request_routes;
 pub mod passwd;
 mod server;
+mod assoc_routes;
+mod sop_class_routes;
 
 pub use server::{spawn, AdminOptions};
 
@@ -72,6 +75,7 @@ pub fn prepare(config: &Config, config_path: &Path) -> Option<AdminOptions> {
 
     Some(AdminOptions {
         instance: crate::config::instance_name(config_path),
+        name: config.display_name(),
         addr,
         scheme: config.admin.scheme(),
         tls,

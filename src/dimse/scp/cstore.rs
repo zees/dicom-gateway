@@ -30,7 +30,7 @@ pub(super) async fn handle_cstore(
         sop_class_uid: cmd.affected_sop_class.clone(),
         sop_instance_uid: cmd.affected_sop_instance.clone(),
         transfer_syntax: ts_uid.to_string(),
-        bytes: data_bytes,
+        payload: data_bytes.into(),
     };
     backend.store(&instance, token).await
         .map_err(|e| anyhow!("C-STORE backend error: {e}"))?;

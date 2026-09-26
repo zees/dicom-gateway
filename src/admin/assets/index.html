@@ -3,7 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>DICOM Gateway</title>
+<title>{{name}} — DICOM Gateway</title>
+<meta name="application-name" content="{{name}}">
 <link rel="stylesheet" href="/assets/style.css">
 <link rel="icon" href="data:,">
 <meta name="csrf-token" content="{{csrf}}">
@@ -13,8 +14,8 @@
 
 <header class="topbar">
   <div class="identity">
-    <h1 id="instance">DICOM Gateway</h1>
-    <span class="meta" id="identity-meta">connecting…</span>
+    <h1 id="instance">{{heading}}</h1>
+    <span class="meta" id="identity-meta" data-config-file="{{config_file}}">connecting…</span>
   </div>
   <div class="status">
     <span class="dot" id="conn-dot"></span>
@@ -36,6 +37,8 @@
     <button type="button" class="tab" role="tab" data-tab="Transfers" aria-selected="false">Transfers</button>
     <button type="button" class="tab" role="tab" data-tab="Associations" aria-selected="false">Associations</button>
     <button type="button" class="tab" role="tab" data-tab="Performance" aria-selected="false">Performance</button>
+    <button type="button" class="tab" role="tab" data-tab="SOP Classes" aria-selected="false"
+            data-reason="Only with a DIMSE frontend, or a DIMSE backend retrieving by C-GET">SOP Classes</button>
     <button type="button" class="tab" role="tab" data-tab="Log" aria-selected="false">Log</button>
     <button type="button" class="tab" role="tab" data-tab="TLS" aria-selected="false"
             data-reason="Only when the frontend has a certificate configured">TLS</button>
@@ -87,13 +90,37 @@
 
   <!-- ── Associations ─────────────────────────────────────────────────── -->
   <section class="panel" role="tabpanel" data-panel="Associations" hidden>
-    <h2>Open associations <span class="count" id="assoc-count">0</span></h2>
+    <h2>Associations <span class="count" id="assoc-count">0</span></h2>
+    <p class="note">Inbound DIMSE associations. Closed ones stay listed for 5 minutes.</p>
     <table class="grid" id="assoc-table">
       <thead>
-        <tr><th>Peer AE</th><th>Address</th><th>Operation</th><th class="num">Age</th></tr>
+        <tr><th>Peer AE</th><th>Address</th><th>Operation</th><th class="num">Duration</th><th>State</th></tr>
       </thead>
-      <tbody><tr class="empty"><td colspan="4">no open associations</td></tr></tbody>
+      <tbody><tr class="empty"><td colspan="5">no associations in the last 5 minutes</td></tr></tbody>
     </table>
+
+    <div id="http-requests" hidden>
+      <h2>HTTP requests <span class="count" id="http-count">0</span></h2>
+      <p class="note">Inbound DICOMweb and FHIR requests. HTTP negotiates per request, in its headers:
+        select one to see what the client asked for and what it got. Finished ones stay listed for
+        5 minutes; the newest 200 are shown.</p>
+      <table class="grid" id="http-table">
+        <colgroup>
+          <col data-col="kind">
+          <col data-col="path">
+          <col data-col="peer">
+          <col data-col="status">
+          <col data-col="duration">
+          <col data-col="bytes">
+          <col data-col="state">
+        </colgroup>
+        <thead>
+          <tr><th>Operation</th><th>Request</th><th>Address</th><th class="num">Status</th>
+            <th class="num">Duration</th><th class="num">Bytes</th><th>State</th></tr>
+        </thead>
+        <tbody><tr class="empty"><td colspan="7">no requests in the last 5 minutes</td></tr></tbody>
+      </table>
+    </div>
   </section>
 
   <!-- ── Performance ──────────────────────────────────────────────────── -->
@@ -158,6 +185,7 @@
     <table class="grid perf-table" id="perf-assoc-summary">
       <thead>
         <tr>
+          <th title="↓ in: opened by a peer. ↑ out: C-STORE associations the gateway opened to a move destination">Dir</th>
           <th class="num">Released</th>
           <th class="num">Idle timeout</th>
           <th class="num" title="Aborted by either side">Aborted</th>
@@ -165,14 +193,44 @@
           <th class="num">p50</th>
           <th class="num">p95</th>
           <th class="num">Max</th>
-          <th class="num" title="Mean time from TCP accept to A-ASSOCIATE-AC">Setup</th>
-          <th class="num">Ops / assoc</th>
+          <th class="num" title="Mean time until A-ASSOCIATE-AC: from TCP accept (in), from the first connect attempt (out)">Setup</th>
+          <th class="num" title="Operations per association (in), C-STOREs per association (out)">Ops / assoc</th>
           <th class="num">Instances</th>
           <th class="num">Size</th>
         </tr>
       </thead>
-      <tbody><tr class="empty"><td colspan="11">no associations measured yet</td></tr></tbody>
+      <tbody><tr class="empty"><td colspan="12">no associations measured yet</td></tr></tbody>
     </table>
+    </div>
+
+    <div id="perf-requests" hidden>
+    <h3 class="perf-heading">Backend requests</h3>
+    <div class="table-scroll">
+    <table class="grid perf-table" id="perf-request-summary">
+      <thead>
+        <tr>
+          <th>Request</th>
+          <th class="num">Requests</th>
+          <th class="num" title="No response, an error status, or a broken body">Failed</th>
+          <th class="num" title="The body was not read to the end: the operation stopped reading">Aborted</th>
+          <th class="num" title="Answered only after the backend asked, with 503 or 429, for the request to be sent again">Retried</th>
+          <th class="num" title="Half of the answered requests had their response headers — for the DIMSE backend, the peer's first response — within this, from the first attempt">Headers p50</th>
+          <th class="num">Headers p95</th>
+          <th class="num" title="Half of the answered requests were read to the end within this, from the first attempt">p50</th>
+          <th class="num">p95</th>
+          <th class="num">Max</th>
+          <th class="num" title="Megabytes received per second spent waiting for body bytes — for the DIMSE backend, for further PDUs of a transfer — per request">MB/s down</th>
+          <th class="num" title="STOW-RS bodies, or C-STORE datasets, sent">Sent</th>
+        </tr>
+      </thead>
+      <tbody><tr class="empty"><td colspan="12">no requests in this window</td></tr></tbody>
+    </table>
+    </div>
+    <p class="perf-note">Every request the backend made for an operation: one HTTP
+      request for the DICOMweb backend, retries included in the one request they
+      repeat, or one DIMSE operation on one association. Durations leave out a
+      parallel download's wait for a connection, and a DIMSE operation's wait for
+      an association slot and its handshake.</p>
     </div>
 
     <h3 class="perf-heading">Latency over time</h3>
@@ -202,13 +260,89 @@
     <table class="grid perf-table" id="perf-assocs">
       <thead>
         <tr>
-          <th>Time</th><th>Peer AE</th><th>Address</th>
+          <th>Time</th><th>Dir</th><th>Peer AE</th><th>Address</th>
           <th class="num">Duration</th><th class="num">Setup</th><th class="num">Ops</th>
           <th class="num">Inst</th><th class="num">Size</th><th>Outcome</th>
         </tr>
       </thead>
-      <tbody><tr class="empty"><td colspan="9">no associations measured yet</td></tr></tbody>
+      <tbody><tr class="empty"><td colspan="10">no associations measured yet</td></tr></tbody>
     </table>
+    </div>
+  </section>
+
+  <!-- ── SOP Classes ──────────────────────────────────────────────────── -->
+  <section class="panel" role="tabpanel" data-panel="SOP Classes" hidden>
+    <h2>
+      SOP Classes
+      <span class="controls"><button type="button" id="sop-reload">reload</button></span>
+    </h2>
+    <p class="perf-note" id="sop-note">loading…</p>
+
+    <div id="sop-backend">
+      <h3 class="perf-heading">Learned classes <span class="count" id="sop-learned-count">0</span></h3>
+      <p class="perf-note">Storage classes a C-GET to the PACS had to recover because the list it
+        proposes lacked them. They are proposed up front from then on, and kept across restarts.
+        To keep one for good, copy its UID into <code>[dimse_client] extra_sop_classes</code> on the
+        configuration page, then forget it here.</p>
+      <div class="table-scroll">
+      <table class="grid perf-table sop-table" id="sop-learned">
+        <thead>
+          <tr>
+            <th>SOP class UID</th><th>Name</th><th>First learned</th><th>Last needed</th>
+            <th class="num" title="Recoveries that fetched instances of this class">Recoveries</th>
+            <th class="num" title="Instances those recoveries fetched">Instances</th><th></th>
+          </tr>
+        </thead>
+        <tbody><tr class="empty"><td colspan="7">none learned</td></tr></tbody>
+      </table>
+      </div>
+
+      <h3 class="perf-heading">Recent recoveries <span class="count" id="sop-recovery-count">0</span></h3>
+      <div class="table-scroll">
+      <table class="grid perf-table sop-table" id="sop-recoveries">
+        <thead>
+          <tr>
+            <th>Time</th><th>Scope UID</th>
+            <th class="num" title="Instances the PACS holds for the scope that did not arrive">Missing</th>
+            <th>Unproposed classes</th><th class="num">Recovered</th><th class="num">Still failed</th>
+          </tr>
+        </thead>
+        <tbody><tr class="empty"><td colspan="6">no recoveries since start</td></tr></tbody>
+      </table>
+      </div>
+    </div>
+
+    <div id="sop-frontend">
+      <h3 class="perf-heading">Refused at negotiation <span class="count" id="sop-refused-count">0</span></h3>
+      <p class="perf-note">Abstract syntaxes peers proposed that the DIMSE frontend does not accept.
+        To accept a storage class, copy its UID into <code>[frontend.scp] extra_sop_classes</code>.</p>
+      <div class="table-scroll">
+      <table class="grid perf-table sop-table" id="sop-refused">
+        <thead>
+          <tr>
+            <th>Peer AE</th><th>Address</th><th>SOP class UID</th><th>Name</th>
+            <th class="num">Times</th><th>Last seen</th>
+          </tr>
+        </thead>
+        <tbody><tr class="empty"><td colspan="6">none refused since start</td></tr></tbody>
+      </table>
+      </div>
+
+      <h3 class="perf-heading">Not offered by the requester <span class="count" id="sop-not-offered-count">0</span></h3>
+      <p class="perf-note">Instances a C-GET requester could not be sent because it proposed no
+        presentation context for their class. No gateway setting fixes this: the requester has to
+        propose the class.</p>
+      <div class="table-scroll">
+      <table class="grid perf-table sop-table" id="sop-not-offered">
+        <thead>
+          <tr>
+            <th>Peer AE</th><th>SOP class UID</th><th>Name</th>
+            <th class="num" title="Instances that could not be sent">Instances</th><th>Last seen</th>
+          </tr>
+        </thead>
+        <tbody><tr class="empty"><td colspan="5">none since start</td></tr></tbody>
+      </table>
+      </div>
     </div>
   </section>
 
@@ -257,6 +391,8 @@
     <h3 id="detail-title">Transfer</h3>
     <dl class="fields" id="detail-fields"></dl>
     <div class="breakdown" id="detail-breakdown" hidden></div>
+    <div class="detail-contexts" id="detail-contexts" hidden></div>
+    <div class="detail-requests" id="detail-requests" hidden></div>
     <button type="button" id="detail-close">Close</button>
   </div>
 </div>

@@ -12,7 +12,7 @@
  */
 //! Local file archive backend backed by SQLite.
 //!
-//! Every blocking task goes through [`ArchivePhases`], which splits the
+//! Every blocking task goes through [`BackendPhases`], which splits the
 //! backend time an operation sees into database work, file work, the wait
 //! for a worker thread and the wait for the operation to pick the result up.
 
@@ -20,12 +20,16 @@ use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
 use dicom_object::InMemDicomObject;
+use futures_util::StreamExt;
 use tokio::sync::mpsc;
 use tracing::info;
 
-use crate::{archive::ArchiveStore, perf::ArchivePhases};
+use crate::{
+    archive::{ArchiveStore, StoredInstance},
+    perf::BackendPhases,
+};
 
-use super::{FindQuery, InstanceData, InstanceId};
+use super::{FindQuery, InstanceData, InstanceId, ScopeInventory};
 
 pub(super) async fn echo(store: &Arc<ArchiveStore>) -> Result<()> {
     let store = Arc::clone(store);
@@ -45,7 +49,7 @@ pub(super) async fn find(
     let filters = cfind_to_archive_filters(&query.identifier);
     let req = requested_tags(&query.identifier);
     let level = query.level.clone();
-    let phases = ArchivePhases::current();
+    let phases = BackendPhases::archive();
     let timing = phases.clone();
     phases.spawn_blocking(move || -> Result<Vec<InMemDicomObject>> {
         // Only the queries are database time; building the response datasets
@@ -82,7 +86,7 @@ pub(super) async fn retrieve(
         InstanceId::Series  { series_uid, .. } => ("series",   series_uid.clone(), String::new(), String::new()),
         InstanceId::Instance { sop_uid, .. }  => ("instance", sop_uid.clone(),    String::new(), String::new()),
     };
-    let phases = ArchivePhases::current();
+    let phases = BackendPhases::archive();
     // Phase 1: DB query — returns only metadata (file paths), no file bytes.
     let timing = phases.clone();
     let stored = phases
@@ -94,43 +98,75 @@ pub(super) async fn retrieve(
             })
         })
         .await??;
-    // Phase 2: Stream file reads over a bounded channel. The sender
-    // pauses when the receiver is not consuming, bounding peak memory
-    // to a small number of in-flight instances regardless of study size.
-    let (tx, rx) = mpsc::channel(4);
+    // Phase 2: Read the files several at a time, handed on in index order over
+    // a bounded channel. Reading stops while the receiver is not consuming, so
+    // at most READS_IN_FLIGHT reads plus the channel's capacity are held,
+    // regardless of study size. Large files are only opened here; their bytes
+    // are read while they are sent. The payload carries these phases along, so
+    // those reads still count as this operation's file work and backend time,
+    // not as delivery.
+    //
+    // The depth is READ_AHEAD_INSTANCES because a shallow queue makes the
+    // reads wait for the consumer one by one even when it is keeping up; an
+    // instance held in memory here is below STREAM_FROM_FILE_MIN, so the
+    // queue is worth at most 64 MiB — the same ceiling as the read-ahead
+    // budget the other two backends are bounded by.
+    let (tx, rx) = mpsc::channel(READ_AHEAD_INSTANCES);
     let timing = phases.clone();
-    phases.spawn_detached(move || {
-        for si in stored {
-            // Files are stored as Part-10; return the bare dataset
-            // bytes the message paths expect (legacy bare files pass
-            // through unchanged).
-            let result = timing
-                .file(|| crate::archive::read_instance_bytes(&si.file_path))
-                .map(|bytes| InstanceData {
-                    sop_class_uid: si.sop_class_uid,
-                    sop_instance_uid: si.sop_instance_uid,
-                    transfer_syntax: si.transfer_syntax,
-                    bytes,
-                });
+    let reads = futures_util::stream::iter(stored)
+        .map(move |si| {
+            let timing = phases.clone();
+            phases.spawn_detached(move || read_instance(si, &timing))
+        })
+        .buffered(READS_IN_FLIGHT);
+    tokio::spawn(async move {
+        let mut reads = std::pin::pin!(reads);
+        while let Some(read) = reads.next().await {
+            let result = read.unwrap_or_else(|e| Err(anyhow!("Archive read task failed: {e}")));
             timing.handoff();
-            if tx.blocking_send(result).is_err() {
+            if tx.send(result).await.is_err() {
                 break; // receiver dropped; stop reading
             }
         }
         // Closing the channel is a handoff too: the stream's last wait ends here.
         timing.handoff();
-        drop(tx);
     });
     Ok(rx)
 }
 
-/// Distinct SOP Class UIDs within a retrieve scope, answered from the
-/// SQLite index — the archive is the one backend that knows the stored
-/// classes exactly.
+/// Instance files one retrieve reads at the same time. Opening a file is slow
+/// where an on-access scanner inspects it — ~60 µs on Windows with Defender
+/// against ~1 µs on Linux (see `tools/readbench`) — and one file at a time
+/// lines those opens up end to end; so does an archive too large for the page
+/// cache, with its device reads. Each read in flight holds one instance below
+/// `STREAM_FROM_FILE_MIN` in memory, or one open file above it.
+const READS_IN_FLIGHT: usize = 4;
+
+/// Instances a retrieve hands on ahead of the consumer, at most
+/// `STREAM_FROM_FILE_MIN` each.
+const READ_AHEAD_INSTANCES: usize = 16;
+
+/// Open one stored instance. Files are stored as Part-10; the payload is the
+/// bare dataset the message paths expect (legacy bare files pass through
+/// unchanged).
+fn read_instance(si: StoredInstance, timing: &BackendPhases) -> Result<InstanceData> {
+    timing
+        .file(|| crate::archive::open_instance_payload(&si.file_path))
+        .map(|payload| InstanceData {
+            sop_class_uid: si.sop_class_uid,
+            sop_instance_uid: si.sop_instance_uid,
+            transfer_syntax: si.transfer_syntax,
+            payload: payload.timed_by(timing.clone()),
+        })
+}
+
+/// Distinct SOP Class UIDs and the instance count within a retrieve scope,
+/// answered from the SQLite index — the archive is the one backend that
+/// knows the stored classes exactly.
 pub(super) async fn list_sop_classes(
     store: &Arc<ArchiveStore>,
     id: &InstanceId,
-) -> Result<Vec<String>> {
+) -> Result<ScopeInventory> {
     use crate::archive::ScopeColumn;
     let store = Arc::clone(store);
     let (column, uid) = match id {
@@ -138,11 +174,15 @@ pub(super) async fn list_sop_classes(
         InstanceId::Series { series_uid, .. } => (ScopeColumn::Series, series_uid.clone()),
         InstanceId::Instance { sop_uid, .. } => (ScopeColumn::Instance, sop_uid.clone()),
     };
-    let phases = ArchivePhases::current();
+    let phases = BackendPhases::archive();
     let timing = phases.clone();
-    phases
+    let counts = phases
         .spawn_blocking(move || timing.db(|| store.list_sop_classes(column, &uid)))
-        .await?
+        .await??;
+    Ok(ScopeInventory {
+        instances: counts.iter().map(|(_, n)| n).sum(),
+        sop_classes: counts.into_iter().map(|(class, _)| class).collect(),
+    })
 }
 
 /// Delete every instance in scope (non-standard DICOMWeb extension); returns
@@ -184,15 +224,16 @@ pub(super) async fn store_batch(
     let items: Vec<InstanceData> = instances.to_vec(); // Bytes clones — no payload copy
     let n = items.len();
 
-    let phases = ArchivePhases::current();
+    let phases = BackendPhases::archive();
     let timing = phases.clone();
     let joined = phases.spawn_blocking(move || -> Vec<Result<()>> {
         // Phase 1: metadata + file writes, one outcome per instance.
         let prepared: Vec<Result<PendingRow>> = items
             .iter()
             .map(|instance| {
+                let bytes = instance.payload.bytes()?;
                 let obj = read_sparse_dataset(
-                    &instance.bytes,
+                    &bytes,
                     &instance.transfer_syntax,
                     ARCHIVE_INDEXED_TAGS,
                     TAG_TREATMENT_SITE,
@@ -200,7 +241,7 @@ pub(super) async fn store_batch(
                 .map_err(|e| anyhow!("Failed to decode dataset: {e}"))?;
                 let meta = extract_instance_metadata(&obj)?;
                 let file_path = timing.file(|| {
-                    store.write_instance_file(&instance.bytes, &instance.transfer_syntax, &meta)
+                    store.write_instance_file(&bytes, &instance.transfer_syntax, &meta)
                 })?;
                 Ok(PendingRow {
                     file_path,
@@ -238,12 +279,13 @@ pub(super) async fn store(
     use crate::dimse::scp::pdu::read_sparse_dataset;
 
     let store = Arc::clone(store);
-    let bytes = instance.bytes.clone();
+    let payload = instance.payload.clone();
     let ts = instance.transfer_syntax.clone();
-    let phases = ArchivePhases::current();
+    let phases = BackendPhases::archive();
     let timing = phases.clone();
     phases
         .spawn_blocking(move || -> Result<()> {
+            let bytes = payload.bytes()?;
             // Sparse read: only the indexed attributes are materialized; the
             // scan stops before PixelData, so indexing costs the header region
             // of the dataset, not the instance size.

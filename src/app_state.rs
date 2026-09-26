@@ -18,7 +18,11 @@ use std::time::Instant;
 
 use tokio::sync::RwLock;
 
-use crate::{backend::{Backend, SendResult, SendStatus}, config::AuthConfig, tui::GatewayState};
+use crate::{
+    backend::{Backend, SendResult, SendStatus},
+    config::{AuthConfig, DicomWebService},
+    tui::GatewayState,
+};
 
 /// State of one active or recently completed SEND-RS transaction.
 pub struct SendState {
@@ -53,8 +57,13 @@ pub struct AppState {
     /// the archive backend (`[archive] changes`); `false` → the route is never
     /// registered, so the feed 404s.
     pub changes_enabled: bool,
+    /// Services switched off in `[frontend.dicomweb] disabled_services`: their
+    /// routes are not registered and neither OPTIONS nor the capabilities
+    /// document mentions them.
+    pub disabled_services: Vec<DicomWebService>,
     /// PS3.18 Annex H capabilities document, built once at startup because its
-    /// content depends on the running configuration (see `changes_enabled`).
+    /// content depends on the running configuration (see `changes_enabled` and
+    /// `disabled_services`).
     /// Handlers clone the `Arc`, not the JSON.
     pub capabilities: Arc<serde_json::Value>,
 }
@@ -76,8 +85,13 @@ impl AppState {
             fhir_dicomweb_endpoint: None,
             allow_delete: false,
             changes_enabled: false,
-            capabilities: Arc::new(crate::dicomweb::server::http::handlers::build_capabilities(false)),
+            disabled_services: Vec::new(),
+            capabilities: Arc::new(crate::dicomweb::server::http::handlers::build_capabilities(false, &[])),
         }
+    }
+
+    pub fn service_enabled(&self, service: DicomWebService) -> bool {
+        !self.disabled_services.contains(&service)
     }
 
     pub fn with_enforce_auth(mut self, enforce: bool) -> Self {
@@ -100,9 +114,23 @@ impl AppState {
     /// advertisement cannot drift apart.
     pub fn with_changes(mut self, enabled: bool) -> Self {
         self.changes_enabled = enabled;
-        self.capabilities =
-            Arc::new(crate::dicomweb::server::http::handlers::build_capabilities(enabled));
+        self.rebuild_capabilities();
         self
+    }
+
+    /// Switch services off, both their routes and their advertisement — the
+    /// same one-call pairing as [`Self::with_changes`].
+    pub fn with_disabled_services(mut self, disabled: Vec<DicomWebService>) -> Self {
+        self.disabled_services = disabled;
+        self.rebuild_capabilities();
+        self
+    }
+
+    fn rebuild_capabilities(&mut self) {
+        self.capabilities = Arc::new(crate::dicomweb::server::http::handlers::build_capabilities(
+            self.changes_enabled,
+            &self.disabled_services,
+        ));
     }
 
     /// Insert a new transaction as Pending with `remaining` set to the instance count.

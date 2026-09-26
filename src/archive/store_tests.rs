@@ -22,8 +22,8 @@ fn no_filters() -> CfindFilters {
         patient_name: None, patient_id: None, patient_birth_date: None,
         patient_sex: None, study_date: None, study_time: None,
         accession_number: None, study_description: None, study_id: None,
-        study_instance_uid: None, modality: None, series_description: None,
-        series_instance_uid: None, series_number: None,
+        study_instance_uid: None, modality: None, modalities_in_study: None,
+        series_description: None, series_instance_uid: None, series_number: None,
         series_date: None, series_time: None,
         sop_class_uid: None, sop_instance_uid: None, instance_number: None,
     }
@@ -178,6 +178,54 @@ fn find_studies_patient_id_exact_match() {
     let rows = store.find_studies(&CfindFilters { patient_id: Some("P001".into()), ..no_filters() }).unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].study_instance_uid, "study.1");
+}
+
+#[test]
+fn find_studies_exact_match_treats_underscore_literally() {
+    let (store, _dir) = open_temp();
+    let mut m1 = minimal_meta("sop.1", "1.2.3", "study.1", "series.1");
+    m1.patient_id = Some("2016_8_12".into());
+    let mut m2 = minimal_meta("sop.2", "1.2.3", "study.2", "series.2");
+    m2.patient_id = Some("2016x8x12".into());
+    store.store_instance(b"x", "1.2.840.10008.1.2.1", &m1).unwrap();
+    store.store_instance(b"x", "1.2.840.10008.1.2.1", &m2).unwrap();
+
+    let rows = store.find_studies(&CfindFilters { patient_id: Some("2016_8_12".into()), ..no_filters() }).unwrap();
+    assert_eq!(rows.len(), 1, "an exact value must match itself and nothing else");
+    assert_eq!(rows[0].study_instance_uid, "study.1");
+}
+
+#[test]
+fn find_studies_modalities_in_study_matches_any_listed_modality() {
+    let (store, _dir) = open_temp();
+    for (sop, study, series, modality) in [
+        ("sop.1", "study.1", "series.1", "CT"),
+        ("sop.2", "study.1", "series.2", "RTDOSE"),
+        ("sop.3", "study.2", "series.3", "MR"),
+    ] {
+        let mut m = minimal_meta(sop, "1.2.3", study, series);
+        m.modality = Some(modality.into());
+        store.store_instance(b"x", "1.2.840.10008.1.2.1", &m).unwrap();
+    }
+    let find = |value: &str| {
+        let mut rows = store
+            .find_studies(&CfindFilters { modalities_in_study: Some(value.into()), ..no_filters() })
+            .unwrap();
+        rows.sort_by(|a, b| a.study_instance_uid.cmp(&b.study_instance_uid));
+        rows
+    };
+
+    let rows = find("RTDOSE");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].study_instance_uid, "study.1");
+    // The filter selects the study; it must not trim what the study reports.
+    let mut modalities: Vec<_> = rows[0].modalities_in_study.as_deref().unwrap().split(',').collect();
+    modalities.sort();
+    assert_eq!(modalities, ["CT", "RTDOSE"]);
+
+    assert_eq!(find(r"MR\RTDOSE").len(), 2, "C-FIND multi-value");
+    assert_eq!(find("MR,PT").len(), 1, "QIDO-RS comma list");
+    assert_eq!(find("*").len(), 2);
 }
 
 #[test]
@@ -753,8 +801,16 @@ fn sql_like_no_wildcard_is_exact() {
 
 #[test]
 fn sql_like_percent_is_escaped() {
-    let (p, _) = dicom_to_sql_like("50%");
-    assert_eq!(p, r"50\%");
+    let (p, is_like) = dicom_to_sql_like("50%*");
+    assert_eq!(p, r"50\%%");
+    assert!(is_like);
+}
+
+#[test]
+fn sql_like_exact_value_keeps_underscore_and_percent() {
+    let (p, is_like) = dicom_to_sql_like("2016_8%");
+    assert_eq!(p, "2016_8%");
+    assert!(!is_like);
 }
 
 // ── sanitize_uid ──────────────────────────────────────────────────────────
@@ -772,7 +828,7 @@ fn sanitize_uid_removes_special_chars() {
 // ── list_sop_classes ──────────────────────────────────────────────────────
 
 #[test]
-fn list_sop_classes_distinct_per_scope() {
+fn list_sop_classes_distinct_and_counted_per_scope() {
     let (store, _dir) = open_temp();
     // Two SOP classes in study.1: CT in series.A, RTDOSE in series.B.
     store.store_instance(b"x", "1.2.840.10008.1.2.1",
@@ -785,15 +841,15 @@ fn list_sop_classes_distinct_per_scope() {
     let mut study_classes = store.list_sop_classes(ScopeColumn::Study, "study.1").unwrap();
     study_classes.sort();
     assert_eq!(study_classes, vec![
-        "1.2.840.10008.5.1.4.1.1.2".to_string(),
-        "1.2.840.10008.5.1.4.1.1.481.2".to_string(),
+        ("1.2.840.10008.5.1.4.1.1.2".to_string(), 2),
+        ("1.2.840.10008.5.1.4.1.1.481.2".to_string(), 1),
     ]);
 
     let series_classes = store.list_sop_classes(ScopeColumn::Series, "series.A").unwrap();
-    assert_eq!(series_classes, vec!["1.2.840.10008.5.1.4.1.1.2".to_string()]);
+    assert_eq!(series_classes, vec![("1.2.840.10008.5.1.4.1.1.2".to_string(), 2)]);
 
     let instance_classes = store.list_sop_classes(ScopeColumn::Instance, "sop.dose").unwrap();
-    assert_eq!(instance_classes, vec!["1.2.840.10008.5.1.4.1.1.481.2".to_string()]);
+    assert_eq!(instance_classes, vec![("1.2.840.10008.5.1.4.1.1.481.2".to_string(), 1)]);
 
     assert!(store.list_sop_classes(ScopeColumn::Study, "no.such.study").unwrap().is_empty());
 }
@@ -819,6 +875,43 @@ fn store_instance_writes_part10_and_reads_back_bare() {
     assert!(on_disk.len() > 132 + dataset.len(), "meta group must be present");
     // Round-trip: the retrieval path recovers the exact dataset bytes.
     assert_eq!(read_instance_bytes(&path).unwrap(), dataset);
+}
+
+#[test]
+fn open_instance_payload_leaves_large_files_on_disk_and_reads_small_ones() {
+    use crate::backend::Payload;
+    use dicom_transfer_syntax_registry::entries::EXPLICIT_VR_LITTLE_ENDIAN;
+
+    let (store, _dir) = open_temp();
+    let small_obj = minimal_dataset("sop.small", "1.2.3", "study.1", "series.1");
+    let mut small = Vec::new();
+    small_obj.write_dataset_with_ts(&mut small, &EXPLICIT_VR_LITTLE_ENDIAN.erased()).unwrap();
+    store.store_instance(&small, "1.2.840.10008.1.2.1", &minimal_meta("sop.small", "1.2.3", "study.1", "series.1")).unwrap();
+    let large: Vec<u8> = (0..(5 << 20)).map(|i| (i % 251) as u8).collect();
+    store.store_instance(&large, "1.2.840.10008.1.2", &minimal_meta("sop.large", "1.2.3", "study.1", "series.1")).unwrap();
+
+    let small_path = store.get_instance("sop.small").unwrap()[0].file_path.clone();
+    let payload = open_instance_payload(&small_path).unwrap();
+    assert!(matches!(payload, Payload::Memory(_)), "a small file is read whole");
+    assert_eq!(payload.bytes().unwrap(), small);
+
+    let large_path = store.get_instance("sop.large").unwrap()[0].file_path.clone();
+    let payload = open_instance_payload(&large_path).unwrap();
+    assert!(matches!(payload, Payload::File(_)), "a large file stays on disk");
+    assert_eq!(payload.len(), large.len() as u64, "only the dataset, not the Part-10 header");
+    assert_eq!(payload.bytes().unwrap(), large);
+}
+
+#[test]
+fn open_instance_payload_streams_a_large_legacy_bare_file_from_its_start() {
+    use crate::backend::Payload;
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("bare.dcm");
+    let data = vec![7u8; STREAM_FROM_FILE_MIN as usize + 10];
+    std::fs::write(&path, &data).unwrap();
+    let payload = open_instance_payload(&path).unwrap();
+    assert!(matches!(payload, Payload::File(_)));
+    assert_eq!(payload.len(), data.len() as u64);
 }
 
 #[test]

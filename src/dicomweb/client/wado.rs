@@ -22,7 +22,8 @@
 //! match a negotiated DIMSE context happens at the sub-op send site.
 
 use anyhow::{anyhow, Result};
-use futures_util::StreamExt;
+use bytes::{Buf, Bytes, BytesMut};
+use futures_util::{Stream, StreamExt};
 use memchr::memmem;
 use tokio::sync::mpsc;
 use tracing::info;
@@ -30,6 +31,7 @@ use tracing::info;
 use crate::backend::InstanceData;
 use crate::config::DicomWebConfig;
 use crate::dicomweb::part10::parse_part;
+use crate::perf::{self, BackendRequest, RequestKind};
 
 /// Async WADO-RS client.
 #[derive(Clone)]
@@ -85,21 +87,48 @@ impl WadoClient {
         sop_uid: &str,
         token: Option<&str>,
     ) -> Result<mpsc::Receiver<Result<InstanceData>>> {
-        let url = format!(
-            "{}/studies/{}/series/{}/instances/{}",
-            self.base_url, study_uid, series_uid, sop_uid
-        );
-        self.retrieve_stream(url, token).await
+        self.retrieve_stream(self.instance_url(study_uid, series_uid, sop_uid), token).await
     }
 
-    /// Start a WADO-RS request and spawn a background task that feeds
-    /// instances into the returned channel as multipart boundaries arrive.
-    async fn retrieve_stream(&self, url: String, token: Option<&str>) -> Result<mpsc::Receiver<Result<InstanceData>>> {
+    /// Fetch a single instance and read its response to the end, for a caller
+    /// fetching many at once. `request` was started by the caller, so the row
+    /// includes the wait for a connection.
+    pub async fn fetch_instance(
+        &self,
+        study_uid: &str,
+        series_uid: &str,
+        sop_uid: &str,
+        token: Option<&str>,
+        mut request: BackendRequest,
+    ) -> Result<InstanceData> {
+        let url = self.instance_url(study_uid, series_uid, sop_uid);
+        let mut reader = self.open(&url, token, &mut request).await?;
+        let first = reader.next_part(&mut request).await;
+        // Read the closing delimiter too, so the connection can be reused and
+        // the request counts as read to the end.
+        while let Some(Ok(_)) = reader.next_part(&mut request).await {}
+        match first {
+            Some(part) => parse_part(part?),
+            None => Err(anyhow!("WADO-RS returned no data for instance {sop_uid}")),
+        }
+    }
+
+    fn instance_url(&self, study_uid: &str, series_uid: &str, sop_uid: &str) -> String {
+        format!(
+            "{}/studies/{}/series/{}/instances/{}",
+            self.base_url, study_uid, series_uid, sop_uid
+        )
+    }
+
+    /// Send the request and check its answer; the body is read from the
+    /// returned reader.
+    async fn open(&self, url: &str, token: Option<&str>, request: &mut BackendRequest) -> Result<PartReader> {
         info!(method = "GET", url = %url, "WADO-RS request");
+        request.target("GET", &self.base_url, url, &[]);
 
         let mut req = self
             .client
-            .get(&url)
+            .get(url)
             .header(
                 reqwest::header::ACCEPT,
                 "multipart/related; type=\"application/dicom\"",
@@ -107,14 +136,10 @@ impl WadoClient {
         if let Some(tok) = token {
             req = req.header(reqwest::header::AUTHORIZATION, format!("Bearer {tok}"));
         }
-        let resp = req
-            .send()
+        let resp = super::retry::send_retrying(req, request)
             .await
-            .map_err(|e| anyhow!("WADO-RS request failed: {}", e))?;
-
-        if !resp.status().is_success() {
-            return Err(anyhow!("WADO-RS returned status {}", resp.status()));
-        }
+            .map_err(|e| super::request_failed("WADO-RS", e))?;
+        super::check_status("WADO-RS", &resp)?;
 
         let content_type = resp
             .headers()
@@ -123,62 +148,115 @@ impl WadoClient {
             .unwrap_or("")
             .to_string();
 
-        let boundary = extract_boundary(&content_type)
-            .ok_or_else(|| {
-                anyhow!("No multipart boundary in WADO-RS Content-Type: {}", content_type)
-            })?
-            .to_string();
+        let boundary = extract_boundary(&content_type).ok_or_else(|| {
+            let e = anyhow!("No multipart boundary in WADO-RS Content-Type: {}", content_type);
+            request.failed(&e);
+            e
+        })?;
+
+        Ok(PartReader {
+            stream: Box::pin(resp.bytes_stream()),
+            parser: IncrementalMultipartParser::new(boundary),
+            ended: false,
+        })
+    }
+
+    /// Start a WADO-RS request and spawn a background task that feeds
+    /// instances into the returned channel as multipart boundaries arrive.
+    async fn retrieve_stream(&self, url: String, token: Option<&str>) -> Result<mpsc::Receiver<Result<InstanceData>>> {
+        let mut request = BackendRequest::current(RequestKind::Wado);
+        let mut reader = self.open(&url, token, &mut request).await?;
 
         // Channel depth of 4: the downloader can stay up to 4 instances ahead
         // of the C-STORE sender, hiding download latency behind DIMSE round-trips.
         let (tx, rx) = mpsc::channel(4);
+        // Caps the read-ahead in bytes as well as instances, so a series of
+        // large objects is not held four deep while the consumer sends.
+        let budget = crate::backend::ReadAheadBudget::new();
 
-        tokio::spawn(async move {
-            let mut stream = resp.bytes_stream();
-            let mut parser = IncrementalMultipartParser::new(&boundary);
+        // Carries the operation's meter, so the download is timed for it.
+        tokio::spawn(perf::carry(async move {
             let mut count = 0usize;
-
-            while let Some(chunk_result) = stream.next().await {
-                match chunk_result {
-                    Err(e) => {
-                        let _ = tx
-                            .send(Err(anyhow!("WADO-RS stream error: {}", e)))
-                            .await;
-                        return;
+            while let Some(part) = reader.next_part(&mut request).await {
+                let item = match part {
+                    Ok(data) => {
+                        count += 1;
+                        parse_part(budget.admit(data).await)
                     }
-                    Ok(chunk) => {
-                        parser.feed(&chunk);
-                        loop {
-                            match parser.try_extract() {
-                                PartResult::Part(data) => {
-                                    count += 1;
-                                    if tx.send(parse_part(data.into())).await.is_err() {
-                                        return; // C-GET handler dropped the receiver
-                                    }
-                                }
-                                PartResult::End => {
-                                    info!(url = %url, instances = count, "WADO-RS stream complete");
-                                    return;
-                                }
-                                PartResult::Incomplete => break,
-                            }
-                        }
-                    }
+                    Err(e) => Err(e),
+                };
+                perf::handoff();
+                if tx.send(item).await.is_err() {
+                    return; // C-GET handler dropped the receiver
                 }
             }
-            // HTTP stream ended without a closing delimiter — treat as complete.
             info!(url = %url, instances = count, "WADO-RS stream complete");
-        });
+            // Filed before the channel closes, so the operation it belongs to
+            // has it by the time it sees the end.
+            drop(request);
+            perf::handoff();
+            drop(tx);
+        }));
 
         Ok(rx)
     }
 }
 
+/// A multipart WADO-RS response body, read one part at a time.
+struct PartReader {
+    stream: std::pin::Pin<Box<dyn Stream<Item = reqwest::Result<Bytes>> + Send>>,
+    parser: IncrementalMultipartParser,
+    ended: bool,
+}
+
+impl PartReader {
+    /// The next part's body; `None` once the closing delimiter — or the end of
+    /// the response — has been read, or after a stream error.
+    async fn next_part(&mut self, request: &mut BackendRequest) -> Option<Result<Bytes>> {
+        loop {
+            if self.ended {
+                return None;
+            }
+            match self.parser.try_extract() {
+                PartResult::Part(data) => return Some(Ok(data)),
+                PartResult::End => {
+                    self.ended = true;
+                    request.complete();
+                    return None;
+                }
+                PartResult::Incomplete => {}
+            }
+            match request.download(self.stream.next()).await {
+                Some(Ok(chunk)) => {
+                    request.received(chunk.len());
+                    self.parser.feed(&chunk);
+                }
+                Some(Err(e)) => {
+                    self.ended = true;
+                    request.failed(super::describe(&e));
+                    return Some(Err(anyhow!("WADO-RS stream error: {}", e.without_url())));
+                }
+                // HTTP stream ended without a closing delimiter — treat as complete.
+                None => {
+                    self.ended = true;
+                    request.complete();
+                    return None;
+                }
+            }
+        }
+    }
+}
+
 // ── Incremental multipart parser ──────────────────────────────────────────────
 
+/// Largest `Content-Length` taken at its word when reserving buffer space.
+/// The header comes from the remote server; a bigger part still parses, it
+/// just grows the buffer as it arrives instead of in one allocation.
+const MAX_PART_RESERVE: usize = 1 << 30;
+
 enum PartResult {
-    /// A complete part body was extracted from the buffer.
-    Part(Vec<u8>),
+    /// A complete part body, handed out without copying it from the buffer.
+    Part(Bytes),
     /// The closing `--boundary--` delimiter was found; no more parts.
     End,
     /// Not enough data yet; call `feed` with the next chunk and retry.
@@ -190,7 +268,13 @@ struct IncrementalMultipartParser {
     delim: Vec<u8>,
     /// Precomputed searcher for `delim` (SIMD-accelerated substring search).
     finder: memmem::Finder<'static>,
-    buf: Vec<u8>,
+    /// A part's body is split off this buffer and frozen, so it leaves the
+    /// parser without a copy — a multi-hundred-megabyte RT Dose is then held
+    /// once, not twice.
+    buf: BytesMut,
+    /// Cap on space reserved from a part's `Content-Length`
+    /// ([`MAX_PART_RESERVE`]; lower in tests).
+    max_reserve: usize,
     /// Whether the first boundary has been located in `buf`.
     past_first_boundary: bool,
     /// Absolute offset into `buf` up to which the current part's body has
@@ -206,9 +290,24 @@ impl IncrementalMultipartParser {
         Self {
             finder: memmem::Finder::new(&delim).into_owned(),
             delim,
-            buf: Vec::new(),
+            buf: BytesMut::new(),
+            max_reserve: MAX_PART_RESERVE,
             past_first_boundary: false,
             body_scanned: 0,
+        }
+    }
+
+    /// Make room for the rest of a part whose headers announce its length.
+    ///
+    /// The body then arrives into one allocation of about its own size.
+    /// Growing by doubling instead would copy it repeatedly while it downloads,
+    /// and the frozen part would keep the doubled capacity alive for as long as
+    /// it is being sent on.
+    fn reserve_part(&mut self, body_start: usize, body_len: usize) {
+        // The body, its trailing CRLF, and the next delimiter with its suffix.
+        let wanted = body_start + body_len.min(self.max_reserve) + 2 + self.delim.len() + 2;
+        if let Some(additional) = wanted.checked_sub(self.buf.len()) {
+            self.buf.reserve(additional);
         }
     }
 
@@ -225,11 +324,11 @@ impl IncrementalMultipartParser {
                 let keep = self.delim.len().saturating_sub(1);
                 let len = self.buf.len();
                 if len > keep {
-                    self.buf.drain(..len - keep);
+                    self.buf.advance(len - keep);
                 }
                 return PartResult::Incomplete;
             };
-            self.buf.drain(..d_off);
+            self.buf.advance(d_off);
             self.past_first_boundary = true;
         }
 
@@ -263,6 +362,9 @@ impl IncrementalMultipartParser {
         } else {
             return PartResult::Incomplete;
         };
+        if let Some(body_len) = content_length(&self.buf[header_start..body_start]) {
+            self.reserve_part(body_start, body_len);
+        }
 
         // ── Step 5: find next boundary (marks end of this part's body) ────────
         // Resume where the previous scan stopped, minus an overlap of
@@ -288,15 +390,29 @@ impl IncrementalMultipartParser {
             raw_end
         };
 
-        let part_data = self.buf[body_start..body_end].to_vec();
-        // Drain everything up to the next boundary so the next call starts there.
-        self.buf.drain(..raw_end);
+        // Split off everything up to the next boundary, so the buffer starts
+        // there, and narrow the split-off piece to the body — no bytes move.
+        let mut part = self.buf.split_to(raw_end);
+        part.advance(body_start);
+        part.truncate(body_end - body_start);
 
-        PartResult::Part(part_data)
+        PartResult::Part(part.freeze())
     }
 }
 
 // ── Shared helpers ────────────────────────────────────────────────────────────
+
+/// The `Content-Length` a multipart part declares in its header block.
+fn content_length(headers: &[u8]) -> Option<usize> {
+    std::str::from_utf8(headers).ok()?.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        if name.trim().eq_ignore_ascii_case("content-length") {
+            value.trim().parse().ok()
+        } else {
+            None
+        }
+    })
+}
 
 fn extract_boundary(content_type: &str) -> Option<&str> {
     content_type.split(';').find_map(|part| {
@@ -325,6 +441,7 @@ mod tests {
             parallel_retrieve_threshold: None,
             max_parallel_connections: 20,
             acquire_timeout_secs: 300,
+            disabled_services: Vec::new(),
         }
     }
 
@@ -421,7 +538,7 @@ mod tests {
             parser.feed(chunk);
             loop {
                 match parser.try_extract() {
-                    PartResult::Part(p) => parts.push(p),
+                    PartResult::Part(p) => parts.push(p.to_vec()),
                     PartResult::End => return (parts, true),
                     PartResult::Incomplete => break,
                 }
@@ -459,6 +576,94 @@ mod tests {
         assert!(ended, "closing delimiter must be recognised");
         assert_eq!(parts.len(), 1);
         assert_eq!(parts[0], payload);
+    }
+
+    /// The extracted body is a view into the parser's buffer, not a copy.
+    #[test]
+    fn parser_hands_out_parts_without_copying() {
+        let boundary = "nocopy_bnd";
+        let payload = b"payload that must not be copied".to_vec();
+        let body = make_multipart_body(boundary, std::slice::from_ref(&payload));
+        let body_offset = format!("--{}\r\nContent-Type: application/dicom\r\n\r\n", boundary).len();
+
+        let mut parser = IncrementalMultipartParser::new(boundary);
+        parser.feed(&body);
+        let base = parser.buf.as_ptr();
+        let PartResult::Part(part) = parser.try_extract() else { panic!("part expected") };
+        assert_eq!(&part[..], &payload[..]);
+        assert_eq!(part.as_ptr(), base.wrapping_add(body_offset), "the part must point into the buffer");
+    }
+
+    /// A declared `Content-Length` makes room for the whole body as soon as
+    /// the part headers are in, so it downloads into a single allocation.
+    #[test]
+    fn content_length_reserves_the_body_up_front() {
+        let len = 4 * 1024 * 1024;
+        let head = format!("--b\r\nContent-Type: application/dicom\r\nContent-Length: {len}\r\n\r\n");
+        let mut parser = IncrementalMultipartParser::new("b");
+        parser.feed(head.as_bytes());
+        parser.feed(b"first body bytes");
+        assert!(matches!(parser.try_extract(), PartResult::Incomplete));
+        assert!(parser.buf.capacity() >= len, "capacity {}", parser.buf.capacity());
+    }
+
+    #[test]
+    fn an_absurd_content_length_is_not_reserved() {
+        let head = "--b\r\ncontent-length: 1000000000000000\r\n\r\nx";
+        let mut parser = IncrementalMultipartParser::new("b");
+        parser.max_reserve = 1 << 20;
+        parser.feed(head.as_bytes());
+        assert!(matches!(parser.try_extract(), PartResult::Incomplete));
+        assert!(parser.buf.capacity() <= 2 << 20, "capacity {}", parser.buf.capacity());
+    }
+
+    #[test]
+    fn content_length_is_read_case_insensitively() {
+        assert_eq!(content_length(b"Content-Type: application/dicom\r\nCONTENT-LENGTH: 42\r\n\r\n"), Some(42));
+        assert_eq!(content_length(b"Content-Type: application/dicom\r\n\r\n"), None);
+        assert_eq!(content_length(b"Content-Length: many\r\n\r\n"), None);
+    }
+
+    #[tokio::test]
+    async fn retrieve_retries_a_busy_server() {
+        let server = MockServer::start().await;
+        let boundary = "busy_boundary";
+        let body = make_multipart_body(boundary, &[make_dicom_part("1.2.840.10008.5.1.4.1.1.2", "1.2.3.9")]);
+        let ct = format!("multipart/related; type=\"application/dicom\"; boundary={}", boundary);
+        Mock::given(method("GET"))
+            .and(path("/studies/S1/series/SE1/instances/I1"))
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "0"))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/studies/S1/series/SE1/instances/I1"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(body, &ct))
+            .with_priority(2)
+            .mount(&server)
+            .await;
+
+        let client = WadoClient::new(&test_cfg(server.uri()));
+        let mut rx = client.retrieve_instance("S1", "SE1", "I1", None).await.unwrap();
+        assert_eq!(rx.recv().await.unwrap().unwrap().sop_instance_uid, "1.2.3.9");
+    }
+
+    #[tokio::test]
+    async fn a_server_still_busy_after_retrying_is_reported_busy() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/studies/S1/series/SE1/instances/I1"))
+            .respond_with(ResponseTemplate::new(503).insert_header("Retry-After", "0"))
+            .mount(&server)
+            .await;
+
+        let client = WadoClient::new(&test_cfg(server.uri()));
+        let err = client.retrieve_instance("S1", "SE1", "I1", None).await.unwrap_err();
+        assert!(
+            matches!(err.downcast_ref(), Some(crate::error::GatewayError::BackendBusy(_))),
+            "{err:#}"
+        );
     }
 
     #[tokio::test]

@@ -168,8 +168,12 @@ function connect() {
 // ── Identity and configuration ──────────────────────────────────────────────
 
 function renderIdentity() {
-  const h = state.hello;
-  document.getElementById('instance').textContent = h.cfg.config_name || h.instance;
+  // The heading is the configured name, rendered by the server; the file name
+  // then moves into the meta line. Without a name the heading is the file.
+  const meta = document.getElementById('identity-meta');
+  if (!meta.dataset.configFile) {
+    document.getElementById('instance').textContent = state.hello.cfg.config_name || state.hello.instance;
+  }
   updateUptime();
 }
 
@@ -177,8 +181,9 @@ function updateUptime() {
   const h = state.hello;
   if (!h) return;
   const uptime = fmtDuration(Date.now() / 1000 - h.started_unix);
-  document.getElementById('identity-meta').textContent =
-    `v${h.version} · pid ${h.pid} · up ${uptime}`;
+  const meta = document.getElementById('identity-meta');
+  const file = meta.dataset.configFile ? `${meta.dataset.configFile} · ` : '';
+  meta.textContent = `${file}v${h.version} · pid ${h.pid} · up ${uptime}`;
 }
 
 /**
@@ -241,6 +246,7 @@ function renderConfig() {
     cfg.dicomweb_tls ? [{ kind: 'tls', text: 'TLS' }] : [],
     [orDash(cfg.dicomweb_frontend), orDash(cfg.dicomweb_frontend_path)]);
   counters.http = dw.counter;
+  document.getElementById('http-requests').hidden = !cfg.dicomweb_frontend;
   frontend.appendChild(dw.node);
 
   const fhir = box('fhir', 'frontend', 'FHIR R4', fhirActive,
@@ -272,6 +278,7 @@ function renderConfig() {
   renderTls(cfg.frontend_tls_cert);
   setTabAvailable('TLS', Boolean(cfg.frontend_tls_cert));
   setTabAvailable('Subscriptions', Boolean(cfg.archive));
+  setTabAvailable('SOP Classes', Boolean(cfg.sop_classes_learned || cfg.sop_classes_negotiation));
 
   drawTopology();
 }
@@ -393,7 +400,7 @@ function applySnapshot(snap) {
   state.logSeq = snap.log_seq;
   state.xferSeq = snap.xfer_seq;
 
-  renderAssocs(snap.scp_assocs);
+  renderAssocs(snap.scp_assocs, snap.closed_scp_assocs || []);
   setCounter(counters.http, snap.http_active, 'req');
   setCounter(counters.scu, snap.scu_active, 'ops');
   setCounter(counters.dwBackend, snap.dw_backend_active, 'ops');
@@ -408,25 +415,374 @@ function setCounter(node, value, unit) {
 
 // ── Associations ────────────────────────────────────────────────────────────
 
-function renderAssocs(assocs) {
+function renderAssocs(open, closed) {
   const table = document.getElementById('assoc-table');
-  document.getElementById('assoc-count').textContent = assocs.length;
+  document.getElementById('assoc-count').textContent =
+    closed.length ? `${open.length} open · ${closed.length} closed` : open.length;
 
-  if (!assocs.length) {
-    emptyRow(table, 4, 'no open associations');
+  if (!open.length && !closed.length) {
+    emptyRow(table, 5, 'no associations in the last 5 minutes');
     return;
   }
 
   const body = table.tBodies[0];
   clear(body);
-  for (const a of assocs) {
+  for (const a of open) {
+    body.appendChild(assocRow(a, a.age_ms, 'open', null));
+  }
+  for (const a of closed) {
+    body.appendChild(assocRow(a, a.duration_ms, `closed ${formatAgo(a.closed_ago_ms)} ago`, 'closed'));
+  }
+}
+
+function assocRow(a, durationMs, stateText, className) {
+  const tr = el('tr', className);
+  tr.dataset.id = a.id;
+  tr.appendChild(el('td', null, orDash(a.peer_aet)));
+  tr.appendChild(el('td', null, a.peer_addr));
+  tr.appendChild(el('td', null, opLabel(a.op)));
+  tr.appendChild(el('td', 'num', `${(durationMs / 1000).toFixed(1)}s`));
+  tr.appendChild(el('td', null, stateText));
+  return tr;
+}
+
+function formatAgo(ms) {
+  const secs = Math.floor(ms / 1000);
+  return secs < 60 ? `${secs}s` : `${Math.floor(secs / 60)}m ${secs % 60}s`;
+}
+
+const CONTEXT_RESULTS = {
+  accepted: 'accepted',
+  user_rejection: 'rejected by the gateway',
+  no_reason: 'rejected (no reason)',
+  abstract_syntax_not_supported: 'abstract syntax not supported',
+  transfer_syntaxes_not_supported: 'no transfer syntax supported',
+};
+
+/** Fetched on demand: the negotiation is too large to ride every snapshot. */
+async function showAssocDetail(id) {
+  let a;
+  try {
+    const res = await api(`/api/assocs/${encodeURIComponent(id)}`);
+    if (!res) return;
+    if (!res.ok) {
+      showDetailMessage('Association', 'This association is no longer listed.');
+      return;
+    }
+    a = await res.json();
+  } catch (_) {
+    showDetailMessage('Association', 'Could not load the association.');
+    return;
+  }
+
+  const fields = resetDetailModal(`Association · ${a.peer_aet || a.peer_addr}`, true);
+  const n = a.negotiation;
+  const rows = [
+    ['State', a.open ? 'open' : `closed ${formatAgo(a.closed_ago_ms)} ago`],
+    ['Calling AE', orDash(a.peer_aet)],
+    ['Called AE', n ? orDash(n.called_aet) : '—'],
+    ['Address', a.peer_addr],
+    [a.open ? 'Open for' : 'Duration', `${(a.duration_ms / 1000).toFixed(1)}s`],
+    ['Operations', a.ops ? `${a.ops} · ${a.open ? 'current' : 'last'}: ${opLabel(a.op)}` : '0'],
+  ];
+  if (n) {
+    rows.push(
+      ['TLS', n.tls ? 'yes' : 'no'],
+      ['Max PDU', `peer ${fmtPdu(n.requestor_max_pdu)} · gateway ${fmtPdu(n.acceptor_max_pdu)}`],
+    );
+    if (n.user_identity) rows.push(['User identity', n.user_identity]);
+  } else {
+    rows.push(['Negotiation', 'never completed']);
+  }
+  for (const [label, value] of rows) {
+    fields.appendChild(el('dt', null, label));
+    fields.appendChild(el('dd', null, value));
+  }
+
+  if (n) {
+    const box = document.getElementById('detail-contexts');
+    const accepted = n.contexts.filter((c) => c.result === 'accepted');
+    const rejected = n.contexts.filter((c) => c.result !== 'accepted');
+    box.appendChild(contextTable(`Accepted presentation contexts (${accepted.length})`, 'Transfer syntax', accepted,
+      (c) => uidCell(c.transfer_syntax_name, c.transfer_syntax)));
+    if (rejected.length) {
+      box.appendChild(contextTable(`Rejected presentation contexts (${rejected.length})`, 'Reason', rejected,
+        (c) => el('td', null, CONTEXT_RESULTS[c.result] || c.result)));
+    }
+    if (n.roles.length) box.appendChild(roleTable(n.roles));
+    box.hidden = false;
+  }
+  document.getElementById('detail').hidden = false;
+}
+
+/** 0 is the protocol's "no limit". */
+function fmtPdu(n) {
+  return n ? `${n.toLocaleString()} bytes` : 'unlimited';
+}
+
+function contextTable(caption, lastHeading, contexts, lastCell) {
+  const wrap = el('div');
+  wrap.appendChild(el('h4', null, caption));
+  const table = el('table', 'ctx-table');
+  const head = el('tr');
+  head.append(el('th', 'num', 'ID'), el('th', null, 'Abstract syntax'), el('th', null, lastHeading));
+  table.appendChild(el('thead')).appendChild(head);
+  const body = table.appendChild(el('tbody'));
+  for (const c of contexts) {
     const tr = el('tr');
-    tr.appendChild(el('td', null, orDash(a.peer_aet)));
-    tr.appendChild(el('td', null, a.peer_addr));
-    tr.appendChild(el('td', null, opLabel(a.op)));
-    tr.appendChild(el('td', 'num', `${(a.age_ms / 1000).toFixed(1)}s`));
+    tr.append(el('td', 'num', c.id), uidCell(c.abstract_syntax_name, c.abstract_syntax), lastCell(c));
     body.appendChild(tr);
   }
+  wrap.appendChild(table);
+  return wrap;
+}
+
+function roleTable(roles) {
+  const wrap = el('div');
+  wrap.appendChild(el('h4', null, `SCP/SCU role selection, as confirmed (${roles.length})`));
+  const table = el('table', 'ctx-table');
+  const head = el('tr');
+  head.append(el('th', null, 'SOP class'), el('th', null, 'Peer as SCU'), el('th', null, 'Peer as SCP'));
+  table.appendChild(el('thead')).appendChild(head);
+  const body = table.appendChild(el('tbody'));
+  for (const r of roles) {
+    const tr = el('tr');
+    tr.append(uidCell(r.name, r.uid), el('td', null, r.scu ? 'yes' : 'no'), el('td', null, r.scp ? 'yes' : 'no'));
+    body.appendChild(tr);
+  }
+  wrap.appendChild(table);
+  return wrap;
+}
+
+/** A UID's standard name with the UID beneath it, or the bare UID. */
+function uidCell(name, uid) {
+  const td = el('td', null, name || uid || '—');
+  if (name) td.appendChild(el('span', 'sop-uid', uid));
+  return td;
+}
+
+/** Clears the detail modal for a new view and returns its field list. */
+function resetDetailModal(title, wide) {
+  document.getElementById('detail-title').textContent = title;
+  document.getElementById('detail-breakdown').hidden = true;
+  const contexts = document.getElementById('detail-contexts');
+  clear(contexts);
+  contexts.hidden = true;
+  const requests = document.getElementById('detail-requests');
+  clear(requests);
+  requests.hidden = true;
+  perf.detailSeq = null;
+  document.querySelector('#detail .modal-box').classList.toggle('wide', wide);
+  const fields = document.getElementById('detail-fields');
+  clear(fields);
+  return fields;
+}
+
+function showDetailMessage(title, text) {
+  const fields = resetDetailModal(title, false);
+  fields.appendChild(el('dt', null, 'Details'));
+  fields.appendChild(el('dd', null, text));
+  document.getElementById('detail').hidden = false;
+}
+
+// ── HTTP requests ───────────────────────────────────────────────────────────
+//
+// From /api/http-requests, polled only while the Associations tab is open: a
+// viewer opening a study sends hundreds of requests, too many to ride the live
+// feed that every open page receives.
+
+const HTTP_POLL_MS = 1000;
+
+const httpRequests = { timer: null, loading: false };
+
+/** Only a gateway with a DICOMweb frontend has requests to list. */
+function httpRequestsShown() {
+  return !document.getElementById('http-requests').hidden;
+}
+
+function setHttpRequestsPolling(on) {
+  clearInterval(httpRequests.timer);
+  httpRequests.timer = null;
+  if (!on) return;
+  loadHttpRequests();
+  httpRequests.timer = setInterval(loadHttpRequests, HTTP_POLL_MS);
+}
+
+async function loadHttpRequests() {
+  if (httpRequests.loading || document.hidden || !httpRequestsShown()) return;
+  httpRequests.loading = true;
+  try {
+    const res = await api('/api/http-requests');
+    if (!res || !res.ok) return;
+    renderHttpRequests(await res.json());
+  } catch (_) {
+    // the live feed already shows that the gateway is unreachable
+  } finally {
+    httpRequests.loading = false;
+  }
+}
+
+function renderHttpRequests(list) {
+  const table = document.getElementById('http-table');
+  document.getElementById('http-count').textContent =
+    list.finished ? `${list.open} open · ${list.finished} finished` : list.open;
+
+  if (!list.requests.length) {
+    emptyRow(table, 7, 'no requests in the last 5 minutes');
+    return;
+  }
+
+  const body = table.tBodies[0];
+  clear(body);
+  for (const r of list.requests) body.appendChild(httpRow(r));
+}
+
+function httpRow(r) {
+  const tr = el('tr', r.ended_ago_ms === null ? null : 'closed');
+  tr.dataset.id = r.id;
+  tr.appendChild(el('td', null, r.kind));
+  const request = el('td', null, `${r.method} ${r.path}`);
+  request.title = `${r.method} ${r.path}${r.user_agent ? `\n${r.user_agent}` : ''}`;
+  tr.appendChild(request);
+  tr.appendChild(el('td', null, orDash(r.peer_addr)));
+  tr.appendChild(httpStatusCell(r.status));
+  tr.appendChild(el('td', 'num', fmtMs(r.duration_ms)));
+  tr.appendChild(el('td', 'num', fmtBytes(r.bytes)));
+  const failed = r.state === 'aborted' || r.state === 'failed';
+  tr.appendChild(el('td', failed ? 'status-warn' : null, httpStateText(r)));
+  return tr;
+}
+
+function httpStatusCell(status) {
+  let className = 'num';
+  if (status >= 500 || status === 401 || status === 403) className += ' status-error';
+  else if (status >= 400) className += ' status-warn';
+  return el('td', className, status === null ? '—' : status);
+}
+
+function httpStateText(r) {
+  switch (r.state) {
+    case 'handling': return 'handling';
+    case 'sending': return 'sending response';
+    case 'complete': return `done ${formatAgo(r.ended_ago_ms)} ago`;
+    case 'aborted': return `client left ${formatAgo(r.ended_ago_ms)} ago`;
+    case 'failed': return `failed ${formatAgo(r.ended_ago_ms)} ago`;
+    default: return r.state;
+  }
+}
+
+function fmtMs(ms) {
+  return ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(1)} s`;
+}
+
+const EXPLICIT_VR_LE = '1.2.840.10008.1.2.1';
+
+/** Fetched on demand, like an association's negotiation. */
+async function showHttpRequestDetail(id) {
+  let r;
+  try {
+    const res = await api(`/api/http-requests/${encodeURIComponent(id)}`);
+    if (!res) return;
+    if (!res.ok) {
+      showDetailMessage('HTTP request', 'This request is no longer listed.');
+      return;
+    }
+    r = await res.json();
+  } catch (_) {
+    showDetailMessage('HTTP request', 'Could not load the request.');
+    return;
+  }
+
+  const fields = resetDetailModal(`HTTP request · ${r.kind}`, true);
+  const rows = [
+    ['State', httpStateText(r)],
+    ['Request', `${r.method} ${r.path}`],
+    ['Address', orDash(r.peer_addr)],
+    ['Protocol', r.version],
+    ['User agent', orDash(r.user_agent)],
+    ['Authorization', r.authorization ? `${r.authorization} (credential not kept)` : 'none'],
+    ['Status', r.status === null ? '— (handler still running)' : r.status],
+    ['Headers after', r.headers_ms === null ? '—' : fmtMs(r.headers_ms)],
+    [r.ended_ago_ms === null ? 'Open for' : 'Duration', fmtMs(r.duration_ms)],
+    ['Body sent', fmtBytes(r.bytes)],
+  ];
+  for (const [label, value] of rows) {
+    fields.appendChild(el('dt', null, label));
+    fields.appendChild(el('dd', null, value));
+  }
+
+  const box = document.getElementById('detail-contexts');
+  box.appendChild(r.accept.length
+    ? mediaTable(`Asked for · Accept (${r.accept.length})`, r.accept, true)
+    : captionNote('Asked for · Accept', 'No Accept header: the client takes what the gateway sends by default.'));
+  if (r.request_content) {
+    box.appendChild(mediaTable('Sent · request Content-Type', [r.request_content], false));
+  }
+  if (r.response_content) {
+    box.appendChild(mediaTable('Answered with · response Content-Type', [r.response_content], false));
+  }
+  if (r.query.length) {
+    box.appendChild(pairTable(`Query parameters (${r.query.length})`, ['Name', 'Value'],
+      r.query.map((p) => [p.name, p.value === null ? '(withheld: may identify a patient)' : p.value])));
+  }
+  box.appendChild(headerTable('Request headers', r.request_headers));
+  if (r.status !== null) box.appendChild(headerTable('Response headers', r.response_headers));
+  box.hidden = false;
+  document.getElementById('detail').hidden = false;
+}
+
+/** `accept` marks the client's proposals, which carry q-values and defaults. */
+function mediaTable(caption, ranges, accept) {
+  const headings = ['Media type', 'Part type', 'Transfer syntax'];
+  if (accept) headings.push('q');
+  return pairTable(caption, headings, ranges.map((m) => {
+    const row = [m.media_type, orDash(m.part_type), transferSyntaxCell(m, accept)];
+    if (accept) row.push(m.q || '1');
+    return row;
+  }));
+}
+
+/**
+ * In `Accept`, PS3.18 defaults an unqualified `application/dicom` to Explicit
+ * VR Little Endian. Elsewhere an absent parameter says nothing: each part
+ * carries its own transfer syntax.
+ */
+function transferSyntaxCell(m, accept) {
+  if (m.transfer_syntax === '*') return 'any';
+  if (m.transfer_syntax) return uidCell(m.transfer_syntax_name, m.transfer_syntax);
+  const dicom = m.media_type === 'application/dicom' || m.part_type === 'application/dicom';
+  if (!dicom) return '—';
+  return accept ? uidCell('not given: Explicit VR Little Endian', EXPLICIT_VR_LE) : 'not stated: per part';
+}
+
+function headerTable(caption, headers) {
+  if (!headers.length) return captionNote(caption, 'none of the headers this view keeps');
+  return pairTable(caption, ['Header', 'Value'], headers.map((h) => [h.name, h.value]));
+}
+
+/** A captioned table whose cells are strings or ready-made `td`s. */
+function pairTable(caption, headings, rows) {
+  const wrap = el('div');
+  wrap.appendChild(el('h4', null, caption));
+  const table = el('table', 'ctx-table pairs');
+  const head = el('tr');
+  for (const h of headings) head.appendChild(el('th', null, h));
+  table.appendChild(el('thead')).appendChild(head);
+  const body = table.appendChild(el('tbody'));
+  for (const cells of rows) {
+    const tr = el('tr');
+    for (const cell of cells) tr.appendChild(cell instanceof Node ? cell : el('td', null, cell));
+    body.appendChild(tr);
+  }
+  wrap.appendChild(table);
+  return wrap;
+}
+
+function captionNote(caption, text) {
+  const wrap = el('div');
+  wrap.appendChild(el('h4', null, caption));
+  wrap.appendChild(el('p', 'note', text));
+  return wrap;
 }
 
 function opLabel(op) {
@@ -510,12 +866,7 @@ async function showDetail(key) {
   const entry = state.transfersBySeq.get(key);
   if (!entry) return;
 
-  const fields = document.getElementById('detail-fields');
-  clear(fields);
-
-  document.getElementById('detail-breakdown').hidden = true;
-  document.getElementById('detail-title').textContent =
-    entry.incoming ? 'Incoming transfer' : 'Outgoing transfer';
+  const fields = resetDetailModal(entry.incoming ? 'Incoming transfer' : 'Outgoing transfer', false);
 
   const rows = [
     ['SOP instance', entry.sop_instance_uid],
@@ -701,6 +1052,7 @@ const OUTCOME_LABELS = {
   refused: 'refused',
   limit_reached: 'refused: association limit',
   negotiation_failed: 'negotiation failed',
+  peer_busy: 'rejected: peer busy',
 };
 
 // Operation kinds the viewer has hidden. Stored as the hidden set rather than
@@ -741,6 +1093,8 @@ const perf = {
   loading: false,
   points: [],
   active: null,
+  // The operation whose backend requests the detail dialog is fetching.
+  detailSeq: null,
 };
 
 function protocolLabel(id) {
@@ -804,17 +1158,83 @@ function numCell(text) {
   return el('td', 'num', text);
 }
 
-/** Backend time, with the archive's database / file / thread-wait / resume split beneath. */
-function backendCell(us, phases) {
+// The DICOMweb backend's phases, in the order a request meets them: field,
+// short name for the table split, name in the breakdown, and what a large one
+// means.
+const DICOMWEB_PHASES = [
+  ['pool_us', 'wait', 'connection wait',
+    'Parallel downloads waiting for a connection from the retrieve pool. A download keeps its connection until its '
+    + 'instance is handed on, so with a large delivery time this is the requester being slower than the downloads; '
+    + 'otherwise max_parallel_connections is too low, or other retrieves hold the pool'],
+  ['upload_us', 'upload', 'upload', 'Sending STOW-RS bodies: bandwidth to the backend'],
+  ['server_us', 'server', 'server',
+    'Request sent, waiting for the response headers: backend processing and network round trip, including setting up a new connection'],
+  ['download_us', 'download', 'download', 'Waiting for response body bytes: bandwidth from the backend'],
+  ['decode_us', 'decode', 'decode', 'Parsing QIDO-RS JSON answers'],
+  ['retry_us', 'retry', 'retry pause', 'Backing off after the backend answered 503 or 429: it is shedding load'],
+  ['resume_us', 'resume', 'resume',
+    'A result was ready; waiting for the request to be scheduled again to pick it up: the gateway is busy'],
+];
+
+const DICOMWEB_TITLE = 'DICOMweb backend, wall time with at least one request in each phase '
+  + '(parallel requests overlap, so the parts can add up to more than the backend time):\n'
+  + DICOMWEB_PHASES.map(([, , name, hint]) => `${name}: ${hint}`).join('\n');
+
+// The DIMSE backend's phases, in the order an operation meets them: field,
+// short name for the table split, name in the breakdown, and what a large one
+// means.
+const DIMSE_PHASES = [
+  ['permit_us', 'permit', 'permit wait',
+    'Waiting for one of the backend\'s outbound-association slots: max_connections is too low, or other '
+    + 'operations hold them — a retrieve holds its slot for the whole transfer'],
+  ['associate_us', 'associate', 'associate',
+    'Connecting and negotiating the association, including the pauses before retrying a transient '
+    + 'A-ASSOCIATE-RJ. Nothing is pooled, so every operation pays it once'],
+  ['wait_us', 'wait', 'wait',
+    'Request sent, waiting for the PACS\'s first response: query planning, or the first instance being '
+    + 'fetched from its storage'],
+  ['stream_us', 'stream', 'stream',
+    'Awaiting further PDUs of a transfer: bandwidth from the PACS. The wait for the requester to take an '
+    + 'instance is delivery, not this'],
+  ['send_us', 'send', 'send',
+    'C-STORE datasets going out, each until its C-STORE-RSP: bandwidth to the PACS'],
+  ['resume_us', 'resume', 'resume',
+    'A result was ready; waiting for the request to be scheduled again to pick it up: the gateway is busy'],
+];
+
+const DIMSE_TITLE = 'DIMSE backend, wall time with at least one association in each phase '
+  + '(parallel associations overlap, so the parts can add up to more than the backend time):\n'
+  + DIMSE_PHASES.map(([, , name, hint]) => `${name}: ${hint}`).join('\n');
+
+/**
+ * Backend time, with a split beneath: the archive's database / file /
+ * thread-wait / resume, or the non-zero phases of the DICOMweb or DIMSE
+ * backend.
+ */
+function backendCell(us, archive, dicomweb, dimse) {
   const td = numCell(fmtUs(us));
-  if (phases) {
+  if (archive) {
     td.appendChild(el('span', 'phase-split',
-      `db ${fmtUs(phases.db_us)} · file ${fmtUs(phases.file_us)} · wait ${fmtUs(phases.queue_us)}` +
-      ` · resume ${fmtUs(phases.resume_us)}`));
+      `db ${fmtUs(archive.db_us)} · file ${fmtUs(archive.file_us)} · wait ${fmtUs(archive.queue_us)}` +
+      ` · resume ${fmtUs(archive.resume_us)}`));
     td.title = 'Archive: database · file I/O · waiting for a worker thread · '
       + 'result ready, waiting for the request to resume';
+  } else if (dicomweb) {
+    td.appendChild(phaseSplit(DICOMWEB_PHASES, dicomweb));
+    td.title = DICOMWEB_TITLE;
+  } else if (dimse) {
+    td.appendChild(phaseSplit(DIMSE_PHASES, dimse));
+    td.title = DIMSE_TITLE;
   }
   return td;
+}
+
+/** `associate 30 ms · wait 120 ms · stream 2.4 s`, leaving out the zeroes. */
+function phaseSplit(phases, values) {
+  const parts = phases
+    .filter(([key]) => values[key] > 0)
+    .map(([key, short]) => `${short} ${fmtUs(values[key])}`);
+  return el('span', 'phase-split', parts.join(' · '));
 }
 
 function outcomeCell(outcome) {
@@ -902,7 +1322,8 @@ function renderPerf() {
   renderPerfSummary(report.op_summary.filter(kindShown), windowKey);
   // Associations are not filtered by operation: hiding C-ECHO does not make
   // the associations that carried one any shorter.
-  renderAssocSummary(report.assoc_summary[windowKey], shown('dimse'));
+  renderAssocSummary(report.assoc_summary[windowKey], report.out_assoc_summary[windowKey], shown('dimse'));
+  renderRequestSummary(report.request_summary || [], windowKey);
 
   const ops = perf.ops.filter(kindShown);
   renderPerfChart(ops);
@@ -1067,7 +1488,7 @@ function renderPerfSummary(rows, windowKey) {
         file_us: st.mean_file_us,
         queue_us: st.mean_queue_us,
         resume_us: st.mean_resume_us,
-      }),
+      }, st.dicomweb, st.dimse),
       numCell(fmtUs(st.mean_gateway_us)),
       numCell(fmtUs(st.mean_delivery_us)),
       numCell(fmtUs(st.mean_first_us)),
@@ -1078,34 +1499,103 @@ function renderPerfSummary(rows, windowKey) {
   }
 }
 
-function renderAssocSummary(stats, dimseShown) {
+/**
+ * One row per direction: associations peers opened, and the C-STORE
+ * associations the gateway opened to move destinations. Kept apart because
+ * the gateway's own associations say nothing about how its peers use it.
+ */
+function renderAssocSummary(inbound, outbound, dimseShown) {
   const table = document.getElementById('perf-assoc-summary');
   if (!dimseShown) {
-    emptyRow(table, 11, 'associations are DIMSE only');
+    emptyRow(table, 12, 'associations are DIMSE only');
     return;
   }
-  if (stats.released + stats.idle_timeout + stats.aborted + stats.failed === 0) {
-    emptyRow(table, 11, 'no associations in this window');
+  const count = (s) => s.released + s.idle_timeout + s.aborted + s.failed;
+  const rows = [['in', inbound], ['out', outbound]].filter(([, stats]) => count(stats) > 0);
+  if (!rows.length) {
+    emptyRow(table, 12, 'no associations in this window');
     return;
   }
 
   const body = table.tBodies[0];
   clear(body);
-  const tr = el('tr');
-  tr.append(
-    numCell(stats.released),
-    numCell(stats.idle_timeout || '—'),
-    numCell(stats.aborted || '—'),
-    numCell(stats.failed || '—'),
-    numCell(fmtUs(stats.p50_us)),
-    numCell(fmtUs(stats.p95_us)),
-    numCell(fmtUs(stats.max_us)),
-    numCell(fmtUs(stats.mean_setup_us)),
-    numCell(stats.mean_ops === null ? '—' : stats.mean_ops.toFixed(1)),
-    numCell(stats.instances || '—'),
-    numCell(fmtBytes(stats.bytes)),
-  );
-  body.appendChild(tr);
+  for (const [direction, stats] of rows) {
+    const tr = el('tr');
+    tr.append(
+      directionCell(direction),
+      numCell(stats.released),
+      numCell(stats.idle_timeout || '—'),
+      numCell(stats.aborted || '—'),
+      numCell(stats.failed || '—'),
+      numCell(fmtUs(stats.p50_us)),
+      numCell(fmtUs(stats.p95_us)),
+      numCell(fmtUs(stats.max_us)),
+      numCell(fmtUs(stats.mean_setup_us)),
+      numCell(stats.mean_ops === null ? '—' : stats.mean_ops.toFixed(1)),
+      numCell(stats.instances || '—'),
+      numCell(fmtBytes(stats.bytes)),
+    );
+    body.appendChild(tr);
+  }
+}
+
+/**
+ * The DICOMweb backend's requests by kind. Shown once any were recorded; the
+ * protocol and operation filters do not apply — it is the backend's view.
+ */
+function renderRequestSummary(summary, windowKey) {
+  document.getElementById('perf-requests').hidden = !summary.length;
+  if (!summary.length) return;
+  const table = document.getElementById('perf-request-summary');
+  const rows = summary.filter((s) => s[windowKey].count > 0);
+  if (!rows.length) {
+    emptyRow(table, 12, windowKey === 'recent' ? 'no requests in the last 5 minutes' : 'no requests measured yet');
+    return;
+  }
+
+  const body = table.tBodies[0];
+  clear(body);
+  for (const s of rows) {
+    const st = s[windowKey];
+    const tr = el('tr');
+    tr.append(
+      el('td', null, s.label),
+      numCell(st.count),
+      numCell(st.failed || '—'),
+      numCell(st.aborted || '—'),
+      numCell(st.retried || '—'),
+      numCell(fmtUs(st.p50_headers_us)),
+      numCell(fmtUs(st.p95_headers_us)),
+      numCell(fmtUs(st.p50_us)),
+      numCell(fmtUs(st.p95_us)),
+      numCell(fmtUs(st.max_us)),
+      numCell(fmtRate(st.bytes_in, st.download_us, 1e6)),
+      numCell(fmtBytes(st.bytes_out)),
+    );
+    body.appendChild(tr);
+  }
+}
+
+// What an outbound association was for, as the column shows it.
+const ASSOC_PURPOSE = {
+  backend: ['backend', 'opened by the DIMSE backend to serve an operation'],
+  destination: ['destination', 'opened by the gateway to a move or SEND-RS destination'],
+};
+
+/**
+ * Inbound: a peer opened it. Outbound: the gateway opened it, either to reach
+ * its backend or to deliver to a destination — told apart by `purpose`.
+ */
+function directionCell(direction, purpose) {
+  const outbound = direction === 'out';
+  const td = el('td', `col-dir ${outbound ? 'outgoing' : 'incoming'}`, outbound ? '↑ out' : '↓ in');
+  td.title = outbound ? 'opened by the gateway' : 'opened by the peer';
+  const named = outbound && ASSOC_PURPOSE[purpose];
+  if (named) {
+    td.appendChild(el('span', 'assoc-purpose', named[0]));
+    td.title = named[1];
+  }
+  return td;
 }
 
 function renderPerfOps(ops) {
@@ -1133,7 +1623,7 @@ function renderPerfOps(ops) {
       peer,
       numCell(fmtUs(op.total_us)),
       numCell(op.receive_us ? fmtUs(op.receive_us) : '—'),
-      backendCell(op.backend_us, op.archive),
+      backendCell(op.backend_us, op.archive, op.dicomweb, op.dimse),
       numCell(fmtUs(op.gateway_us)),
       numCell(fmtUs(op.delivery_us)),
       numCell(fmtUs(op.first_us)),
@@ -1149,11 +1639,11 @@ function renderPerfAssocs(assocs) {
   const table = document.getElementById('perf-assocs');
   document.getElementById('perf-assoc-count').textContent = assocs ? assocs.length : 0;
   if (!assocs) {
-    emptyRow(table, 9, 'associations are DIMSE only');
+    emptyRow(table, 10, 'associations are DIMSE only');
     return;
   }
   if (!assocs.length) {
-    emptyRow(table, 9, 'no associations measured yet');
+    emptyRow(table, 10, 'no associations measured yet');
     return;
   }
 
@@ -1165,6 +1655,7 @@ function renderPerfAssocs(assocs) {
     const tr = el('tr');
     tr.append(
       el('td', 'col-time', fmtTime(a.unix_ms)),
+      directionCell(a.direction, a.purpose),
       el('td', null, orDash(a.peer_aet)),
       el('td', null, a.peer_addr),
       numCell(fmtUs(a.total_us)),
@@ -1346,9 +1837,7 @@ function showPerfDetail(seq) {
   const op = perf.ops.find((o) => o.seq === seq);
   if (!op) return;
 
-  const fields = document.getElementById('detail-fields');
-  clear(fields);
-  document.getElementById('detail-title').textContent = `${op.label} · ${fmtUs(op.total_us)}`;
+  const fields = resetDetailModal(`${op.label} · ${fmtUs(op.total_us)}`, op.request_rows > 0);
 
   const status = statusText(op);
   const rows = [
@@ -1379,16 +1868,219 @@ function showPerfDetail(seq) {
     ['Size', `${fmtBytes(op.bytes)}${perInstance}`],
   );
 
+  const dw = op.dicomweb;
+  if (dw) {
+    const retries = dw.retries ? ` · ${dw.retries} ${dw.retries === 1 ? 'retry' : 'retries'}` : '';
+    rows.push(['Backend requests', `${dw.requests}${retries}`]);
+    if (dw.bytes_in) rows.push(['Downloaded', transferText(dw.bytes_in, dw.download_us, 'while downloading')]);
+    if (dw.bytes_out) rows.push(['Uploaded', transferText(dw.bytes_out, dw.upload_us, 'while uploading')]);
+  }
+  const dim = op.dimse;
+  if (dim) {
+    rows.push(['Backend requests',
+      `${dim.associations} ${dim.associations === 1 ? 'association' : 'associations'}`]);
+    if (dim.bytes_in) rows.push(['Received', transferText(dim.bytes_in, dim.stream_us, 'while streaming')]);
+    if (dim.bytes_out) rows.push(['Sent', transferText(dim.bytes_out, dim.send_us, 'while sending')]);
+  }
+
+  let requestsField = null;
   for (const [label, value] of rows) {
     fields.appendChild(el('dt', null, label));
     const dd = el('dd');
     if (value instanceof Node) dd.appendChild(value);
     else dd.textContent = String(value);
     fields.appendChild(dd);
+    if (label === 'Backend requests') requestsField = dd;
   }
 
   renderBreakdown(op);
   document.getElementById('detail').hidden = false;
+  if (dw || dim) loadOpRequests(op, requestsField);
+}
+
+/** `110 MB · 85 MB/s while downloading`. */
+function transferText(bytes, us, what) {
+  const rate = fmtRate(bytes, us, 1e6);
+  return rate === '—' ? fmtBytes(bytes) : `${fmtBytes(bytes)} · ${rate} MB/s ${what}`;
+}
+
+/**
+ * The operation's backend requests, fetched when its dialog opens: the counts
+ * by kind for the Backend requests field, and the kept rows as a table with a
+ * waterfall on the operation's timeline.
+ */
+async function loadOpRequests(op, requestsField) {
+  perf.detailSeq = op.seq;
+  const box = document.getElementById('detail-requests');
+  let data;
+  try {
+    const res = await api(`/api/perf/ops/${op.seq}/requests?generation=${perf.report.generation}`);
+    if (perf.detailSeq !== op.seq) return;
+    if (!res || !res.ok) {
+      box.appendChild(el('p', 'perf-note', res && res.status === 404
+        ? 'Request details are no longer held: the operation has left the record, or measurements were reset.'
+        : 'Request details are unavailable.'));
+      box.hidden = false;
+      return;
+    }
+    data = await res.json();
+  } catch (_) {
+    return;
+  }
+  if (perf.detailSeq !== op.seq) return;
+
+  // Counts by kind are exact only when every request kept its row.
+  if (requestsField && !data.rows_dropped && !data.rows_evicted && data.rows.length) {
+    const byKind = new Map();
+    for (const row of data.rows) byKind.set(row.label, (byKind.get(row.label) || 0) + 1);
+    const retries = op.dicomweb ? op.dicomweb.retries : 0;
+    requestsField.textContent = [...byKind].map(([label, n]) => `${n} ${label}`).join(' + ')
+      + (retries ? ` · ${retries} ${retries === 1 ? 'retry' : 'retries'}` : '');
+  }
+
+  if (data.rows_evicted) {
+    box.appendChild(el('p', 'perf-note', 'Request details are no longer held; the phases above still are.'));
+    box.hidden = false;
+    return;
+  }
+  if (!data.rows.length) return;
+  renderRequestRows(box, op, data);
+  box.hidden = false;
+}
+
+// A request's outcome as the tab's outcome colours show it.
+const REQUEST_OUTCOME_CLASS = { ok: 'success', failed: 'failure', aborted: 'aborted' };
+
+// Waterfall segments: class, legend name, and the name for a DIMSE operation,
+// in the order they occur.
+const WATERFALL_SEGMENTS = [
+  ['queued', 'waiting for a connection', 'permit and handshake'],
+  ['upload', 'upload', 'send'],
+  ['server', 'server', 'wait'],
+  ['download', 'download', 'stream'],
+];
+
+// One DIMSE operation on one association, rather than one HTTP request: the
+// same segments stand for other things.
+const DIMSE_REQUEST_KINDS = new Set(['c_echo', 'c_find', 'c_get', 'c_move', 'c_store']);
+
+function segmentName(cls, dimse) {
+  const segment = WATERFALL_SEGMENTS.find(([c]) => c === cls);
+  return dimse ? segment[2] : segment[1];
+}
+
+/** The spans of one request on the operation's clock, as [class, from, to]. */
+function requestSegments(row) {
+  const dimse = DIMSE_REQUEST_KINDS.has(row.kind);
+  const sent = row.sent_us === null ? row.done_us : row.sent_us;
+  const headers = row.headers_us === null ? row.done_us : row.headers_us;
+  // Building a request takes microseconds; only a real wait for a connection
+  // — or, for DIMSE, for a permit and a handshake — is worth a segment.
+  const segments = sent - row.queued_us >= 1000 ? [['queued', row.queued_us, sent]] : [];
+  if (row.uploaded_us !== null) {
+    segments.push(['upload', sent, row.uploaded_us], ['server', row.uploaded_us, headers]);
+  } else if (dimse && row.bytes_out > 0) {
+    // A C-STORE's first response is its C-STORE-RSP, so the whole of it is a send.
+    segments.push(['upload', sent, headers]);
+  } else {
+    segments.push(['server', sent, headers]);
+  }
+  // A STOW-RS or echo answer is not read, so nothing downloads.
+  if (row.bytes_in > 0) segments.push(['download', headers, row.done_us]);
+  return segments.filter(([, from, to]) => to > from);
+}
+
+/**
+ * A long request path by its last segment: the instance or level it asks
+ * for, which the UIDs before it would push out of the cell.
+ */
+function shortPath(path) {
+  const cut = path.indexOf('?');
+  const route = cut < 0 ? path : path.slice(0, cut);
+  if (route.length <= 48) return path;
+  return `…/${route.slice(route.lastIndexOf('/') + 1)}${cut < 0 ? '' : path.slice(cut)}`;
+}
+
+function renderRequestRows(box, op, data) {
+  box.appendChild(el('h4', null, 'Backend requests'));
+  if (data.rows_dropped) {
+    box.appendChild(el('p', 'perf-note',
+      `Showing ${data.rows.length} of ${data.requests}: failed and retried ones first, then the slowest.`));
+  }
+
+  const dimse = data.rows.every((row) => DIMSE_REQUEST_KINDS.has(row.kind));
+  const legend = el('div', 'perf-legend');
+  const present = new Set(data.rows.flatMap((row) => requestSegments(row).map(([cls]) => cls)));
+  for (const [cls] of WATERFALL_SEGMENTS) {
+    if (present.has(cls)) legend.appendChild(legendItem(`legend-swatch wf-${cls}`, segmentName(cls, dimse)));
+  }
+  box.appendChild(legend);
+
+  const table = el('table', 'ctx-table req-table');
+  const head = el('tr');
+  for (const [text, cls, title] of [
+    ['Timeline', 'wf-col', 'On the operation\'s timeline, from its start to its end'],
+    ['Request', null, null],
+    ['Status', null, null],
+    ['Retries', 'num', null],
+    [dimse ? 'Response' : 'Headers', 'num', dimse
+      ? 'The PACS\'s first response after the request was sent'
+      : 'Response headers after the first attempt was sent'],
+    ['Duration', 'num', 'From queued to read to the end'],
+    ['Size', 'num', null],
+  ]) {
+    const th = el('th', cls, text);
+    if (title) th.title = title;
+    head.appendChild(th);
+  }
+  table.appendChild(el('thead')).appendChild(head);
+
+  const total = Math.max(op.total_us, 1);
+  const tbody = el('tbody');
+  for (const row of data.rows) {
+    const tr = el('tr');
+    const segments = requestSegments(row);
+
+    const track = el('div', 'wf-track');
+    for (const [cls, from, to] of segments) {
+      const seg = el('span', `wf-seg wf-${cls}`);
+      seg.style.left = `${Math.min(100, (100 * from) / total).toFixed(2)}%`;
+      seg.style.width = `${Math.min(100, (100 * (to - from)) / total).toFixed(2)}%`;
+      track.appendChild(seg);
+    }
+    const timeline = el('td', 'wf-col');
+    timeline.appendChild(track);
+    timeline.title = segments.map(([cls, from, to]) => `${segmentName(cls, dimse)} ${fmtUs(to - from)}`)
+      .join(' · ') + ` — from ${fmtUs(row.queued_us)} after the operation started`;
+
+    const request = el('td', 'req-path');
+    request.appendChild(el('span', 'req-kind', `${row.label} ${row.method} `));
+    request.appendChild(el('span', 'req-url', shortPath(row.path)));
+    request.title = `${row.method} ${row.path}`;
+
+    const statusText = row.status === null
+      ? '—'
+      : DIMSE_REQUEST_KINDS.has(row.kind)
+        ? `0x${row.status.toString(16).toUpperCase().padStart(4, '0')}`
+        : String(row.status);
+    const status = el('td', `outcome ${REQUEST_OUTCOME_CLASS[row.outcome]}`,
+      row.error || (row.outcome === 'aborted' ? `${statusText} · not read to the end` : statusText));
+    if (row.error) status.title = row.error;
+
+    const headers = row.headers_us !== null && row.sent_us !== null ? row.headers_us - row.sent_us : null;
+    tr.append(
+      timeline,
+      request,
+      status,
+      el('td', 'num', row.retries || '—'),
+      el('td', 'num', fmtUs(headers)),
+      el('td', 'num', fmtUs(row.done_us - row.queued_us)),
+      el('td', 'num', fmtBytes(row.bytes_in || row.bytes_out)),
+    );
+    tbody.appendChild(tr);
+  }
+  table.appendChild(tbody);
+  box.appendChild(table);
 }
 
 /** One line per SOP class: its standard name where known, how many, its UID. */
@@ -1422,6 +2114,19 @@ function renderBreakdown(op) {
       ['resume', op.archive.resume_us,
         'The archive result was ready; waiting for the request to be scheduled again to pick it up', true],
     );
+  }
+  if (op.dicomweb) {
+    // Wall time with at least one request in the phase; parallel requests
+    // overlap, so these can add up to more than the backend wait above.
+    for (const [key, , name, hint] of DICOMWEB_PHASES) {
+      if (op.dicomweb[key] > 0) parts.push([name, op.dicomweb[key], hint, true]);
+    }
+  }
+  if (op.dimse) {
+    // As above, per association: a parallel retrieve overlaps them.
+    for (const [key, , name, hint] of DIMSE_PHASES) {
+      if (op.dimse[key] > 0) parts.push([name, op.dimse[key], hint, true]);
+    }
   }
   parts.push(
     ['Gateway', op.gateway_us, 'Decoding, transcoding, encoding and scheduling in the gateway'],
@@ -1463,6 +2168,162 @@ async function resetPerf() {
   loadPerf();
 }
 
+// ── SOP classes ─────────────────────────────────────────────────────────────
+//
+// From /api/sop-classes, polled only while the tab is open, like Performance.
+// Which half applies comes from the hello: learned classes and recoveries with
+// a DIMSE backend retrieving by C-GET, refused and not-offered classes with a
+// DIMSE frontend.
+
+const SOP_POLL_MS = 5000;
+
+const sopClasses = { timer: null, loading: false };
+
+function setSopClassesPolling(on) {
+  clearInterval(sopClasses.timer);
+  sopClasses.timer = null;
+  if (!on) return;
+  loadSopClasses();
+  sopClasses.timer = setInterval(loadSopClasses, SOP_POLL_MS);
+}
+
+async function loadSopClasses() {
+  if (sopClasses.loading || document.hidden) return;
+  sopClasses.loading = true;
+  const note = document.getElementById('sop-note');
+  try {
+    const res = await api('/api/sop-classes');
+    if (!res) return;
+    if (!res.ok) {
+      note.textContent = `unavailable (${res.status})`;
+      return;
+    }
+    renderSopClasses(await res.json());
+  } catch (_) {
+    note.textContent = 'unavailable';
+  } finally {
+    sopClasses.loading = false;
+  }
+}
+
+/** Date and time to the minute: learned classes are kept for months. */
+function fmtDateTime(unixMs) {
+  const d = new Date(unixMs);
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+function uidCell(uid) {
+  const td = el('td', 'uid', uid);
+  td.title = uid;
+  return td;
+}
+
+function sopNameCell(name) {
+  return el('td', name ? null : 'muted', name || 'private or unknown');
+}
+
+function fillRows(table, colspan, rows, emptyText, buildRow) {
+  if (!rows.length) {
+    emptyRow(table, colspan, emptyText);
+    return;
+  }
+  const body = table.tBodies[0];
+  clear(body);
+  for (const row of rows) body.appendChild(buildRow(row));
+}
+
+function renderSopClasses(report) {
+  const cfg = state.hello ? state.hello.cfg : {};
+  const backend = Boolean(cfg.sop_classes_learned);
+  const frontend = Boolean(cfg.sop_classes_negotiation);
+  document.getElementById('sop-backend').hidden = !backend;
+  document.getElementById('sop-frontend').hidden = !frontend;
+
+  const notes = [];
+  if (backend && report.capacity !== null && report.capacity !== undefined) {
+    notes.push(`${report.learned.length} of ${report.capacity} places for learned classes in use.`);
+  }
+  if (frontend) notes.push('Refusals and unsent instances are counted since the instance started.');
+  document.getElementById('sop-note').textContent = notes.join(' ');
+
+  if (backend) {
+    document.getElementById('sop-learned-count').textContent = report.learned.length;
+    fillRows(document.getElementById('sop-learned'), 7, report.learned, 'none learned', (entry) => {
+      const tr = el('tr');
+      tr.appendChild(uidCell(entry.uid));
+      tr.appendChild(sopNameCell(entry.name));
+      tr.appendChild(el('td', null, fmtDateTime(entry.first_learned_unix * 1000)));
+      tr.appendChild(el('td', null, fmtDateTime(entry.last_needed_unix * 1000)));
+      tr.appendChild(numCell(entry.recoveries));
+      tr.appendChild(numCell(entry.instances));
+      const action = el('td');
+      const forget = el('button', null, 'forget');
+      forget.type = 'button';
+      forget.dataset.uid = entry.uid;
+      action.appendChild(forget);
+      tr.appendChild(action);
+      return tr;
+    });
+
+    document.getElementById('sop-recovery-count').textContent = report.recoveries.length;
+    fillRows(document.getElementById('sop-recoveries'), 6, report.recoveries, 'no recoveries since start', (r) => {
+      const tr = el('tr');
+      tr.appendChild(el('td', null, fmtDateTime(r.unix_ms)));
+      tr.appendChild(uidCell(r.scope_uid));
+      tr.appendChild(numCell(r.missing));
+      tr.appendChild(el('td', null, r.unproposed_classes.map((c) => c.name || c.uid).join(', ')));
+      tr.appendChild(numCell(r.recovered));
+      tr.appendChild(el('td', r.still_failed ? 'num outcome failure' : 'num', r.still_failed));
+      return tr;
+    });
+  }
+
+  if (frontend) {
+    document.getElementById('sop-refused-count').textContent = report.refused.length;
+    fillRows(document.getElementById('sop-refused'), 6, report.refused, 'none refused since start', (r) => {
+      const tr = el('tr');
+      tr.appendChild(el('td', null, orDash(r.peer_aet)));
+      tr.appendChild(el('td', null, r.peer_addr));
+      tr.appendChild(uidCell(r.sop_class_uid));
+      tr.appendChild(sopNameCell(r.name));
+      tr.appendChild(numCell(r.times));
+      tr.appendChild(el('td', null, fmtDateTime(r.last_seen_unix_ms)));
+      return tr;
+    });
+
+    document.getElementById('sop-not-offered-count').textContent = report.not_offered.length;
+    fillRows(document.getElementById('sop-not-offered'), 5, report.not_offered, 'none since start', (r) => {
+      const tr = el('tr');
+      tr.appendChild(el('td', null, orDash(r.peer_aet)));
+      tr.appendChild(uidCell(r.sop_class_uid));
+      tr.appendChild(sopNameCell(r.name));
+      tr.appendChild(numCell(r.instances));
+      tr.appendChild(el('td', null, fmtDateTime(r.last_seen_unix_ms)));
+      return tr;
+    });
+  }
+}
+
+async function forgetSopClass(uid) {
+  if (!window.confirm(`Forget ${uid}? The next retrieve that needs it recovers it again.`)) return;
+  try {
+    const res = await api('/api/sop-classes/forget', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ uid }),
+    });
+    if (!res) return;
+    if (!res.ok && res.status !== 404) {
+      const body = await res.json().catch(() => ({}));
+      window.alert(body.error || `Forget failed (${res.status})`);
+    }
+  } catch (e) {
+    window.alert(`Forget failed: ${e}`);
+  }
+  loadSopClasses();
+}
+
 // ── Tabs ────────────────────────────────────────────────────────────────────
 //
 // Simpler than the configuration page's: nothing here depends on a mode being
@@ -1485,6 +2346,8 @@ function selectTab(name) {
   // A diagram measured while its tab was hidden has no size to work from.
   if (name === 'Overview') drawTopology();
   setPerfPolling(name === 'Performance');
+  setSopClassesPolling(name === 'SOP Classes');
+  setHttpRequestsPolling(name === 'Associations');
 }
 
 function setTabAvailable(name, available) {
@@ -1652,6 +2515,12 @@ function init() {
 
   document.getElementById('subs-reload').addEventListener('click', loadSubscriptions);
 
+  document.getElementById('sop-reload').addEventListener('click', loadSopClasses);
+  document.getElementById('sop-learned').addEventListener('click', (ev) => {
+    const button = ev.target.closest('button[data-uid]');
+    if (button) forgetSopClass(button.dataset.uid);
+  });
+
   document.getElementById('perf-window').addEventListener('change', renderPerf);
   document.getElementById('perf-protocol').addEventListener('change', renderPerf);
   document.getElementById('perf-reset').addEventListener('click', resetPerf);
@@ -1681,6 +2550,14 @@ function init() {
     const point = nearestPoint(ev);
     if (point) showPerfDetail(point.op.seq);
   });
+  document.getElementById('assoc-table').addEventListener('click', (ev) => {
+    const row = ev.target.closest('tr[data-id]');
+    if (row) showAssocDetail(row.dataset.id);
+  });
+  document.getElementById('http-table').addEventListener('click', (ev) => {
+    const row = ev.target.closest('tr[data-id]');
+    if (row) showHttpRequestDetail(row.dataset.id);
+  });
   document.getElementById('perf-ops').addEventListener('click', (ev) => {
     const row = ev.target.closest('tr[data-seq]');
     if (row) showPerfDetail(Number(row.dataset.seq));
@@ -1691,6 +2568,8 @@ function init() {
   });
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden && perf.timer) loadPerf();
+    if (!document.hidden && sopClasses.timer) loadSopClasses();
+    if (!document.hidden && httpRequests.timer) loadHttpRequests();
   });
 
   setInterval(updateUptime, 1000);

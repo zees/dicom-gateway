@@ -37,6 +37,16 @@ pub(super) fn show_archive(ui: &mut egui::Ui, arc: &mut ArchiveEdit) {
                                 is told to do a full refresh.");
             ui.end_row();
         }
+        ui.label("Archive browser");
+        ui.checkbox(&mut arc.browser, "")
+            .on_hover_text("A read-only page searching the archive over QIDO-RS. \
+                            No login: anyone who can reach its address sees every study.");
+        ui.end_row();
+        if arc.browser {
+            ui.label("Browser address");
+            ui.add(egui::TextEdit::singleline(&mut arc.browser_bind_addr).desired_width(160.0));
+            ui.end_row();
+        }
     });
 }
 
@@ -276,6 +286,42 @@ pub(super) fn show_dimse_client(ui: &mut egui::Ui, dc: &mut DimseClientEdit) -> 
             ui.label("s");
         });
         ui.end_row();
+        ui.label("Max PDU length");
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut dc.max_pdu).desired_width(70.0).hint_text("262144"),
+            )
+            .on_hover_text(
+                "Largest PDU the gateway accepts on an association it opens. On a \
+                 C-GET this bounds the C-STORE PDUs the PACS sends back, so a small \
+                 value costs a round trip per fragment of every instance.",
+            );
+            ui.label("bytes");
+        });
+        ui.end_row();
+        ui.label("Parallel retrieve");
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut dc.parallel_retrieve_threshold)
+                    .desired_width(50.0)
+                    .hint_text("50"),
+            )
+            .on_hover_text(
+                "Instances in a retrieve scope from which it is split over several \
+                 C-GET associations. One association costs a round trip per instance, \
+                 so a large study gains most. 0 keeps one association, for a PACS that \
+                 tolerates only one.",
+            );
+            ui.label("instances over");
+            ui.add(
+                egui::TextEdit::singleline(&mut dc.retrieve_associations)
+                    .desired_width(40.0)
+                    .hint_text("4"),
+            )
+            .on_hover_text("C-GET associations one split retrieve may use at once.");
+            ui.label("associations");
+        });
+        ui.end_row();
         ui.label("Retrieve method");
         egui::ComboBox::from_id_salt("retrieve_method")
             .selected_text(RETRIEVE_METHODS[dc.retrieve_method])
@@ -293,6 +339,17 @@ pub(super) fn show_dimse_client(ui: &mut egui::Ui, dc: &mut DimseClientEdit) -> 
             ui.text_edit_singleline(&mut dc.move_port);
             ui.end_row();
         }
+        ui.label("Extra SOP classes");
+        ui.add(
+            egui::TextEdit::multiline(&mut dc.extra_sop_classes)
+                .desired_rows(2)
+                .hint_text("one UID per line"),
+        )
+        .on_hover_text(
+            "Private (vendor) storage SOP Class UIDs to propose to the PACS on top of \
+             the built-in set.",
+        );
+        ui.end_row();
         ui.label("Use TLS");
         ui.checkbox(&mut dc.use_tls, "DICOM-TLS");
         ui.end_row();

@@ -16,9 +16,9 @@
 //! that would refuse to start is flagged while it is still being written rather
 //! than after a service restart has already taken the listener down.
 
-use crate::config::{AdminConfig, AdminUserConfig, FrontendClientAuthMode};
+use crate::config::{AdminConfig, AdminUserConfig, DimseService, FrontendClientAuthMode};
 
-use super::draft::AdminEdit;
+use super::draft::{AdminEdit, ConfigDraft, RETRIEVE_METHODS};
 
 /// The `[frontend]` TLS fields as an editor holds them: text and toggles, not a
 /// parsed configuration, because half of them are routinely mid-edit.
@@ -97,6 +97,48 @@ pub fn frontend_tls_warnings(draft: &FrontendTlsDraft) -> Vec<String> {
     warnings
 }
 
+/// What the switched-off services leave unable to work.
+pub fn service_warnings(draft: &ConfigDraft) -> Vec<String> {
+    let mut warnings = Vec::new();
+
+    let dimse_frontend = draft.frontend.mode == 0 || draft.frontend.mode == 2;
+    if dimse_frontend
+        && DimseService::ALL.iter().all(|s| !draft.scp.services.is_enabled(s.id()))
+    {
+        warnings.push(
+            "every DIMSE frontend service is disabled, which the gateway refuses to start with"
+                .to_string(),
+        );
+    }
+
+    // The DIMSE backend retrieves with whichever of C-GET and C-MOVE is on.
+    if draft.backend.mode == 2 {
+        let services = &draft.dimse_client.services;
+        let configured = RETRIEVE_METHODS[draft.dimse_client.retrieve_method.min(1)];
+        let other = RETRIEVE_METHODS[1 - draft.dimse_client.retrieve_method.min(1)];
+        let effective = if services.is_enabled(configured) {
+            Some(configured)
+        } else if services.is_enabled(other) {
+            warnings.push(format!(
+                "DIMSE backend: retrieve method {configured} is disabled, so retrieves use {other}"
+            ));
+            Some(other)
+        } else {
+            warnings.push("DIMSE backend: C-GET and C-MOVE are both disabled, so every retrieve fails".to_string());
+            None
+        };
+
+        // Either route into C-MOVE needs somewhere for the PACS to send to,
+        // and the gateway refuses to start without it — so this is a live hint
+        // for a save that is going to be rejected, not advice.
+        if effective == Some("c_move") && draft.dimse_client.move_aet.trim().is_empty() {
+            warnings.push("DIMSE backend: retrieving by C-MOVE needs a C-MOVE destination AE".to_string());
+        }
+    }
+
+    warnings
+}
+
 /// Eagerly check that a client CA path is readable PEM with at least one
 /// certificate, so misconfiguration surfaces at save time instead of at the
 /// gateway's (fail-closed) startup.
@@ -150,24 +192,43 @@ pub fn admin_warnings(admin: &AdminEdit, accounts: usize) -> Vec<String> {
                 password_hash: "placeholder".to_string(),
             })
             .collect(),
+        allow_network_without_login: admin.allow_network_without_login,
+        allow_network_without_tls: admin.allow_network_without_tls,
         ..Default::default()
     };
 
     let mut warnings: Vec<String> = probe.listen_refusal().into_iter().collect();
+    let refused = !warnings.is_empty();
 
-    // Not a refusal: loopback with no account is the deliberate bootstrap mode.
-    // It is still worth saying out loud, because "only loopback" quietly stops
-    // being true the moment someone puts a port forward or an SSH tunnel in
-    // front of it.
-    if warnings.is_empty()
-        && accounts == 0
-        && probe
-            .socket_addr()
-            .is_ok_and(|addr| addr.ip().is_loopback())
+    // Not a refusal: loopback with no account is the deliberate bootstrap mode,
+    // and a waived login off loopback was asked for explicitly. Both are still
+    // worth saying out loud — "only loopback" quietly stops being true the
+    // moment someone puts a port forward or an SSH tunnel in front of it.
+    if !refused && accounts == 0 {
+        match probe.socket_addr() {
+            Ok(addr) if addr.ip().is_loopback() => warnings.push(
+                "The admin UI has no accounts, so anyone who can reach it on this \
+                 machine gets in. Add one with: dicom-gateway admin passwd <name>"
+                    .to_string(),
+            ),
+            Ok(_) => warnings.push(
+                "The admin UI is served across the network without a login \
+                 (allow_network_without_login), so anyone who can reach its port \
+                 gets in. Use this on a closed test network only."
+                    .to_string(),
+            ),
+            Err(_) => {}
+        }
+    }
+
+    if !refused
+        && probe.tls_material().is_none()
+        && probe.socket_addr().is_ok_and(|addr| !addr.ip().is_loopback())
     {
         warnings.push(
-            "The admin UI has no accounts, so anyone who can reach it on this \
-             machine gets in. Add one with: dicom-gateway admin passwd <name>"
+            "The admin UI is served across the network without TLS \
+             (allow_network_without_tls), so its pages and any login travel in \
+             clear. Use this on a closed test network only."
                 .to_string(),
         );
     }
@@ -178,6 +239,46 @@ pub fn admin_warnings(admin: &AdminEdit, accounts: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_disabled_retrieve_method_is_said_out_loud() {
+        let mut draft = ConfigDraft::new();
+        draft.backend.mode = 2; // dimse
+        assert!(service_warnings(&draft).is_empty());
+
+        draft.dimse_client.services.set_enabled("c_get", false);
+        let warnings = service_warnings(&draft);
+        assert!(warnings.iter().any(|w| w.contains("retrieves use c_move")), "{warnings:?}");
+        assert!(warnings.iter().any(|w| w.contains("C-MOVE destination AE")), "{warnings:?}");
+
+        draft.dimse_client.services.set_enabled("c_move", false);
+        let warnings = service_warnings(&draft);
+        assert!(warnings.iter().any(|w| w.contains("every retrieve fails")), "{warnings:?}");
+    }
+
+    /// Choosing C-MOVE outright needs the destination AE just as much as
+    /// falling back to it does.
+    #[test]
+    fn a_chosen_c_move_without_a_destination_ae_is_flagged() {
+        let mut draft = ConfigDraft::new();
+        draft.backend.mode = 2; // dimse
+        draft.dimse_client.retrieve_method = 1; // c_move
+        let warnings = service_warnings(&draft);
+        assert!(warnings.iter().any(|w| w.contains("C-MOVE destination AE")), "{warnings:?}");
+
+        draft.dimse_client.move_aet = "GWMOVE".into();
+        assert!(service_warnings(&draft).is_empty());
+    }
+
+    #[test]
+    fn an_scp_with_nothing_enabled_is_flagged() {
+        let mut draft = ConfigDraft::new();
+        for service in DimseService::ALL {
+            draft.scp.services.set_enabled(service.id(), false);
+        }
+        let warnings = service_warnings(&draft);
+        assert!(warnings.iter().any(|w| w.contains("every DIMSE frontend service")), "{warnings:?}");
+    }
 
     fn tls_enabled_draft() -> FrontendTlsDraft {
         FrontendTlsDraft {
@@ -276,6 +377,8 @@ mod tests {
             // Supplied per call: `admin_warnings` is told the count explicitly,
             // so the field carried on the draft is not what is under test here.
             accounts: 0,
+            allow_network_without_login: false,
+            allow_network_without_tls: false,
         }
     }
 
@@ -297,6 +400,41 @@ mod tests {
         let warnings = admin_warnings(&admin("10.0.0.5:8443", "/etc/gw/admin.pem", "/etc/gw/admin.key"), 0);
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("admin.users"), "got: {warnings:?}");
+    }
+
+    #[test]
+    fn a_lan_admin_ui_with_a_waived_login_is_accepted_but_said_out_loud() {
+        let edit = AdminEdit {
+            allow_network_without_login: true,
+            ..admin("10.0.0.5:8443", "/etc/gw/admin.pem", "/etc/gw/admin.key")
+        };
+        let warnings = admin_warnings(&edit, 0);
+        assert_eq!(warnings.len(), 1, "got: {warnings:?}");
+        assert!(warnings[0].contains("without a login"), "got: {warnings:?}");
+    }
+
+    #[test]
+    fn a_lan_admin_ui_with_tls_waived_is_accepted_but_said_out_loud() {
+        let edit = AdminEdit {
+            allow_network_without_tls: true,
+            ..admin("0.0.0.0:8443", "", "")
+        };
+        let warnings = admin_warnings(&edit, 1);
+        assert_eq!(warnings.len(), 1, "got: {warnings:?}");
+        assert!(warnings[0].contains("without TLS"), "got: {warnings:?}");
+    }
+
+    #[test]
+    fn both_waivers_are_each_said_out_loud() {
+        let edit = AdminEdit {
+            allow_network_without_login: true,
+            allow_network_without_tls: true,
+            ..admin("0.0.0.0:8443", "", "")
+        };
+        let warnings = admin_warnings(&edit, 0);
+        assert_eq!(warnings.len(), 2, "got: {warnings:?}");
+        assert!(warnings[0].contains("without a login"), "got: {warnings:?}");
+        assert!(warnings[1].contains("without TLS"), "got: {warnings:?}");
     }
 
     #[test]

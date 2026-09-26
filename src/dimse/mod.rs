@@ -49,6 +49,7 @@ pub const C_STORE_RQ: u16 = 0x0001;
 pub const C_STORE_RSP: u16 = 0x8001;
 pub const C_ECHO_RQ: u16 = 0x0030;
 pub const C_ECHO_RSP: u16 = 0x8030;
+pub const C_CANCEL_RQ: u16 = 0x0FFF;
 
 // ── Status codes ──────────────────────────────────────────────────────────────
 
@@ -68,6 +69,8 @@ pub const STATUS_FAILURE_CANNOT_UNDERSTAND: u16 = 0xC000;
 pub const STATUS_FAILURE: u16 = 0x0110;
 /// Warning – sub-operations complete, one or more failures or warnings.
 pub const STATUS_WARNING_SUBOP_INCOMPLETE: u16 = 0xB000;
+/// Failure – SOP Class not supported.
+pub const STATUS_SOP_CLASS_NOT_SUPPORTED: u16 = 0x0122;
 
 // ── Dataset type flags ────────────────────────────────────────────────────────
 
@@ -85,6 +88,17 @@ pub const STUDY_ROOT_GET: &str = "1.2.840.10008.5.1.4.1.2.2.3";
 pub const PATIENT_ROOT_GET: &str = "1.2.840.10008.5.1.4.1.2.1.3";
 pub const STUDY_ROOT_MOVE: &str = "1.2.840.10008.5.1.4.1.2.2.2";
 pub const PATIENT_ROOT_MOVE: &str = "1.2.840.10008.5.1.4.1.2.1.2";
+
+/// Whether `uid` is one of the Query/Retrieve information models the SCP
+/// implements. Anything else (Modality Worklist, Composite Instance Root, …)
+/// gets `STATUS_SOP_CLASS_NOT_SUPPORTED` rather than a study-level answer.
+pub fn is_supported_qr_model(uid: &str) -> bool {
+    matches!(
+        uid,
+        STUDY_ROOT_FIND | PATIENT_ROOT_FIND | STUDY_ROOT_GET
+            | PATIENT_ROOT_GET | STUDY_ROOT_MOVE | PATIENT_ROOT_MOVE
+    )
+}
 
 /// Common DICOM storage SOP class UIDs, registered to accept C-STORE sub-ops in C-GET.
 pub const STORAGE_SOP_CLASSES: &[&str] = &[

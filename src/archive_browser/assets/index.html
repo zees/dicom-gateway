@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Archive browser · {{name}}</title>
+<meta name="application-name" content="{{name}}">
+<link rel="stylesheet" href="/assets/browser.css">
+<link rel="icon" href="data:,">
+<meta name="allow-delete" content="{{allow_delete}}">
+<meta name="wado" content="{{wado}}">
+</head>
+<body>
+
+<header class="topbar">
+  <div class="identity">
+    <h1>Archive browser</h1>
+    <span class="meta">{{identity}} · read-only · QIDO-RS</span>
+  </div>
+  <form class="search" id="search-form" role="search">
+    <label for="term" class="visually-hidden">Patient name or ID</label>
+    <input id="term" name="term" type="search" autocomplete="off" spellcheck="false"
+           placeholder="Patient name or ID" required>
+    <button type="submit">Search</button>
+  </form>
+</header>
+
+<noscript>
+  <p class="notice">This page needs JavaScript. The searches it runs are plain
+  QIDO-RS under <code>/dicomweb/studies</code>.</p>
+</noscript>
+
+<div class="statusbar">
+  <div class="status" id="status" aria-live="polite">
+    Enter part of a patient's name or ID. Both are searched.
+  </div>
+  <button type="button" class="menu" id="details-toggle" aria-expanded="false" aria-controls="detail"
+          title="Show the queries and attributes of the selected entry">
+    <span class="bars" aria-hidden="true"></span>
+    <span>Query details</span>
+  </button>
+</div>
+
+<section class="sendbar" aria-label="Send">
+  <form id="send-form" class="send-form">
+    <span class="send-what" id="send-what">Select a patient, study, series or instance to send.</span>
+    <label for="send-target" class="visually-hidden">Target</label>
+    <input id="send-target" type="text" list="send-targets" autocomplete="off" spellcheck="false"
+           placeholder="AET@host:port or http://host:port/path"
+           title="C-STORE to AET@host:port, or STOW-RS to a DICOMweb service root">
+    <datalist id="send-targets"></datalist>
+    <button type="submit" id="send-button" disabled>Send</button>
+    <button type="button" id="url-button" disabled
+            title="The WADO-RS URL of the selected study, series or instance">Create URL</button>
+    <button type="button" id="delete-button" class="danger" disabled hidden
+            title="Remove the selected entry from the archive">Delete…</button>
+  </form>
+  <ul class="sends" id="sends" aria-live="polite"></ul>
+</section>
+
+<main class="layout" id="layout">
+  <section class="pane tree-pane" aria-label="Results">
+    <ul class="tree" id="tree" role="tree" aria-label="Patients, studies, series and instances"></ul>
+    <p class="empty" id="tree-empty">No search yet.</p>
+  </section>
+
+  <aside class="pane detail-pane" id="detail" aria-label="Query details" hidden>
+    <p class="empty">Select an entry to see the queries and attributes of every level.</p>
+  </aside>
+</main>
+
+<dialog class="dump" id="dump" aria-labelledby="dump-title">
+  <div class="dump-head">
+    <div class="dump-title">
+      <h2 id="dump-title">Instance content</h2>
+      <span class="meta" id="dump-info"></span>
+    </div>
+    <label for="dump-filter" class="visually-hidden">Filter</label>
+    <input id="dump-filter" type="search" autocomplete="off" spellcheck="false"
+           placeholder="Filter by tag, name or value">
+    <button type="button" id="dump-close">Close</button>
+  </div>
+  <div class="dump-body">
+    <p class="dump-notes" id="dump-notes"></p>
+    <table class="dump-table">
+      <thead>
+        <tr><th>Tag</th><th>Name</th><th>VR</th><th>VM</th><th>Value</th></tr>
+      </thead>
+      <tbody id="dump-rows"></tbody>
+    </table>
+  </div>
+</dialog>
+
+<dialog class="url-dialog" id="url-dialog" aria-labelledby="url-title">
+  <h2 id="url-title">WADO-RS URL</h2>
+  <p class="url-what" id="url-what"></p>
+  <div class="url-line">
+    <label for="url-text" class="visually-hidden">URL</label>
+    <input id="url-text" type="text" readonly spellcheck="false">
+    <button type="button" id="url-copy">Copy</button>
+  </div>
+  <p class="url-note" id="url-note"></p>
+  <div class="url-actions">
+    <button type="button" id="url-close">Close</button>
+  </div>
+</dialog>
+
+<script src="/assets/browser.js"></script>
+</body>
+</html>

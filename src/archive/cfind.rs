@@ -22,7 +22,7 @@ use std::collections::HashSet;
 use super::rows::{CfindFilters, InstanceRow, SeriesRow, StudyRow};
 use super::ArchiveStore;
 use crate::dimse::scp::mapping::{
-    TAG_ACCESSION_NUMBER, TAG_INSTANCE_NUMBER, TAG_MODALITY,
+    TAG_ACCESSION_NUMBER, TAG_INSTANCE_NUMBER, TAG_MODALITIES_IN_STUDY, TAG_MODALITY,
     TAG_PATIENT_BIRTH_DATE, TAG_PATIENT_ID, TAG_PATIENT_NAME, TAG_PATIENT_SEX,
     TAG_SERIES_DATE, TAG_SERIES_DESCRIPTION, TAG_SERIES_INSTANCE_UID, TAG_SERIES_NUMBER, TAG_SERIES_TIME,
     TAG_SOP_CLASS_UID, TAG_SOP_INSTANCE_UID,
@@ -44,6 +44,7 @@ impl ArchiveStore {
         add_text_filter("study_id", &f.study_id, &mut wheres, &mut params);
         add_text_filter("study_instance_uid", &f.study_instance_uid, &mut wheres, &mut params);
         add_text_filter("modality", &f.modality, &mut wheres, &mut params);
+        add_modalities_in_study_filter(&f.modalities_in_study, &mut wheres, &mut params);
 
         let where_str = if wheres.is_empty() { "1".to_string() } else { wheres.join(" AND ") };
         // Bare columns under GROUP BY yield an arbitrary row's value in SQLite, which
@@ -195,6 +196,7 @@ pub fn cfind_to_archive_filters(identifier: &InMemDicomObject) -> CfindFilters {
         study_id:           tag_filter_value(identifier, TAG_STUDY_ID),
         study_instance_uid: tag_filter_value(identifier, TAG_STUDY_INSTANCE_UID),
         modality:           tag_filter_value(identifier, TAG_MODALITY),
+        modalities_in_study: tag_filter_value(identifier, TAG_MODALITIES_IN_STUDY),
         series_description: tag_filter_value(identifier, TAG_SERIES_DESCRIPTION),
         series_instance_uid:tag_filter_value(identifier, TAG_SERIES_INSTANCE_UID),
         series_number:      tag_filter_value(identifier, TAG_SERIES_NUMBER),
@@ -276,8 +278,41 @@ fn add_range_filter(
     add_text_filter(field, &Some(val.to_string()), wheres, params);
 }
 
+/// ModalitiesInStudy matches a study holding *any* of the listed modalities
+/// (multiple values separated by `\` in C-FIND, `,` in QIDO-RS).
+///
+/// A subquery rather than a filter on `modality` itself: that would also drop
+/// the study's other modalities from the ModalitiesInStudy it returns.
+fn add_modalities_in_study_filter(
+    val: &Option<String>,
+    wheres: &mut Vec<String>,
+    params: &mut Vec<String>,
+) {
+    let Some(val) = val else { return };
+    let values: Vec<&str> = val.split(['\\', ',']).map(str::trim).filter(|v| !v.is_empty()).collect();
+    // Any one value matching everything leaves nothing to filter.
+    if values.is_empty() || values.contains(&"*") { return; }
+    let alternatives: Vec<&str> = values
+        .iter()
+        .map(|v| {
+            let (pattern, is_like) = dicom_to_sql_like(v);
+            params.push(pattern);
+            if is_like { "modality LIKE ? ESCAPE '\\'" } else { "modality = ?" }
+        })
+        .collect();
+    wheres.push(format!(
+        "study_instance_uid IN (SELECT study_instance_uid FROM instances WHERE {})",
+        alternatives.join(" OR ")
+    ));
+}
+
 pub(super) fn dicom_to_sql_like(value: &str) -> (String, bool) {
     let has_wildcard = value.contains('*') || value.contains('?');
+    if !has_wildcard {
+        // Compared with `=`, where `%` and `_` are ordinary characters: escaping
+        // them would stop an ID like `2016_8_12` from ever matching itself.
+        return (value.to_string(), false);
+    }
     let pattern: String = value.chars().flat_map(|c| match c {
         '%' => vec!['\\', '%'],
         '_' => vec!['\\', '_'],

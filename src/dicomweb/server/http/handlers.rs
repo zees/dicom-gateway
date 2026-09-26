@@ -22,7 +22,7 @@ use axum::{
 };
 use tracing::{info, warn};
 
-use crate::{backend::BackendTrait, AppState};
+use crate::{backend::BackendTrait, config::DicomWebService, AppState};
 
 /// PS3.18 Annex H — Capabilities Representation, returned for OPTIONS requests
 /// when the client sends `Accept: application/dicom+json`.
@@ -33,7 +33,10 @@ use crate::{backend::BackendTrait, AppState};
 /// for the feed and never has to read a 404 as "not supported". Built from the
 /// same `changes_enabled` predicate that registers the route, so the two cannot
 /// disagree.
-pub fn build_capabilities(changes_enabled: bool) -> serde_json::Value {
+///
+/// A service in `disabled` is left out the same way: the document describes
+/// the routes that are actually registered.
+pub fn build_capabilities(changes_enabled: bool, disabled: &[DicomWebService]) -> serde_json::Value {
     let mut doc = serde_json::json!({
         "studies": {
             "QIDO-RS": {
@@ -62,6 +65,12 @@ pub fn build_capabilities(changes_enabled: bool) -> serde_json::Value {
         }
     });
 
+    if let Some(studies) = doc["studies"].as_object_mut() {
+        for service in disabled {
+            studies.remove(service.label());
+        }
+    }
+
     if changes_enabled {
         // `queryParameters` is self-describing, so a client can check for the
         // parameter it needs (`level`, say) instead of assuming it. Growing the
@@ -83,7 +92,25 @@ pub fn build_capabilities(changes_enabled: bool) -> serde_json::Value {
     doc
 }
 
-fn options_response(state: &AppState, allow: &'static str, headers: &HeaderMap) -> Response {
+/// The `Allow` header for a resource: each method whose service is enabled,
+/// then OPTIONS, which every registered resource answers.
+pub fn allow(state: &AppState, methods: &[(&str, Option<DicomWebService>)]) -> String {
+    methods
+        .iter()
+        .filter(|(_, service)| service.is_none_or(|s| state.service_enabled(s)))
+        .map(|(method, _)| *method)
+        .chain(["OPTIONS"])
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// `Allow` for a WADO-RS resource, which also takes the DELETE extension.
+pub fn allow_retrieve_resource(state: &AppState) -> String {
+    let delete = if state.allow_delete { vec![("DELETE", None)] } else { Vec::new() };
+    allow(state, &[[("GET", Some(DicomWebService::Wado))].as_slice(), &delete].concat())
+}
+
+fn options_response(state: &AppState, allow: String, headers: &HeaderMap) -> Response {
     let wants_json = headers
         .get(header::ACCEPT)
         .and_then(|v| v.to_str().ok())
@@ -93,7 +120,7 @@ fn options_response(state: &AppState, allow: &'static str, headers: &HeaderMap) 
         (
             StatusCode::OK,
             [
-                (header::ALLOW, allow),
+                (header::ALLOW, allow.as_str()),
                 (header::CONTENT_TYPE, "application/dicom+json"),
             ],
             Json(state.capabilities.as_ref().clone()),
@@ -118,44 +145,45 @@ pub async fn get_capabilities(State(state): State<Arc<AppState>>) -> Response {
 
 /// `OPTIONS /dicomweb` — service root (PS3.18 §8.9)
 pub async fn options_service_root(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    options_response(&state, "GET, OPTIONS", &headers)
+    options_response(&state, allow(&state, &[("GET", None)]), &headers)
 }
 
 /// `OPTIONS /dicomweb/studies`
 pub async fn options_studies(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    options_response(&state, "GET, POST, OPTIONS", &headers)
+    let methods = [("GET", Some(DicomWebService::Qido)), ("POST", Some(DicomWebService::Stow))];
+    options_response(&state, allow(&state, &methods), &headers)
 }
 
 /// `OPTIONS /dicomweb/studies/{study_uid}`
 pub async fn options_study(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    options_response(&state, "GET, OPTIONS", &headers)
+    options_response(&state, allow_retrieve_resource(&state), &headers)
 }
 
 /// `OPTIONS /dicomweb/studies/{study_uid}/series`
 pub async fn options_series(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    options_response(&state, "GET, OPTIONS", &headers)
+    options_response(&state, allow(&state, &[("GET", Some(DicomWebService::Qido))]), &headers)
 }
 
 /// `OPTIONS /dicomweb/studies/{study_uid}/series/{series_uid}`
 pub async fn options_series_uid(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    options_response(&state, "GET, OPTIONS", &headers)
+    options_response(&state, allow_retrieve_resource(&state), &headers)
 }
 
 /// `OPTIONS /dicomweb/studies/{study_uid}/series/{series_uid}/instances`
 pub async fn options_instances(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    options_response(&state, "GET, OPTIONS", &headers)
+    options_response(&state, allow(&state, &[("GET", Some(DicomWebService::Qido))]), &headers)
 }
 
 /// `OPTIONS /dicomweb/studies/{study_uid}/series/{series_uid}/instances/{sop_uid}`
 pub async fn options_instance_uid(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    options_response(&state, "GET, OPTIONS", &headers)
+    options_response(&state, allow_retrieve_resource(&state), &headers)
 }
 
 /// `OPTIONS /dicomweb/studies/send-requests/{tx_uid}`
 /// `OPTIONS /dicomweb/studies/{study_uid}/series/send-requests/{tx_uid}`
 /// `OPTIONS /dicomweb/studies/{study_uid}/series/{series_uid}/instances/send-requests/{tx_uid}`
 pub async fn options_send_requests(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    options_response(&state, "GET, POST, OPTIONS", &headers)
+    options_response(&state, allow(&state, &[("GET", None), ("POST", None)]), &headers)
 }
 
 /// `GET /health`

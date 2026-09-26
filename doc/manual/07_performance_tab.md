@@ -15,7 +15,7 @@ The tab polls the gateway every 2 seconds while it is open. The gateway records 
 
 | Control | Effect |
 |---|---|
-| **summaries** | Which window the two summary tables cover: *last 5 minutes* or *since start*. The line under the heading says which is active. The chart and the two *Recent* tables are not affected. |
+| **summaries** | Which window the summary tables cover: *last 5 minutes* or *since start*. The line under the heading says which is active. The chart and the two *Recent* tables are not affected. |
 | **protocol** | Show only operations that arrived on one frontend: DIMSE, DICOMweb or FHIR. Choosing DICOMweb or FHIR empties both association tables, because associations exist only in DIMSE. |
 | **operations** | A menu listing every operation kind, grouped by protocol, with two checkboxes per kind (see below). |
 | **reset** | Discards every measurement of this instance, for everyone viewing it. Use it before running a benchmark. |
@@ -47,9 +47,9 @@ Not recorded: SEND-RS status polls, `OPTIONS`, `/capabilities`, `/health`, and t
 | Part | Meaning |
 |---|---|
 | **Receive** | Receiving the request's payload: the dataset PDUs of a C-STORE, the multipart body of a STOW-RS. Zero for requests without a payload. |
-| **Backend** | Waiting on the backend: the DICOMweb or DIMSE target, or the local archive. This is the time the operation actually *waited*. The DICOMweb backend fetches several instances in parallel, so a retrieve can show less backend time than its individual downloads add up to. |
+| **Backend** | Waiting on the backend: the DICOMweb or DIMSE target, or the local archive. This is the time the operation actually *waited*. The DICOMweb backend fetches several instances in parallel, so a retrieve can show less backend time than its individual downloads add up to. Every backend splits this further; see [Archive split](#archive-split), [DICOMweb split](#dicomweb-split) and [DIMSE split](#dimse-split). |
 | **Delivery** | Writing the response to the requester — C-FIND responses, C-STORE sub-operations of a C-GET, HTTP body frames — or, for C-MOVE and SEND-RS, sending the instances to the destination. |
-| **Gateway** | What is left: total − receive − backend − delivery. Decoding, transcoding, encoding, and waiting to be scheduled. |
+| **Gateway** | What is left: total − receive − backend − delivery, clamped at zero. Decoding, transcoding, encoding, and waiting to be scheduled. A STOW-RS is stored as its body arrives, so its receive and backend overlap and its gateway figure reads 0. |
 
 **Operation time.** The sum of the **Total** of all completed operations in the window. The throughput columns divide by this rather than by wall-clock time. Ten retrieves running side by side for one second count as ten seconds, so the figures describe how fast one operation moves data, not how much the instance moves per second overall.
 
@@ -76,7 +76,7 @@ One row per operation kind that has been measured, in a fixed order: DIMSE first
 | **p99** | 99 % of the completed operations finished within this. With fewer than 100 operations in the window this is close to, or equal to, **Max**. |
 | **Max** | The slowest completed operation, exact. |
 | **Receive** | Mean receive time per completed operation. A dash for kinds that carry no payload. |
-| **Backend** | Mean backend wait per completed operation. With the local archive a second line splits it further; see [Archive split](#archive-split) below. |
+| **Backend** | Mean backend wait per completed operation. A second line splits it further; see [Archive split](#archive-split), [DICOMweb split](#dicomweb-split) and [DIMSE split](#dimse-split) below. |
 | **Gateway** | Mean time in the gateway itself per completed operation. |
 | **Delivery** | Mean delivery time per completed operation. |
 | **First** | Mean time from the start to the *first result*, averaged over the operations that produced one. The first result is the first C-FIND pending response; the first instance delivered, for C-GET, C-MOVE and SEND-RS; or, for HTTP requests, the moment the response headers are ready. A large gap between **First** and **p50** means the requester starts receiving quickly but the rest takes long. |
@@ -98,7 +98,7 @@ The four figures are measured inside the archive itself:
 | Part | Meaning |
 |---|---|
 | **db** | SQLite: getting a connection from the pool, then running the query or insert. |
-| **file** | Reading or writing the instance files on disk. |
+| **file** | Reading or writing the instance files on disk. An instance of 4 MB or more is not read up front but from its file while it is being sent; those reads count here too, and as backend time, never as delivery. |
 | **wait** | How long the archive's work waited for a free worker thread before it could start. |
 | **resume** | The archive's result was ready, but the request had not been scheduled again to pick it up. |
 
@@ -112,25 +112,101 @@ How to read them:
 
 In the summary table these are means over the operations the archive timed. For a retrieve of many instances, files are read ahead while earlier instances are still being delivered, so the four can add up to more than the backend wait. C-ECHO and DELETE are not split.
 
+### DICOMweb split
+
+With the DICOMweb backend, the **Backend** cell carries a second line listing the parts that were not zero:
+
+```
+server 42 ms · download 310 ms · wait 12 ms · retry 1.1 s
+```
+
+The gateway times every HTTP request it makes to the DICOMweb server for an operation:
+
+| Part | Meaning | A large value points at |
+|---|---|---|
+| **wait** (connection wait) | A parallel download waiting for a connection from the retrieve pool. Only retrieves above `parallel_retrieve_threshold` fetch in parallel. A download keeps its connection until its instance has been handed on, so that memory stays bounded. | With a large **Delivery**: the requester or destination taking instances more slowly than they download; the downloads are waiting for it. Otherwise `max_parallel_connections` is set too low, or other retrieves are holding the pool. |
+| **upload** | Sending STOW-RS bodies. | Bandwidth to the server. |
+| **server** | From a request being sent until its response headers arrived. For a STOW-RS it starts once the last body byte has been handed over, so a large instance on a slow link shows as upload, not server. Setting up a new TCP or TLS connection counts here too. | The server taking long to answer, or a long network round trip. |
+| **download** | Waiting for the next part of a response body. Time spent waiting for the requester to take the data already downloaded is not in it; that is delivery. | Bandwidth from the server. |
+| **decode** | Parsing a QIDO-RS JSON answer. | A C-FIND or query with a very large answer. |
+| **retry** (retry pause) | Pausing before sending a request again after the server answered `503` or `429`. | The server shedding load. |
+| **resume** | A result was ready, but the operation had not been scheduled again to pick it up. | The gateway's own request-handling threads being busy. |
+
+Each figure is the wall time during which *at least one* of the operation's requests was in that part. Parallel downloads are therefore not counted twice. Parts can still overlap each other: on the parallel path, one download can be waiting for a connection while another is downloading. The parts can therefore add up to more than the backend wait.
+
+In the summary table these are means over the operations the DICOMweb backend timed. Requests the gateway makes on its own are not timed, such as the connection check at startup. Neither are the STOW-RS requests a SEND-RS sends to its destination: those are delivery, not backend.
+
+### DIMSE split
+
+With the DIMSE backend — a PACS reached by C-FIND, C-GET, C-MOVE and C-STORE — the **Backend** cell carries a second line listing the parts that were not zero:
+
+```
+associate 30 ms · wait 120 ms · stream 2.4 s
+```
+
+The gateway times every association it opens to the PACS for an operation:
+
+| Part | Meaning | A large value points at |
+|---|---|---|
+| **permit** (permit wait) | Waiting for one of the backend's outbound-association slots (`max_connections`). A retrieve holds its slot for the whole transfer, recovery included. | `max_connections` set too low, or other operations holding the slots — often one slow retrieve. With **Delivery** large as well, the requester is what is slow, and the retrieve is holding its slot while waiting for it. |
+| **associate** | Connecting, negotiating the association, and the TLS handshake where DICOM-TLS is used. The pauses before retrying an association the PACS turned away as busy (a transient A-ASSOCIATE-RJ) count here too. | A slow or busy PACS. Nothing is pooled, so every operation pays this once: a viewer's study → series → instances walk costs three handshakes. |
+| **wait** | From the request PDU going out until the PACS's first response to it: the first C-FIND-RSP, the first C-STORE sub-operation of a C-GET, or the first C-MOVE-RSP. | The PACS thinking: query planning, or the first instance being fetched from its own storage. |
+| **stream** | Awaiting further PDUs of a transfer. The wait for the requester to take an instance already received is **not** in it; that is delivery. | Bandwidth from the PACS, or its maximum PDU length (see `max_pdu_length`). |
+| **send** | A C-STORE dataset going out, until its C-STORE-RSP. | Bandwidth to the PACS, for a STOW-RS forwarded to it. |
+| **resume** | A result was ready, but the operation had not been scheduled again to pick it up. | The gateway's own request-handling threads being busy. |
+
+Each figure is the wall time during which *at least one* of the operation's associations was in that part, so parallel retrieve associations are not counted twice; as with the DICOMweb split, the parts can still overlap each other and add up to more than the backend wait.
+
+A retrieve that needed a recovery pass shows more than one association: the first C-GET, the inventory C-FIND, and one C-GET per group of classes recovered. Each is a row in [Backend requests](#backend-requests-summary) and a line in the operation's detail waterfall.
+
 ---
 
 ## DIMSE associations (summary)
 
-A single row covering the DIMSE associations that *ended* in the selected window. An association is timed from the moment its TCP connection is accepted until it ends. Connections turned away by the admission limits never become associations and are not counted; the log records those.
+Up to two rows covering the DIMSE associations that *ended* in the selected window, one per direction:
+
+- **↓ in**: associations a peer opened to the gateway. Each is timed from the moment its TCP connection is accepted until it ends. Connections turned away by the admission limits never become associations and are not counted; the log records those.
+- **↑ out**: associations the gateway opened. Each is timed from the first connect attempt until it ends. Two kinds, told apart by the word beneath the arrow in the **Recent associations** table:
+  - **destination** — the C-STORE associations opened to deliver a C-MOVE, or a SEND-RS to a DIMSE destination. These C-STOREs are sub-operations of the C-MOVE or SEND-RS that opened the association, and are counted in that operation's row. They are not operations of their own. A move spread over several associations (`cmove_associations`) shows one outbound association for each.
+  - **backend** — the associations the DIMSE backend opened to reach the PACS for an operation: one per C-ECHO, C-FIND, C-GET, C-MOVE or C-STORE, plus one more for each recovery pass of a C-GET. **Setup** for these is the *associate* phase of the [DIMSE split](#dimse-split); a **Failed** one is a PACS that refused the association.
+
+The two rows are kept apart because the gateway's own associations tell you nothing about how peers use it. A row with no associations in the window is left out.
 
 | Column | Meaning |
 |---|---|
-| **Released** | Associations the peer closed normally with A-RELEASE. |
+| **Dir** | ↓ in or ↑ out, as above. |
+| **Released** | Associations closed normally with A-RELEASE: by the peer (in), or by the gateway once the destination answered (out). |
 | **Idle timeout** | Associations the gateway closed because nothing arrived within the idle window. |
 | **Aborted** | Associations ended by an A-ABORT, whichever side sent it. The gateway aborts after a receive error, for example when the peer drops the connection. |
-| **Failed** | Associations that never got going: negotiation failed (rejected, TLS handshake failure, unreadable data), or, with the archive backend, the association was accepted and then aborted because the caller is not in `allowed_callers`. These are only counted; they are left out of every other column. |
+| **Failed** | Associations that never got going: negotiation failed (rejected, TLS handshake failure, unreadable data, or a connection the destination refused), a destination that stayed at its association limit, or, with the archive backend, the association was accepted and then aborted because the caller is not in `allowed_callers`. These are only counted; they are left out of every other column. Outbound, the extra associations of a parallel C-MOVE that the destination refuses show up here. The move carries on over the associations it already has. |
 | **p50** | Median association duration: half of the released, idle-timed-out and aborted associations lasted at most this long. An association closed by the idle timeout includes the whole idle window, so many idle timeouts push these figures up. |
 | **p95** | 95 % of those associations lasted at most this long. |
 | **Max** | The longest of those associations, exact. |
-| **Setup** | Mean time from TCP accept to A-ASSOCIATE-AC being sent, including the TLS handshake where TLS is used. A high value with a low **p50** points at TLS or a slow network, not at the operations. |
-| **Ops / assoc** | Mean number of operations per association. A value near 1 means clients open a new association for every request; for many small requests, reusing one saves the **Setup** each time. |
+| **Setup** | Mean time from TCP accept to A-ASSOCIATE-AC being sent (in), or from the first connect attempt to A-ASSOCIATE-AC being received (out), including the TLS handshake where TLS is used. Outbound, it also includes the pauses between retries when the destination rejected the association as busy. A high value with a low **p50** points at TLS or a slow network, not at the operations. |
+| **Ops / assoc** | Mean number of operations per association (in), or of C-STOREs (out). A value near 1 inbound means clients open a new association for every request; for many small requests, reusing one saves the **Setup** each time. |
 | **Instances** | Total instances moved over those associations, summed over their operations. |
 | **Size** | Total payload bytes moved over those associations. |
+
+---
+
+## Backend requests (summary)
+
+Shown once the backend has made a request for an operation. With a DICOMweb backend, one row per kind of HTTP request: `QIDO-RS`, `WADO-RS`, `STOW-RS`, and `Echo` (the probes a C-ECHO sends to check the server). With a DIMSE backend, one row per DIMSE command — `C-ECHO`, `C-FIND`, `C-GET`, `C-MOVE`, `C-STORE` — where one *request* is one command driven on one association. It follows the **summaries** window. The **protocol** and **operations** filters do not apply: this is the backend's view, whatever the requests were made for. Requests of an operation kind that is not recorded are not counted either.
+
+A request that the gateway sends again after a `503` or `429` counts once, as retried.
+
+| Column | Meaning |
+|---|---|
+| **Requests** | Requests made in the window. |
+| **Failed** | Requests that got no response, were answered with a status outside `2xx` — for the DIMSE backend, a status other than `0x0000`, a warning about failed sub-operations included — or whose body broke off. |
+| **Aborted** | Requests whose response body was not read to the end, because the operation stopped reading, e.g. a requester that went away mid-retrieve. |
+| **Retried** | Requests answered only after at least one retry. |
+| **Headers p50 / p95** | Time from the request's first attempt until the response headers of the answer the gateway used, retries included. For the DIMSE backend: until the PACS's first response to the command. |
+| **p50 / p95 / Max** | Time from the first attempt until the response was read to the end. |
+| **MB/s down** | Megabytes received per second spent waiting for body bytes, per request — for the DIMSE backend, per second spent awaiting further PDUs of a transfer. Parallel downloads and parallel associations each count their own time, so this is the rate of one of them. |
+| **Sent** | STOW-RS body bytes, or C-STORE dataset bytes, sent. |
+
+The durations cover requests that were answered and read to the end, whatever their status. They are measured from the first attempt, so a parallel download's wait for a connection — and a DIMSE operation's wait for an association slot and its handshake — is left out: that wait is the gateway's own limit, not the server's latency. Percentiles are accurate to about 9 %, as elsewhere.
 
 ---
 
@@ -151,7 +227,7 @@ The newest operations first. The number beside the heading counts how many rows 
 | **Peer** | Who made the request. DIMSE: the calling AE title. HTTP: the client's IP address and port — the address of the last hop, such as a reverse proxy, if one sits in front. SEND-RS: the destination URL the instances were sent to. |
 | **Total** | Time from the request starting to arrive until the last response byte left. |
 | **Receive** | Time spent receiving the request payload; a dash when there was none. |
-| **Backend** | Time spent waiting on the backend, with the [archive split](#archive-split) beneath it when the archive timed its work. |
+| **Backend** | Time spent waiting on the backend, with the [archive split](#archive-split), the [DICOMweb split](#dicomweb-split) or the [DIMSE split](#dimse-split) beneath it. |
 | **Gateway** | Total minus receive, backend and delivery: the gateway's own work. |
 | **Delivery** | Time spent writing the response to the requester or the destination. |
 | **First** | Time from the start to the first result (see **First** in the summary table); a dash when the operation produced none. |
@@ -167,7 +243,22 @@ Clicking a row or a chart dot opens a dialog with:
 - **Outcome**, with the exact DIMSE status (e.g. `0xB000`) or HTTP status (e.g. `404`).
 - What the request was about: the **Study UID**, **Series UID** and **SOP instance** it named — wildcards and blank keys are left out — and the **SOP classes** moved, with a count each. A SOP instance UID also appears when exactly one instance was moved.
 - **First result after**, **Instances**, and **Size**, with the average size per instance when more than one was moved. The size per instance is what tells a heavy RT Dose from a light RT Plan in the same retrieve.
-- A bar chart of where the time went: receive, backend (with the archive split), gateway and delivery, each as a share of the total.
+- With the DICOMweb backend: **Backend requests**, the number of requests the operation made by kind (e.g. `1 QIDO-RS + 212 WADO-RS · 3 retries`), and **Downloaded** / **Uploaded**, the bytes moved with the rate while the transfer was under way. The rate is measured over the [download](#dicomweb-split) (or upload) time of the whole operation, so parallel downloads count together here.
+- With the DIMSE backend: **Backend requests**, the associations the operation opened and what each was for (e.g. `1 C-GET + 1 C-FIND`), and **Received** / **Sent**, the dataset bytes moved with the rate over the [stream](#dimse-split) (or send) time.
+- A bar chart of where the time went: receive, backend (with the archive, DICOMweb or DIMSE split beneath it), gateway and delivery, each as a share of the total.
+- A **Backend requests** table with one row per request, in the order they were queued:
+
+  | Column | Meaning |
+  |---|---|
+  | **Timeline** | The request on the operation's timeline, from its start (left edge) to its end (right edge). The bar shows when the request waited for a connection, was uploading (STOW-RS), waited for the server, and was downloading. With the DIMSE backend the same four segments read as the wait for an association slot and the handshake, the send of a C-STORE, the wait for the PACS's first response, and the stream of the transfer. On a parallel retrieve it shows how many downloads or associations ran at once, and where they queued. Hover for the figures. |
+  | **Request** | The kind, method and path, relative to the backend's `base_url`. Query parameter values are shown only for the same short list as the HTTP request log, such as `limit`, `includefield` and the UIDs. Any other parameter, e.g. a patient's name in a QIDO-RS query, shows by name only. With the DIMSE backend: the command and the scope it named, as `study/<uid>`. |
+  | **Status** | The HTTP status of the answer used, or the error for a request that got none. With the DIMSE backend, the DIMSE status word, e.g. `0xB000`. *not read to the end* marks an aborted request. |
+  | **Retries** | Times the request was sent again after `503` / `429`. |
+  | **Headers** | Time from the first attempt until the response headers arrived — with the DIMSE backend, until the PACS's first response; the column is headed **Response** then. |
+  | **Duration** | Time from the request being queued until it was read to the end, including any wait for a connection. |
+  | **Size** | Body bytes received, or sent for a STOW-RS or a C-STORE. |
+
+  The dialog fetches the table when it opens; the 2-second poll does not carry it. At most 50 rows are kept per operation, failed and retried requests first, then the slowest. The note above the table says when some were left out. To keep memory bounded, the gateway holds rows for at most 20 000 requests across all operations. Beyond that the oldest operations lose their rows first, and the dialog says the details are no longer held. Their phases and counts stay.
 
 ---
 
@@ -177,21 +268,23 @@ The newest DIMSE associations first, recorded when each one ends. The number bes
 
 | Column | Meaning |
 |---|---|
-| **Time** | When the TCP connection was accepted, in this browser's local time. |
-| **Peer AE** | The calling AE title from the A-ASSOCIATE-RQ; a dash when negotiation never got that far. |
+| **Time** | When the TCP connection was accepted (in) or first attempted (out), in this browser's local time. |
+| **Dir** | ↓ in: a peer opened it. ↑ out: the gateway opened it, with what it was for beneath — *backend* for one the DIMSE backend opened to serve an operation, *destination* for a C-STORE association to a move or SEND-RS destination. See [the summary](#dimse-associations-summary). |
+| **Peer AE** | Inbound: the calling AE title from the A-ASSOCIATE-RQ, or a dash when negotiation never got that far. Outbound: the destination's AE title. |
 | **Address** | The peer's IP address and port. |
-| **Duration** | From TCP accept until the association ended. |
-| **Setup** | From TCP accept until A-ASSOCIATE-AC was sent; a dash when the association was never accepted. |
-| **Ops** | Operations carried on this association, including kinds that are not recorded. |
+| **Duration** | From TCP accept (in) or the first connect attempt (out) until the association ended. |
+| **Setup** | Until A-ASSOCIATE-AC was sent (in) or received (out); a dash when the association was never accepted. |
+| **Ops** | Operations carried on this association, including kinds that are not recorded. Outbound: C-STOREs the destination answered, successful or not. |
 | **Inst** | Instances moved over this association, summed over all its operations. |
 | **Size** | Payload bytes moved over this association, summed over all its operations. |
 | **Outcome** | How it ended — see the table below. |
 
 | Outcome | Meaning | Counted in summary as |
 |---|---|---|
-| `released` | The peer closed it normally with A-RELEASE. | Released |
+| `released` | Closed normally with A-RELEASE: by the peer (in), or by the gateway when its C-STOREs were done (out). | Released |
 | `idle timeout` | Nothing arrived within the idle window, so the gateway closed it. | Idle timeout |
 | `aborted by peer` | The peer sent A-ABORT. | Aborted |
-| `aborted` | The gateway aborted it after a receive error, e.g. the connection dropped. | Aborted |
+| `aborted` | The gateway aborted it after a receive error, e.g. the connection dropped. Outbound: a C-STORE got no answer, or the destination did not answer the A-RELEASE. | Aborted |
 | `refused` | Accepted, then aborted because the caller is not in `allowed_callers`. Archive backend only. | Failed |
-| `negotiation failed` | A-ASSOCIATE never completed: rejected, TLS failure, or unreadable data. | Failed |
+| `negotiation failed` | A-ASSOCIATE never completed: rejected, TLS failure, or unreadable data. Outbound, also a destination that could not be reached. | Failed |
+| `rejected: peer busy` | Outbound only: the destination kept rejecting the association as transient (its association limit) until the gateway gave up. | Failed |

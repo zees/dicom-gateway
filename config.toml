@@ -1,4 +1,12 @@
-[scp]
+# Name of this instance, shown on its web pages next to the file name.
+#name = "Test archive"
+
+[frontend]
+mode = "both"
+#mode = "dicom_web"
+#mode = "dimse"
+
+[frontend.scp]
 # AE title this gateway advertises
 ae_title = "DICOM-GATEWAY"
 # Listen address
@@ -8,15 +16,25 @@ port = 11112
 # Maximum PDU size in bytes (0 = use default)
 max_pdu_length = 4194304
 max_associations = 200
-
-[frontend]
-mode = "both"
-#mode = "dicom_web"
-#mode = "dimse"
+# Private/vendor storage SOP Class UIDs to accept on top of the built-in set.
+#extra_sop_classes = ["1.2.826.0.1.3680043.2.1234.5.1"]
+# Accept any abstract syntax a peer proposes, listed or not. Services the
+# gateway does not implement are then refused per request (status 0122H, or an
+# A-ABORT for DIMSE-N) instead of at negotiation.
+#accept_unknown_sop_classes = false
+# Parallel C-STORE associations a C-MOVE opens to its destination. Extra ones
+# open only while instances queue up. A move destination may override it with
+# max_associations.
+#cmove_associations = 5
+# DIMSE services to switch off, e.g. to act like a PACS without C-GET:
+# "c_echo", "c_find", "c_get", "c_move", "c_store". All are on by default.
+#disabled_services = ["c_get"]
 
 [frontend.dicomweb]
 bind_addr = "0.0.0.0:5136"
 path = "/dicomweb"
+# DICOMweb services to switch off: "qido", "wado", "stow", "send_rs".
+#disabled_services = ["stow"]
 
 [backend]
 mode = "archive"
@@ -24,6 +42,8 @@ mode = "archive"
 [dicomweb]
 # Base URL of the DICOMWeb server (no trailing slash)
 base_url = "http://localhost:58301/dicomweb/v1"
+# Services the gateway does not use toward this server: "qido", "wado", "stow".
+#disabled_services = ["qido"]
 
 [archive]
 dir = "./dicom-archive"
@@ -35,6 +55,15 @@ accept_any_aet = false
 # Change-log entries to keep; 0 is unbounded. A client offline longer than this
 # window is told to do a full refresh rather than trust its cursor.
 #changes_retain = 100000
+# Archive browser: a page on its own port that searches the archive by patient
+# name or ID (QIDO-RS), shows patient → study → series → instance, and sends
+# the selected entry to a typed target — AET@host:port by C-STORE, or a
+# DICOMweb service root http(s)://host:port/path by STOW-RS.
+# A TEST FEATURE: there is no login and no TLS. Anyone who can reach the
+# address can read every study and send it anywhere the gateway can reach, so
+# keep it on loopback.
+#browser = false
+#browser_bind_addr = "127.0.0.1:8090"
 
 [[archive.allowed_callers]]
 #aet = "MODALITY1"
@@ -48,6 +77,8 @@ accept_any_aet = false
 # ae_title = "WORKSTATION"
 # host = "192.168.1.20"
 # port = 11112
+# Parallel C-STORE associations (default: [frontend.scp] cmove_associations):
+# max_associations = 1
 # Optional DICOM-TLS (presence of tls_server_name enables TLS):
 # tls_server_name = "workstation.example.org"
 # tls_ca_cert    = "/etc/dicom-gateway/ca.pem"

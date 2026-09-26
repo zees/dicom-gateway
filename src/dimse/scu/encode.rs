@@ -114,6 +114,24 @@ pub fn encode_us(value: u16) -> Vec<u8> {
 /// (`CommandDataSetType` (0000,0800) ≠ 0x0101).
 ///
 /// Returns `(status_code, has_dataset)`.
+/// Number of Failed Sub-operations (0000,1022) of a C-GET / C-MOVE response;
+/// 0 when the element is absent.
+pub fn parse_failed_suboperations(cmd_bytes: &[u8]) -> std::io::Result<u16> {
+    let mut cursor = Cursor::new(cmd_bytes);
+    let mut failed = 0;
+    while (cursor.position() as usize) < cmd_bytes.len() {
+        let group  = read_u16_le(&mut cursor)?;
+        let elem   = read_u16_le(&mut cursor)?;
+        let length = read_u32_le(&mut cursor)? as usize;
+        let mut value = vec![0u8; length];
+        cursor.read_exact(&mut value)?;
+        if (group, elem) == (0x0000, 0x1022) && value.len() >= 2 {
+            failed = u16::from_le_bytes([value[0], value[1]]);
+        }
+    }
+    Ok(failed)
+}
+
 pub fn parse_command_response(cmd_bytes: &[u8]) -> std::io::Result<(u16, bool)> {
     let mut cursor = Cursor::new(cmd_bytes);
     let mut status: u16 = 0xFFFF;
@@ -234,11 +252,17 @@ pub fn parse_command_field(cmd_bytes: &[u8]) -> std::io::Result<u16> {
 
 /// Parse a C-STORE-RQ command and extract
 /// `(sop_class_uid, sop_instance_uid, message_id)`.
-pub fn parse_c_store_rq_command(cmd_bytes: &[u8]) -> std::io::Result<(String, String, u16)> {
+pub fn parse_c_store_rq_command(
+    cmd_bytes: &[u8],
+) -> std::io::Result<(String, String, u16, Option<u16>)> {
     let mut cursor = Cursor::new(cmd_bytes);
     let mut sop_class    = String::new();
     let mut sop_instance = String::new();
     let mut message_id   = 0u16;
+    // Move Originator Message ID (0000,1031): type 3, so a PACS delivering
+    // C-MOVE sub-operations may leave it out. It is what tells the sub-operation
+    // of one move from another's on a shared listener.
+    let mut move_originator_id = None;
     while (cursor.position() as usize) < cmd_bytes.len() {
         let group  = read_u16_le(&mut cursor)?;
         let elem   = read_u16_le(&mut cursor)?;
@@ -253,6 +277,9 @@ pub fn parse_c_store_rq_command(cmd_bytes: &[u8]) -> std::io::Result<(String, St
             (0x0000, 0x0110) if value.len() >= 2 => {
                 message_id = u16::from_le_bytes([value[0], value[1]]);
             }
+            (0x0000, 0x1031) if value.len() >= 2 => {
+                move_originator_id = Some(u16::from_le_bytes([value[0], value[1]]));
+            }
             (0x0000, 0x1000) => {
                 sop_instance = String::from_utf8_lossy(&value)
                     .trim_end_matches('\0').trim().to_string();
@@ -260,7 +287,7 @@ pub fn parse_c_store_rq_command(cmd_bytes: &[u8]) -> std::io::Result<(String, St
             _ => {}
         }
     }
-    Ok((sop_class, sop_instance, message_id))
+    Ok((sop_class, sop_instance, message_id, move_originator_id))
 }
 
 // ─── Internal byte-reading helpers ───────────────────────────────────────────
@@ -426,10 +453,11 @@ mod tests {
         let sop_class    = "1.2.840.10008.5.1.4.1.1.2";
         let sop_instance = "1.2.3.4.5.6.7";
         let bytes = build_c_store_rq(sop_class, sop_instance, 3, None);
-        let (cls, inst, msg) = parse_c_store_rq_command(&bytes).unwrap();
+        let (cls, inst, msg, originator) = parse_c_store_rq_command(&bytes).unwrap();
         assert_eq!(cls, sop_class);
         assert_eq!(inst, sop_instance);
         assert_eq!(msg, 3);
+        assert_eq!(originator, None, "no Move Originator Message ID on a plain C-STORE-RQ");
     }
 
     #[test]
@@ -438,6 +466,9 @@ mod tests {
         // (0000,1030) MoveOriginatorAET in little-endian encoding
         let tag_bytes = [0x00u8, 0x00, 0x30, 0x10];
         assert!(bytes.windows(4).any(|w| w == tag_bytes));
+        // (0000,1031) is what a shared C-MOVE listener routes by.
+        let (.., originator) = parse_c_store_rq_command(&bytes).unwrap();
+        assert_eq!(originator, Some(99));
     }
 
     #[test]

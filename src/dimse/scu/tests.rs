@@ -1,8 +1,14 @@
-use std::net::TcpListener;
+use std::io::Read;
+use std::net::{TcpListener, TcpStream};
+use std::time::Duration;
 
 use dicom_ul::{
     association::server::ServerAssociationOptions,
-    pdu::{PDataValue, PDataValueType, Pdu},
+    pdu::{
+        writer::write_pdu, AssociationRJ, AssociationRJResult,
+        AssociationRJServiceProviderPresentationReason, AssociationRJServiceUserReason,
+        AssociationRJSource, PDataValue, PDataValueType, Pdu,
+    },
 };
 
 use crate::config::{DimseClientConfig, RetrieveMethod};
@@ -16,12 +22,14 @@ use super::cfind::{execute_cfind, find_study_root_pc};
 use super::cget::{execute_cget, find_study_root_get_pc};
 use super::client::{
     establish_association, establish_association_cget, establish_association_cstore,
-    establish_association_echo, STUDY_ROOT_FIND, STUDY_ROOT_GET,
+    establish_association_echo, EXPLICIT_VR_LE, IMPLICIT_VR_LE, STUDY_ROOT_FIND, STUDY_ROOT_GET,
 };
+use super::contexts::StorageContexts;
 use super::cstore::{execute_cstore, find_pc_for_abstract_syntax};
 use super::echo::execute_cecho;
 
 const CT_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.2";
+const RT_DOSE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.481.2";
 
 fn mock_cfg(port: u16) -> DimseClientConfig {
     DimseClientConfig {
@@ -31,6 +39,9 @@ fn mock_cfg(port: u16) -> DimseClientConfig {
         called_ae_title: "TEST-SCP".to_string(),
         max_connections: 1,
         acquire_timeout_secs: 300,
+        max_pdu_length: 262_144,
+        parallel_retrieve_threshold: 0,
+        retrieve_associations: 4,
         use_tls: Some(false),
         tls_server_name: None,
         tls_ca_cert: None,
@@ -40,6 +51,8 @@ fn mock_cfg(port: u16) -> DimseClientConfig {
         retrieve_method: RetrieveMethod::CGet,
         move_aet: None,
         move_port: None,
+        extra_sop_classes: Vec::new(),
+        disabled_services: Vec::new(),
     }
 }
 
@@ -100,6 +113,93 @@ fn cecho_succeeds() {
     execute_cecho(&mut assoc, 1).expect("C-ECHO");
     assoc.release().expect("release");
     scp.join().expect("SCP panic");
+}
+
+// ── Association rejection ────────────────────────────────────────────────────
+
+/// Answer a connection with A-ASSOCIATE-RJ, as an SCP at its limit does.
+fn reject(mut stream: TcpStream, result: AssociationRJResult, source: AssociationRJSource) {
+    let mut rq = [0u8; 16384];
+    let _ = stream.read(&mut rq); // the A-ASSOCIATE-RQ
+    write_pdu(&mut stream, &Pdu::AssociationRJ(AssociationRJ { result, source })).expect("A-ASSOCIATE-RJ");
+}
+
+fn limit_exceeded() -> AssociationRJSource {
+    AssociationRJSource::ServiceProviderPresentation(
+        AssociationRJServiceProviderPresentationReason::LocalLimitExceeded,
+    )
+}
+
+#[test]
+fn association_rejected_at_the_limit_is_retried_until_accepted() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let scp = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (stream, _) = listener.accept().unwrap();
+            reject(stream, AssociationRJResult::Transient, limit_exceeded());
+        }
+        let (stream, _) = listener.accept().unwrap();
+        let mut assoc = ServerAssociationOptions::new()
+            .accept_called_ae_title()
+            .ae_title("TEST-SCP")
+            .with_abstract_syntax(STUDY_ROOT_FIND)
+            .establish(stream)
+            .expect("SCP establish");
+        let _ = assoc.receive(); // ReleaseRQ
+        let _ = assoc.send(&Pdu::ReleaseRP);
+    });
+
+    let assoc = establish_association(&mock_cfg(addr.port()), None)
+        .expect("accepted on the third attempt");
+    let _ = assoc.release();
+    scp.join().expect("SCP panic");
+}
+
+#[test]
+fn a_peer_that_hangs_up_is_not_reported_as_a_tls_mismatch() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let scp = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut rq = [0u8; 16384];
+        let _ = stream.read(&mut rq); // the A-ASSOCIATE-RQ, then close without answering
+    });
+
+    let err = match establish_association(&mock_cfg(addr.port()), None) {
+        Ok(_) => panic!("no association without an answer"),
+        Err(e) => e,
+    };
+    scp.join().expect("SCP panic");
+    assert!(!err.to_string().contains("TLS not enabled"), "{err}");
+}
+
+#[test]
+fn permanent_rejection_is_not_retried() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let scp = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        reject(
+            stream,
+            AssociationRJResult::Permanent,
+            AssociationRJSource::ServiceUser(AssociationRJServiceUserReason::NoReasonGiven),
+        );
+        listener
+    });
+
+    assert!(establish_association(&mock_cfg(addr.port()), None).is_err());
+    let listener = scp.join().expect("SCP panic");
+    // A retry would already be knocking after the first 10 ms pause.
+    std::thread::sleep(Duration::from_millis(100));
+    listener.set_nonblocking(true).unwrap();
+    assert!(
+        matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "a permanent rejection must not be retried"
+    );
 }
 
 // ── C-FIND ───────────────────────────────────────────────────────────────────
@@ -235,11 +335,129 @@ fn cget_receives_cstore_sub_operations() {
         let _ = assoc.send(&Pdu::ReleaseRP);
     });
 
-    let mut assoc = establish_association_cget(&mock_cfg(addr.port()), None).expect("SCU cget assoc");
+    let mut assoc = establish_association_cget(&mock_cfg(addr.port()), &StorageContexts::built_in(), None).expect("SCU cget assoc");
     let pc_id = find_study_root_get_pc(&assoc).expect("C-GET PC");
     let results = execute_cget(&mut assoc, pc_id, 1, vec![]).expect("C-GET");
     assert_eq!(results.len(), 2);
     let _ = assoc.release(); // SCP may close first
+    scp.join().expect("SCP panic");
+}
+
+/// Instances of classes beyond the common image types — key objects, raw
+/// data, registrations — need a context too, or the PACS cannot send them.
+#[test]
+fn cget_association_offers_every_storage_class_the_gateway_accepts() {
+    const KO: &str = "1.2.840.10008.5.1.4.1.1.88.59";
+    const RAW: &str = "1.2.840.10008.5.1.4.1.1.66";
+    const REG: &str = "1.2.840.10008.5.1.4.1.1.66.1";
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let scp = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut assoc = ServerAssociationOptions::new()
+            .accept_called_ae_title()
+            .ae_title("TEST-SCP")
+            .with_abstract_syntax(STUDY_ROOT_GET)
+            .with_abstract_syntax(KO)
+            .with_abstract_syntax(RAW)
+            .with_abstract_syntax(REG)
+            .establish(stream)
+            .expect("SCP establish");
+        let _ = assoc.receive(); // ReleaseRQ
+        let _ = assoc.send(&Pdu::ReleaseRP);
+    });
+
+    let assoc = establish_association_cget(&mock_cfg(addr.port()), &StorageContexts::built_in(), None).expect("SCU cget assoc");
+    for class in [KO, RAW, REG] {
+        assert!(
+            assoc.presentation_contexts().iter().any(|pc| pc.abstract_syntax == class),
+            "no context for {class}"
+        );
+    }
+    let _ = assoc.release();
+    scp.join().expect("SCP panic");
+}
+
+/// A PACS that finishes with a warning reports how many sub-operations it
+/// failed; the C-GET hands that count back instead of swallowing it.
+#[test]
+fn cget_returns_the_sub_operations_the_pacs_failed() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let scp = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut assoc = ServerAssociationOptions::new()
+            .accept_called_ae_title()
+            .ae_title("TEST-SCP")
+            .with_abstract_syntax(STUDY_ROOT_GET)
+            .with_abstract_syntax(CT_STORAGE)
+            .establish(stream)
+            .expect("SCP establish");
+        let ctxs = assoc.presentation_contexts().to_vec();
+        let get_pc = ctxs.iter().find(|pc| pc.abstract_syntax == STUDY_ROOT_GET).unwrap().id;
+        let ct_pc = ctxs.iter().find(|pc| pc.abstract_syntax == CT_STORAGE).unwrap().id;
+        let _ = assoc.receive().expect("C-GET-RQ cmd");
+        let _ = assoc.receive().expect("C-GET-RQ identifier");
+        assoc.send(&cmd_pdu(ct_pc, build_cstore_rq_command(CT_STORAGE, 10, "1.2.3.0"))).unwrap();
+        assoc.send(&data_pdu(ct_pc, vec![0u8; 4])).unwrap();
+        let _ = assoc.receive().expect("C-STORE-RSP");
+        // One sent, two failed at the PACS.
+        let rsp = build_cget_rsp_command(STUDY_ROOT_GET, 1, 0xB000, 0, 1, 2, 0);
+        assoc.send(&cmd_pdu(get_pc, rsp)).expect("C-GET-RSP");
+        let _ = assoc.receive(); // ReleaseRQ
+        let _ = assoc.send(&Pdu::ReleaseRP);
+    });
+
+    let mut assoc = establish_association_cget(&mock_cfg(addr.port()), &StorageContexts::built_in(), None).expect("SCU cget assoc");
+    let pc_id = find_study_root_get_pc(&assoc).expect("C-GET PC");
+    let mut received = 0;
+    let failed = super::cget::execute_cget_with(&mut assoc, pc_id, 1, vec![], &mut |_| {
+        received += 1;
+        true
+    })
+    .expect("C-GET")
+    .failed;
+    assert_eq!((received, failed), (1, 2));
+    let _ = assoc.release();
+    scp.join().expect("SCP panic");
+}
+
+/// An SCP that supports both syntaxes takes the first one offered, so the
+/// offer decides what arrives: RT objects Implicit VR LE (nothing to
+/// transcode, and no Explicit VR length limit to trip over), images Explicit.
+#[test]
+fn cget_association_negotiates_rt_implicit_and_images_explicit() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let scp = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut assoc = ServerAssociationOptions::new()
+            .accept_called_ae_title()
+            .ae_title("TEST-SCP")
+            .with_abstract_syntax(STUDY_ROOT_GET)
+            .with_abstract_syntax(CT_STORAGE)
+            .with_abstract_syntax(RT_DOSE_STORAGE)
+            .with_transfer_syntax(EXPLICIT_VR_LE)
+            .with_transfer_syntax(IMPLICIT_VR_LE)
+            .establish(stream)
+            .expect("SCP establish");
+        let _ = assoc.receive(); // ReleaseRQ
+        let _ = assoc.send(&Pdu::ReleaseRP);
+    });
+
+    let assoc = establish_association_cget(&mock_cfg(addr.port()), &StorageContexts::built_in(), None).expect("SCU cget assoc");
+    let negotiated = |sop_class: &str| {
+        assoc.presentation_contexts()
+            .iter()
+            .find(|pc| pc.abstract_syntax == sop_class)
+            .map(|pc| pc.transfer_syntax.clone())
+    };
+    assert_eq!(negotiated(RT_DOSE_STORAGE).as_deref(), Some(IMPLICIT_VR_LE));
+    assert_eq!(negotiated(CT_STORAGE).as_deref(), Some(EXPLICIT_VR_LE));
+    let _ = assoc.release();
     scp.join().expect("SCP panic");
 }
 
@@ -313,7 +531,7 @@ fn cget_mixed_pdv_pdata_produces_correct_data() {
         let _ = assoc.send(&Pdu::ReleaseRP);
     });
 
-    let mut assoc = establish_association_cget(&mock_cfg(addr.port()), None).expect("SCU cget assoc");
+    let mut assoc = establish_association_cget(&mock_cfg(addr.port()), &StorageContexts::built_in(), None).expect("SCU cget assoc");
     let pc_id = find_study_root_get_pc(&assoc).expect("C-GET PC");
     let results = execute_cget(&mut assoc, pc_id, 1, vec![]).expect("C-GET");
     assert_eq!(results.len(), 1, "Expected 1 instance");
@@ -372,4 +590,139 @@ fn cstore_succeeds() {
         .expect("C-STORE");
     assoc.release().expect("release");
     scp.join().expect("SCP panic");
+}
+
+// ── C-GET final status ───────────────────────────────────────────────────────
+
+/// Serve one C-GET that ends with `status` and `failed`, optionally followed
+/// by an identifier naming the failed instance; returns the SCU's outcome.
+/// The release afterwards only succeeds if the identifier was read.
+fn cget_final_status(status: u16, failed: u16, with_identifier: bool) -> super::cget::CGetOutcome {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let scp = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut assoc = ServerAssociationOptions::new()
+            .accept_called_ae_title()
+            .ae_title("TEST-SCP")
+            .with_abstract_syntax(STUDY_ROOT_GET)
+            .with_abstract_syntax(CT_STORAGE)
+            .establish(stream)
+            .expect("SCP establish");
+        let get_pc = assoc.presentation_contexts().iter()
+            .find(|pc| pc.abstract_syntax == STUDY_ROOT_GET).unwrap().id;
+        let _ = assoc.receive().expect("C-GET-RQ cmd");
+        let _ = assoc.receive().expect("C-GET-RQ identifier");
+        let mut rsp = build_cget_rsp_command(STUDY_ROOT_GET, 1, status, 0, 0, failed, 0);
+        if with_identifier {
+            // CommandDataSetType (0000,0800): 0101H → 0000H, a dataset follows.
+            let marker = [0x00, 0x00, 0x00, 0x08, 0x02, 0x00, 0x00, 0x00, 0x01, 0x01];
+            let at = rsp.windows(marker.len()).position(|w| w == marker).expect("CommandDataSetType");
+            rsp[at + 8] = 0x00;
+            rsp[at + 9] = 0x00;
+        }
+        assoc.send(&cmd_pdu(get_pc, rsp)).expect("C-GET-RSP");
+        if with_identifier {
+            let identifier = super::encode::encode_identifier_dataset(&[
+                (0x0008, 0x0058, super::encode::encode_uid("1.2.3.4.5")),
+            ]);
+            assoc.send(&data_pdu(get_pc, identifier)).expect("identifier");
+        }
+        match assoc.receive() {
+            Ok(Pdu::ReleaseRQ) => { let _ = assoc.send(&Pdu::ReleaseRP); }
+            other => panic!("expected A-RELEASE-RQ, got {other:?}"),
+        }
+    });
+
+    let mut assoc = establish_association_cget(&mock_cfg(addr.port()), &StorageContexts::built_in(), None)
+        .expect("SCU cget assoc");
+    let pc_id = find_study_root_get_pc(&assoc).expect("C-GET PC");
+    let outcome = super::cget::execute_cget_with(&mut assoc, pc_id, 1, vec![], &mut |_| true)
+        .expect("a failure status is an outcome, not an error");
+    assoc.release().expect("release: nothing left unread");
+    scp.join().expect("SCP panic");
+    outcome
+}
+
+#[test]
+fn the_failed_count_is_read_from_every_final_status() {
+    for status in [0xB000, 0xA702, 0xC000] {
+        for with_identifier in [false, true] {
+            let outcome = cget_final_status(status, 3, with_identifier);
+            assert_eq!((outcome.status, outcome.failed, outcome.received), (status, 3, 0),
+                       "status {status:04X}, identifier {with_identifier}");
+            assert_eq!(outcome.completed(), status == 0xB000);
+        }
+    }
+}
+
+#[test]
+fn cget_contexts_never_exceed_the_association_limit() {
+    let mut contexts = StorageContexts::built_in();
+    for i in 0..100 {
+        contexts.add_class(&format!("1.2.826.0.1.3680043.2.1234.9.{i}"));
+    }
+    assert_eq!(contexts.total(), super::contexts::MAX_PRESENTATION_CONTEXTS);
+    assert!(!contexts.left_out().is_empty());
+}
+
+// ── Maximum PDU length ───────────────────────────────────────────────────────
+
+/// Accept one association as a promiscuous SCP and report the maximum PDU
+/// length the requestor asked to receive.
+fn accepted_max_pdu(listener: TcpListener) -> u32 {
+    let (stream, _) = listener.accept().expect("accept");
+    let mut opts = ServerAssociationOptions::new()
+        .ae_title("TEST-SCP")
+        .accept_any()
+        .promiscuous(true);
+    for syntax in [
+        VERIFICATION_SOP_CLASS,
+        STUDY_ROOT_FIND,
+        STUDY_ROOT_GET,
+        super::client::STUDY_ROOT_MOVE,
+        CT_STORAGE,
+    ] {
+        opts = opts.with_abstract_syntax(syntax);
+    }
+    let assoc = opts.establish(stream).expect("SCP establish");
+    let max_pdu = assoc.requestor_max_pdu_length();
+    drop(assoc);
+    max_pdu
+}
+
+/// Every association the backend opens asks for `dimse_client.max_pdu_length`.
+///
+/// On a C-GET the *requestor's* maximum is what bounds the C-STORE PDUs the
+/// PACS sends back, so leaving it at dicom-ul's 32762 cost a round trip per
+/// fragment of every instance — eight times what the gateway's own SCP accepts.
+#[test]
+fn every_outbound_association_asks_for_the_configured_max_pdu() {
+    type Open = Box<dyn Fn(&DimseClientConfig) -> Result<dicom_ul::ClientAssociation<TcpStream>, crate::error::GatewayError>>;
+    let pairs = vec![(CT_STORAGE.to_string(), IMPLICIT_VR_LE.to_string())];
+    let openers: Vec<(&str, Open)> = vec![
+        ("C-ECHO", Box::new(|cfg| establish_association_echo(cfg, None))),
+        ("C-FIND", Box::new(|cfg| establish_association(cfg, None))),
+        ("C-GET", Box::new(|cfg| {
+            let mut storage = StorageContexts::new(1);
+            storage.add_class(CT_STORAGE);
+            establish_association_cget(cfg, &storage, None)
+        })),
+        ("C-MOVE", Box::new(|cfg| super::client::establish_association_cmove(cfg, None))),
+        ("C-STORE", Box::new(move |cfg| establish_association_cstore(cfg, &pairs, None))),
+    ];
+
+    for (name, open) in openers {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let scp = std::thread::spawn(move || accepted_max_pdu(listener));
+
+        let mut cfg = mock_cfg(port);
+        cfg.max_pdu_length = 131_072;
+        let assoc = open(&cfg).unwrap_or_else(|e| panic!("{name} association: {e}"));
+        assert_eq!(assoc.requestor_max_pdu_length(), 131_072, "{name}: what the SCU asked for");
+        let _ = assoc.abort();
+        assert_eq!(scp.join().expect("SCP panic"), 131_072, "{name}: what the PACS was told");
+    }
 }

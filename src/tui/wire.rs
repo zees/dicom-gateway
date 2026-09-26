@@ -22,12 +22,12 @@ use std::{
 };
 
 use dicom_gateway::snapshot::{
-    ConfigDto, LogLevelDto, LogLineDto, ScpAssocDto, ScpOpDto, Snapshot, TlsCertDto, TransferDto,
+    ClosedScpAssocDto, ConfigDto, LogLevelDto, LogLineDto, ScpAssocDto, ScpOpDto, Snapshot, TlsCertDto, TransferDto,
     TransferProtocolDto,
 };
 
 use super::state::{
-    FrontendTlsCertInfo, GatewayConfig, GatewayState, LogLevel, LogLine, ScpAssocEntry, ScpOp,
+    prune_closed, FrontendTlsCertInfo, GatewayConfig, GatewayState, LogLevel, LogLine, ScpAssocEntry, ScpOp,
     TransferEntry, TransferProtocol,
 };
 
@@ -172,6 +172,8 @@ pub fn config_to_dto(c: &GatewayConfig) -> ConfigDto {
         dicomweb_backend: c.dicomweb_backend.clone(),
         archive: c.archive.clone(),
         auth_enabled: c.auth_enabled,
+        sop_classes_learned: c.sop_classes_learned,
+        sop_classes_negotiation: c.sop_classes_negotiation,
     }
 }
 
@@ -190,6 +192,8 @@ pub fn config_from_dto(d: &ConfigDto) -> GatewayConfig {
         dicomweb_backend: d.dicomweb_backend.clone(),
         archive: d.archive.clone(),
         auth_enabled: d.auth_enabled,
+        sop_classes_learned: d.sop_classes_learned,
+        sop_classes_negotiation: d.sop_classes_negotiation,
     }
 }
 
@@ -229,8 +233,12 @@ pub fn capture(state: &GatewayState, since_log_seq: u64, since_xfer_seq: u64) ->
         (lines, highest)
     };
 
-    let take_transfers = |q: &std::sync::Mutex<std::collections::VecDeque<TransferEntry>>| {
-        let guard = q.lock().unwrap_or_else(|e| e.into_inner());
+    // Both queues share one sequence and one cursor, so they are read under
+    // both locks: with either one read alone, the other could gain a newer
+    // entry in between and move the cursor past an older one not yet seen.
+    let incoming_q = state.incoming.lock().unwrap_or_else(|e| e.into_inner());
+    let outgoing_q = state.outgoing.lock().unwrap_or_else(|e| e.into_inner());
+    let take_transfers = |guard: &std::collections::VecDeque<TransferEntry>| {
         let highest = guard.iter().map(|e| e.seq).max().unwrap_or(0);
         let entries: Vec<TransferDto> = guard
             .iter()
@@ -240,11 +248,13 @@ pub fn capture(state: &GatewayState, since_log_seq: u64, since_xfer_seq: u64) ->
         (entries, highest)
     };
 
-    let (incoming, in_seq) = take_transfers(&state.incoming);
-    let (outgoing, out_seq) = take_transfers(&state.outgoing);
+    let (incoming, in_seq) = take_transfers(&incoming_q);
+    let (outgoing, out_seq) = take_transfers(&outgoing_q);
+    drop((incoming_q, outgoing_q));
 
     Snapshot {
         scp_assocs,
+        closed_scp_assocs: Vec::new(),
         http_active: state.http_active.load(Ordering::Relaxed),
         scu_active: state.scu_active.load(Ordering::Relaxed),
         dw_backend_active: state.dw_backend_active.load(Ordering::Relaxed),
@@ -255,6 +265,26 @@ pub fn capture(state: &GatewayState, since_log_seq: u64, since_xfer_seq: u64) ->
         log_seq,
         xfer_seq: in_seq.max(out_seq),
     }
+}
+
+/// Recently closed inbound associations, newest first. Kept out of
+/// [`capture`] so the once-a-second observe poll does not carry them.
+pub fn closed_scp_assocs(state: &GatewayState) -> Vec<ClosedScpAssocDto> {
+    let now = Instant::now();
+    let mut guard = state.closed_scp_assocs.lock().unwrap_or_else(|e| e.into_inner());
+    prune_closed(&mut guard, now);
+    guard
+        .iter()
+        .rev()
+        .map(|c| ClosedScpAssocDto {
+            id: c.id,
+            peer_addr: c.peer_addr.clone(),
+            peer_aet: c.peer_aet.clone(),
+            op: op_to_dto(&c.last_op),
+            duration_ms: c.duration.as_millis() as u64,
+            closed_ago_ms: now.saturating_duration_since(c.closed).as_millis() as u64,
+        })
+        .collect()
 }
 
 /// Merge a snapshot into a client-side state so the existing renderer can draw it.
@@ -269,6 +299,9 @@ pub fn apply(snapshot: &Snapshot, state: &GatewayState) {
             peer_addr: a.peer_addr.clone(),
             peer_aet: a.peer_aet.clone(),
             op: op_from_dto(a.op),
+            last_op: op_from_dto(a.op),
+            ops: 0,
+            details: None,
             // Re-anchor against the client's own monotonic clock; the rendered
             // age stays correct across the process boundary.
             started: now
@@ -296,16 +329,19 @@ pub fn apply(snapshot: &Snapshot, state: &GatewayState) {
     }
 
     for entry in &snapshot.incoming {
-        state.push_incoming(transfer_from_dto(entry));
+        state.push_incoming_with_seq(transfer_from_dto(entry));
     }
     for entry in &snapshot.outgoing {
-        state.push_outgoing(transfer_from_dto(entry));
+        state.push_outgoing_with_seq(transfer_from_dto(entry));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+
+    use crate::tui::state::CLOSED_ASSOC_RETENTION;
 
     fn empty_cfg() -> GatewayConfig {
         GatewayConfig {
@@ -315,6 +351,8 @@ mod tests {
             dicomweb_frontend_path: Some("/dicomweb".into()),
             fhir_frontend_path: None,
             fhir_remote_endpoint: None,
+            sop_classes_learned: false,
+            sop_classes_negotiation: false,
             dimse_tls: false,
             dicomweb_tls: false,
             frontend_tls_cert: None,
@@ -374,6 +412,57 @@ mod tests {
         assert_eq!(snap.log_seq, 3);
     }
 
+    /// A client following the cursors sees every transfer and log line, however
+    /// the threads recording them interleave with its snapshots.
+    #[test]
+    fn a_cursor_never_passes_an_entry_recorded_concurrently() {
+        const THREADS: usize = 8;
+        const EACH: usize = 20;
+
+        let src = Arc::new(GatewayState::new(empty_cfg()));
+        let entry = |incoming: bool| TransferEntry {
+            seq: 0,
+            sop_instance_uid: "1.2.3".into(),
+            study_instance_uid: String::new(),
+            series_instance_uid: String::new(),
+            sop_class_uid: String::new(),
+            peer_aet: String::new(),
+            peer_addr: String::new(),
+            incoming,
+            protocol: TransferProtocol::Dimse,
+            time: SystemTime::now(),
+        };
+        let writers: Vec<_> = (0..THREADS)
+            .map(|t| {
+                let src = Arc::clone(&src);
+                std::thread::spawn(move || {
+                    for _ in 0..EACH {
+                        if t % 2 == 0 { src.push_incoming(entry(true)) } else { src.push_outgoing(entry(false)) }
+                        src.push_log(LogLevel::Info, String::new());
+                    }
+                })
+            })
+            .collect();
+
+        let (mut xfer_seq, mut log_seq, mut transfers, mut logs) = (0, 0, 0, 0);
+        let mut poll = || {
+            let snap = capture(&src, log_seq, xfer_seq);
+            transfers += snap.incoming.len() + snap.outgoing.len();
+            logs += snap.logs.len();
+            (xfer_seq, log_seq) = (snap.xfer_seq, snap.log_seq);
+        };
+        while writers.iter().any(|w| !w.is_finished()) {
+            poll();
+        }
+        for w in writers {
+            w.join().unwrap();
+        }
+        poll();
+
+        assert_eq!(transfers, THREADS * EACH, "every transfer reaches the client");
+        assert_eq!(logs, THREADS * EACH, "every log line reaches the client");
+    }
+
     #[test]
     fn association_age_survives_the_process_boundary() {
         let src = GatewayState::new(empty_cfg());
@@ -384,6 +473,9 @@ mod tests {
                 peer_addr: "10.0.0.9:104".into(),
                 peer_aet: "PACS".into(),
                 op: ScpOp::CFind,
+                last_op: ScpOp::CFind,
+                ops: 1,
+                details: None,
                 started: Instant::now() - Duration::from_secs(30),
             });
         }
@@ -398,6 +490,28 @@ mod tests {
         let age = Instant::now().saturating_duration_since(g[0].started);
         assert!(age >= Duration::from_secs(30), "age was {age:?}");
         assert_eq!(g[0].peer_aet, "PACS");
+    }
+
+    #[test]
+    fn closed_associations_stay_listed_until_retention_ends() {
+        let state = GatewayState::new(empty_cfg());
+        {
+            let guard = state.register_scp_assoc("10.0.0.9:104".into());
+            guard.set_aet("PACS");
+            guard.set_op(ScpOp::CFind);
+            guard.set_op(ScpOp::Idle);
+        }
+
+        assert!(state.scp_assocs.lock().unwrap().is_empty());
+        let closed = closed_scp_assocs(&state);
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].peer_aet, "PACS");
+        assert!(matches!(closed[0].op, ScpOpDto::CFind));
+
+        state.closed_scp_assocs.lock().unwrap()[0].closed =
+            Instant::now() - CLOSED_ASSOC_RETENTION - Duration::from_secs(1);
+        assert!(closed_scp_assocs(&state).is_empty());
+        assert!(capture(&state, 0, 0).closed_scp_assocs.is_empty());
     }
 
     #[test]

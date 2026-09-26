@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use axum::{
     extract::{Extension, Query, State},
     http::StatusCode,
-    response::{Html, IntoResponse, Response},
+    response::{Html, IntoResponse, Redirect, Response},
     Form, Json,
 };
 use serde::{Deserialize, Serialize};
@@ -36,9 +36,27 @@ use super::server::{AdminState, ApiError};
 
 // ── The form ──────────────────────────────────────────────────────────────────
 
+/// What the redirect after a save carries back into the page.
+///
+/// All of it rides in the URL rather than in the response to the post, so that
+/// the page the operator is left on is a get they can reload. See `saved_url`.
+#[derive(Debug, Default, Deserialize)]
+pub struct ConfigView {
+    /// The run that wrote the file, when this get is the redirect after a save.
+    ///
+    /// Its presence is what marks the page as one waiting for a restart; its
+    /// value is what the page watches `/health` for a change from.
+    #[serde(default)]
+    saved: Option<String>,
+    /// The tab the save was made from, so the page comes back where it was.
+    #[serde(default)]
+    tab: Option<String>,
+}
+
 /// Load the file and render it.
 pub async fn get_config(
     State(state): State<AdminState>,
+    Query(view): Query<ConfigView>,
     session: Option<Extension<SessionInfo>>,
 ) -> Response {
     let path = &state.opts.config_path;
@@ -59,16 +77,35 @@ pub async fn get_config(
         }
     };
 
+    // The banner the save itself used to write.
+    let saved = view.saved.is_some().then(|| Banner {
+        kind: "ok",
+        text: "Saved. The instance is restarting — this page waits for it and \
+               reconnects on its own."
+            .to_string(),
+    });
+
+    // The draft is rendered from a file that was parsed, not validated, so
+    // that an unstartable configuration can be repaired here. Which means this
+    // page is the one place that has to say it is unstartable — first in the
+    // list, because nothing else on it matters until that is fixed.
+    let mut page_warnings = Vec::new();
+    if let Err(e) = crate::config::load(path) {
+        page_warnings.push(format!("The saved configuration will not start: {e:#}"));
+    }
+    page_warnings.extend(warnings(&draft));
+
     let (csrf, user) = identity(&state, session.as_deref());
     Html(config_page::render(
         &draft,
         &path.display().to_string(),
+        state.opts.name.as_deref(),
         &csrf,
         &user,
         !state.opts.allow_config_write,
-        None,
-        &warnings(&draft),
-        None,
+        saved.as_ref(),
+        &page_warnings,
+        view.tab.as_deref(),
     ))
     .into_response()
 }
@@ -124,6 +161,7 @@ pub async fn post_config(
         return Html(config_page::render(
             &draft,
             &path_text,
+            state.opts.name.as_deref(),
             &csrf,
             &user,
             false,
@@ -141,6 +179,7 @@ pub async fn post_config(
         return Html(config_page::render(
             &draft,
             &path_text,
+            state.opts.name.as_deref(),
             &csrf,
             &user,
             false,
@@ -157,27 +196,30 @@ pub async fn post_config(
     match draft.write(&path) {
         Ok(()) => {
             info!(user = %user, path = %path_text, "Configuration written from the admin UI");
-            Html(config_page::render(
-                &draft,
-                &path_text,
-                &csrf,
-                &user,
-                false,
-                Some(&Banner {
-                    kind: "ok",
-                    text: "Saved. The instance is restarting; sign in again once it is back."
-                        .to_string(),
-                }),
-                &warnings(&draft),
-                fields.get("tab").map(String::as_str),
-            ))
-            .into_response()
+            // Post/Redirect/Get. Answering the save with a page would leave the
+            // browser standing on the result of a post, and the reload the
+            // operator presses while waiting for the restart would replay it —
+            // rewriting the file and restarting the instance a second time. A
+            // 303 makes that page a plain get, which a reload can only repeat.
+            Redirect::to(&saved_url(fields.get("tab").map(String::as_str), &state.run))
+                .into_response()
         }
         Err(e) => {
             warn!(user = %user, error = %format!("{e:#}"), "Configuration write failed");
             refuse(&state, &csrf, &user, &format!("Save failed: {e:#}"))
         }
     }
+}
+
+/// Where a successful save sends the browser: a get that renders the same page,
+/// with the tab to open and the run that is about to be replaced.
+fn saved_url(tab: Option<&str>, run: &str) -> String {
+    let mut query = form_urlencoded::Serializer::new(String::new());
+    query.append_pair("saved", run);
+    if let Some(tab) = tab.filter(|tab| !tab.is_empty()) {
+        query.append_pair("tab", tab);
+    }
+    format!("/config?{}", query.finish())
 }
 
 /// Whether the submitted form carries this session's CSRF token.
@@ -209,6 +251,21 @@ fn apply_action(action: &str, draft: &mut ConfigDraft, user: &str) -> Option<Ban
             {
                 let removed = draft.auth.clients.remove(row);
                 info!(user = %user, client = %removed.ae_title, "JWT client removed in the editor");
+            }
+            None
+        }
+
+        "add-move-dest" => {
+            draft.move_destinations.push(Default::default());
+            None
+        }
+
+        "remove-move-dest" => {
+            if let Some(row) = row
+                && row < draft.move_destinations.len()
+            {
+                let removed = draft.move_destinations.remove(row);
+                info!(user = %user, destination = %removed.ae_title, "C-MOVE destination removed in the editor");
             }
             None
         }
@@ -270,6 +327,7 @@ fn refuse(state: &AdminState, csrf: &str, user: &str, message: &str) -> Response
         Html(config_page::render(
             &draft,
             &path.display().to_string(),
+            state.opts.name.as_deref(),
             csrf,
             user,
             !state.opts.allow_config_write,
@@ -282,7 +340,7 @@ fn refuse(state: &AdminState, csrf: &str, user: &str, message: &str) -> Response
 }
 
 fn warnings(draft: &ConfigDraft) -> Vec<String> {
-    validate::frontend_tls_warnings(&validate::FrontendTlsDraft {
+    let mut warnings = validate::frontend_tls_warnings(&validate::FrontendTlsDraft {
         dimse_active: draft.frontend.mode == 0 || draft.frontend.mode == 2,
         dicomweb_active: draft.frontend.mode == 1 || draft.frontend.mode == 2,
         tls_dimse_enabled: draft.frontend.tls_dimse_enabled,
@@ -292,7 +350,9 @@ fn warnings(draft: &ConfigDraft) -> Vec<String> {
         tls_client_ca: draft.frontend.tls_client_ca.clone(),
         client_auth_dimse: client_auth(draft.frontend.tls_client_auth_dimse),
         client_auth_dicomweb: client_auth(draft.frontend.tls_client_auth_dicomweb),
-    })
+    });
+    warnings.extend(validate::service_warnings(draft));
+    warnings
 }
 
 fn client_auth(index: usize) -> dicom_gateway::config::FrontendClientAuthMode {
@@ -522,5 +582,24 @@ mod tests {
         // The traversal itself is stopped by canonicalising before this check;
         // what is left cannot climb out by prefix alone.
         assert!(!is_within(Path::new("/srv/gateway-other"), &roots));
+    }
+
+    #[test]
+    fn a_save_redirects_to_a_reloadable_url() {
+        // The run that wrote the file travels with it: the page waits for
+        // `/health` to stop naming it.
+        assert_eq!(saved_url(None, "abc123"), "/config?saved=abc123");
+        assert_eq!(saved_url(Some(""), "abc123"), "/config?saved=abc123");
+        assert_eq!(
+            saved_url(Some("backend.archive"), "abc123"),
+            "/config?saved=abc123&tab=backend.archive"
+        );
+    }
+
+    #[test]
+    fn a_tab_name_cannot_escape_the_query() {
+        // The tab comes back from the form, so it reaches the URL as a value
+        // rather than as more query of its own.
+        assert_eq!(saved_url(Some("a&b=c"), "r"), "/config?saved=r&tab=a%26b%3Dc");
     }
 }

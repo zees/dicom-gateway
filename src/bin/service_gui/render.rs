@@ -188,132 +188,135 @@ fn instance_row(ui: &mut egui::Ui, inst: &super::model::Instance, intents: &mut 
         let name = egui::RichText::new(&inst.name).strong();
         let name = if broken { name.weak() } else { name };
         ui.label(name);
-
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let busy = inst.busy.is_some();
-
-            if ui
-                .add_enabled(!broken, egui::Button::new("Edit"))
-                .on_hover_text("Open this configuration in dicom-gateway-config")
-                .clicked()
-            {
-                intents.push(Intent::EditConfig(inst.name.clone()));
-            }
-
-            if ui
-                .button("📄 Log")
-                .on_hover_text("Open the newest log file in the built-in viewer")
-                .clicked()
-            {
-                intents.push(Intent::OpenLog(inst.name.clone()));
-            }
-
-            // Gated on the admin listener rather than the observe one, and a
-            // refusal is spelled out here rather than left in the instance's
-            // log — which is not where someone wondering "why is there no web
-            // UI" thinks to look.
-            let web_blocked = match (inst.admin.as_ref(), inst.is_reachable()) {
-                (None, _) => Some(
-                    "This instance has no browser UI: set [admin] enabled = true \
-                     in its configuration."
-                        .to_string(),
-                ),
-                (Some(link), _) if link.refusal.is_some() => link.refusal.clone(),
-                (Some(_), false) => {
-                    Some("Nothing is listening: start the instance first.".to_string())
-                }
-                (Some(_), true) => None,
-            };
-            let web = ui.add_enabled(
-                web_blocked.is_none(),
-                egui::Button::new("Web UI"),
-            );
-            let web = match (&web_blocked, inst.admin.as_ref()) {
-                (Some(reason), _) => web.on_disabled_hover_text(reason),
-                (None, Some(link)) => {
-                    web.on_hover_text(format!("Open {} in the browser", link.url))
-                }
-                (None, None) => web,
-            };
-            if web.clicked() {
-                intents.push(Intent::OpenWebUi(inst.name.clone()));
-            }
-
-            // Gated on the observe endpoint answering, not on service state:
-            // a hand-started instance is attachable and a service with
-            // `[observe] enabled = false` is not.
-            let observe = ui
-                .add_enabled(inst.is_reachable(), egui::Button::new("🖵 Observe"))
-                .on_hover_text("Attach the terminal UI to this running instance");
-            let observe = if inst.is_reachable() {
-                observe
-            } else {
-                observe.on_disabled_hover_text(if inst.is_running() {
-                    "Running, but its observe endpoint is not answering — \
-                     check [observe] enabled in this configuration."
-                } else {
-                    "Nothing is listening: start the instance first."
-                })
-            };
-            if observe.clicked() {
-                intents.push(Intent::Observe(inst.name.clone()));
-            }
-
-            if inst.is_installed() {
-                if ui
-                    .add_enabled(!busy, egui::Button::new("🗑 Uninstall"))
-                    .clicked()
-                {
-                    intents.push(Intent::Action(inst.name.clone(), Verb::Uninstall));
-                }
-                if inst.is_running() {
-                    if ui
-                        .add_enabled(!busy, egui::Button::new("⟳ Restart"))
-                        .on_hover_text("Stop and start again — picks up config changes")
-                        .clicked()
-                    {
-                        intents.push(Intent::Action(inst.name.clone(), Verb::Restart));
-                    }
-                    if ui.add_enabled(!busy, egui::Button::new("⏹ Stop")).clicked() {
-                        intents.push(Intent::Action(inst.name.clone(), Verb::Stop));
-                    }
-                } else if ui.add_enabled(!busy, egui::Button::new("▶ Start")).clicked() {
-                    intents.push(Intent::Action(inst.name.clone(), Verb::Start));
-                }
-            } else if ui
-                .add_enabled(!busy && !broken, egui::Button::new("Install"))
-                .on_hover_text("Install, enable at boot and start")
-                .clicked()
-            {
-                intents.push(Intent::Action(inst.name.clone(), Verb::Install));
-            }
-
-            // Scope is fixed while installed: changing it means uninstall then
-            // reinstall, which the operator should ask for explicitly.  A
-            // platform with only one scope has nothing to choose, so the row
-            // drops the control rather than showing one that cannot move.
-            if service::SCOPES.len() > 1 {
-                let mut scope = inst.scope;
-                ui.add_enabled_ui(!inst.is_installed(), |ui| {
-                    egui::ComboBox::from_id_salt(format!("scope-{}", inst.name))
-                        .selected_text(scope.as_str())
-                        .width(70.0)
-                        .show_ui(ui, |ui| {
-                            for option in service::SCOPES {
-                                ui.selectable_value(&mut scope, *option, option.as_str());
-                            }
-                        });
-                })
-                .response
-                .on_disabled_hover_text("Uninstall first to change scope");
-                if scope != inst.scope {
-                    intents.push(Intent::SetScope(inst.name.clone(), scope));
-                }
-            }
-        });
     });
 
-    // Second line: what this instance is, and what it is doing.
+    // Actions, left-aligned under the name so they stay put as the window
+    // resizes and as buttons come and go with the instance's state.
+    ui.horizontal_wrapped(|ui| {
+        ui.add_space(20.0);
+        let busy = inst.busy.is_some();
+
+        // Scope is fixed while installed: changing it means uninstall then
+        // reinstall, which the operator should ask for explicitly.  A
+        // platform with only one scope has nothing to choose, so the row
+        // drops the control rather than showing one that cannot move.
+        if service::SCOPES.len() > 1 {
+            let mut scope = inst.scope;
+            ui.add_enabled_ui(!inst.is_installed(), |ui| {
+                egui::ComboBox::from_id_salt(format!("scope-{}", inst.name))
+                    .selected_text(scope.as_str())
+                    .width(70.0)
+                    .show_ui(ui, |ui| {
+                        for option in service::SCOPES {
+                            ui.selectable_value(&mut scope, *option, option.as_str());
+                        }
+                    });
+            })
+            .response
+            .on_disabled_hover_text("Uninstall first to change scope");
+            if scope != inst.scope {
+                intents.push(Intent::SetScope(inst.name.clone(), scope));
+            }
+        }
+
+        if inst.is_installed() {
+            if inst.is_running() {
+                if ui.add_enabled(!busy, egui::Button::new("⏹ Stop")).clicked() {
+                    intents.push(Intent::Action(inst.name.clone(), Verb::Stop));
+                }
+                if ui
+                    .add_enabled(!busy, egui::Button::new("⟳ Restart"))
+                    .on_hover_text("Stop and start again — picks up config changes")
+                    .clicked()
+                {
+                    intents.push(Intent::Action(inst.name.clone(), Verb::Restart));
+                }
+            } else if ui.add_enabled(!busy, egui::Button::new("▶ Start")).clicked() {
+                intents.push(Intent::Action(inst.name.clone(), Verb::Start));
+            }
+            if ui
+                .add_enabled(!busy, egui::Button::new("🗑 Uninstall"))
+                .clicked()
+            {
+                intents.push(Intent::Action(inst.name.clone(), Verb::Uninstall));
+            }
+        } else if ui
+            .add_enabled(!busy && !broken, egui::Button::new("Install"))
+            .on_hover_text("Install, enable at boot and start")
+            .clicked()
+        {
+            intents.push(Intent::Action(inst.name.clone(), Verb::Install));
+        }
+
+        // Gated on the observe endpoint answering, not on service state:
+        // a hand-started instance is attachable and a service with
+        // `[observe] enabled = false` is not.
+        let observe = ui
+            .add_enabled(inst.is_reachable(), egui::Button::new("🖵 Observe"))
+            .on_hover_text("Attach the terminal UI to this running instance");
+        let observe = if inst.is_reachable() {
+            observe
+        } else {
+            observe.on_disabled_hover_text(if inst.is_running() {
+                "Running, but its observe endpoint is not answering — \
+                 check [observe] enabled in this configuration."
+            } else {
+                "Nothing is listening: start the instance first."
+            })
+        };
+        if observe.clicked() {
+            intents.push(Intent::Observe(inst.name.clone()));
+        }
+
+        // Gated on the admin listener rather than the observe one, and a
+        // refusal is spelled out here rather than left in the instance's
+        // log — which is not where someone wondering "why is there no web
+        // UI" thinks to look.
+        let web_blocked = match (inst.admin.as_ref(), inst.is_reachable()) {
+            (None, _) => Some(
+                "This instance has no browser UI: set [admin] enabled = true \
+                 in its configuration."
+                    .to_string(),
+            ),
+            (Some(link), _) if link.refusal.is_some() => link.refusal.clone(),
+            (Some(_), false) => {
+                Some("Nothing is listening: start the instance first.".to_string())
+            }
+            (Some(_), true) => None,
+        };
+        let web = ui.add_enabled(
+            web_blocked.is_none(),
+            egui::Button::new("Web UI"),
+        );
+        let web = match (&web_blocked, inst.admin.as_ref()) {
+            (Some(reason), _) => web.on_disabled_hover_text(reason),
+            (None, Some(link)) => {
+                web.on_hover_text(format!("Open {} in the browser", link.url))
+            }
+            (None, None) => web,
+        };
+        if web.clicked() {
+            intents.push(Intent::OpenWebUi(inst.name.clone()));
+        }
+
+        if ui
+            .button("📄 Log")
+            .on_hover_text("Open the newest log file in the built-in viewer")
+            .clicked()
+        {
+            intents.push(Intent::OpenLog(inst.name.clone()));
+        }
+
+        if ui
+            .add_enabled(!broken, egui::Button::new("Edit"))
+            .on_hover_text("Open this configuration in dicom-gateway-config")
+            .clicked()
+        {
+            intents.push(Intent::EditConfig(inst.name.clone()));
+        }
+    });
+
+    // What this instance is. Live counters are left to the web UI.
     ui.horizontal(|ui| {
         ui.add_space(20.0);
 
@@ -340,7 +343,21 @@ fn instance_row(ui: &mut egui::Ui, inst: &super::model::Instance, intents: &mut 
             }
         }
 
-        ui.label(egui::RichText::new("·").weak());
+        if let Some(live) = &inst.live {
+            ui.label(egui::RichText::new("·").weak());
+            ui.label(
+                egui::RichText::new(format!("pid {}", live.pid))
+                    .weak()
+                    .monospace(),
+            )
+            .on_hover_text(format!("version {}", live.version));
+        }
+    });
+
+    // What it is doing.
+    ui.horizontal(|ui| {
+        ui.add_space(20.0);
+
         ui.label(
             egui::RichText::new(match inst.busy {
                 Some(verb) => format!("{verb}…"),
@@ -372,24 +389,6 @@ fn instance_row(ui: &mut egui::Ui, inst: &super::model::Instance, intents: &mut 
             {
                 intents.push(Intent::ToggleAutostart(inst.name.clone(), enabled));
             }
-        }
-
-        // Live counters straight off the observe endpoint — the thing a log
-        // file cannot tell you.
-        if let Some(live) = &inst.live {
-            ui.label(egui::RichText::new("·").weak());
-            ui.label(
-                egui::RichText::new(format!(
-                    "pid {} · {} assoc · {} http · {} archive",
-                    live.pid, live.scp_assocs, live.http_active, live.archive_active
-                ))
-                .weak()
-                .monospace(),
-            )
-            .on_hover_text(format!(
-                "version {} · SCU {} · DICOMweb backend {}",
-                live.version, live.scu_active, live.dw_backend_active
-            ));
         }
     });
 

@@ -30,8 +30,8 @@ use anyhow::{Context, Result};
 use toml_edit::{value, Array, DocumentMut, Item, Table};
 
 use crate::config::{
-    self, BackendMode, Config, FhirMode, FrontendClientAuthMode, FrontendMode,
-    FrontendTlsVersionMode, RetrieveMethod,
+    self, BackendMode, Config, DicomWebService, DimseService, FhirMode, FrontendClientAuthMode,
+    FrontendMode, FrontendTlsVersionMode, RetrieveMethod,
 };
 
 use super::{
@@ -51,6 +51,12 @@ pub struct ScpEdit {
     /// Empty string = key absent, i.e. derive a quarter of `max_assoc`; `0` disables the cap.
     pub max_assoc_per_peer: String,
     pub idle_timeout_secs: String,
+    /// One UID per line (commas and spaces also separate); empty = key absent.
+    pub extra_sop_classes: String,
+    pub accept_unknown_sop_classes: bool,
+    /// Parallel C-STORE associations per C-MOVE (`cmove_associations`).
+    pub cmove_associations: String,
+    pub services: ServiceSwitches,
 }
 
 #[derive(Default)]
@@ -70,6 +76,8 @@ pub struct FrontendEdit {
     pub tls_client_ca: String,
     pub tls_client_auth_dimse: usize, // index into FRONTEND_CLIENT_AUTH_MODES
     pub tls_client_auth_dicomweb: usize,
+    /// Services of the DICOMweb listener (`[frontend.dicomweb]`).
+    pub services: ServiceSwitches,
 }
 
 #[derive(Default)]
@@ -113,6 +121,7 @@ pub struct DicomWebBackendEdit {
     pub parallel_retrieve_threshold: String,
     pub max_parallel_connections: String,
     pub acquire_timeout_secs: String,
+    pub services: ServiceSwitches,
 }
 
 #[derive(Default)]
@@ -124,6 +133,9 @@ pub struct ArchiveEdit {
     pub changes: bool,
     /// Entry count; empty or unparseable falls back to the default on save.
     pub changes_retain: String,
+    /// Serve the archive browser on its own listener.
+    pub browser: bool,
+    pub browser_bind_addr: String,
 }
 
 #[derive(Default, Clone)]
@@ -140,6 +152,13 @@ pub struct DimseClientEdit {
     pub called_aet: String,
     pub max_connections: String,
     pub acquire_timeout_secs: String,
+    /// Largest PDU accepted on an association the gateway opens, in bytes.
+    pub max_pdu: String,
+    /// Instances in a scope from which a retrieve is split over several C-GET
+    /// associations; `0` keeps one.
+    pub parallel_retrieve_threshold: String,
+    /// C-GET associations one split retrieve may use.
+    pub retrieve_associations: String,
     pub retrieve_method: usize, // 0=c_get 1=c_move
     pub move_aet: String,
     pub move_port: String,
@@ -150,6 +169,9 @@ pub struct DimseClientEdit {
     pub tls_client_key: String,
     /// Fallback token for clients that cannot authenticate themselves. Empty = none.
     pub auth_token: String,
+    /// One UID per line, as for [`ScpEdit::extra_sop_classes`].
+    pub extra_sop_classes: String,
+    pub services: ServiceSwitches,
 }
 
 #[derive(Default, Clone)]
@@ -161,6 +183,8 @@ pub struct MoveDestEdit {
     pub tls_ca_cert: String,
     pub tls_client_cert: String,
     pub tls_client_key: String,
+    /// Parallel C-STORE associations; empty = key absent, i.e. `cmove_associations`.
+    pub max_associations: String,
 }
 
 /// The browser administration UI.
@@ -178,6 +202,48 @@ pub struct AdminEdit {
     /// back, but whether there are any decides whether the listener starts, so
     /// an editor needs it to warn accurately.
     pub accounts: usize,
+    /// `allow_network_without_login`. Read-only like `accounts`, and for the
+    /// same reason: it decides whether the listener starts. A save leaves the
+    /// key in the file untouched.
+    pub allow_network_without_login: bool,
+    /// `allow_network_without_tls`. Read-only, as above.
+    pub allow_network_without_tls: bool,
+}
+
+/// Which services of one DIMSE or DICOMweb interface are switched on.
+///
+/// Held as the file's `disabled_services` list, by identifier, like
+/// [`PerformanceEdit`]: every service is on unless named.
+#[derive(Default)]
+pub struct ServiceSwitches {
+    pub disabled: Vec<String>,
+}
+
+impl ServiceSwitches {
+    fn of<T: Copy>(disabled: &[T], id: fn(T) -> &'static str) -> Self {
+        Self { disabled: disabled.iter().map(|s| id(*s).to_string()).collect() }
+    }
+
+    pub fn is_enabled(&self, id: &str) -> bool {
+        !self.disabled.iter().any(|d| d.trim() == id)
+    }
+
+    pub fn set_enabled(&mut self, id: &str, enabled: bool) {
+        if enabled {
+            self.disabled.retain(|d| d.trim() != id);
+        } else if self.is_enabled(id) {
+            self.disabled.push(id.to_string());
+        }
+    }
+
+    /// Write `disabled_services`, or remove the key while everything is on.
+    fn write(&self, table: &mut Table) {
+        if self.disabled.is_empty() {
+            table.remove("disabled_services");
+        } else {
+            set_value(table, "disabled_services", Array::from_iter(self.disabled.iter().map(|d| d.trim())));
+        }
+    }
 }
 
 /// Which operation kinds the admin UI's Performance tab records.
@@ -246,6 +312,19 @@ pub const LOG_LEVELS: &[&str] = &["trace", "debug", "info", "warn", "error"];
 /// every key on every save would therefore strip an operator's annotations the
 /// first time they pressed Save — which is the opposite of why writes go
 /// through `toml_edit` at all.
+/// Write a UID list typed as free text, or remove the key when it holds none.
+fn set_uid_list(table: &mut Table, key: &str, text: &str) {
+    let uids: Vec<&str> = text
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|s| !s.is_empty())
+        .collect();
+    if uids.is_empty() {
+        table.remove(key);
+    } else {
+        set_value(table, key, Array::from_iter(uids));
+    }
+}
+
 fn set_value(table: &mut Table, key: &str, v: impl Into<toml_edit::Value>) {
     let decor = table
         .get(key)
@@ -265,6 +344,8 @@ fn set_value(table: &mut Table, key: &str, v: impl Into<toml_edit::Value>) {
 /// Everything an editor holds about one configuration file.
 #[derive(Default)]
 pub struct ConfigDraft {
+    /// Top-level `name`; blank writes no key.
+    pub name: String,
     pub scp: ScpEdit,
     pub frontend: FrontendEdit,
     pub fhir: FhirEdit,
@@ -296,11 +377,15 @@ impl ConfigDraft {
                 allow_delete: true,
                 changes: true,
                 changes_retain: "100000".to_string(),
+                browser_bind_addr: config::default_browser_bind_addr(),
                 ..Default::default()
             },
             dimse_client: DimseClientEdit {
                 max_connections: "10".into(),
                 acquire_timeout_secs: "300".into(),
+                max_pdu: "262144".into(),
+                parallel_retrieve_threshold: "50".into(),
+                retrieve_associations: "4".into(),
                 ..Default::default()
             },
             log: LogEdit { level: 2, ..Default::default() },
@@ -316,8 +401,13 @@ impl ConfigDraft {
     }
 
     /// Read a configuration file into a draft.
+    ///
+    /// Parsed but not validated: the file an operator most needs to open in an
+    /// editor is the one the gateway refuses to start with, so a refusal must
+    /// not stand between them and the field that caused it.
+    /// [`Self::check`] is what keeps a bad value from being written back.
     pub fn read(path: &Path) -> Result<Self> {
-        let cfg = config::load(path)?;
+        let cfg = config::parse_file(path)?;
         let mut draft = Self::new();
         draft.from_config(&cfg);
         Ok(draft)
@@ -325,6 +415,8 @@ impl ConfigDraft {
 
     /// Fill this draft from a loaded configuration.
     pub fn from_config(&mut self, cfg: &Config) {
+        self.name = cfg.name.clone().unwrap_or_default();
+
         // SCP (nested under frontend)
         self.scp.ae_title = cfg.frontend.scp.ae_title.clone();
         self.scp.host = cfg.frontend.scp.host.clone();
@@ -334,6 +426,10 @@ impl ConfigDraft {
         self.scp.max_assoc_per_peer = cfg.frontend.scp.max_associations_per_peer
             .map(|n| n.to_string()).unwrap_or_default();
         self.scp.idle_timeout_secs = cfg.frontend.scp.idle_timeout_secs.to_string();
+        self.scp.extra_sop_classes = cfg.frontend.scp.extra_sop_classes.join("\n");
+        self.scp.accept_unknown_sop_classes = cfg.frontend.scp.accept_unknown_sop_classes;
+        self.scp.cmove_associations = cfg.frontend.scp.cmove_associations.to_string();
+        self.scp.services = ServiceSwitches::of(&cfg.frontend.scp.disabled_services, DimseService::id);
 
         // Frontend
         self.frontend.mode = match cfg.frontend.mode {
@@ -350,6 +446,9 @@ impl ConfigDraft {
             .unwrap_or_else(|| "100".to_string());
         self.frontend.max_concurrent_requests_per_client = cfg.frontend.dicomweb
             .as_ref().and_then(|c| c.max_concurrent_requests_per_client.map(|n| n.to_string()))
+            .unwrap_or_default();
+        self.frontend.services = cfg.frontend.dicomweb.as_ref()
+            .map(|c| ServiceSwitches::of(&c.disabled_services, DicomWebService::id))
             .unwrap_or_default();
         self.frontend.tls_version_mode = match cfg.frontend.tls_version_mode {
             FrontendTlsVersionMode::Tls13 => 0,
@@ -481,6 +580,9 @@ impl ConfigDraft {
             .as_ref()
             .map(|c| c.acquire_timeout_secs.to_string())
             .unwrap_or_else(|| "300".to_string());
+        self.dw_backend.services = cfg.dicomweb.as_ref()
+            .map(|c| ServiceSwitches::of(&c.disabled_services, DicomWebService::id))
+            .unwrap_or_default();
 
         // Archive backend
         if let Some(arc) = &cfg.archive {
@@ -489,6 +591,8 @@ impl ConfigDraft {
             self.archive.allow_delete = arc.allow_delete;
             self.archive.changes = arc.changes;
             self.archive.changes_retain = arc.changes_retain.to_string();
+            self.archive.browser = arc.browser;
+            self.archive.browser_bind_addr = arc.browser_bind_addr.clone();
             self.archive.allowed_callers = arc.allowed_callers.iter().map(|c| AllowedCallerEdit {
                 ip: c.ip.clone().unwrap_or_default(),
                 aet: c.aet.clone().unwrap_or_default(),
@@ -503,6 +607,10 @@ impl ConfigDraft {
             self.dimse_client.called_aet = dc.called_ae_title.clone();
             self.dimse_client.max_connections = dc.max_connections.to_string();
             self.dimse_client.acquire_timeout_secs = dc.acquire_timeout_secs.to_string();
+            self.dimse_client.max_pdu = dc.max_pdu_length.to_string();
+            self.dimse_client.parallel_retrieve_threshold =
+                dc.parallel_retrieve_threshold.to_string();
+            self.dimse_client.retrieve_associations = dc.retrieve_associations.to_string();
             self.dimse_client.retrieve_method = match dc.retrieve_method {
                 RetrieveMethod::CGet => 0,
                 RetrieveMethod::CMove => 1,
@@ -515,6 +623,8 @@ impl ConfigDraft {
             self.dimse_client.tls_client_cert = dc.tls_client_cert.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
             self.dimse_client.tls_client_key = dc.tls_client_key.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
             self.dimse_client.auth_token = dc.auth_token.clone().unwrap_or_default();
+            self.dimse_client.extra_sop_classes = dc.extra_sop_classes.join("\n");
+            self.dimse_client.services = ServiceSwitches::of(&dc.disabled_services, DimseService::id);
         }
 
         // Move destinations
@@ -526,6 +636,7 @@ impl ConfigDraft {
             tls_ca_cert: m.tls_ca_cert.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
             tls_client_cert: m.tls_client_cert.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
             tls_client_key: m.tls_client_key.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
+            max_associations: m.max_associations.map(|n| n.to_string()).unwrap_or_default(),
         }).collect();
 
         // Log
@@ -541,6 +652,8 @@ impl ConfigDraft {
             .as_ref().map(|p| p.display().to_string()).unwrap_or_default();
         self.admin.accounts = cfg.admin.users
             .iter().filter(|u| !u.password_hash.trim().is_empty()).count();
+        self.admin.allow_network_without_login = cfg.admin.allow_network_without_login;
+        self.admin.allow_network_without_tls = cfg.admin.allow_network_without_tls;
 
         // Performance recording
         self.performance.exclude = cfg.performance.exclude.clone();
@@ -570,6 +683,13 @@ impl ConfigDraft {
         // Remove legacy top-level [scp] if present
         doc.remove("scp");
 
+        // Top-level keys render ahead of every table, which is where TOML
+        // needs `name` to be for it not to land in the table above it.
+        match self.name.trim() {
+            "" => { doc.remove("name"); }
+            name => set_value(doc.as_table_mut(), "name", name),
+        }
+
         // [frontend]
         {
             let fe = doc["frontend"].or_insert(Item::Table(Table::new()));
@@ -592,6 +712,17 @@ impl ConfigDraft {
                 if let Ok(p) = self.scp.idle_timeout_secs.trim().parse::<i64>() {
                     set_value(st, "idle_timeout_secs", p);
                 }
+                set_uid_list(st, "extra_sop_classes", &self.scp.extra_sop_classes);
+                // Omitted when off, so existing configs stay untouched.
+                if self.scp.accept_unknown_sop_classes {
+                    set_value(st, "accept_unknown_sop_classes", true);
+                } else {
+                    st.remove("accept_unknown_sop_classes");
+                }
+                if let Ok(n) = self.scp.cmove_associations.trim().parse::<i64>() {
+                    set_value(st, "cmove_associations", n);
+                }
+                self.scp.services.write(st);
             }
 
             let has_dw = self.frontend.mode == 1 || self.frontend.mode == 2;
@@ -612,6 +743,7 @@ impl ConfigDraft {
                     "max_concurrent_requests_per_client",
                     &self.frontend.max_concurrent_requests_per_client,
                 );
+                self.frontend.services.write(dt);
             } else {
                 t.remove("dicomweb");
             }
@@ -687,6 +819,7 @@ impl ConfigDraft {
                     t.remove("max_parallel_connections");
                     t.remove("acquire_timeout_secs");
                 }
+                self.dw_backend.services.write(t);
             }
             _ => { doc.remove("dicomweb"); }
         }
@@ -702,6 +835,8 @@ impl ConfigDraft {
                 set_value(t, "changes", self.archive.changes);
                 t["changes_retain"] =
                     value(self.archive.changes_retain.trim().parse::<i64>().unwrap_or(100_000));
+                set_value(t, "browser", self.archive.browser);
+                set_value(t, "browser_bind_addr", self.archive.browser_bind_addr.trim());
                 // allowed_callers
                 if self.archive.allowed_callers.is_empty() {
                     t.remove("allowed_callers");
@@ -741,6 +876,15 @@ impl ConfigDraft {
                 if let Ok(s) = self.dimse_client.acquire_timeout_secs.trim().parse::<i64>() {
                     set_value(t, "acquire_timeout_secs", s);
                 }
+                if let Ok(p) = self.dimse_client.max_pdu.trim().parse::<i64>() {
+                    set_value(t, "max_pdu_length", p);
+                }
+                if let Ok(n) = self.dimse_client.parallel_retrieve_threshold.trim().parse::<i64>() {
+                    set_value(t, "parallel_retrieve_threshold", n);
+                }
+                if let Ok(n) = self.dimse_client.retrieve_associations.trim().parse::<i64>() {
+                    set_value(t, "retrieve_associations", n);
+                }
                 set_value(t, "retrieve_method", RETRIEVE_METHODS[self.dimse_client.retrieve_method]);
                 set_value(t, "use_tls", self.dimse_client.use_tls);
                 set_optional_str(t, "move_aet", &self.dimse_client.move_aet);
@@ -766,6 +910,8 @@ impl ConfigDraft {
                     t.remove("tls_client_key");
                 }
                 set_optional_str(t, "auth_token", &self.dimse_client.auth_token);
+                set_uid_list(t, "extra_sop_classes", &self.dimse_client.extra_sop_classes);
+                self.dimse_client.services.write(t);
             }
             _ => { doc.remove("dimse_client"); }
         }
@@ -784,6 +930,7 @@ impl ConfigDraft {
                 set_optional_str(&mut t, "tls_ca_cert", &dest.tls_ca_cert);
                 set_optional_str(&mut t, "tls_client_cert", &dest.tls_client_cert);
                 set_optional_str(&mut t, "tls_client_key", &dest.tls_client_key);
+                set_optional_int(&mut t, "max_associations", &dest.max_associations);
                 arr.push(t);
             }
             doc["move_destinations"] = Item::ArrayOfTables(arr);
@@ -1033,6 +1180,55 @@ note = "keep me"
         assert_eq!(draft.backend.mode, 0, "archive");
         assert!(draft.archive.accept_any_aet);
         assert_eq!(draft.log.level, 2, "info");
+        assert_eq!(draft.name, "");
+    }
+
+    #[test]
+    fn the_name_is_written_ahead_of_every_table_and_removed_when_blank() {
+        let mut draft = draft_of(SAMPLE);
+        draft.name = "  Department gateway ".into();
+        let text = written(&mut draft, SAMPLE);
+        let name = text.find("name = \"Department gateway\"").expect("name written");
+        assert!(name < text.find('[').unwrap(), "name must precede the first table:\n{text}");
+        assert_eq!(draft_of(&text).name, "Department gateway");
+
+        let mut draft = draft_of(&text);
+        draft.name.clear();
+        let text = written(&mut draft, &text);
+        assert!(!text.contains("Department gateway"), "{text}");
+    }
+
+    /// The save an operator makes after clearing the field by accident. It has
+    /// to fail here, not at the restart that follows it.
+    #[test]
+    fn an_empty_bind_address_is_refused_before_it_reaches_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, SAMPLE).unwrap();
+
+        let mut draft = ConfigDraft::read(&path).expect("sample parses");
+        draft.frontend.bind_addr = String::new();
+        let err = draft.write_checked(&path).unwrap_err().to_string();
+        assert!(err.contains("bind_addr is empty"), "{err}");
+
+        // And the file is untouched: a refused save is not a half-save.
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), SAMPLE);
+    }
+
+    /// The other half of refusing the save: whatever did reach the file —
+    /// hand-edited, or written by an older build — still has to open, or there
+    /// is nowhere left to repair it from.
+    #[test]
+    fn a_config_the_gateway_refuses_still_opens_in_the_editor() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, SAMPLE.replace(r#"bind_addr = "0.0.0.0:8080""#, r#"bind_addr = """#))
+            .unwrap();
+
+        assert!(config::load(&path).is_err(), "the gateway must refuse this file");
+        let draft = ConfigDraft::read(&path).expect("the editor must still open it");
+        assert_eq!(draft.frontend.bind_addr, "");
+        assert_eq!(draft.scp.ae_title, "DEPT-GW", "the rest of the file is intact");
     }
 
     #[test]
@@ -1238,6 +1434,67 @@ note = "keep me"
         draft.scp.max_assoc_per_peer = "4".to_string();
         let out = written(&mut draft, SAMPLE);
         assert!(out.contains("max_associations_per_peer = 4"), "{out}");
+    }
+
+    #[test]
+    fn extra_sop_classes_are_written_as_a_list_and_read_back_one_per_line() {
+        let mut draft = draft_of(SAMPLE);
+        draft.scp.extra_sop_classes = "1.2.3.4\n\n 1.2.3.5, 1.2.3.6 ".to_string();
+        draft.scp.accept_unknown_sop_classes = true;
+        let out = written(&mut draft, SAMPLE);
+        assert!(out.contains(r#"extra_sop_classes = ["1.2.3.4", "1.2.3.5", "1.2.3.6"]"#), "{out}");
+        assert!(out.contains("accept_unknown_sop_classes = true"), "{out}");
+
+        let reread = draft_of(&out);
+        assert_eq!(reread.scp.extra_sop_classes, "1.2.3.4\n1.2.3.5\n1.2.3.6");
+        assert!(reread.scp.accept_unknown_sop_classes);
+
+        draft.scp.extra_sop_classes = " \n".to_string();
+        draft.scp.accept_unknown_sop_classes = false;
+        let out = written(&mut draft, &out);
+        assert!(!out.contains("extra_sop_classes"), "{out}");
+        assert!(!out.contains("accept_unknown_sop_classes"), "{out}");
+    }
+
+    #[test]
+    fn cmove_associations_round_trip_and_a_blank_override_writes_no_key() {
+        let mut draft = draft_of(SAMPLE);
+        assert_eq!(draft.scp.cmove_associations, "5");
+        draft.scp.cmove_associations = "3".to_string();
+        draft.move_destinations = vec![
+            MoveDestEdit { ae_title: "WS".into(), host: "h".into(), port: "104".into(),
+                           max_associations: "8".into(), ..Default::default() },
+            MoveDestEdit { ae_title: "OTHER".into(), host: "h".into(), port: "105".into(),
+                           ..Default::default() },
+        ];
+        let out = written(&mut draft, SAMPLE);
+        assert!(out.contains("cmove_associations = 3"), "{out}");
+        assert_eq!(out.matches("max_associations = 8").count(), 1, "{out}");
+
+        let reread = draft_of(&out);
+        assert_eq!(reread.scp.cmove_associations, "3");
+        assert_eq!(reread.move_destinations[0].max_associations, "8");
+        assert_eq!(reread.move_destinations[1].max_associations, "");
+    }
+
+    #[test]
+    fn disabled_services_round_trip_and_all_on_writes_no_key() {
+        let mut draft = draft_of(SAMPLE);
+        assert!(draft.scp.services.is_enabled("c_get"));
+        draft.scp.services.set_enabled("c_get", false);
+        draft.frontend.services.set_enabled("stow", false);
+        let out = written(&mut draft, SAMPLE);
+        assert!(out.contains(r#"disabled_services = ["c_get"]"#), "{out}");
+        assert!(out.contains(r#"disabled_services = ["stow"]"#), "{out}");
+
+        let mut reread = draft_of(&out);
+        assert!(!reread.scp.services.is_enabled("c_get"));
+        assert!(!reread.frontend.services.is_enabled("stow"));
+
+        reread.scp.services.set_enabled("c_get", true);
+        reread.frontend.services.set_enabled("stow", true);
+        let out = written(&mut reread, &out);
+        assert!(!out.contains("disabled_services"), "{out}");
     }
 
     /// Enabling authentication without a key mints one — and the draft has to

@@ -12,16 +12,20 @@
  */
 //! DICOMWeb backend: forward to a DICOMWeb server via QIDO-RS / WADO-RS / STOW-RS.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::{anyhow, Result};
 use dicom_core::Tag;
 use dicom_object::InMemDicomObject;
+use futures_util::future::{BoxFuture, FutureExt, Shared};
 use tokio::sync::mpsc;
 use tracing::warn;
 
-use crate::config::DicomWebConfig;
+use crate::config::{DicomWebConfig, DicomWebService};
+use crate::error::GatewayError;
 use crate::limits::{FairPool, PoolError};
+use crate::perf::{self, BackendRequest, RequestKind};
 use crate::dicomweb::client::{
     echo::echo_dicomweb, qido::QidoClient, stow::StowClient, wado::WadoClient,
 };
@@ -29,7 +33,7 @@ use crate::dimse::scp::mapping::{
     cfind_to_qido_include_fields, cfind_to_qido_params, qido_match_to_cfind_dataset,
 };
 
-use super::{FindQuery, InstanceData, InstanceId};
+use super::{FindQuery, InstanceData, InstanceId, ScopeInventory};
 
 const STUDY_UID_TAG: Tag = Tag(0x0020, 0x000D);
 const SERIES_UID_TAG: Tag = Tag(0x0020, 0x000E);
@@ -65,6 +69,63 @@ async fn qido_instances_for(
     qido.query_instances(&filters, &[], token).await
 }
 
+/// One instance-level QIDO-RS answer, shareable between callers.
+type Listing = Result<Arc<Vec<InMemDicomObject>>, Arc<anyhow::Error>>;
+type ListingKey = (InstanceId, Option<String>);
+
+/// Instance-level QIDO-RS queries in flight, so concurrent callers asking for
+/// the same scope with the same credential share one request. A C-MOVE's
+/// parallel-retrieve pre-fetch and its SOP-class listing run at the same time
+/// and ask the same question.
+///
+/// Only callers that overlap share: the query is dropped from the map as soon
+/// as a caller of it is done, so a later caller always queries afresh.
+#[derive(Default)]
+pub struct InstanceListings(Mutex<HashMap<ListingKey, Shared<BoxFuture<'static, Listing>>>>);
+
+impl InstanceListings {
+    async fn get(
+        &self,
+        qido: &Arc<QidoClient>,
+        id: &InstanceId,
+        token: Option<&str>,
+    ) -> Result<Arc<Vec<InMemDicomObject>>> {
+        let key = (id.clone(), token.map(String::from));
+        let query = self.lock().entry(key.clone()).or_insert_with(|| {
+            let (qido, id, token) = (Arc::clone(qido), id.clone(), token.map(String::from));
+            async move {
+                qido_instances_for(&qido, &id, token.as_deref()).await.map(Arc::new).map_err(Arc::new)
+            }
+            .boxed()
+            .shared()
+        }).clone();
+        // Also on cancellation: no finished or orphaned query stays behind.
+        let _done = ListingDone { listings: self, key, query: query.clone() };
+        query.await.map_err(|e| anyhow!("{e:#}"))
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<ListingKey, Shared<BoxFuture<'static, Listing>>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Drops a caller's query from [`InstanceListings`] unless it has been
+/// replaced by a newer one.
+struct ListingDone<'a> {
+    listings: &'a InstanceListings,
+    key: ListingKey,
+    query: Shared<BoxFuture<'static, Listing>>,
+}
+
+impl Drop for ListingDone<'_> {
+    fn drop(&mut self) {
+        let mut map = self.listings.lock();
+        if map.get(&self.key).is_some_and(|q| q.ptr_eq(&self.query)) {
+            map.remove(&self.key);
+        }
+    }
+}
+
 fn uid_values(instances: &[InMemDicomObject], tag: Tag) -> Vec<String> {
     instances
         .iter()
@@ -74,18 +135,20 @@ fn uid_values(instances: &[InMemDicomObject], tag: Tag) -> Vec<String> {
         .collect()
 }
 
-/// Distinct SOP Class UIDs within a retrieve scope, via one QIDO-RS metadata
-/// query (SOP Class UID is part of the mandatory instance-level result set).
+/// Distinct SOP Class UIDs and the instance count within a retrieve scope,
+/// via one QIDO-RS metadata query (SOP Class UID is part of the mandatory
+/// instance-level result set).
 pub(super) async fn list_sop_classes(
     qido: &Arc<QidoClient>,
+    listings: &InstanceListings,
     id: &InstanceId,
     token: Option<&str>,
-) -> Result<Vec<String>> {
-    let instances = qido_instances_for(qido, id, token).await?;
+) -> Result<ScopeInventory> {
+    let instances = listings.get(qido, id, token).await?;
     let mut classes = uid_values(&instances, SOP_CLASS_UID_TAG);
     classes.sort();
     classes.dedup();
-    Ok(classes)
+    Ok(ScopeInventory { sop_classes: classes, instances: instances.len() })
 }
 
 pub(super) async fn find(
@@ -123,15 +186,18 @@ pub(super) async fn retrieve(
     qido: &Arc<QidoClient>,
     wado: &Arc<WadoClient>,
     retrieve_pool: &Arc<FairPool>,
+    listings: &InstanceListings,
     id: &InstanceId,
     token: Option<&str>,
 ) -> Result<mpsc::Receiver<Result<InstanceData>>> {
     // Parallel path: for large series, pre-fetch instance UIDs via QIDO
     // and issue concurrent instance-level WADO-RS GETs.
+    // The instance list comes from QIDO-RS; without it only the serial path is left.
     if let InstanceId::Series { study_uid, series_uid } = id
-        && let Some(threshold) = config.parallel_retrieve_threshold {
+        && let Some(threshold) = config.parallel_retrieve_threshold
+        && config.service_enabled(DicomWebService::Qido) {
             let buffer = config.max_parallel_connections;
-            match qido_instances_for(qido, id, token).await {
+            match listings.get(qido, id, token).await {
                 Err(e) => warn!(
                     error = %e,
                     "QIDO-RS instance pre-fetch failed, falling back to serial WADO-RS"
@@ -215,30 +281,36 @@ fn retrieve_series_parallel(
         let series_uid = series_uid.clone();
         let tok = token.clone();
         let tx = tx.clone();
-        tokio::spawn(async move {
+        // Carries the operation's meter, so each download is timed for it.
+        tokio::spawn(perf::carry(async move {
+            // Started before the wait for a connection, so the request's row
+            // shows how long it queued.
+            let mut request = BackendRequest::current(RequestKind::Wado);
             // Hold the permit across the send: this bounds instances held in
             // memory (in-flight downloads + channel buffer) to ~2×max_parallel_connections
             // when the consumer is slower than the downloads.
-            let _permit = match lease.acquire().await {
+            let _permit = match request.pool_wait(lease.acquire()).await {
                 Ok(permit) => permit,
                 // A timeout is the caller's business — report it like any other
                 // instance failure. A closed pool means shutdown, and the
                 // receiver is gone with it, so there is nobody to tell.
                 Err(PoolError::Timeout) => {
-                    let _ = tx.send(Err(anyhow!(
+                    request.failed("timed out waiting for a connection");
+                    drop(request);
+                    perf::handoff();
+                    let _ = tx.send(Err(GatewayError::BackendBusy(format!(
                         "timed out waiting for a WADO-RS connection for instance {sop_uid}"
-                    ))).await;
+                    )).into())).await;
                     return;
                 }
                 Err(PoolError::Closed) => return,
             };
-            let result = async {
-                let mut rx = wado.retrieve_instance(&study_uid, &series_uid, &sop_uid, tok.as_deref()).await?;
-                rx.recv().await
-                    .ok_or_else(|| anyhow!("WADO-RS returned no data for instance {sop_uid}"))?
-            }.await;
+            // The request is filed when this returns, before the result is
+            // passed on.
+            let result = wado.fetch_instance(&study_uid, &series_uid, &sop_uid, tok.as_deref(), request).await;
+            perf::handoff();
             let _ = tx.send(result).await; // consumer dropped the receiver — stop quietly
-        });
+        }));
     }
 
     rx
@@ -269,6 +341,7 @@ mod tests {
             parallel_retrieve_threshold: threshold,
             max_parallel_connections: 4,
             acquire_timeout_secs: 300,
+            disabled_services: Vec::new(),
         }
     }
 
@@ -350,7 +423,7 @@ mod tests {
         // The timeout covers `retrieve` as well: the pre-streaming code drained
         // the full response inside `retrieve`, before handing out the receiver.
         let (mut rx, first) = tokio::time::timeout(Duration::from_secs(5), async {
-            let mut rx = retrieve(&config, &qido, &wado, &pool, &id, None).await.unwrap();
+            let mut rx = retrieve(&config, &qido, &wado, &pool, &InstanceListings::default(), &id, None).await.unwrap();
             let first = rx.recv().await;
             (rx, first)
         })
@@ -402,7 +475,7 @@ mod tests {
             study_uid: "S1".to_string(),
             series_uid: "SE1".to_string(),
         };
-        let mut rx = retrieve(&config, &qido, &wado, &pool, &id, None).await.unwrap();
+        let mut rx = retrieve(&config, &qido, &wado, &pool, &InstanceListings::default(), &id, None).await.unwrap();
 
         let mut uids = Vec::new();
         while let Some(item) = rx.recv().await {
@@ -477,7 +550,7 @@ mod tests {
             series_uid: "SMALL".to_string(),
         };
 
-        let mut big_rx = retrieve(&config, &qido, &wado, &pool, &big_id, None).await.unwrap();
+        let mut big_rx = retrieve(&config, &qido, &wado, &pool, &InstanceListings::default(), &big_id, None).await.unwrap();
         let big_task = tokio::spawn(async move {
             let mut n = 0;
             while let Some(item) = big_rx.recv().await {
@@ -489,7 +562,7 @@ mod tests {
         // Let the big retrieve claim the pool before the small one starts.
         tokio::time::sleep(Duration::from_millis(30)).await;
 
-        let mut small_rx = retrieve(&config, &qido, &wado, &pool, &small_id, None).await.unwrap();
+        let mut small_rx = retrieve(&config, &qido, &wado, &pool, &InstanceListings::default(), &small_id, None).await.unwrap();
         let mut got = Vec::new();
         while let Some(item) = small_rx.recv().await {
             got.push(item.unwrap().sop_instance_uid);
@@ -506,5 +579,331 @@ mod tests {
         got.sort();
         assert_eq!(got, small_uids);
         assert_eq!(big_task.await.unwrap(), 40, "the big retrieve still completes in full");
+    }
+
+    // ── Performance tab timing ────────────────────────────────────────────────
+
+    use crate::perf::{OpDone, OpKind, OpMeter, Outcome, PerfRecorder};
+    use dicom_gateway::snapshot::{DicomWebPhasesDto, OpRequestsDto};
+
+    /// File `meter` and return its DICOMweb phases and request rows.
+    fn filed(meter: &OpMeter) -> (DicomWebPhasesDto, OpRequestsDto, u64) {
+        let perf = PerfRecorder::new();
+        let done = OpDone { kind: OpKind::CGet, outcome: Outcome::Success, status: None, via: "dicomweb", peer: "SCU".into(), assoc_id: None };
+        perf.record_op(meter, done);
+        let op = perf.report(0, 0, 0).ops.remove(0);
+        let rows = perf.op_requests(op.seq, 0).unwrap();
+        (op.dicomweb.expect("DICOMweb phases recorded"), rows, op.total_us)
+    }
+
+    fn multipart(boundary: &str, uids: &[&str], close: bool) -> Vec<u8> {
+        let mut body = Vec::new();
+        for uid in uids {
+            body.extend_from_slice(format!("--{boundary}\r\nContent-Type: application/dicom\r\n\r\n").as_bytes());
+            body.extend_from_slice(&make_dicom_part(uid));
+            body.extend_from_slice(b"\r\n");
+        }
+        if close {
+            body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+        }
+        body
+    }
+
+    /// A parallel series retrieve files one listing plus one request per
+    /// instance; with a pool narrower than the series some wait for a
+    /// connection, and the download phase — overlapping downloads counted
+    /// once — never exceeds the operation.
+    #[tokio::test]
+    async fn a_parallel_retrieve_files_every_request_and_the_pool_wait() {
+        let server = MockServer::start().await;
+        let boundary = "perf_par";
+        let ct = format!("multipart/related; type=\"application/dicom\"; boundary={boundary}");
+        let uids: Vec<String> = (0..6).map(|i| format!("1.2.3.{i}")).collect();
+        Mock::given(method("GET"))
+            .and(path("/studies/S1/series/SE1/instances"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                uids.iter().map(|u| json!({"00080018": {"vr": "UI", "Value": [u]}})).collect::<Vec<_>>(),
+            ))
+            .mount(&server)
+            .await;
+        for uid in &uids {
+            Mock::given(method("GET"))
+                .and(path(format!("/studies/S1/series/SE1/instances/{uid}")))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_delay(Duration::from_millis(30))
+                        .set_body_raw(multipart(boundary, &[uid], true), &ct),
+                )
+                .mount(&server)
+                .await;
+        }
+
+        let config = Arc::new(test_cfg(server.uri(), Some(2)));
+        let qido = Arc::new(QidoClient::new(&config));
+        let wado = Arc::new(WadoClient::new(&config));
+        let pool = FairPool::new(2, Some(Duration::from_secs(30)));
+        let id = InstanceId::Series { study_uid: "S1".to_string(), series_uid: "SE1".to_string() };
+
+        let meter = OpMeter::start();
+        let mut rx = meter
+            .backend(retrieve(&config, &qido, &wado, &pool, &InstanceListings::default(), &id, None))
+            .await
+            .unwrap();
+        let mut received = 0;
+        while let Some(item) = meter.backend(rx.recv()).await {
+            item.unwrap();
+            received += 1;
+        }
+        assert_eq!(received, 6);
+
+        let (dw, rows, total_us) = filed(&meter);
+        assert_eq!(dw.requests, 7, "one listing plus one GET per instance");
+        assert_eq!(rows.rows.len(), 7);
+        assert_eq!(rows.rows.iter().filter(|r| r.kind == "qido").count(), 1);
+        assert!(rows.rows.iter().all(|r| r.outcome == "ok"), "{:?}", rows.rows);
+        assert!(dw.pool_us > 0, "six downloads over two connections wait for one");
+        assert!(
+            rows.rows.iter().any(|r| r.sent_us.unwrap() - r.queued_us >= 20_000),
+            "a row shows its wait for a connection"
+        );
+        assert!(dw.server_us >= 3 * 30_000 - 5_000, "three rounds of 30 ms: {}", dw.server_us);
+        assert!(dw.download_us <= total_us, "download {} within the operation's {total_us}", dw.download_us);
+        assert!(dw.bytes_in > 0);
+    }
+
+    /// A slow server shows as *server*, a slow body as *download*.
+    #[tokio::test]
+    async fn a_serial_retrieve_tells_a_slow_server_from_a_slow_download() {
+        const BOUNDARY: &str = "slow_body";
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut head = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = sock.read(&mut buf).await.unwrap();
+                head.extend_from_slice(&buf[..n]);
+            }
+            let rsp_head = format!(
+                "HTTP/1.1 200 OK\r\n\
+                 Content-Type: multipart/related; type=\"application/dicom\"; boundary={BOUNDARY}\r\n\
+                 Transfer-Encoding: chunked\r\n\r\n"
+            );
+            sock.write_all(rsp_head.as_bytes()).await.unwrap();
+            sock.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            sock.write_all(&http_chunk(&multipart(BOUNDARY, &["1.2.3.1"], true))).await.unwrap();
+            sock.write_all(b"0\r\n\r\n").await.unwrap();
+        });
+
+        let config = test_cfg(format!("http://{addr}"), None);
+        let wado = WadoClient::new(&config);
+        let meter = OpMeter::start();
+        let mut rx = meter.backend(wado.retrieve_series("S1", "SE1", None)).await.unwrap();
+        while let Some(item) = meter.backend(rx.recv()).await {
+            item.unwrap();
+        }
+        let (dw, rows, _) = filed(&meter);
+        assert!(dw.download_us >= 70_000, "slow body is download: {}", dw.download_us);
+        assert!(dw.server_us < 40_000, "server {}", dw.server_us);
+        assert_eq!(rows.rows[0].path, "/studies/S1/series/SE1");
+        assert_eq!(rows.rows[0].outcome, "ok");
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_millis(80))
+                    .set_body_raw(multipart("slow_head", &["1.2.3.1"], true),
+                        "multipart/related; type=\"application/dicom\"; boundary=slow_head"),
+            )
+            .mount(&server)
+            .await;
+        let wado = WadoClient::new(&test_cfg(server.uri(), None));
+        let meter = OpMeter::start();
+        let mut rx = meter.backend(wado.retrieve_series("S1", "SE1", None)).await.unwrap();
+        while let Some(item) = meter.backend(rx.recv()).await {
+            item.unwrap();
+        }
+        let (dw, _, _) = filed(&meter);
+        assert!(dw.server_us >= 70_000, "slow headers are server: {}", dw.server_us);
+        assert!(dw.download_us < 40_000, "download {}", dw.download_us);
+    }
+
+    /// A 503 answered on the second attempt is one request with one retry and
+    /// a retry pause.
+    #[tokio::test]
+    async fn a_retried_query_is_one_request_with_a_retry_pause() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/studies"))
+            .respond_with(ResponseTemplate::new(503)) // no Retry-After: the 100 ms fallback
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/studies"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"0020000D": {"vr": "UI", "Value": ["1.2.3"]}},
+            ])))
+            .with_priority(2)
+            .mount(&server)
+            .await;
+
+        let qido = QidoClient::new(&test_cfg(server.uri(), None));
+        let meter = OpMeter::start();
+        meter.backend(qido.query_studies(&[], &[], None)).await.unwrap();
+
+        let (dw, rows, _) = filed(&meter);
+        assert_eq!((dw.requests, dw.retries), (1, 1));
+        assert!(dw.retry_us >= 90_000, "retry pause {}", dw.retry_us);
+        let row = &rows.rows[0];
+        assert_eq!((row.retries, row.status, row.outcome.as_str()), (1, Some(200), "ok"));
+    }
+
+    /// A reader whose receiver is dropped mid-stream files its request as
+    /// aborted.
+    #[tokio::test]
+    async fn a_retrieve_dropped_mid_stream_is_filed_as_aborted() {
+        const BOUNDARY: &str = "dropped";
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut head = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = sock.read(&mut buf).await.unwrap();
+                head.extend_from_slice(&buf[..n]);
+            }
+            let rsp_head = format!(
+                "HTTP/1.1 200 OK\r\n\
+                 Content-Type: multipart/related; type=\"application/dicom\"; boundary={BOUNDARY}\r\n\
+                 Transfer-Encoding: chunked\r\n\r\n"
+            );
+            sock.write_all(rsp_head.as_bytes()).await.unwrap();
+            // More parts than the reader's channel holds, then silence.
+            let uids: Vec<String> = (0..8).map(|i| format!("1.2.3.{i}")).collect();
+            let uids: Vec<&str> = uids.iter().map(String::as_str).collect();
+            sock.write_all(&http_chunk(&multipart(BOUNDARY, &uids, false))).await.unwrap();
+            sock.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+
+        let wado = WadoClient::new(&test_cfg(format!("http://{addr}"), None));
+        let meter = OpMeter::start();
+        let mut rx = meter.backend(wado.retrieve_series("S1", "SE1", None)).await.unwrap();
+        meter.backend(rx.recv()).await.unwrap().unwrap();
+        drop(rx);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while meter.finished_requests() == 0 {
+            assert!(tokio::time::Instant::now() < deadline, "the reader never filed its request");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let (_, rows, _) = filed(&meter);
+        assert_eq!(rows.rows[0].outcome, "aborted");
+    }
+
+    /// A patient's name in a QIDO-RS query shows as the parameter name only.
+    #[tokio::test]
+    async fn query_values_outside_the_allow_list_are_not_shown() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/studies"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .mount(&server)
+            .await;
+        let qido = QidoClient::new(&test_cfg(server.uri(), None));
+        let meter = OpMeter::start();
+        let filters = [(Tag(0x0010, 0x0010), "Doe^John".to_string()), (Tag(0x0008, 0x0060), "RTDOSE".to_string())];
+        meter.backend(qido.query_studies(&filters, &[], None)).await.unwrap();
+
+        let (_, rows, _) = filed(&meter);
+        assert_eq!(rows.rows[0].path, "/studies?00100010&00080060=RTDOSE");
+    }
+
+    fn qido_listing() -> ResponseTemplate {
+        ResponseTemplate::new(200)
+            // Long enough for the second caller to arrive while it is in flight.
+            .set_delay(Duration::from_millis(200))
+            .set_body_json(json!([
+                {"00080016": {"vr": "UI", "Value": ["1.2.840.10008.5.1.4.1.1.2"]},
+                 "00080018": {"vr": "UI", "Value": ["1.2.3.1"]}},
+            ]))
+    }
+
+    /// A parallel retrieve's pre-fetch and a SOP-class listing of the same
+    /// series, running at once, share one QIDO-RS query.
+    #[tokio::test]
+    async fn an_overlapping_retrieve_and_listing_share_one_query() {
+        let server = MockServer::start().await;
+        let boundary = "shared_boundary";
+        Mock::given(method("GET"))
+            .and(path("/studies/S1/series/SE1/instances"))
+            .respond_with(qido_listing())
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut body = format!("--{boundary}\r\nContent-Type: application/dicom\r\n\r\n").into_bytes();
+        body.extend_from_slice(&make_dicom_part("1.2.3.1"));
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        Mock::given(method("GET"))
+            .and(path("/studies/S1/series/SE1/instances/1.2.3.1"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                body,
+                &format!("multipart/related; type=\"application/dicom\"; boundary={boundary}"),
+            ))
+            .mount(&server)
+            .await;
+
+        let config = Arc::new(test_cfg(server.uri(), Some(1)));
+        let qido = Arc::new(QidoClient::new(&config));
+        let wado = Arc::new(WadoClient::new(&config));
+        let pool = FairPool::new(config.max_parallel_connections, config.acquire_timeout());
+        let listings = InstanceListings::default();
+        let id = InstanceId::Series { study_uid: "S1".to_string(), series_uid: "SE1".to_string() };
+
+        let (rx, inventory) = tokio::join!(
+            retrieve(&config, &qido, &wado, &pool, &listings, &id, None),
+            list_sop_classes(&qido, &listings, &id, None),
+        );
+        let inventory = inventory.unwrap();
+        assert_eq!(inventory.sop_classes, ["1.2.840.10008.5.1.4.1.1.2"]);
+        assert_eq!(inventory.instances, 1);
+        let mut rx = rx.unwrap();
+        assert_eq!(rx.recv().await.unwrap().unwrap().sop_instance_uid, "1.2.3.1");
+        assert!(rx.recv().await.is_none());
+        assert!(listings.lock().is_empty(), "a finished query stays behind");
+        // Dropping the server verifies the single QIDO-RS request.
+    }
+
+    /// Only overlapping callers share: a listing asked for after the last one
+    /// finished queries afresh, and different credentials never share.
+    #[tokio::test]
+    async fn listings_are_not_reused_after_they_finish_or_across_tokens() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/studies/S1/series/SE1/instances"))
+            .respond_with(qido_listing())
+            .expect(4)
+            .mount(&server)
+            .await;
+
+        let config = Arc::new(test_cfg(server.uri(), None));
+        let qido = Arc::new(QidoClient::new(&config));
+        let listings = InstanceListings::default();
+        let id = InstanceId::Series { study_uid: "S1".to_string(), series_uid: "SE1".to_string() };
+
+        list_sop_classes(&qido, &listings, &id, None).await.unwrap();
+        list_sop_classes(&qido, &listings, &id, None).await.unwrap();
+        let (a, b) = tokio::join!(
+            list_sop_classes(&qido, &listings, &id, Some("alice")),
+            list_sop_classes(&qido, &listings, &id, Some("bob")),
+        );
+        a.unwrap();
+        b.unwrap();
     }
 }

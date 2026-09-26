@@ -10,6 +10,14 @@ See [Use Cases](use_cases/index.md) for complete per-scenario configuration exam
 
 ---
 
+## Top-level settings
+
+Must appear before the first `[table]` header.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `name` | string | — | Human name for this instance. The admin UI, its login and configuration pages, and the archive browser show it in the page title, in a `<meta name="application-name">` tag, and in the header next to the configuration file name |
+
 ## `[frontend]` — Frontend settings
 
 | Key | Type | Default | Description |
@@ -37,6 +45,10 @@ Used when `frontend.mode = "dimse"` or `"both"`.
 | `max_associations` | integer | `10` | Maximum concurrent associations |
 | `max_associations_per_peer` | integer | elastic | Maximum concurrent associations from a single source IP, so one busy caller cannot consume every slot. Omitted (the default) shares the pool: `max_associations` divided by the number of peers currently connected, so a lone caller may use all of it and gives ground only when another peer appears. A number sets a fixed ceiling instead; `0` disables the cap. A fixed ceiling is rarely what you want — DICOM viewers routinely open one association per image and fan out a whole series at once. |
 | `idle_timeout_secs` | integer | `300` | Close an association after this long with no inbound data. Only counts time spent waiting for the peer, so active transfers are never cut off. `0` disables the timeout. |
+| `extra_sop_classes` | array of strings | `[]` | Abstract syntaxes to accept on top of the built-in Storage, Query/Retrieve and Verification SOP Classes — typically private (vendor) storage SOP Class UIDs. The accepted set also limits what a C-GET requester can retrieve: an instance whose class the gateway refused on that association fails as a sub-operation. |
+| `accept_unknown_sop_classes` | bool | `false` | Accept every abstract syntax a peer proposes, listed or not. For sites that do not know their vendor UIDs in advance. Services the gateway does not implement are then refused per request instead of at negotiation: a C-FIND, C-GET or C-MOVE on an unsupported information model (e.g. Modality Worklist) gets status `0122H`, and a DIMSE-N request (MPPS, Storage Commitment) aborts the association. Each class accepted this way is logged at `info` ("Accepted unlisted abstract syntax …") so it can be moved into `extra_sop_classes`. |
+| `cmove_associations` | integer | `5` | Most C-STORE associations a C-MOVE opens to its destination at once, for every destination including `RET<port>` auto-routing. The first opens with the first instance; another opens only while instances wait for a free association, so a small move still uses one. A destination that refuses an extra association gets the rest of the move over the associations it accepted; the gateway logs this once per destination at `info`. `[[move_destinations]] max_associations` overrides it per destination. `0` behaves as `1`. |
+| `disabled_services` | array of strings | `[]` | DIMSE services this SCP does not provide, from `"c_echo"`, `"c_find"`, `"c_get"`, `"c_move"`, `"c_store"`. See [Switching services off](#switching-services-off). |
 
 ## `[frontend.dicomweb]` — DICOMWeb HTTP frontend
 
@@ -49,6 +61,7 @@ Required when `frontend.mode = "dicom_web"` or `"both"`.
 | `send_request_ttl_secs` | integer | `3600` | Seconds a completed SEND-RS transaction remains queryable before returning 410 Gone; active (Pending) transactions are never expired |
 | `max_concurrent_requests` | integer | `100` | HTTP requests handled at once. Requests above the cap are answered `503 Service Unavailable` with `Retry-After: 1` instead of being queued, so callers back off rather than piling work onto the much smaller backend connection pool. `0` disables the cap. |
 | `max_concurrent_requests_per_client` | integer | elastic | Concurrent requests allowed from a single source IP, so one client cannot consume the whole request budget. Omitted (the default) shares the budget: `max_concurrent_requests` divided by the number of clients currently connected, so a lone client may use all of it. A number sets a fixed ceiling; `0` disables the per-client cap. Ignored when `max_concurrent_requests = 0`. |
+| `disabled_services` | array of strings | `[]` | DICOMweb services this frontend does not offer, from `"qido"`, `"wado"`, `"stow"`, `"send_rs"`. See [Switching services off](#switching-services-off). |
 
 ---
 
@@ -74,6 +87,9 @@ Required when `backend.mode = "dicom_web"`.
 | `parallel_retrieve_threshold` | integer | — | Instances in a series needed before retrieval switches from one series-level WADO-RS GET to concurrent instance-level GETs. Absent = always serial. |
 | `max_parallel_connections` | integer | `20` | Ceiling on concurrent WADO-RS GETs. Process-wide: the cap is shared by every retrieve in flight, not applied per request. The pool divides itself between concurrent retrieves, so a large one cannot monopolise it and a retrieve starting mid-transfer gets connections straight away. Ignored when `parallel_retrieve_threshold` is absent. |
 | `acquire_timeout_secs` | integer | `300` | Seconds a retrieve waits for a free connection in that pool before failing the instance. `0` waits indefinitely. Ignored when `parallel_retrieve_threshold` is absent. |
+| `disabled_services` | array of strings | `[]` | DICOMweb services the gateway does not use toward this server, from `"qido"`, `"wado"`, `"stow"`. See [Switching services off](#switching-services-off). |
+
+When the server answers a QIDO-RS or WADO-RS request with `503 Service Unavailable` or `429 Too Many Requests`, the gateway sends it again up to three times. It waits as long as `Retry-After` asks, but never more than 2 s per attempt; without that header it waits 100, 500 and 1000 ms. Other errors are reported at once. STOW-RS uploads are not retried.
 
 ## `[dimse_client]` — DIMSE SCU backend
 
@@ -85,8 +101,11 @@ Required when `backend.mode = "dimse"`.
 | `port` | integer | — | Target PACS TCP port |
 | `calling_ae_title` | string | — | Local AE title for outbound connections |
 | `called_ae_title` | string | — | Remote PACS AE title |
-| `max_connections` | integer | `10` | Maximum concurrent connections. A permit is held for the whole operation, including an entire C-GET/C-MOVE transfer. Each operation takes exactly one connection, so the pool is already shared evenly between operations first-come-first-served. |
+| `max_connections` | integer | `10` | Maximum concurrent associations to the PACS, whatever they are for. A connection is held for the whole operation, including an entire C-GET/C-MOVE transfer. A split retrieve takes one per association it uses, but the pool is shared fairly *between operations*: an operation may hold at most `max_connections` divided by the number of operations in flight, so one study download cannot occupy every slot and leave a query waiting for the whole transfer. |
 | `acquire_timeout_secs` | integer | `300` | Seconds an operation waits for a free connection before failing with an error the frontend can report. Without it a caller queued behind long transfers waits indefinitely. `0` waits indefinitely (the pre-timeout behaviour). |
+| `parallel_retrieve_threshold` | integer | `50` | Instances in a retrieve scope from which the retrieve is split over several C-GET associations. One association carries its instances strictly one after another — `dicom-ul` negotiates no Asynchronous Operations Window, so the PACS waits for each C-STORE-RSP before sending the next instance — which on a 30 ms link costs about a minute of round trips for a 2000-instance study. A study or series retrieve at or above this count first asks the PACS what is in the scope (one C-FIND) and then splits it; below it, and for an instance retrieve, nothing extra is asked. `0` keeps one association whatever the size, for a PACS that tolerates only one. |
+| `retrieve_associations` | integer | `4` | C-GET associations one split retrieve may use at once. Ignored when `parallel_retrieve_threshold` is `0`. Each takes a connection from `max_connections`, and the pool is shared fairly between operations, so a study download cannot leave a QIDO-RS search queued behind it. |
+| `max_pdu_length` | integer | `262144` | Largest PDU the gateway accepts on an association it opens, in bytes. On a C-GET the *requestor's* maximum bounds the C-STORE PDUs the PACS sends back, so a small value costs a network round trip per fragment of every instance. The same default and meaning as [`frontend.scp.max_pdu_length`](#frontendscp): what the gateway accepts as an SCP is what it asks for as an SCU. It also applies to the C-MOVE sub-operation listener. Capped at 4 MiB. |
 | `use_tls` | bool | auto | Explicitly enable/disable TLS (default: inferred from presence of TLS fields) |
 | `tls_server_name` | string | — | SNI hostname; presence enables DICOM-TLS |
 | `tls_ca_cert` | path | — | Custom CA certificate (default: OS trust store) |
@@ -95,7 +114,38 @@ Required when `backend.mode = "dimse"`.
 | `auth_token` | string | — | JWT sent as a User Identity sub-item for clients that cannot authenticate themselves. Used only when the client presented no credential; a client-presented one is relayed instead. See [Authentication](04_authentication.md). |
 | `retrieve_method` | string | `"c_get"` | `"c_get"` or `"c_move"` |
 | `move_aet` | string | — | Local AE title for the C-MOVE listener; required when `retrieve_method = "c_move"`. Accepts `RET<port>` convention. |
-| `move_port` | integer | — | TCP port for the local C-MOVE listener; optional when encoded in `move_aet` via `RET<port>` |
+| `move_port` | integer | — | TCP port for the local C-MOVE listener; optional when encoded in `move_aet` via `RET<port>`. Bound once at startup, not per retrieve, so concurrent retrieves share it; a port already in use stops the instance starting with a clear message. Sub-operations are routed to their retrieve by Move Originator Message ID, so several retrieves can be in flight at once. |
+| `extra_sop_classes` | array of strings | `[]` | Private (vendor) storage SOP Class UIDs to propose on outbound associations to the PACS, on top of the built-in set. Also added to the classes proposed when forwarding PACS instances to a C-MOVE destination. A C-GET that is missing a class not listed here recovers the instances and learns the class on its own (see [SOP Classes Tab](08_sop_classes_tab.md)); listing a class here keeps it proposed for good. The built-in list, these classes and learned classes share the 127 places an association has beside Study Root GET. |
+| `disabled_services` | array of strings | `[]` | DIMSE services the gateway does not use toward the PACS, from `"c_echo"`, `"c_find"`, `"c_get"`, `"c_move"`, `"c_store"`. See [Switching services off](#switching-services-off). |
+
+When the PACS turns an association away as transient — typically because it is at its association limit — the gateway retries after 10, 50, 200, 500 and 1000 ms before failing the C-FIND, C-GET, C-MOVE or C-STORE. The operation keeps its connection permit while it waits. A permanent rejection or a failed connection is reported at once, and C-ECHO is never retried.
+
+## Switching services off
+
+Each DIMSE and DICOMweb interface, frontend or backend, can have single services switched off. It is a testing aid: it shows how a client copes with a server that lacks a service, or how the gateway copes with a backend that does, without setting up another server. Every service is on unless listed. A name that is not a service stops the configuration from loading, so a typo cannot leave a service running unnoticed. In the browser UI's configuration form they are the service checkboxes at the end of the **DIMSE Frontend**, **DICOMWeb Frontend**, **DIMSE Backend** and **DICOMWeb Backend** tabs.
+
+```toml
+[frontend.scp]
+disabled_services = ["c_get"]           # a PACS that only does C-MOVE
+
+[frontend.dicomweb]
+disabled_services = ["stow", "send_rs"] # a read-only DICOMweb server
+
+[dimse_client]
+disabled_services = ["c_get"]           # retrieve from the PACS by C-MOVE
+```
+
+**DIMSE frontend.** A disabled service's SOP classes are refused during association negotiation (`abstract-syntax-not-supported`), as by an SCP that lacks the service. The storage SOP classes are also used by C-GET sub-operations, so they stay accepted while C-GET is enabled. A request that reaches the SCP anyway gets status `0122H` (SOP Class not supported) and the backend is not asked. This happens with C-STORE disabled and C-GET enabled, and under `accept_unknown_sop_classes`. Disabling all five services is refused at startup: an SCP that accepts no SOP class cannot complete association negotiation.
+
+**DICOMweb frontend.** A disabled service's routes are not registered. A request for it gets `404`, or `405` where another service uses the same path: `POST /studies` with STOW-RS disabled and QIDO-RS enabled, or `GET /studies/{uid}` with WADO-RS disabled, since DELETE uses that path too. The `Allow` header of OPTIONS responses and the capabilities document leave the service out. `DELETE` and the `changes` feed keep their own switches, `[archive] allow_delete` and `[archive] changes`.
+
+**Backends.** The gateway never sends a disabled service's request to the backend. An operation that needs that service fails. A DICOMweb client gets `501 Not Implemented`, a STOW-RS store lists the instance as failed, and a DIMSE client gets the usual failure status. Some operations continue by another route:
+
+- DICOMweb backend without QIDO-RS: a large series is retrieved with one series-level request instead of parallel instance-level requests (`parallel_retrieve_threshold` has no effect), and C-GET/C-MOVE propose the full list of built-in storage SOP classes instead of those in the study.
+- DIMSE backend with `retrieve_method` disabled: retrieves use the other of C-GET and C-MOVE, and C-MOVE needs `move_aet`. Retrieves fail only when both are disabled.
+- DIMSE backend without C-FIND: C-GET no longer recovers instances the PACS failed to deliver, because that recovery lists the instances with C-FIND.
+
+At startup the gateway logs a warning for each interface that has disabled services.
 
 ## `[archive]` — Local archive backend
 
@@ -133,12 +183,14 @@ C-MOVE is only supported on the DIMSE SCP frontend. When a C-MOVE-RQ arrives, th
 | `tls_ca_cert` | path | Custom CA certificate (default: OS trust store) |
 | `tls_client_cert` | path | Client certificate for mutual TLS |
 | `tls_client_key` | path | Private key for the client certificate |
+| `max_associations` | integer | Most C-STORE associations to this destination at once; overrides `[frontend.scp] cmove_associations` (default `5`). Set `1` for a destination that should get one association per move. |
 
 ```toml
 [[move_destinations]]
 ae_title = "WORKSTATION"   # matched against MoveDestination in C-MOVE-RQ
 host    = "192.168.1.20"
 port    = 11112
+# max_associations = 1     # default: [frontend.scp] cmove_associations
 
 # Optional — presence of tls_server_name enables DICOM-TLS for this destination
 # tls_server_name  = "workstation.example.org"
@@ -190,6 +242,8 @@ Each instance can serve its own live dashboard over HTTP. Several gateways in on
 | `session_ttl_minutes` | integer | `60` | How long a login stays valid |
 | `allow_config_write` | bool | `true` | Permit the UI to write the configuration file. `false` serves the form read-only |
 | `allow_restart` | bool | `true` | Permit the UI to ask the service to restart itself |
+| `allow_network_without_login` | bool | `false` | Waive the account requirement for a non-loopback `bind_addr`, so the UI is served across the network without a login. For closed test networks only. See [Reaching it across the network](#reaching-it-across-the-network) |
+| `allow_network_without_tls` | bool | `false` | Waive the TLS requirement for a non-loopback `bind_addr`, so the UI is served as plain HTTP across the network. For closed test networks only |
 
 ### `[[admin.users]]`
 
@@ -251,6 +305,31 @@ Copy that URL rather than assembling one from the port.
 ### Reaching it across the network
 
 The page carries the same transfer metadata the observe socket restricts to the owning user — study, series and SOP instance UIDs, peer AE titles. A non-loopback `bind_addr` is therefore refused unless `admin.tls_cert` and `admin.tls_key` are set and at least one `[[admin.users]]` entry carries a password hash.
+
+On a closed test network where a login is only overhead, `allow_network_without_login = true` waives the account requirement — but not TLS:
+
+```toml
+[admin]
+enabled   = true
+bind_addr = "0.0.0.0:8443"
+tls_cert  = "admin-cert.pem"
+tls_key   = "admin-key.pem"
+allow_network_without_login = true
+```
+
+Anyone who can reach the port can then view transfers and edit the configuration; the gateway logs a `WARN` at startup saying so. The setting only permits running *without* accounts — any `[[admin.users]]` entry that is present still switches the login on.
+
+`allow_network_without_tls = true` likewise waives the TLS requirement, so the UI is served as plain `http://` across the network. The two are independent; for a test network with neither:
+
+```toml
+[admin]
+enabled   = true
+bind_addr = "0.0.0.0:8443"
+allow_network_without_login = true
+allow_network_without_tls   = true
+```
+
+Pages — and a password, if accounts are configured — then travel in clear, and the gateway logs a `WARN` for that too. Neither editor changes these two keys; set them in the file.
 
 A refusal disables *the listener only*. The gateway logs the reason at `ERROR` and keeps serving DICOM: a mistake in a UI setting must never take clinical traffic off the air. The same applies to a malformed `bind_addr`.
 

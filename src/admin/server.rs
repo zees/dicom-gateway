@@ -47,7 +47,7 @@ use tracing::{debug, error, info, warn};
 
 use dicom_gateway::{
     observe_client::SubscriptionDto,
-    snapshot::{Hello, PerfReportDto, Snapshot, PROTOCOL_VERSION},
+    snapshot::{Hello, OpRequestsDto, PerfReportDto, Snapshot, PROTOCOL_VERSION},
 };
 
 use super::auth::{self, Account, LoginThrottle, SessionInfo, Sessions};
@@ -72,20 +72,23 @@ fn is_public(path: &str) -> bool {
 #[derive(Debug, Clone)]
 pub struct AdminOptions {
     pub instance: String,
+    /// The configuration's `name`, when it sets one.
+    pub name: Option<String>,
     pub addr: SocketAddr,
     /// `"http"` or `"https"` — carried so the listener can log the URL it
     /// actually answers on, rather than an address whose scheme the operator
     /// has to infer.
     pub scheme: &'static str,
     /// `None` serves plain HTTP, which the refusal rules only permit on
-    /// loopback.
+    /// loopback unless `allow_network_without_tls` waives it.
     pub tls: Option<Arc<rustls::ServerConfig>>,
     pub client_auth_required: bool,
     /// Permit state-changing commands (deleting FHIR subscriptions), from
     /// `[observe] allow_control`.
     pub allow_control: bool,
     /// Operator accounts. **Empty means no login is required** — the listener
-    /// is then loopback-only by the refusal rules, and access is decided by who
+    /// is then loopback-only by the refusal rules (unless
+    /// `allow_network_without_login` waives it), and access is decided by who
     /// can open a socket on the machine, exactly as for the observe endpoint.
     pub accounts: Vec<Account>,
     pub session_ttl: Duration,
@@ -109,6 +112,21 @@ impl AdminOptions {
     fn secure_cookies(&self) -> bool {
         self.scheme == "https"
     }
+
+    /// What page titles call this instance: its `name`, else its instance name.
+    pub(super) fn title_name(&self) -> &str {
+        self.name.as_deref().unwrap_or(&self.instance)
+    }
+
+    /// What the page headers call this instance: `name · config.toml` when it
+    /// has a name, else just the configuration file name.
+    pub(super) fn identity_label(&self) -> String {
+        let file = crate::config::config_file_name(&self.config_path);
+        match &self.name {
+            Some(name) => format!("{name} · {file}"),
+            None => file,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -126,6 +144,14 @@ pub(super) struct AdminState {
     /// an attacker's origin cannot do — so the cross-origin protection holds
     /// whether or not anybody signs in.
     pub(super) open_csrf: Arc<String>,
+    /// Which run of the process this is, published by `/health`.
+    ///
+    /// A save restarts the instance, and the page that made it has to tell the
+    /// instance it is talking to apart from its successor. Liveness cannot: the
+    /// port is rebound faster than a poll can catch, so the gap is invisible.
+    /// An opaque value that changes with the process can, and being opaque it
+    /// says nothing — not even the uptime — to whoever asks.
+    pub(super) run: Arc<str>,
 }
 
 /// Start the admin listener.  Runs until `stop_rx` signals shutdown.
@@ -141,11 +167,21 @@ pub fn spawn(
     let addr = opts.addr;
     let sessions = Arc::new(Sessions::new(opts.session_ttl));
     if !opts.login_required() {
-        warn!(
-            url = %format!("{}://{}/", opts.scheme, addr),
-            "Admin UI has no accounts configured and is served without a login — \
-             access is limited to this machine by the loopback binding alone"
-        );
+        let url = format!("{}://{}/", opts.scheme, addr);
+        if addr.ip().is_loopback() {
+            warn!(
+                url = %url,
+                "Admin UI has no accounts configured and is served without a login — \
+                 access is limited to this machine by the loopback binding alone"
+            );
+        } else {
+            warn!(
+                url = %url,
+                "Admin UI is served across the network WITHOUT a login \
+                 (allow_network_without_login) — anyone who can reach this port \
+                 can view transfers and edit the configuration"
+            );
+        }
     }
     let state = AdminState {
         gateway,
@@ -158,6 +194,7 @@ pub fn spawn(
         sessions,
         throttle: Arc::new(LoginThrottle::new()),
         open_csrf: Arc::new(auth::random_token()),
+        run: auth::random_token().into(),
     };
 
     tokio::spawn(async move {
@@ -223,7 +260,15 @@ async fn serve(state: AdminState) -> anyhow::Result<()> {
                 .await?;
         }
         None => {
-            info!(url = %url, "Admin UI listening (no TLS — loopback only)");
+            if addr.ip().is_loopback() {
+                info!(url = %url, "Admin UI listening (no TLS — loopback only)");
+            } else {
+                warn!(
+                    url = %url,
+                    "Admin UI listening across the network WITHOUT TLS \
+                     (allow_network_without_tls) — pages and any login travel in clear"
+                );
+            }
             let listener = tokio::net::TcpListener::from_std(listener)
                 .context("cannot adopt the admin listener")?
                 .tap_io(|tcp| {
@@ -251,7 +296,7 @@ async fn serve(state: AdminState) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn build_router(state: AdminState) -> Router {
+pub(super) fn build_router(state: AdminState) -> Router {
     Router::new()
         .route("/", get(index))
         .route("/login", get(login_page).post(login_submit))
@@ -267,11 +312,17 @@ fn build_router(state: AdminState) -> Router {
         .route("/api/snapshot", get(api_snapshot))
         .route("/api/events", get(api_events))
         .route("/api/sop-class", get(api_sop_class))
+        .route("/api/assocs/{id}", get(super::assoc_routes::api_assoc))
+        .route("/api/http-requests", get(super::http_request_routes::api_http_requests))
+        .route("/api/http-requests/{id}", get(super::http_request_routes::api_http_request))
         .route("/api/subscriptions", get(api_subscriptions))
         .route("/api/subscriptions/{id}", delete(api_delete_subscription))
         .route("/api/perf", get(api_perf))
+        .route("/api/perf/ops/{seq}/requests", get(api_perf_op_requests))
         .route("/api/perf/reset", post(api_perf_reset))
         .route("/api/perf/recording", post(api_perf_recording))
+        .route("/api/sop-classes", get(super::sop_class_routes::api_sop_classes))
+        .route("/api/sop-classes/forget", post(super::sop_class_routes::api_forget))
         .layer(middleware::from_fn_with_state(state.clone(), require_session))
         .layer(middleware::from_fn(security_headers))
         .layer(TraceLayer::new_for_http())
@@ -409,8 +460,10 @@ struct LoginForm {
 }
 
 /// Render the login page with an optional message in its banner.
-fn login_html(message: &str) -> Html<String> {
-    let page = include_str!("assets/login.html");
+fn login_html(opts: &AdminOptions, message: &str) -> Html<String> {
+    let page = include_str!("assets/login.html")
+        .replace("{{name}}", &attr_escape(opts.title_name()))
+        .replace("{{identity}}", &attr_escape(&opts.identity_label()));
     let banner = if message.is_empty() {
         String::new()
     } else {
@@ -436,7 +489,7 @@ async fn login_page(State(state): State<AdminState>, headers: HeaderMap) -> Resp
         return Redirect::to("/").into_response();
     }
 
-    login_html("").into_response()
+    login_html(&state.opts, "").into_response()
 }
 
 async fn login_submit(
@@ -455,7 +508,7 @@ async fn login_submit(
         return (
             StatusCode::TOO_MANY_REQUESTS,
             [(header::RETRY_AFTER, wait.as_secs().max(1).to_string())],
-            login_html("Too many failed attempts. Try again later."),
+            login_html(&state.opts, "Too many failed attempts. Try again later."),
         )
             .into_response();
     }
@@ -465,7 +518,7 @@ async fn login_submit(
         warn!(peer = %ip, user = %form.username.trim(), "Admin login failed");
         return (
             StatusCode::UNAUTHORIZED,
-            login_html("Wrong user name or password."),
+            login_html(&state.opts, "Wrong user name or password."),
         )
             .into_response();
     }
@@ -520,10 +573,15 @@ async fn index(State(state): State<AdminState>, req: Request) -> Html<String> {
         Some(session) => (session.csrf.as_str(), session.user.as_str()),
         None => (state.open_csrf.as_str(), ""),
     };
+    let opts = &state.opts;
+    let file = crate::config::config_file_name(&opts.config_path);
     Html(
         include_str!("assets/index.html")
             .replace("{{csrf}}", &attr_escape(csrf))
-            .replace("{{user}}", &attr_escape(user)),
+            .replace("{{user}}", &attr_escape(user))
+            .replace("{{name}}", &attr_escape(opts.title_name()))
+            .replace("{{heading}}", &attr_escape(opts.name.as_deref().unwrap_or(&file)))
+            .replace("{{config_file}}", &attr_escape(if opts.name.is_some() { &file } else { "" })),
     )
 }
 
@@ -561,8 +619,16 @@ async fn style_css() -> impl IntoResponse {
     )
 }
 
-async fn health() -> &'static str {
-    "ok"
+/// Liveness, plus which run of the process is answering.
+///
+/// The body stays `ok` for anything already watching this endpoint; the run
+/// goes in a header, where only something looking for it will find it.
+async fn health(State(state): State<AdminState>) -> Response {
+    (
+        [("x-instance-run", state.run.to_string())],
+        "ok",
+    )
+        .into_response()
 }
 
 // ── Live state ────────────────────────────────────────────────────────────────
@@ -595,11 +661,13 @@ async fn api_snapshot(
     State(state): State<AdminState>,
     Query(cursors): Query<Cursors>,
 ) -> Json<Snapshot> {
-    Json(wire::capture(
+    let mut snapshot = wire::capture(
         &state.gateway,
         cursors.since_log_seq,
         cursors.since_xfer_seq,
-    ))
+    );
+    snapshot.closed_scp_assocs = wire::closed_scp_assocs(&state.gateway);
+    Json(snapshot)
 }
 
 /// Cursor state carried across one client's live feed.
@@ -666,7 +734,8 @@ async fn api_events(
             }
         }
 
-        let snapshot = wire::capture(&feed.state.gateway, feed.log_seq, feed.xfer_seq);
+        let mut snapshot = wire::capture(&feed.state.gateway, feed.log_seq, feed.xfer_seq);
+        snapshot.closed_scp_assocs = wire::closed_scp_assocs(&feed.state.gateway);
         feed.log_seq = snapshot.log_seq;
         feed.xfer_seq = snapshot.xfer_seq;
 
@@ -702,15 +771,19 @@ struct SopClassAnswer {
 /// Resolve a SOP class UID to its standard name, as the TUI's detail dialog
 /// does — kept server-side so the browser needs no copy of the dictionary.
 async fn api_sop_class(Query(q): Query<SopClassQuery>) -> Json<SopClassAnswer> {
+    let name = sop_class_name(&q.uid);
+    Json(SopClassAnswer { uid: q.uid, name })
+}
+
+/// Standard name of a SOP class; empty for a private one.
+pub(super) fn sop_class_name(uid: &str) -> String {
     use dicom_core::dictionary::UidDictionary;
     use dicom_dictionary_std::StandardSopClassDictionary;
 
-    let name = StandardSopClassDictionary
-        .by_uid(&q.uid)
+    StandardSopClassDictionary
+        .by_uid(uid)
         .map(|e| e.name.to_string())
-        .unwrap_or_default();
-
-    Json(SopClassAnswer { uid: q.uid, name })
+        .unwrap_or_default()
 }
 
 // ── Performance ───────────────────────────────────────────────────────────────
@@ -739,6 +812,31 @@ async fn api_perf(
         cursors.since_assoc_seq,
         cursors.generation,
     ))
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+struct PerfGeneration {
+    #[serde(default)]
+    generation: u64,
+}
+
+/// The DICOMweb backend requests of one operation, for its detail dialog.
+///
+/// Fetched when the dialog opens rather than carried in the 2 s poll, which
+/// would otherwise repeat up to fifty rows per operation. 404 once the
+/// operation has left the ring or the measurements were reset since
+/// `generation`.
+async fn api_perf_op_requests(
+    State(state): State<AdminState>,
+    Path(seq): Path<u64>,
+    Query(query): Query<PerfGeneration>,
+) -> Result<Json<OpRequestsDto>, StatusCode> {
+    state
+        .gateway
+        .perf
+        .op_requests(seq, query.generation)
+        .map(Json)
+        .ok_or(StatusCode::NOT_FOUND)
 }
 
 /// Discard every measurement, so a benchmark run starts from nothing.
@@ -885,5 +983,43 @@ impl IntoResponse for ApiError {
             Json(serde_json::json!({ "error": self.message })),
         )
             .into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::sop_class_routes::tests::{gateway, request, serve, OPEN_CSRF};
+    use crate::perf::{BackendRequest, OpDone, OpKind, OpMeter, Outcome, RequestKind};
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_operations_backend_requests_are_served_until_a_reset() {
+        let gateway = gateway();
+        let meter = OpMeter::start();
+        meter
+            .backend(async {
+                let mut request = BackendRequest::current(RequestKind::Qido);
+                request.target("GET", "http://pacs", "http://pacs/studies", &[]);
+                request.responded(200);
+                request.complete();
+            })
+            .await;
+        gateway.perf.record_op(&meter, OpDone {
+            kind: OpKind::CFind, outcome: Outcome::Success, status: Some(0), via: "dicomweb", peer: "SCU".into(), assoc_id: None,
+        });
+        let addr = serve(gateway, Vec::new()).await;
+
+        let (status, body) = request(addr, "GET", "/api/perf/ops/1/requests?generation=0", None, "").await;
+        assert_eq!(status, 200, "{body}");
+        let rows: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(rows["requests"], 1);
+        assert_eq!(rows["rows"][0]["path"], "/studies");
+        assert_eq!(rows["rows"][0]["label"], "QIDO-RS");
+
+        let (status, _) = request(addr, "GET", "/api/perf/ops/2/requests?generation=0", None, "").await;
+        assert_eq!(status, 404, "no such operation");
+        let (status, _) = request(addr, "POST", "/api/perf/reset", Some(OPEN_CSRF), "").await;
+        assert_eq!(status, 204);
+        let (status, _) = request(addr, "GET", "/api/perf/ops/1/requests?generation=0", None, "").await;
+        assert_eq!(status, 404, "gone after a reset");
     }
 }

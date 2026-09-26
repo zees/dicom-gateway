@@ -22,6 +22,7 @@ use dicom_object::InMemDicomObject;
 use tracing::{debug, info};
 
 use crate::config::DicomWebConfig;
+use crate::perf::{BackendRequest, RequestKind};
 
 /// Async QIDO-RS client wrapping [`DicomWebClient`].
 #[derive(Clone)]
@@ -58,7 +59,7 @@ impl QidoClient {
         let matches = self
             .get_qido_results(&url, qido_filters(filters), include_fields, token)
             .await
-            .map_err(|e| anyhow!("QIDO-RS studies query failed: {}", e))?;
+            .map_err(|e| query_failed("studies", e))?;
         self.log_response(&url, matches.len());
         Ok(matches)
     }
@@ -103,7 +104,7 @@ impl QidoClient {
         let matches = self
             .get_qido_results(&url, request_filters, include_fields, token)
             .await
-            .map_err(|e| anyhow!("QIDO-RS series query failed: {}", e))?;
+            .map_err(|e| query_failed("series", e))?;
         self.log_response(&url, matches.len());
         Ok(matches)
     }
@@ -149,7 +150,7 @@ impl QidoClient {
         let matches = self
             .get_qido_results(&url, request_filters, include_fields, token)
             .await
-            .map_err(|e| anyhow!("QIDO-RS instances query failed: {}", e))?;
+            .map_err(|e| query_failed("instances", e))?;
         self.log_response(&url, matches.len());
         Ok(matches)
     }
@@ -164,6 +165,8 @@ impl QidoClient {
         filters.extend(include_fields.iter().map(|t| {
             ("includefield".to_string(), format!("{:04X}{:04X}", t.group(), t.element()))
         }));
+        let mut request = BackendRequest::current(RequestKind::Qido);
+        request.target("GET", &self.base_url, url, &filters);
         let mut req = self
             .client
             .get(url)
@@ -172,27 +175,34 @@ impl QidoClient {
         if let Some(tok) = token {
             req = req.header(reqwest::header::AUTHORIZATION, format!("Bearer {tok}"));
         }
-        let resp = req
-            .send()
+        let resp = super::retry::send_retrying(req, &mut request)
             .await
-            .map_err(|e| anyhow!("QIDO-RS request failed: {}", e))?;
+            .map_err(|e| super::request_failed("QIDO-RS", e))?;
+        super::check_status("QIDO-RS", &resp)?;
 
-        if !resp.status().is_success() {
-            return Err(anyhow!("QIDO-RS returned status {}", resp.status()));
+        // The body first, then the parse, so the two are timed apart.
+        let body = request.download(resp.bytes()).await.map_err(|e| {
+            request.failed(super::describe(&e));
+            anyhow!("QIDO-RS response body failed: {}", e.without_url())
+        })?;
+        request.received(body.len());
+        request.complete();
+
+        let decoded = request.decode(|| -> Result<Vec<InMemDicomObject>> {
+            let payload: Vec<serde_json::Value> = serde_json::from_slice(&body)
+                .map_err(|e| anyhow!("Invalid QIDO-RS JSON response: {}", e))?;
+            payload
+                .into_iter()
+                .map(|value| {
+                    from_value::<InMemDicomObject>(value)
+                        .map_err(|e| anyhow!("Invalid DICOM JSON object: {}", e))
+                })
+                .collect()
+        });
+        if let Err(e) = &decoded {
+            request.failed(e);
         }
-
-        let payload = resp
-            .json::<Vec<serde_json::Value>>()
-            .await
-            .map_err(|e| anyhow!("Invalid QIDO-RS JSON response: {}", e))?;
-
-        payload
-            .into_iter()
-            .map(|value| {
-                from_value::<InMemDicomObject>(value)
-                    .map_err(|e| anyhow!("Invalid DICOM JSON object: {}", e))
-            })
-            .collect()
+        decoded
     }
 
     // ── Logging helpers ───────────────────────────────────────────────────────
@@ -218,6 +228,16 @@ impl QidoClient {
             "QIDO-RS response: {} match(es)",
             count
         );
+    }
+}
+
+/// Prefix a query failure with its level, unless it is already a classified
+/// backend error (busy, timed out) — rewrapping as text would lose that.
+fn query_failed(level: &str, e: anyhow::Error) -> anyhow::Error {
+    if e.is::<crate::error::GatewayError>() {
+        e
+    } else {
+        anyhow!("QIDO-RS {level} query failed: {e}")
     }
 }
 
@@ -248,6 +268,7 @@ mod tests {
             parallel_retrieve_threshold: None,
             max_parallel_connections: 20,
             acquire_timeout_secs: 300,
+            disabled_services: Vec::new(),
         }
     }
 
@@ -256,6 +277,28 @@ mod tests {
             "00100010": {"vr": "PN", "Value": [{"Alphabetic": "Doe^John"}]},
             "0020000D": {"vr": "UI", "Value": ["1.2.840.99999.1"]}
         }])
+    }
+
+    #[tokio::test]
+    async fn query_studies_retries_a_busy_server() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/studies"))
+            .respond_with(ResponseTemplate::new(503).insert_header("Retry-After", "0"))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/studies"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(one_study_json()))
+            .with_priority(2)
+            .mount(&server)
+            .await;
+
+        let client = QidoClient::new(&test_cfg(server.uri()));
+        let results = client.query_studies(&[], &[], None).await.unwrap();
+        assert_eq!(results.len(), 1);
     }
 
     #[tokio::test]

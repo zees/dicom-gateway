@@ -28,6 +28,8 @@ Not applicable.
 
 ## 9.2 Supported Storage SOP Classes
 
+The list below is the built-in set. It can be extended with further SOP Classes, including private (vendor) storage SOP Classes, through `[frontend.scp] extra_sop_classes`, or opened to any proposed class with `accept_unknown_sop_classes`. Instances of such classes are stored and forwarded like any other. The accepted set also limits which classes a C-GET SCU can retrieve from the gateway (see 5.2.5.2).
+
 The gateway accepts C-STORE and stores (or forwards) all of the following SOP classes. No IOD-specific attribute validation is performed beyond what is needed for routing.
 
 | SOP Class Name | SOP Class UID |

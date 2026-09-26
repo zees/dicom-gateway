@@ -22,8 +22,10 @@ use axum::{
     http::{header, StatusCode},
     response::{IntoResponse, Response},
 };
+use std::pin::Pin;
+
 use bytes::Bytes;
-use futures_util::StreamExt;
+use futures_util::{stream, Stream, StreamExt, TryStreamExt};
 use tracing::{error, info};
 
 use crate::{
@@ -41,17 +43,24 @@ const BOUNDARY: &str = "DICOMwebGatewayBoundary";
 
 // ─── Streaming multipart response ────────────────────────────────────────────
 
-/// The chunks for one multipart part: `[part+Part-10 header, dataset, CRLF]`.
-/// The dataset chunk shares its buffer with the backend (`Bytes` clone).
-fn instance_chunks(instance: &InstanceData) -> anyhow::Result<Vec<Bytes>> {
+type PartStream = Pin<Box<dyn Stream<Item = std::io::Result<Bytes>> + Send>>;
+
+/// One multipart part: part and Part-10 headers, the dataset, CRLF. An
+/// in-memory dataset shares its buffer with the backend; a file-backed one is
+/// read from its file while the response is sent.
+fn instance_part(instance: &InstanceData) -> anyhow::Result<PartStream> {
     let p10_header = instance_part10_header(instance)?;
     let mut head = format!(
         "--{BOUNDARY}\r\nContent-Type: application/dicom\r\nContent-Length: {}\r\n\r\n",
-        p10_header.len() + instance.bytes.len()
+        p10_header.len() as u64 + instance.payload.len()
     )
     .into_bytes();
     head.extend_from_slice(&p10_header);
-    Ok(vec![head.into(), instance.bytes.clone(), Bytes::from_static(b"\r\n")])
+    Ok(Box::pin(
+        stream::iter([Ok(Bytes::from(head))])
+            .chain(instance.payload.stream())
+            .chain(stream::iter([Ok(Bytes::from_static(b"\r\n"))])),
+    ))
 }
 
 /// Drive a retrieve to a WADO-RS response.
@@ -73,11 +82,11 @@ async fn retrieve_response(
     meter: OpMeter,
 ) -> Response {
     meter.scope_id(&id);
-    let mut rx = match meter.backend(state.backend.retrieve(&id, token)).await {
+    let mut rx = match meter.backend(state.backend.retrieve(&id, token, &crate::backend::RetrieveOptions::default())).await {
         Ok(rx) => rx,
         Err(e) => {
             error!(error = %e, "WADO-RS retrieve failed");
-            return GatewayError::Config(e.to_string()).into_response();
+            return GatewayError::from_backend(e, state.backend.is_relay()).into_response();
         }
     };
 
@@ -86,7 +95,7 @@ async fn retrieve_response(
         None => return StatusCode::NO_CONTENT.into_response(),
         Some(Err(e)) => {
             error!(error = %e, "WADO-RS retrieve failed");
-            return GatewayError::Config(e.to_string()).into_response();
+            return GatewayError::from_backend(e, state.backend.is_relay()).into_response();
         }
         Some(Ok(instance)) => instance,
     };
@@ -100,7 +109,7 @@ async fn retrieve_response(
     let body_stream = futures_util::stream::unfold(
         (BodyState::Next(Some(first)), rx, ctx),
         |(body_state, mut rx, ctx)| async move {
-            let chunks: Vec<Bytes>;
+            let part: PartStream;
             let next_state = match body_state {
                 BodyState::Done => return None,
                 BodyState::Next(pending) => {
@@ -120,15 +129,21 @@ async fn retrieve_response(
                     };
                     match instance {
                         None => {
-                            chunks = vec![Bytes::from(format!("--{BOUNDARY}--\r\n"))];
+                            part = Box::pin(stream::iter([Ok(Bytes::from(format!("--{BOUNDARY}--\r\n")))]));
                             BodyState::Done
                         }
-                        Some(instance) => match instance_chunks(&instance) {
-                            Ok(c) => {
+                        Some(instance) => match instance_part(&instance) {
+                            Ok(p) => {
                                 record_wado_outgoing(&ctx.0, &instance, &ctx.1, &ctx.2, &ctx.3);
                                 // Bytes are counted by the response body itself.
                                 ctx.4.instance(&instance.sop_class_uid, &instance.sop_instance_uid);
-                                chunks = c;
+                                // A file that fails to read mid-part ends the body
+                                // there, like a backend error after the headers.
+                                let meter = ctx.4.clone();
+                                part = Box::pin(p.inspect_err(move |e| {
+                                    error!(error = %e, "WADO-RS instance read failed; truncating response");
+                                    meter.fail();
+                                }));
                                 BodyState::Next(None)
                             }
                             Err(e) => {
@@ -140,9 +155,7 @@ async fn retrieve_response(
                     }
                 }
             };
-            let items: Vec<Result<Bytes, std::convert::Infallible>> =
-                chunks.into_iter().map(Ok).collect();
-            Some((futures_util::stream::iter(items), (next_state, rx, ctx)))
+            Some((part, (next_state, rx, ctx)))
         },
     )
     .flatten();
@@ -166,7 +179,7 @@ fn record_wado_outgoing(
     peer_addr: &str,
 ) {
     state.gateway.push_outgoing(TransferEntry {
-        seq: state.gateway.next_seq(),
+        seq: 0, // numbered on push
         sop_instance_uid: result.sop_instance_uid.clone(),
         sop_class_uid: result.sop_class_uid.clone(),
         study_instance_uid: study_uid.to_string(),
