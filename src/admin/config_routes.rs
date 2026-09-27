@@ -30,7 +30,7 @@ use dicom_gateway::{
 };
 
 use super::auth::SessionInfo;
-use super::config_page::{self, Banner};
+use super::config_page::{self, Banner, PageContext};
 use super::form;
 use super::server::{AdminState, ApiError};
 
@@ -98,11 +98,7 @@ pub async fn get_config(
     let (csrf, user) = identity(&state, session.as_deref());
     Html(config_page::render(
         &draft,
-        &path.display().to_string(),
-        state.opts.name.as_deref(),
-        &csrf,
-        &user,
-        !state.opts.allow_config_write,
+        &page_context(&state, &csrf, &user),
         saved.as_ref(),
         &page_warnings,
         view.tab.as_deref(),
@@ -160,11 +156,7 @@ pub async fn post_config(
         let banner = apply_action(action, &mut draft, &user);
         return Html(config_page::render(
             &draft,
-            &path_text,
-            state.opts.name.as_deref(),
-            &csrf,
-            &user,
-            false,
+            &page_context(&state, &csrf, &user),
             banner.as_ref(),
             &warnings(&draft),
             fields.get("tab").map(String::as_str),
@@ -178,11 +170,7 @@ pub async fn post_config(
         warn!(user = %user, error = %format!("{e:#}"), "Rejected a configuration change");
         return Html(config_page::render(
             &draft,
-            &path_text,
-            state.opts.name.as_deref(),
-            &csrf,
-            &user,
-            false,
+            &page_context(&state, &csrf, &user),
             Some(&Banner {
                 kind: "error",
                 text: format!("Not saved — {e:#}"),
@@ -326,11 +314,7 @@ fn refuse(state: &AdminState, csrf: &str, user: &str, message: &str) -> Response
         StatusCode::BAD_REQUEST,
         Html(config_page::render(
             &draft,
-            &path.display().to_string(),
-            state.opts.name.as_deref(),
-            csrf,
-            user,
-            !state.opts.allow_config_write,
+            &page_context(state, csrf, user),
             Some(&Banner { kind: "error", text: message.to_string() }),
             &warnings(&draft),
             None,
@@ -361,6 +345,16 @@ fn client_auth(index: usize) -> dicom_gateway::config::FrontendClientAuthMode {
         1 => M::Optional,
         2 => M::Required,
         _ => M::Off,
+    }
+}
+
+fn page_context<'a>(state: &'a AdminState, csrf: &'a str, user: &'a str) -> PageContext<'a> {
+    PageContext {
+        config_path: &state.opts.config_path,
+        name: state.opts.name.as_deref(),
+        csrf,
+        user,
+        read_only: !state.opts.allow_config_write,
     }
 }
 

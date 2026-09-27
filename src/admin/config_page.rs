@@ -17,6 +17,7 @@
 //! display a text input would be a strange thing to ship to a hospital network.
 
 use std::fmt::Write as _;
+use std::path::Path;
 
 use dicom_gateway::config_edit::ConfigDraft;
 
@@ -70,20 +71,28 @@ pub struct Banner {
     pub text: String,
 }
 
+/// Which configuration the page edits, and who is looking at it: the same for
+/// every response to one request, whatever the outcome.
+pub struct PageContext<'a> {
+    pub config_path: &'a Path,
+    /// The configuration's `name`, shown ahead of the path when it has one.
+    pub name: Option<&'a str>,
+    pub csrf: &'a str,
+    /// Empty when nobody is signed in.
+    pub user: &'a str,
+    pub read_only: bool,
+}
+
 /// The whole page.
 pub fn render(
     draft: &ConfigDraft,
-    config_path: &str,
-    // The configuration's `name`, shown ahead of the path when it has one.
-    name: Option<&str>,
-    csrf: &str,
-    user: &str,
-    read_only: bool,
+    page_ctx: &PageContext,
     banner: Option<&Banner>,
     warnings: &[String],
     // Tab to open, when the operator was already on one.
     active_tab: Option<&str>,
 ) -> String {
+    let PageContext { config_path, name, csrf, user, read_only } = *page_ctx;
     let mut body = String::with_capacity(16 * 1024);
 
     let _ = write!(
@@ -99,7 +108,7 @@ pub fn render(
 </header>
 <main>"#,
         named = name.map(|n| format!("{} · ", escape(n))).unwrap_or_default(),
-        path = escape(config_path),
+        path = escape(&config_path.display().to_string()),
         signout = if user.is_empty() {
             String::new()
         } else {
@@ -351,7 +360,7 @@ pub fn render(
     </div></div>"#);
     body.push_str(r#"<script src="/assets/config.js"></script>"#);
 
-    let instance = crate::config::instance_name(std::path::Path::new(config_path));
+    let instance = crate::config::instance_name(config_path);
     page(&body, name.unwrap_or(&instance))
 }
 
@@ -682,7 +691,14 @@ mod tests {
     use super::*;
 
     fn page(draft: &ConfigDraft, active: Option<&str>) -> String {
-        render(draft, "/etc/gw/config.toml", None, "csrf", "ops", false, None, &[], active)
+        let page_ctx = PageContext {
+            config_path: Path::new("/etc/gw/config.toml"),
+            name: None,
+            csrf: "csrf",
+            user: "ops",
+            read_only: false,
+        };
+        render(draft, &page_ctx, None, &[], active)
     }
 
     /// Every key this module dispatches on has to name a real section.
