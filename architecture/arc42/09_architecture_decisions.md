@@ -1,65 +1,235 @@
 # 9 — Architecture Decisions
 
+The detailed reasoning for most decisions lives in the plan documents (`src/doc/plan-NN-*.md`); each ADR names its plan where there is one.
+
+| ADR | Decision | Status |
+|---|---|---|
+| [01](#adr-01-backendtrait-as-the-single-abstraction-boundary) | `BackendTrait` as the single abstraction boundary | Accepted |
+| [02](#adr-02-dicom-ul-on-blocking-threads-not-a-native-async-dimse-library) | `dicom-ul` on blocking threads | Accepted |
+| [03](#adr-03-own-async-dicomweb-clients-supersedes-the-blocking-client) | Own async DICOMweb clients | Accepted (supersedes the blocking client) |
+| [04](#adr-04-sqlite-bundled-for-the-local-archive) | SQLite (bundled) for the archive | Accepted |
+| [05](#adr-05-shared-tls-certificate-for-both-frontends) | Shared TLS certificate for both frontends | Accepted |
+| [06](#adr-06-unified-push-pipeline-for-send-rs-and-c-move) | Unified push pipeline | Accepted, amended (streaming C-STORE) |
+| [07](#adr-07-frontend-mtls-enforced-at-the-handshake-fail-closed) | Frontend mTLS at the handshake, fail closed | Accepted |
+| [08](#adr-08-authenticate-for-the-archive-relay-for-gateway-backends) | Authenticate for the archive, relay for gateway backends | Accepted |
+| [09](#adr-09-one-snapshot-many-views) | One snapshot, many views | Accepted |
+| [10](#adr-10-configuration-changes-apply-by-restart) | Configuration changes apply by restart | Accepted (Windows gap) |
+| [11](#adr-11-admin-ui-in-process-on-its-own-listener) | Admin UI in-process on its own listener | Accepted |
+| [12](#adr-12-shed-load-at-the-edge-share-backend-pools-per-operation) | Shed load at the edge, share pools per operation | Accepted |
+| [13](#adr-13-non-standard-extensions-are-opt-in-and-archive-only) | Non-standard extensions opt-in, archive-only | Accepted |
+| [14](#adr-14-archive-browser-on-its-own-listener-without-authentication) | Archive browser without authentication | Accepted (test feature) |
+| [15](#adr-15-learn-sop-classes-instead-of-proposing-everything) | Learn SOP classes instead of proposing everything | Accepted |
+| [16](#adr-16-refuse-dicomweb-frontend-with-dicomweb-backend) | Refuse DICOMweb → DICOMweb | Accepted |
+| [17](#adr-17-parallel-retrieve-on-by-default) | Parallel retrieve on by default | Accepted, unverified against a real PACS |
+| [18](#adr-18-tray-owns-the-fleet-view-privileged-work-stays-in-the-cli) | Tray owns the fleet view; privileged work stays in the CLI | Accepted |
+
+---
+
 ## ADR-01: BackendTrait as the single abstraction boundary
 
-**Context:** The gateway must support multiple backend types (DICOMWeb, DIMSE SCU, local archive) without coupling the frontends to any specific backend.
+**Context:** The gateway supports several backend types (DICOMweb, DIMSE SCU, local archive) without coupling the frontends to any of them.
 
-**Decision:** Define a `BackendTrait` with four operations (`echo`, `find`, `retrieve`, `store`). Backends are wrapped in a `Backend` enum that implements the trait. Frontends depend only on the trait.
+**Decision:** Define a `BackendTrait` that all frontends call. It started with `echo`, `find`, `retrieve` and `store`. Since then it has gained `store_batch`, `store_stream`, `list_sop_classes` and `delete`, and every data operation takes the client token. `retrieve` returns a channel. Backends are variants of one `Backend` enum that implements the trait (static dispatch, no `dyn`).
 
-**Consequences:** Adding a backend requires only a new enum variant and a trait impl. Frontend code is never touched.
-
----
-
-## ADR-02: `dicom-ul` inside `spawn_blocking`, not a native async DIMSE library
-
-**Context:** `dicom-ul` is synchronous. Calling `block_on` inside Tokio's `spawn_blocking` would panic ("cannot start a runtime from within a runtime").
-
-**Decision:** Run all DIMSE I/O inside `spawn_blocking` (stand-alone tasks) or `block_in_place` (within an existing blocking context). Do not use an async DIMSE library.
-
-**Consequences:** No panic risk. Code is slightly more verbose at async/sync boundaries. DIMSE throughput is bounded by the blocking thread pool (Tokio default: 512 threads).
+**Consequences:** Adding a backend means a new variant and its methods; the frontends stay untouched. The trait grows when a frontend needs something a backend can answer cheaply, as with `list_sop_classes` for negotiation. Methods a backend cannot support return `None` (`delete`, `list_sop_classes`) rather than failing.
 
 ---
 
-## ADR-03: `reqwest` blocking client instead of `dicom-web` crate
+## ADR-02: `dicom-ul` on blocking threads, not a native async DIMSE library
 
-**Context:** The `dicom-web` crate uses `reqwest` 0.13 (fully async). Calling it from `spawn_blocking` would require a nested runtime, which panics.
+**Context:** `dicom-ul` is synchronous. Calling `block_on` from within Tokio panics, and there is no mature async DIMSE library.
 
-**Decision:** Use `reqwest::blocking` with `dicom-json` for response parsing. This runs the HTTP I/O on a dedicated std thread with its own runtime, safe from Tokio nesting.
+**Decision:** Keep `dicom-ul` and run its calls with `spawn_blocking` (outbound operations) or `block_in_place` (inside SCP association tasks). The C-MOVE move listener runs on plain std threads.
 
-**Consequences:** No async DICOMWeb client in the outbound path. Acceptable because each DIMSE operation already occupies a blocking thread.
+**Consequences:** No panic risk and no fork of the protocol layer, at the cost of some verbosity at the async/sync boundaries. DIMSE concurrency is bounded by the blocking pool (tokio default 512 threads, not derived from config; see [§11](11_risks_and_technical_debt.md)).
+
+---
+
+## ADR-03: Own async DICOMweb clients (supersedes the blocking client)
+
+**Context:** The original outbound path used `reqwest::blocking`, because the `dicom-web` crate is fully async and could not be called from `spawn_blocking`. Plans 08, 09 and 23 needed streaming multipart parsing, parallel instance GETs, retries on 503/429 and per-phase timing, none of which the blocking client or `dicom-web` provided.
+
+**Decision:** Write our own async QIDO / WADO / STOW clients on `reqwest` (`src/dicomweb/client/`): a SIMD multipart boundary scanner, instances forwarded verbatim as `Bytes`, one shared connection pool per backend, and `FairPool` for parallel retrieves. The `dicom-web` crate and `reqwest::blocking` are gone.
+
+**Consequences:** The outbound HTTP path is fully async and observable in the Performance tab. We maintain a small DICOMweb client ourselves.
 
 ---
 
 ## ADR-04: SQLite (bundled) for the local archive
 
-**Context:** The local archive needs queryable metadata storage without requiring an external database process.
+**Context:** The local archive needs queryable metadata storage without an external database process.
 
-**Decision:** Use `rusqlite` with the `bundled` feature, which compiles SQLite into the binary.
+**Decision:** Use `rusqlite` with `bundled` (WAL mode, a small blocking pool) for the index, and one Part-10 file per instance on disk. The files are the source of truth: a background reconcile at startup rebuilds a lost, empty or stale index from them. The schema is extended non-destructively; there are no migrations.
 
-**Consequences:** Single binary, no external dependencies. Archive size is limited by filesystem; suitable for testing and small deployments, not for production-scale archives.
-
----
-
-## ADR-06: Unified push pipeline for SEND-RS and C-MOVE
-
-**Context:** SEND-RS (Supplement 248) and C-MOVE are semantically equivalent push operations: find matching instances, retrieve them, deliver to a destination. Before unification, separate `execute_send` and `run_cmove_inner` functions duplicated the find → retrieve → deliver logic, and improvements (transcoding, TUI reporting) had to be made in two places.
-
-**Decision:** Introduce `src/push.rs` with `execute_push` as the shared pipeline. A `PushDelivery` enum abstracts over the two delivery strategies. For SEND-RS, `execute_send` is now a thin wrapper that calls `backend.find()` then delegates to `execute_push`. For C-MOVE, `handle_cmove` passes the C-MOVE identifier dataset as a synthetic single-element scope list and uses `PushDelivery::DimseCStore`.
-
-The two delivery strategies differ structurally:
-- **STOW-RS**: streams each instance immediately as it arrives from `backend.retrieve()`.
-- **DIMSE C-STORE**: drains all instances first (to know the exact SOP-class list for presentation-context negotiation), then opens one C-STORE association and delivers all instances in sequence. No connection is opened when the retrieve returns nothing.
-
-Terminal status semantics are handled by callers: `execute_push` uses SEND-RS rules (empty retrieve → Failure); `handle_cmove` applies C-MOVE rules on top of the returned counters (empty sub-operations → Success, per PS3.4 Table C.4-2).
-
-**Consequences:** Bug fixes and capability improvements apply to both protocols automatically. The drain-first DIMSE approach uses more memory for large studies but eliminates unnecessary outbound connections and ensures association negotiation uses the exact SOP-class set.
+**Consequences:** One self-contained process. Archive size is bounded by the filesystem and write throughput by SQLite's single writer. That is enough for the test-archive and small-deployment use cases, but it is not a production-scale PACS.
 
 ---
 
 ## ADR-05: Shared TLS certificate for both frontends
 
-**Context:** Running DIMSE SCP and DICOMWeb HTTP simultaneously (archive mode) with separate certificates complicates administration.
+**Context:** Running the DIMSE SCP and DICOMweb (+ FHIR) together (`mode = "both"`) with separate certificates complicates administration.
 
-**Decision:** Both frontends share one `[frontend] tls_cert` / `tls_key`. Fine-grained control via `tls_dimse_enabled` / `tls_dicomweb_enabled` flags.
+**Decision:** Both frontends share one `[frontend] tls_cert` / `tls_key`, with per-listener `tls_dimse_enabled` / `tls_dicomweb_enabled`. The admin UI deliberately does **not** share it: it has its own `[admin]` certificate, because it is a different trust surface.
 
-**Consequences:** Simpler certificate management. The certificate must be valid for both use cases (DICOM-TLS and HTTPS).
+**Consequences:** Simpler certificate management; the certificate must suit both DICOM-TLS and HTTPS.
+
+---
+
+## ADR-06: Unified push pipeline for SEND-RS and C-MOVE
+
+**Context:** SEND-RS (Supplement 248) and C-MOVE are both push operations: find, retrieve, deliver to a destination. Separate implementations duplicated that logic.
+
+**Decision:** `src/push.rs::execute_push` is the shared pipeline, with a `PushDelivery` enum (`StowRs`, `DimseCStore`). SEND-RS calls `find` and passes the matches. C-MOVE passes its identifier as a one-element scope. The archive browser's send uses it as well.
+
+*Amendment (plans 22 / 25):* the original DIMSE delivery drained every instance before connecting, in order to know the SOP-class set. It now **streams**: SOP classes come from `backend.list_sop_classes` (falling back to the standard storage list), the association opens when the first instance arrives, and up to `cmove_associations` parallel associations deliver while instances queue up.
+
+**Consequences:** Fixes and capabilities (transcoding, parallel delivery, performance metering) apply to all push paths. Callers keep their own terminal-status rules: an empty retrieve is a failure for SEND-RS and a success for C-MOVE (PS3.4 C.4-2). Memory is bounded by the readahead budget instead of the study size.
+
+---
+
+## ADR-07: Frontend mTLS enforced at the handshake, fail closed
+
+**Context:** Deployments with a device PKI want the strongest available identity binding on the frontends (STRIDE recommendation 16). Plan 13.
+
+**Decision:** One shared `tls_client_ca` plus per-listener `tls_client_auth_dimse` / `tls_client_auth_dicomweb` (`off` / `optional` / `required`), built into the `rustls` `ServerConfig` by `src/frontend_tls.rs`. The flat keys match the existing `tls_*` convention. Any mode other than `off` without a CA, a certificate or enabled TLS is refused at startup.
+
+**Consequences:** DIMSE and HTTP get identical semantics, and a misconfiguration can never silently degrade to "no client auth". Revocation checking is not implemented.
+
+---
+
+## ADR-08: Authenticate for the archive, relay for gateway backends
+
+**Context:** In archive mode the gateway *is* the data owner. In gateway mode the backend (PACS, VNA) is. A second authority in front of the backend would be weaker than the backend's own and would disagree with it. Plans 03, 16 and 17.
+
+**Decision:**
+- **Archive:** `[auth]` JWT access control on every frontend; only token hashes are stored.
+- **Gateway backends:** relay whatever the client presented, byte-for-byte (Bearer, PS3.7 User Identity), and validate nothing.
+- `auth_token` on the backend connection is a fallback only when the client presented nothing.
+- On DIMSE, the peer JWT is captured through an access-control hook, because `dicom-ul` does not expose the RQ's user identity.
+
+**Consequences:**
+- In gateway mode, access is decided by the backend. To keep anonymous clients from reaching it at all, restrict them with mTLS or network controls.
+- Anything cached across requests must be keyed per token (the DIMSE retrieve cache is).
+- An absent `[auth]` on the archive means no authentication (STRIDE P1 item 2, open).
+
+---
+
+## ADR-09: One snapshot, many views
+
+**Context:** The live state is shown by the in-process TUI, the attached TUI in another process, the tray app and the admin UI. Separate views would drift. Plans 11, 12 and 19.
+
+**Decision:** `GatewayState` is the single in-process source. One adapter (`tui::wire`) produces a `Snapshot` (plain data types in the library, in `src/snapshot.rs`). The observe endpoint sends snapshots over owner-only local IPC. `attach` rebuilds a `GatewayState` from them and reuses the TUI renderer unchanged. The admin UI reads the same snapshot in-process.
+
+**Consequences:** There is only one TUI definition, and every view shows the same numbers. The tray reads counters without linking the gateway. The snapshot format is a compatibility surface between binaries of different versions.
+
+---
+
+## ADR-10: Configuration changes apply by restart
+
+**Context:** Hot-reloading every component (listeners, TLS, pools, backends) would be complex and error-prone. Two editors write the file.
+
+**Decision:** The gateway polls its config file's mtime every 2 s. On a change it shuts down gracefully and restarts: `exec()` on Unix, spawn-and-exit elsewhere. The editors validate before writing, keep a `.bak`, and write atomically by rename. The admin UI waits for a new process to answer before it reloads.
+
+**Consequences:** One code path for "apply config", with no partial states. Sessions and in-flight operations end on a save. **Gap:** a Windows SCM service does not come back after the process spawn-exit (plan 27, not built).
+
+---
+
+## ADR-11: Admin UI in-process, on its own listener
+
+**Context:** Operators need a view where there is no terminal, and one page per instance when several run side by side. Plan 19.
+
+**Decision:**
+- The admin UI is served by each instance on its own `[admin] bind_addr` (default `127.0.0.1:8443`), separate from the DICOMweb listener, which is the internet-facing surface.
+- It has no external assets. Snapshots are delivered over SSE.
+- Leaving loopback requires TLS and at least one account unless explicitly waived.
+- A refused admin config refuses only this listener.
+- `[admin]` and `[observe]` are not editable from the browser.
+
+**Consequences:** A stopped instance serves no page, so first-time setup and diagnosis of a failed start stay with `dicom-gateway-config` and the logs. Every instance has the same default port, so the tray has to detect clashes.
+
+---
+
+## ADR-12: Shed load at the edge, share backend pools per operation
+
+**Context:** One client with many parallel requests or associations could starve every other client, and queueing hides overload. Plans 18 (part) and 25, STRIDE D3 / D12.
+
+**Decision:**
+- `PeerLimiter` applies global and per-source-IP caps at the frontends. Excess load is refused (A-ASSOCIATE-RJ, `503 Retry-After`) rather than queued.
+- `FairPool` divides each backend pool between the operations in flight, with a bounded `acquire_timeout_secs`.
+- Backend-side "busy" is passed on as 503, not as 502.
+
+**Consequences:** Clients get fair shares and fast feedback. The limits are IP-keyed, so AEs behind one proxy share a budget. The pool does not know the client (see [§11](11_risks_and_technical_debt.md)). The limits bound concurrency, not rate.
+
+---
+
+## ADR-13: Non-standard extensions are opt-in and archive-only
+
+**Context:** Test tooling (dicom-browser) needs to remove data and to notice new data cheaply. PS3.18 has neither DELETE nor a change feed. Plan 16.
+
+**Decision:**
+- DELETE on study, series and instance, behind `[archive] allow_delete`.
+- `GET {mount}/changes`, behind `[archive] changes`, backed by an `AUTOINCREMENT` `changes` table. `seq` never goes backwards, and loss is reported as `truncated`.
+- Both are archive-only; other backends answer 404.
+- Both are labelled non-standard in code, config and the conformance statement.
+
+**Consequences:** A standards-conformant surface by default. Clients that use the extensions are tied to this gateway.
+
+---
+
+## ADR-14: Archive browser on its own listener without authentication
+
+**Context:** Testers want to search the archive and send studies onward from a browser. Plan 26.
+
+**Decision:**
+- A separate listener, `[archive] browser_bind_addr` (default `127.0.0.1:8090`), serves a QIDO search page (a subset of the frontend's QIDO code), a DICOM dump and send (C-STORE / STOW-RS via `execute_push`).
+- It has **no login and no TLS** by choice, as a test feature.
+- On loopback it answers only requests addressed to a loopback name, which guards against DNS rebinding.
+- Its traffic is not recorded in the Performance tab.
+
+**Consequences:** Convenient on the host. Exposing it beyond loopback gives anyone PHI access and a send-to-anywhere primitive. This is recorded as a risk.
+
+---
+
+## ADR-15: Learn SOP classes instead of proposing everything
+
+**Context:** An association carries at most 128 presentation contexts, but there are more storage SOP classes than that, plus private ones. A C-GET must propose every class it might receive. Plans 15 and 21.
+
+**Decision:**
+- Outbound, propose the requester's own classes when there is a DIMSE requester. Otherwise propose a base list (built-in + `extra_sop_classes` + learned), capped at 128 by construction.
+- When the PACS fails sub-operations for classes that were not proposed, inventory the scope, re-fetch those instances on a suitable association, and **learn** the classes per PACS (LRU, persisted).
+- Inbound, `extra_sop_classes` and `accept_unknown_sop_classes` admit private classes.
+
+**Consequences:** Retrieves converge on the right set without configuration. The first retrieve of a new class pays for the recovery. Everything is visible in the SOP Classes tab.
+
+---
+
+## ADR-16: Refuse DICOMweb frontend with DICOMweb backend
+
+**Context:** DICOMweb → DICOMweb involves no protocol translation. It would be a partial reverse proxy with its own semantics (auth, caching, metadata).
+
+**Decision:** `validate` refuses `frontend.mode = "dicom_web"` unless the backend is the archive or DIMSE. `mode = "both"` and `[fhir]` require the archive.
+
+**Consequences:** Less surface to maintain. Plan 28's DICOMweb → DICOMweb metadata path cannot be reached.
+
+---
+
+## ADR-17: Parallel retrieve on by default
+
+**Context:** A study retrieve over one association (DIMSE) or one WADO-RS stream costs a round trip per instance. Plans 08, 23 and 25.
+
+**Decision:** Above `parallel_retrieve_threshold` instances (DIMSE default 50), split the retrieve across `retrieve_associations` C-GET associations (default 4). The DICOMweb backend does the same with instance-level WADO GETs when `parallel_retrieve_threshold` is set. Association rejections at the PACS limit are retried.
+
+**Consequences:** Large studies arrive much faster. The PACS sees several associations per request, which its own limits must allow. The behaviour has not yet been verified against a real vendor PACS.
+
+---
+
+## ADR-18: Tray owns the fleet view; privileged work stays in the CLI
+
+**Context:** Several instances share a folder, and each instance can only see itself. Service installation needs elevation. Plans 11 and 19.
+
+**Decision:**
+- The tray enumerates every config in the folder. It shows state, ports, clash warnings and Web UI links, and prunes logs.
+- For service changes, the tray decides whether elevation is needed and shells out to `dicom-gateway service <verb>`. All platform logic lives in `src/service_ctl/`.
+- Services run in place (user scope by default on Linux).
+
+**Consequences:** There is one scriptable implementation of service control and a single elevation boundary, and the tray stays unprivileged. The Windows tray and SCM code are built but see little testing.

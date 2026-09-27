@@ -1,77 +1,175 @@
 # 5 — Building Block View
 
-## Level 1 — Top-level decomposition
+## Level 0 — Deliverables
+
+The crate builds a library (`src/lib.rs`) and three binaries:
+
+| Binary | Source | Role |
+|---|---|---|
+| `dicom-gateway` | `src/main.rs` | The gateway itself. Subcommands: `run` (interactive with TUI), `service` (install / start / stop / … a per-config OS service), `attach` (TUI or `--json` against a running instance), `admin passwd` (hash an admin UI password), plus the Windows SCM entry points |
+| `dicom-gateway-config` | `src/bin/config_gui/` | egui desktop config editor, with connectivity probes (`src/probe/`) and self-signed certificate generation (`src/pki.rs`) |
+| `dicom-gateway-tray` | `src/bin/service_gui/` | Tray application. It discovers every `.toml` in a deployment folder, shows per-instance state via the observe endpoint, checks for port clashes, and starts, stops, installs or elevates by shelling out to `dicom-gateway service …` |
+
+The GUIs link the library (`config`, `config_edit`, `snapshot`, `observe_client`, `service_ctl`, `probe`, `pki`), not the service internals.
+
+## Level 1 — The gateway process
 
 ```mermaid
 graph TD
-    subgraph dicom-gateway binary
-        FE_D[DIMSE SCP frontend]
-        FE_W[DICOMWeb HTTP frontend]
-        PUSH[Push pipeline]
-        TRAIT[[BackendTrait]]
-        BE_DW[DicomWeb backend]
-        BE_DM[DIMSE SCU backend]
-        BE_AR[LocalArchive backend]
-        STATE[GatewayState]
-        TUI[Terminal UI]
-        CFG[Config loader]
+    subgraph dicom-gateway process
+        subgraph Frontends
+            FE_D[DIMSE SCP<br/>src/dimse/scp]
+            FE_W[DICOMweb HTTP<br/>src/dicomweb/server]
+            FE_F[FHIR R4<br/>src/fhir]
+        end
+        LIM[Admission control<br/>src/limits.rs]
+        AUTH[Auth<br/>src/auth.rs, dimse/auth.rs]
+        PUSH[Push pipeline<br/>src/push.rs]
+        TRAIT[[BackendTrait / Backend<br/>src/backend.rs]]
+        subgraph Backends
+            BE_DW[DICOMweb backend<br/>backend/dicomweb.rs + dicomweb/client]
+            BE_DM[DIMSE backend<br/>backend/dimse.rs + dimse/scu]
+            BE_AR[Archive backend<br/>backend/archive.rs + src/archive]
+        end
+        FPUSH[FHIR remote push<br/>fhir/backend_push.rs]
+        STATE[GatewayState<br/>src/tui/state.rs]
+        PERF[PerfRecorder<br/>src/perf.rs]
+        subgraph Observation
+            TUI[TUI<br/>src/tui]
+            OBS[Observe endpoint<br/>src/observe]
+            ADM[Admin UI<br/>src/admin]
+        end
+        ABR[Archive browser<br/>src/archive_browser]
+        CFG[Config + watcher<br/>config.rs, main.rs]
+        LOGF[Log files + rotation<br/>log_file.rs]
     end
 
-    FE_D & FE_W --> PUSH
+    FE_D & FE_W --> LIM
+    FE_D & FE_W & FE_F --> AUTH
     FE_D & FE_W --> TRAIT
+    FE_D -->|C-MOVE| PUSH
+    FE_W -->|SEND-RS| PUSH
+    ABR -->|send| PUSH
+    ABR -->|QIDO subset| BE_AR
+    FE_F --> BE_AR
     PUSH --> TRAIT
     TRAIT --> BE_DW & BE_DM & BE_AR
-    FE_D & FE_W --> STATE
-    STATE --> TUI
-    CFG --> FE_D & FE_W & BE_DW & BE_DM & BE_AR
+    BE_AR -->|SubscriptionEvent| FE_F & FPUSH
+    FE_D & FE_W & TRAIT --> STATE
+    STATE --- PERF
+    STATE --> TUI & OBS & ADM
+    CFG --> FE_D & FE_W & FE_F & TRAIT & ADM
 ```
 
-## Level 2 — Key modules
+| Block | Responsibility |
+|---|---|
+| **DIMSE SCP** | Accepts associations, negotiates presentation contexts (including private and, optionally, unknown SOP classes), authenticates (mTLS, User Identity JWT), dispatches C-ECHO / C-FIND / C-GET / C-MOVE / C-STORE to the backend, and transcodes on the way out when the requester accepted a different transfer syntax |
+| **DICOMweb HTTP** | axum router: QIDO-RS, WADO-RS (instances, `/metadata`, bulk data, frames; binary and/or DICOM JSON per `[frontend.dicomweb] encoding`), STOW-RS (multipart and JSON), SEND-RS, `/capabilities`, `/health`, CORS, and the archive-only non-standard DELETE and `/changes` |
+| **FHIR R4** | `metadata`, Patient and ImagingStudy read/search, Subscription CRUD (rest-hook) over the archive; mounted on the DICOMweb listener; archive backend only |
+| **Admission control** | `PeerLimiter` caps concurrent associations / requests per source IP; `FairPool` shares backend connection pools between operations; excess load is shed with A-ASSOCIATE-RJ or `503 Retry-After` |
+| **Auth** | JWT validation against `[auth]` for the archive; capture and relay of client tokens (Bearer, PS3.7 User Identity) for gateway backends; `auth_token` fallback |
+| **Push pipeline** | find → retrieve → deliver (STOW-RS or C-STORE) for C-MOVE, SEND-RS and archive-browser sends, with progress counters |
+| **BackendTrait / Backend** | The single contract to the backends (see Level 2) |
+| **DICOMweb backend** | Async QIDO/WADO/STOW clients, streaming multipart parser, parallel instance-level WADO above a threshold, retry on 503/429, per-phase timing |
+| **DIMSE backend** | Outbound associations on blocking threads; C-FIND, C-GET (parallel across associations) or C-MOVE with a shared move listener, C-STORE; capped presentation-context builder, learned SOP classes, retrieve cache for `/metadata` |
+| **Archive backend** | SQLite index + Part-10 files; C-FIND/QIDO matching, streaming retrieve, ingest, delete, change log, FHIR subscriptions, startup reconcile |
+| **FHIR remote push** | Upserts Patient / ImagingStudy on a remote FHIR server after each archive store (`[fhir] mode = "remote"`), optionally with OAuth |
+| **GatewayState** | In-process state: SCP associations (open and recently closed), HTTP request log, activity counters, log ring, transfer rings, perf recorder, SOP-class counters, learned classes, subscription broadcast |
+| **TUI / Observe / Admin UI** | Three views of the same state (see Level 2) |
+| **Archive browser** | Separate loopback listener: QIDO search page over the archive, DICOM dump, send to a typed C-STORE / STOW-RS target, optional delete |
+| **Config + watcher** | Load and validate `config.toml`; poll its mtime every 2 s and restart the process on change |
+
+## Level 2 — Key abstractions and modules
 
 ### BackendTrait
 
-The central abstraction. All frontends call only these four operations:
+All frontends reach the backends only through this trait (`src/backend.rs`). Every data operation takes the client's token, so that the relay and the access-control decisions can be made in the backend.
 
 | Method | Description |
 |---|---|
-| `echo()` | Liveness check |
-| `find(FindQuery)` | Query at study / series / instance level |
-| `retrieve(InstanceId)` | Fetch one or more instances |
-| `store(InstanceData)` | Persist one instance |
+| `echo()` | Liveness check (C-ECHO, `/health` → `HEAD /`, `SELECT 1`) |
+| `find(query, token)` | Query at patient / study / series / instance level → `Vec<InMemDicomObject>` |
+| `retrieve(id, token, options)` | Returns an `mpsc::Receiver<Result<InstanceData>>`: instances stream as they arrive. `options` tells the DIMSE backend which SOP classes / transfer syntaxes the requester can take |
+| `store(instance, token)` | Persist one instance |
+| `store_batch(instances, token)` | Store several over one association (DIMSE) or sequentially |
+| `store_stream(rx, outcomes, token)` | Store while the upload is still arriving (STOW-RS overlap) |
+| `list_sop_classes(id, token)` | Cheap SOP-class inventory of a scope, for presentation-context negotiation; `None` if there is no cheap answer |
+| `delete(id, token)` | Non-standard delete; `None` = unsupported (only the archive implements it) |
 
-SEND-RS and C-MOVE delivery are both handled by the shared `execute_push` pipeline (`src/push.rs`) — intentionally outside `BackendTrait`. The pipeline composes `find` + `retrieve` with outbound delivery (STOW-RS or C-STORE), which is transport logic that does not belong in the backend abstraction. The explicit find → per-instance retrieve loop is required because SEND-RS must report per-instance progress counters (completed/failed/remaining) back to polling clients; this cannot be done transparently if the find step is hidden inside `retrieve`.
-
-### DIMSE SCP frontend (`src/scp/`)
-
-Accepts TCP connections, negotiates DICOM associations, dispatches C-FIND / C-GET / C-MOVE / C-STORE / C-ECHO to backend. C-MOVE delegates to `execute_push` (`src/push.rs`) with a `PushDelivery::DimseCStore` target — the C-MOVE identifier dataset acts as a synthetic single-element scope that the pipeline resolves through `backend.retrieve()`. Optional DICOM-TLS via `tokio-rustls`. AE title and IP filtering for the archive backend.
-
-### DICOMWeb HTTP frontend (`src/dicomweb_server/`)
-
-`axum` router exposing QIDO-RS, WADO-RS, STOW-RS, SEND-RS, and a `/health` endpoint. Optional HTTPS. Translates HTTP requests to `BackendTrait` calls and formats responses as `multipart/related` or `application/dicom+json`.
-
-SEND-RS (Supplement 248) is handled by the `send` sub-module: POST registers a send transaction (stored in `AppState::send_requests`) and spawns a background `tokio` task that runs `execute_send()` — a thin wrapper that calls `backend.find()` then delegates to the shared `execute_push` pipeline. GET polls the in-memory transaction map and returns the current `SendResult` (pending 202 or terminal 200/410). `execute_send` operates on the concrete `Backend` type directly (not through dyn) to avoid async-trait dyn-compatibility restrictions.
+`Backend` is an enum (`DicomWeb`, `Dimse`, `LocalArchive`, and `Test` under `cfg(test)`) whose arms forward to `src/backend/{dicomweb,dimse,archive}.rs`. `InstanceData` carries the payload as reference-counted `Bytes` plus SOP class/instance UID and transfer syntax. A byte-budgeted readahead (`backend/readahead.rs`) bounds how far a retrieve runs ahead of delivery.
 
 ### Push pipeline (`src/push.rs`)
 
-Shared find → retrieve → deliver pipeline used by both SEND-RS and C-MOVE. `execute_push` accepts a slice of DICOM scope objects (study / series / instance datasets), a `PushDelivery` target, and a progress callback.
+`execute_push(backend, scopes, level, delivery, token, meter, on_progress)` drives one `retrieve` per scope and forwards every instance to a `PushDelivery` target. Both targets stream:
 
-| Delivery target | Strategy |
+| Delivery | Strategy |
 |---|---|
-| `PushDelivery::StowRs` | Streaming: each retrieved instance is forwarded immediately via STOW-RS as it arrives from the retrieve channel |
-| `PushDelivery::DimseCStore` | Drain-first: all instances are collected before opening the outbound C-STORE association, so the exact SOP-class list is known for presentation-context negotiation; no connection is opened if the retrieve returns nothing |
+| `StowRs` | Each instance is POSTed as soon as it arrives from the retrieve channel |
+| `DimseCStore` | SOP classes for negotiation come from `list_sop_classes` (falling back to the standard storage list). The association opens only once the first instance arrives, so an empty retrieve opens nothing, and up to `associations` parallel C-STORE associations open while instances queue up (`[frontend.scp] cmove_associations`) |
 
-### DicomWeb backend (`src/backend/dicomweb/`)
+Callers apply their own terminal-status rules: SEND-RS treats an empty retrieve as a failure, while C-MOVE treats it as a success (PS3.4 C.4-2).
 
-QIDO-RS queries via `reqwest`. WADO-RS streaming via channel. STOW-RS multipart POST. All over HTTPS with optional mTLS.
+### DIMSE SCP (`src/dimse/scp/`)
 
-### DIMSE SCU backend (`src/backend/dimse/`)
+| Module | Role |
+|---|---|
+| `run.rs` | Tokio `TcpListener`; per-peer slot claimed before the A-ASSOCIATE-RQ is read; refusals are recorded; `TCP_NODELAY` |
+| `handler.rs` | Per-connection association handler: a tokio task, each synchronous `dicom-ul` call wrapped in `block_in_place`; idle timeout; slot released before A-RELEASE-RP |
+| `pdu.rs` | P-DATA assembly, transcoding to the accepted transfer syntax |
+| `cfind.rs`, `cget.rs`, `cmove.rs`, `cstore.rs`, `echo.rs` | One file per DIMSE service; C-MOVE resolves the destination (`[[move_destinations]]` or `RET<port>`) and calls `execute_push` |
+| `mapping.rs` | Identifier ↔ `FindQuery` mapping |
 
-Outbound DICOM associations using `dicom-ul` inside `spawn_blocking`. C-FIND, C-GET (or C-MOVE), C-STORE. Connection pool via `Semaphore`. Optional DICOM-TLS.
+### DIMSE SCU (`src/dimse/scu/`)
 
-### LocalArchive backend (`src/archive/`)
+| Module | Role |
+|---|---|
+| `client.rs` | Association establishment with TLS, User Identity relay, retry on association rejection at the PACS limit |
+| `contexts.rs` | Storage presentation contexts, capped at 128 by construction |
+| `cfind.rs`, `cget.rs`, `cmove.rs`, `cstore.rs`, `echo.rs` | Outbound DIMSE services; C-GET recovers instances whose SOP class was not proposed |
+| `move_listener.rs` | The one C-STORE listener for C-MOVE sub-operations, routed by Move Originator Message ID; fully synchronous |
+| `encode.rs` | Dataset encoding for outbound messages |
 
-`ArchiveStore`: SQLite (`rusqlite` bundled) for metadata, flat files for pixel data. File layout: `{dir}/{study_uid}/{series_uid}/{sop_uid}.dcm`.
+Supporting modules in `src/backend/` are `learned.rs` (per-PACS learned SOP classes, persisted in `learned-sop-classes.json`) and `retrieve_cache.rs` (short-lived Part-10 cache of DIMSE retrieves for WADO-RS `/metadata` → bulk data / frames, keyed per token).
 
-### GatewayState (`src/state.rs`)
+### DICOMweb server (`src/dicomweb/server/`)
 
-Shared `Arc<GatewayState>` holds: active SCP associations, activity counters, a 1000-entry log ring buffer, and 200-entry incoming/outgoing transfer queues. Polled by the TUI every 2 s.
+`qido/`, `wado/` (incl. `bulk.rs`), `stow/`, `send/` (SEND-RS transaction map, background execution, polling), `delete/`, `changes/`, `http/` (health, capabilities, OPTIONS), `auth.rs`, `perf.rs` (per-request timing) and `request_log.rs` (the HTTP requests view with Accept / Content-Type negotiation). `AppState` (`src/app_state.rs`) is the axum state shared by all handlers. Shared DICOMweb code (`src/dicomweb/`) covers media-type negotiation (`media.rs`), DICOM JSON (`json.rs`) and Part-10 read/write.
+
+### Local archive (`src/archive/`)
+
+| Module | Role |
+|---|---|
+| `schema.rs`, `rows.rs` | SQLite schema, created and extended non-destructively at startup |
+| `pool.rs` | Blocking connection pool; WAL mode, concurrent readers, writers serialise in SQLite |
+| `ingest.rs`, `part10.rs` | Store: write Part-10 file, then index row |
+| `cfind.rs`, `response.rs`, `metadata.rs` | Query matching, response datasets, WADO metadata |
+| `retrieve.rs` | Resolves a scope to stored rows (file path + transfer syntax) that are streamed back from disk |
+| `delete.rs` | Non-standard delete (`[archive] allow_delete`) |
+| `changes.rs` | Monotonic `changes` table behind `/changes` (retention via `changes_retain`) |
+| `subscriptions.rs` | Persistent FHIR subscriptions |
+| `reconcile.rs` | Two-way sync of index and files at startup, in the background |
+
+File layout is `{dir}/{study_uid}/{series_uid}/{sop_uid}.dcm`. The files are the source of truth; the index can be rebuilt from them.
+
+### Observation
+
+```mermaid
+graph LR
+    GS[GatewayState] --> W[tui::wire<br/>single adapter] --> SN[Snapshot<br/>src/snapshot.rs]
+    GS --> TUI[in-process TUI<br/>run]
+    SN --> OBS[observe socket] --> ATT[attach TUI / --json]
+    OBS --> TRAY[tray app counters]
+    SN --> ADM[admin UI<br/>SSE ~1 s + /api/snapshot]
+```
+
+- **Observe endpoint** (`src/observe/`, client in `src/observe_client/`): unix socket or named pipe, restricted to the owning user (optionally a group), read-only unless `[observe] allow_control`.
+- **Admin UI** (`src/admin/`): in-process axum listener with static assets in `admin/assets/`. Tabs are Overview, Transfers, Associations (DIMSE + HTTP requests), Performance, SOP Classes, Log, TLS and Subscriptions. It also offers a config editor (`config_routes.rs`, `config_page.rs`, `form.rs`), connection tests, a file browser limited to known directories, and session login with lockout (`auth.rs`, `passwd.rs`).
+- **PerfRecorder** (`src/perf.rs`): an `OpMeter` follows each request from first byte in to last byte out (receive / backend wait / deliver phases, backend request rows, outbound associations) and feeds recent records and per-kind aggregates to the Performance tab.
+
+### Configuration (`src/config.rs`, `src/config_edit/`)
+
+`Config` is the typed model, and `validate` refuses impossible combinations at startup (see [§3](03_context_and_scope.md#supported-frontend--backend-combinations)). `config_edit` holds everything an editor needs on *unparsed* text (drafts, normalisation, warnings, `toml_edit` round-trip), shared by the desktop editor and the admin UI so the two cannot drift apart.
+
+### Service control (`src/service_ctl/`, `src/service.rs`)
+
+`service_ctl` installs one OS service per config file, running *in place* (`ExecStart` points at the binary and `.toml` where they sit, so `logs/` and the archive stay beside the config). It has `unix.rs` (systemd) and `windows.rs` (SCM) implementations. `service.rs` is the Windows SCM runtime entry point.

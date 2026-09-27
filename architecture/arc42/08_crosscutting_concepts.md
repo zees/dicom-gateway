@@ -1,43 +1,122 @@
 # 8 — Crosscutting Concepts
 
-## TLS
+## 8.1 TLS and mTLS
 
-All four network paths (DIMSE inbound, DICOMWeb inbound, DICOMWeb outbound, DIMSE outbound) support TLS independently via `rustls`. A single PEM certificate + key enables TLS on both frontends simultaneously; a shared `frontend.tls_client_ca` with per-listener `tls_client_auth_*` modes (`off`/`optional`/`required`) adds inbound client-certificate authentication (mTLS), enforced at the handshake by a shared `ServerConfig` builder (`src/frontend_tls.rs`). Each backend has its own TLS knobs (SNI, CA, mTLS). See [../configuration.md — TLS reference](../configuration.md#tls-reference).
+All network paths support TLS independently via `rustls`:
 
-## Async / Blocking boundary
+| Path | Configuration |
+|---|---|
+| DIMSE SCP, DICOMweb/FHIR frontend | One PEM cert + key under `[frontend]` (`tls_cert`, `tls_key`), per-listener `tls_dimse_enabled` / `tls_dicomweb_enabled`, `tls_version_mode` |
+| Frontend client auth (mTLS) | Shared `tls_client_ca` plus per-listener `tls_client_auth_dimse` / `tls_client_auth_dicomweb` = `off` / `optional` / `required`. It is enforced at the handshake by one `ServerConfig` builder (`src/frontend_tls.rs`) and **fails closed**: a mode other than `off` without a CA, cert or enabled TLS is refused at startup |
+| DICOMweb / DIMSE backends | Per backend: CA, SNI (`tls_server_name`), client cert/key (`src/backend/tls.rs`) |
+| FHIR remote push | CA, client cert/key, OAuth |
+| Admin UI | Its own `[admin] tls_cert` / `tls_key`; it never borrows the frontend certificate |
 
-The gateway runs on a Tokio multi-thread runtime. DIMSE I/O (`dicom-ul`) and SQLite (`rusqlite`) are synchronous and are isolated behind `spawn_blocking` or `block_in_place`. Axum handlers and backend dispatch are fully async.
+`dicom-gateway-config` can generate a self-signed frontend certificate (`src/pki.rs`) for closed networks and probe a TLS peer before saving. See the [manual — TLS](../../doc/manual/05_tls.md).
+
+## 8.2 Authentication and credential flow
+
+What happens to a client credential depends on the **backend**:
+
+| Backend | Behaviour |
+|---|---|
+| Local archive | **Access control.** With `[auth]`, JWTs are required on DICOMweb/FHIR (`Authorization: Bearer`) and DIMSE (PS3.7 User Identity, type 5), and missing or unknown tokens are rejected. Tokens are issued by the editors; only SHA-256 hashes are stored |
+| DICOMweb / DIMSE | **Transparent relay.** The gateway validates nothing. The client's token is forwarded byte-for-byte (Bearer header / User Identity sub-item) and the backend decides. `auth_token` on the backend connection is a fallback used only when the client presented nothing |
+
+On DIMSE, the peer's User Identity is captured during association negotiation through an access-control hook, because `dicom-ul`'s `user_variables` expose the A-ASSOCIATE-AC rather than the RQ. Everything that is cached per retrieve (the DIMSE retrieve cache) is keyed per token, so one caller never receives data the backend checked for another.
+
+The admin UI has its own accounts (`[[admin.users]]`, password hashes from `dicom-gateway admin passwd`), session cookies with a TTL, and a five-failure / five-minute lockout per address. The observe endpoint relies on OS permissions only. The archive browser has no authentication (loopback-only by default, DNS-rebinding guard). See the [manual — Authentication](../../doc/manual/04_authentication.md).
+
+## 8.3 Async / blocking boundary
 
 ```
-Async executor (Tokio)
-  ├── axum HTTP handlers
-  ├── DIMSE SCP outer loop
-  └── BackendTrait dispatch
-        └── spawn_blocking / block_in_place
-              ├── DIMSE SCU ops (dicom-ul)
-              └── SQLite queries (rusqlite)
+Tokio multi-thread runtime
+  ├── axum handlers (DICOMweb, FHIR, admin, archive browser)
+  ├── DIMSE SCP accept loop (tokio TcpListener)
+  ├── DIMSE SCP association tasks (one tokio task each)
+  │     └── block_in_place around every dicom-ul receive / send
+  ├── async DICOMweb clients (reqwest)
+  └── spawn_blocking / block_in_place
+        ├── DIMSE SCU operations (dicom-ul, sync)
+        └── SQLite (rusqlite, blocking pool)
+Plain std threads
+  └── C-MOVE move listener (accept thread + one per sub-op association)
 ```
 
-## Logging and Observability
+The runtime is built with `Runtime::new()`, so the blocking pool is the tokio default of 512 threads (see [§11](11_risks_and_technical_debt.md)).
 
-- `tracing` crate for structured logging throughout.
-- Log level and optional file output configured via `[log]` in `config.toml`.
-- `GatewayState` captures the last 1000 log lines and last 200 incoming/outgoing transfers in memory ring buffers, polled by the TUI every 2 s.
-- No patient-identifying values are logged; only DICOM tags, UIDs, and counts.
+## 8.4 Streaming and memory
 
-## Error Handling
+- Retrieves return a channel of `InstanceData`. Payloads are `bytes::Bytes`, so clones are free.
+- A byte budget (`backend/readahead.rs`), rather than a count of items, bounds how far receiving from the backend runs ahead of delivery. This matters for RT Doses of 100 MB and more.
+- WADO-RS responses are parsed on the fly: a SIMD boundary scanner reads only the File Meta group of each part, and the dataset bytes are forwarded verbatim.
+- STOW-RS is stored while it uploads (`store_stream`).
+- When nothing is queued, the TCP flow control of the client or the PACS's pending C-STORE-RSP provides back-pressure.
 
-- All backend errors propagate via `anyhow::Error` and are mapped to DICOM status codes at the frontend.
-- A failed sub-operation in C-GET or STOW-RS is reported per-instance; partial success is supported.
-- Association errors close the connection cleanly with A-ABORT.
+## 8.5 Transfer syntaxes and encodings
 
-## Configuration
+- Bytes are forwarded in their original transfer syntax where possible. Transcoding happens only at the send site when the peer accepted a different syntax (C-STORE sub-operations, C-STORE deliveries). `dicom-rs` limits what can be encoded: there is no JPEG Lossless encoder (plan 24).
+- DICOMweb frontend `encoding` = `both` / `binary` / `json` selects which of Part-10, DICOM JSON metadata, bulk data and frames are offered. The DICOMweb backend `encoding` selects binary or JSON STOW. `serde_json` runs with `float_roundtrip` so that FD/FL values survive JSON.
+- Content negotiation (Accept / Content-Type) is recorded per HTTP request and shown in the admin UI.
 
-Single TOML file, loaded once at startup. All config is strongly typed via `serde`. Unknown keys produce a warning but do not prevent startup. See [../configuration.md](../configuration.md).
+## 8.6 Presentation contexts and SOP classes
 
-## Security
+- An A-ASSOCIATE-RQ carries at most 128 presentation contexts. `dimse/scu/contexts.rs` builds every outbound proposal under this cap by construction, and logs the classes it left out.
+- **SCP side:** built-in storage classes plus `[frontend.scp] extra_sop_classes`. With `accept_unknown_sop_classes`, unknown and private classes are also accepted. Refused classes are counted.
+- **SCU side:** a C-GET proposes either what the requester proposed or the base list (built-in + `extra_sop_classes` + learned). Failed sub-operations for classes that were not proposed trigger a recovery and a new *learned* class (see [§6.4](06_runtime_view.md#dimse-backend-c-get-sop-class-recovery)).
+- All of this is visible in the admin UI's SOP Classes tab.
 
-- TLS is opt-in per interface; plain connections are allowed by default for backward compatibility.
-- AE title / IP allowlisting available for the archive backend.
-- Optional JWT Bearer token authentication (`[auth]` config section) enforced on both frontends. Validated tokens are forwarded to the backend transparently (Bearer header for DICOMWeb, PS3.7 User Identity sub-item for DIMSE). Only SHA-256 hashes of tokens are stored; plaintext tokens are never persisted.
-- `RET<port>` auto-routing never uses TLS; the destination is always the IP of the calling AE, so data cannot be redirected to an arbitrary third party.
+## 8.7 Concurrency limits and fairness
+
+| Layer | Mechanism | Keys |
+|---|---|---|
+| DIMSE frontend | Global + per-IP association caps, idle timeout | `max_associations`, `max_associations_per_peer`, `idle_timeout_secs` |
+| DICOMweb frontend | Global + per-IP request caps; excess → `503 Retry-After` | `max_concurrent_requests`, `max_concurrent_requests_per_client` |
+| DICOMweb backend | `FairPool` shared per operation, bounded wait | `max_parallel_connections`, `parallel_retrieve_threshold`, `acquire_timeout_secs` |
+| DIMSE backend | Parallel C-GET associations above a threshold; retry on association rejection at the PACS limit | `parallel_retrieve_threshold`, `retrieve_associations` |
+| C-MOVE / SEND-RS delivery | Up to N parallel C-STORE associations | `cmove_associations` |
+
+`PeerLimiter` bounds how many operations one client runs. `FairPool` bounds each operation's share of the backend. Together they bound one client's share of the backend.
+
+## 8.8 Service switches
+
+`disabled_services` on every DIMSE and DICOMweb frontend and backend turns individual services off (for example, no C-MOVE on the SCP, or no STOW on the backend). An unknown name or a combination that leaves nothing enabled is refused at parse time. A retrieve method that needs a disabled service is also refused. The switches can be set from the per-interface tabs of the admin config editor.
+
+## 8.9 Logging, observability and performance
+
+- The `tracing` crate is used throughout. Output goes to stdout / journal, or to rotated files (`[log] file`, `max_file_size`, `retain_days`, `max_files`). Rotation happens per start and per size. Pruning is by age first, then count, and never touches the current file.
+- `GatewayState` holds the last 1000 log lines, the 200 most recent incoming and outgoing transfers, open and recently closed SCP associations, the HTTP request log, counters, performance records and SOP-class counters.
+- One adapter (`tui::wire`) turns the state into a `Snapshot`. The TUI, `attach`, the tray and the admin UI all read that same shape (see [ADR-09](09_architecture_decisions.md#adr-09-one-snapshot-many-views)).
+- **Performance:** each operation carries an `OpMeter` with receive / backend-wait / deliver phases, backend request rows (connect, TLS, TTFB, transfer) and outbound association timings. `[performance] exclude` omits noisy kinds (default: `changes`). Archive-browser traffic is deliberately not recorded. See the [manual — Performance tab](../../doc/manual/07_performance_tab.md).
+- `TCP_NODELAY` is set on DIMSE, DICOMweb and archive-browser sockets. Without it, Nagle's algorithm and delayed ACKs cost about 40 ms per response.
+- No patient-identifying values are logged: only DICOM tags, UIDs, AE titles and counts.
+
+## 8.10 Error handling
+
+- Backend errors propagate as `anyhow::Error` with typed causes, and are mapped at the frontend:
+
+| Cause | DICOMweb | DIMSE |
+|---|---|---|
+| Backend failed or was unreachable | 502 | `0xC000` |
+| Backend busy (pool, association limit, shedding) | 503 + `Retry-After: 1` | `0xC000` |
+| No answer in time | 504 | `0xC000` |
+| Local archive failed | 500 | `0xC000` |
+| Some sub-operations failed | response ends without closing boundary | `0xB000` with failed count |
+
+- A failed sub-operation in C-GET / STOW-RS / SEND-RS is reported per instance, and partial success is supported.
+- Association errors close the connection with A-ABORT. C-CANCEL does not interrupt an operation in progress (see [§11](11_risks_and_technical_debt.md)). Unimplemented DIMSE-N commands are answered with A-ABORT rather than silence.
+
+## 8.11 Configuration
+
+- One TOML file per instance, strongly typed via `serde` and validated as a whole before anything starts.
+- A problem in the admin section refuses only the admin listener, so a typo in UI settings never takes DICOM service off the air.
+- The file is watched, and a change restarts the process (see [ADR-10](09_architecture_decisions.md#adr-10-configuration-changes-apply-by-restart)).
+- Both editors, the desktop `dicom-gateway-config` and the admin UI form, use the shared `config_edit` library and a `toml_edit` round-trip, so comments, key order and foreign tables survive a save.
+- `[admin]` and `[observe]` cannot be edited from the browser.
+
+See the [configuration reference](../../doc/manual/03_configuration_reference.md).
+
+## 8.12 Non-standard extensions
+
+- DELETE (`[archive] allow_delete`) and the `/changes` feed (`[archive] changes`) are opt-in and archive-only. They are named *non-standard* in code, configuration and the [conformance statement](../../doc/dcs/02_toc.md).
+- A gateway that does not serve one of them answers 404.

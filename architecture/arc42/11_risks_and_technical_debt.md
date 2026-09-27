@@ -1,23 +1,46 @@
 # 11 — Risks and Technical Debt
 
+The security risks here summarise the STRIDE analysis in [`doc/stride/`](../../doc/stride/index.md). Its prioritised work list is in [Recommendations](../../doc/stride/08_recommendations.md). The threat model for the reference deployment (a public multi-vendor test archive reached without VPN) is **third-party attackers**; the connecting vendors are trusted users.
+
 ## Risks
 
-| Risk | Likelihood | Impact | Mitigation |
+| Risk | Likelihood | Impact | Mitigation / status |
 |---|---|---|---|
-| `dicom-ul` API breakage on minor version bump | Medium | High | Pin to `0.9.*`; monitor changelog before upgrading |
-| DICOM conformance gaps | Low | Medium | DICOM Conformance Statement maintained in `doc/dcs/`; test against real equipment |
-| Blocking thread pool exhaustion under high C-GET load | Low | High | Each C-GET occupies a blocking thread; `max_associations` (and `max_associations_per_peer`) limit concurrency. The tokio default of 512 blocking threads is the real ceiling and is not configured explicitly — a `max_associations` well above it is not backed by threads. |
-| SQLite archive not suitable for production scale | High (if misused) | Medium | Document archive as testing/small-deployment only |
-| `RET<port>` auto-routing bypasses destination allowlist | Low | Low | Only usable by a caller that already has a DIMSE association; no TLS |
+| **SSRF via FHIR Subscription endpoint.** A client-supplied rest-hook URL is POSTed to without checking where it resolves | Medium | High | STRIDE P1 item 1; **open** |
+| **SSRF via SEND-RS destination.** A client-supplied STOW-RS URL receives archive data | Medium | High | Agreed fix: a switch to disable SEND-RS plus an SSRF check on the destination; **open** |
+| **Archive without `[auth]` is unauthenticated.** An absent section silently means "no auth" | Medium | High | STRIDE P1 item 2 (require explicit opt-out); **open** |
+| **`RET<port>` auto-routing.** Plaintext C-STORE to the caller's IP, bypassing `move_destinations` | Low | Medium | Only reachable by a caller that already holds an association; STRIDE P1 item 4 proposes an opt-in switch; **open** |
+| **Archive browser exposed beyond loopback.** No login, no TLS, can send data anywhere | Low (needs a config change) | High | Loopback default plus DNS-rebinding guard; accepted as a test feature (ADR-14) |
+| **Edge hardening incomplete.** No request-size limit on HTTP frontends, no rate limiting, IP-keyed limits only | Medium | Medium | Plan 18 written, not built; concurrency caps exist (ADR-12) |
+| **No audit trail.** No ATNA-style record of who stored, moved or deleted what | Medium | Medium | STRIDE P2 item 8; **open** |
+| **Windows code paths lightly tested.** SCM, named-pipe ACLs, tray elevation and the config restart are built but seldom exercised | Medium | High | Verify on Windows before relying on it; config restart is plan 27 |
+| **Windows service runs as LocalSystem** | Medium | High | STRIDE P1 item 3 (document / use a low-privilege account); **open** |
+| **`dicom-rs` API changes** between minor versions (0.9 → 0.10 already required changes) | Medium | Medium | Pin `0.10`; workarounds are documented at their call sites |
+| **Blocking thread pool exhaustion** under heavy DIMSE load | Low | High | `max_associations` and per-peer caps bound concurrency; the 512-thread tokio default is the real ceiling (see debt) |
+| **Parallel C-GET overwhelms a PACS.** Several associations per retrieve, on by default | Medium | Medium | Rejections are retried; thresholds are configurable; **not yet verified against a real PACS** |
+| **SQLite archive used at production scale** | High (if misused) | Medium | Documented as test / small-deployment only |
+| **Snapshot / observe protocol drift** between binaries of different versions (tray vs. gateway) | Low | Low | Ship the three binaries together from one build |
 
 ## Technical Debt
 
 | Item | Description | Priority | Status |
 |---|---|---|---|
-| Blocking HTTP client in DIMSE SCU path | `reqwest::blocking` runs its own runtime; migrating to a truly async DIMSE library would unify the async model | Low | Open |
-| ~~No conformance statement~~ | ~~SOP classes and transfer syntaxes supported are undocumented formally~~ | ~~Medium~~ | **Resolved** — DICOM Conformance Statement published in `doc/dcs/` |
-| ~~Archive not streaming~~ | ~~Large retrieve operations buffer all instances in memory before sending~~ | ~~Medium~~ | **Resolved** — archive retrieval now streams instances via channel |
-| Backend pool sharing is per-operation, not per-client | `FairPool` divides a backend pool between in-flight operations; it does not know which client each belongs to. Per-client backend fairness relies on the frontend per-peer caps bounding how many operations a client can start. Identifying the client at the pool would mean threading a caller identity through every `BackendTrait` call. | Low | Open |
-| Blocking-thread ceiling not derived from config | The runtime is built with `Runtime::new()`, so `max_blocking_threads` stays at the tokio default of 512 regardless of `max_associations`; the two limits should be sized together | Low | Open |
-| `dicom-web` crate unused | The official `dicom-web` crate cannot be used (nested runtime); worth revisiting when/if it gains a blocking or `spawn_blocking`-friendly API | Low | Open |
-| Config reloading | Config changes require a service restart | Low | Open |
+| Windows config restart | A save through the admin UI or editor does not bring a Windows SCM service back (spawn-and-exit leaves the SCM with a stopped service) | High | Open, plan 27 |
+| FHIR subscription retry / quarantine | A failed rest-hook delivery is not retried; the subscription is marked `error` and is still attempted on every later event. There is no retry policy and no quarantine (STRIDE P2 item 10) | Medium | Open |
+| Secrets in `config.toml` | JWT `secret_key`, OAuth `client_secret` and `auth_token` live in plaintext; no `*_file` indirection (STRIDE P2 item 6) | Medium | Open |
+| Token hash comparison | `src/auth.rs` compares token hashes with `==`, not in constant time (STRIDE P2 item 5; the admin UI already uses `constant_time_eq`) | Low | Open |
+| Transcoding coverage | Transcoding to an accepted syntax is limited to what `dicom-rs` can encode; JPEG Lossless cannot be produced | Medium | Plan 24 written, not built |
+| C-CANCEL | C-CANCEL-RQ is only recognised between operations (and ignored there, per PS3.7); a C-FIND / C-GET / C-MOVE in progress is not interrupted and runs to completion | Low | Open |
+| Backend pool fairness is per operation, not per client | `FairPool` does not know which client an operation belongs to. Per-client fairness relies on frontend per-peer caps; fixing it means passing the caller's identity through every `BackendTrait` call | Low | Open |
+| Blocking-thread ceiling not derived from config | `Runtime::new()` keeps `max_blocking_threads` at 512 regardless of `max_associations`; the two should be sized together | Low | Open |
+| Admin UI step 6 | The last step of plan 19 is not built | Low | Open |
+| Fuzzing | No fuzz targets for the DIMSE PDU / DICOM JSON / multipart parsers (STRIDE P3 item 11) | Low | Open |
+| `INSTALL.md` log section | It still says nothing prunes `logs/`; `retain_days` / `max_files` do now | Low | Open |
+| ~~Blocking HTTP client in DIMSE SCU path~~ | ~~`reqwest::blocking` with its own runtime~~ | — | **Resolved**: own async clients (ADR-03) |
+| ~~`dicom-web` crate unused~~ | ~~Could not be used from a blocking context~~ | — | **Resolved**: no longer needed (ADR-03) |
+| ~~Config reloading~~ | ~~Config changes required a manual service restart~~ | — | **Resolved** on Linux: the file watcher restarts the process (ADR-10); Windows see above |
+| ~~Log files unbounded~~ | ~~A new file per start, never pruned~~ | — | **Resolved**: size rotation plus `retain_days` / `max_files` |
+| ~~No frontend mTLS~~ | ~~Only Bearer tokens identified HTTP clients~~ | — | **Resolved**: ADR-07 |
+| ~~No conformance statement~~ | ~~Supported SOP classes and transfer syntaxes undocumented~~ | — | **Resolved**: [`doc/dcs/`](../../doc/dcs/02_toc.md) |
+| ~~Archive not streaming~~ | ~~Retrieve buffered all instances~~ | — | **Resolved**: channel-based retrieve with a readahead budget |
+| ~~C-STORE delivery drains before connecting~~ | ~~Push buffered a whole study to learn its SOP classes~~ | — | **Resolved**: `list_sop_classes` + streaming delivery (ADR-06) |
