@@ -2613,7 +2613,7 @@ pub struct PerfRecorder {
     /// Per [`OpKind::index`]: switched off by `[performance] exclude`.
     excluded_in_config: [AtomicBool; OpKind::ALL.len()],
     inner: Mutex<Inner>,
-    /// The DIMSE backend's retrieve cache, reported with the aggregates.
+    /// The backend's retrieve cache, reported with the aggregates.
     retrieve_cache: std::sync::OnceLock<std::sync::Weak<crate::backend::RetrieveCache>>,
 }
 

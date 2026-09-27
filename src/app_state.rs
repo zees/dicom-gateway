@@ -83,6 +83,7 @@ impl AppState {
         auth: Option<AuthConfig>,
         send_request_ttl_secs: u64,
     ) -> Self {
+        let serves_metadata = backend.serves_metadata();
         Self {
             backend: Arc::new(backend),
             gateway,
@@ -94,7 +95,9 @@ impl AppState {
             allow_delete: false,
             changes_enabled: false,
             disabled_services: Vec::new(),
-            capabilities: Arc::new(crate::dicomweb::server::http::handlers::build_capabilities(false, &[], FrontendEncoding::default())),
+            capabilities: Arc::new(crate::dicomweb::server::http::handlers::build_capabilities(
+                false, &[], FrontendEncoding::default(), serves_metadata,
+            )),
             public_url: None,
             cors_allowed_origins: Vec::new(),
             encoding: FrontendEncoding::default(),
@@ -159,6 +162,7 @@ impl AppState {
             self.changes_enabled,
             &self.disabled_services,
             self.encoding,
+            self.backend.serves_metadata(),
         ));
     }
 

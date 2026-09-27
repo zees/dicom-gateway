@@ -1544,7 +1544,7 @@ function renderAssocSummary(inbound, outbound, dimseShown) {
  * The DICOMweb backend's requests by kind. Shown once any were recorded; the
  * protocol and operation filters do not apply — it is the backend's view.
  */
-/** The DIMSE backend's WADO-RS retrieve cache, when it has one. */
+/** The backend's WADO-RS retrieve cache (DIMSE, or binary DICOMweb), when it has one. */
 function renderRetrieveCache(cache) {
   const line = document.getElementById('perf-cache');
   line.hidden = !cache;

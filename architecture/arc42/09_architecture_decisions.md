@@ -19,9 +19,11 @@ The detailed reasoning for most decisions lives in the plan documents (`src/doc/
 | [13](#adr-13-non-standard-extensions-are-opt-in-and-archive-only) | Non-standard extensions opt-in, archive-only | Accepted |
 | [14](#adr-14-archive-browser-on-its-own-listener-without-authentication) | Archive browser without authentication | Accepted (test feature) |
 | [15](#adr-15-learn-sop-classes-instead-of-proposing-everything) | Learn SOP classes instead of proposing everything | Accepted |
-| [16](#adr-16-refuse-dicomweb-frontend-with-dicomweb-backend) | Refuse DICOMweb → DICOMweb | Accepted |
+| [16](#adr-16-refuse-dicomweb-frontend-with-dicomweb-backend) | Refuse DICOMweb → DICOMweb | Superseded by ADR-20 |
 | [17](#adr-17-parallel-retrieve-on-by-default) | Parallel retrieve on by default | Accepted, unverified against a real PACS |
 | [18](#adr-18-tray-owns-the-fleet-view-privileged-work-stays-in-the-cli) | Tray owns the fleet view; privileged work stays in the CLI | Accepted |
+| [19](#adr-19-no-desktop-config-editor) | No desktop config editor | Accepted |
+| [20](#adr-20-dicomweb--dicomweb-for-encoding-translation) | DICOMweb → DICOMweb for encoding translation | Accepted |
 
 ---
 
@@ -109,7 +111,7 @@ The detailed reasoning for most decisions lives in the plan documents (`src/doc/
 
 **Consequences:**
 - In gateway mode, access is decided by the backend. To keep anonymous clients from reaching it at all, restrict them with mTLS or network controls.
-- Anything cached across requests must be keyed per token (the DIMSE retrieve cache is).
+- Anything cached across requests must be keyed per token (the retrieve cache is).
 - An absent `[auth]` on the archive means no authentication (STRIDE P1 item 2, open).
 
 ---
@@ -205,6 +207,8 @@ The detailed reasoning for most decisions lives in the plan documents (`src/doc/
 
 ## ADR-16: Refuse DICOMweb frontend with DICOMweb backend
 
+**Status:** Superseded by [ADR-20](#adr-20-dicomweb--dicomweb-for-encoding-translation).
+
 **Context:** DICOMweb → DICOMweb involves no protocol translation. It would be a partial reverse proxy with its own semantics (auth, caching, metadata).
 
 **Decision:** `validate` refuses `frontend.mode = "dicom_web"` unless the backend is the archive or DIMSE. `mode = "both"` and `[fhir]` require the archive.
@@ -245,3 +249,22 @@ The detailed reasoning for most decisions lives in the plan documents (`src/doc/
 - CA trust moves into the admin UI's connection test. The server fetches the chain again and writes it only if the leaf fingerprint matches what the operator was shown.
 
 **Consequences:** One form to maintain. A headless server with neither a desktop nor a running instance has only a text editor and `openssl`. The trust endpoint writes a file beside the config before Save, so an abandoned trust leaves a CA file behind that nothing references.
+
+---
+
+## ADR-20: DICOMweb → DICOMweb for encoding translation
+
+**Context:** Plan 28 gave DICOMweb two instance encodings: binary (Part-10 multipart) and JSON (`/metadata`, bulk data, frames, JSON STOW-RS). Not every client and server supports both. OHIF uses only JSON; some archives and older clients use only Part-10. A gateway whose frontend and backend use different encodings translates between them, which is the translation ADR-16 found missing. Plan 30.
+
+**Decision:**
+- `frontend.mode = "dicom_web"` with `backend.mode = "dicom_web"` is allowed for every combination of `[frontend.dicomweb] encoding` and `[dicomweb] encoding`. The same-encoding combinations are allowed on purpose: they are a plain proxy that still adds the gateway's mTLS, service switches and observation. The startup log names the combination and whether it translates.
+- With `[dicomweb] encoding = "json"`, `/metadata`, bulk data and frames pass through, with `BulkDataURI`s rewritten to `{mount}/bulkdata-relay/…`.
+- With `encoding = "binary"`, they are served from the **retrieve cache**, filled by a binary WADO-RS retrieve, with the DIMSE backend's limits and per-token rule. The cache exists only when the frontend offers JSON and `[dicomweb] retrieve_cache` is on. Without it the routes answer 501 and are left out of the capabilities document.
+- `validate` refuses a `base_url` that is the gateway's own listener (a local address on the listener's port under its mount) or lies under `[frontend.dicomweb] public_url`.
+- `mode = "both"` and `[fhir]` still require the archive.
+
+**Consequences:**
+- Plan 28 Phase 3 (`/metadata` pass-through, `/bulkdata-relay`) is reachable.
+- The retrieve cache serves two backends. Its `retrieve_cache*` keys are shared by `[dimse_client]` and `[dicomweb]`.
+- `/bulkdata-relay` faces the internet wherever the frontend does. `base_url` fixes its host, and the backend authorises each request.
+- No transcoding: a Part-10 file made from JSON has the syntax its bulk parts imply (plan 24).

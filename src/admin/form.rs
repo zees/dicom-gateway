@@ -25,7 +25,7 @@ use std::collections::HashMap;
 
 use crate::config::{DicomWebService, DimseService, PERF_OPERATIONS};
 use dicom_gateway::config_edit::draft::{
-    AllowedCallerEdit, ClientAuthEdit, ConfigDraft, MoveDestEdit, ServiceSwitches, AUTH_MODES, BACKEND_ENCODINGS, BACKEND_MODES, FHIR_MODES,
+    AllowedCallerEdit, ClientAuthEdit, ConfigDraft, MoveDestEdit, RetrieveCacheEdit, ServiceSwitches, AUTH_MODES, BACKEND_ENCODINGS, BACKEND_MODES, FHIR_MODES,
     FRONTEND_CLIENT_AUTH_MODES, FRONTEND_ENCODINGS, FRONTEND_MODES, FRONTEND_TLS_VERSION_MODE_LABELS, LOG_LEVELS,
     RETRIEVE_METHODS,
 };
@@ -212,6 +212,29 @@ fn secret(name: &'static str, label: &'static str, value: &str, hint: &'static s
     Field { name, label, kind: Kind::Secret, value: value.to_string(), hint, when: &[] }
 }
 
+/// The four `retrieve_cache*` fields: the switch shown under `on`, the limits
+/// under `limits` (which includes the switch being ticked).
+fn retrieve_cache_fields(
+    [switch, max_bytes, idle, max_age]: [&'static str; 4],
+    cache: &RetrieveCacheEdit,
+    on: When,
+    limits: When,
+) -> [Field; 4] {
+    [
+        boolean(switch, "Retrieve cache", cache.retrieve_cache,
+            "keep what WADO-RS metadata retrieved for the frame requests that follow; needed for metadata, bulk data and frames")
+            .when(on),
+        number(max_bytes, "Cache size", &cache.retrieve_cache_max_bytes,
+            "bytes; least recently used evicted beyond it")
+            .when(limits),
+        number(idle, "Cache idle expiry", &cache.retrieve_cache_idle_secs, "seconds after last use")
+            .when(limits),
+        number(max_age, "Cache max age", &cache.retrieve_cache_max_age_secs,
+            "seconds after the retrieve, whatever the use")
+            .when(limits),
+    ]
+}
+
 fn boolean(name: &'static str, label: &'static str, value: bool, hint: &'static str) -> Field {
     Field { name, label, kind: Kind::Bool, value: value.to_string(), hint, when: &[] }
 }
@@ -242,6 +265,25 @@ const DICOMWEB_FRONTEND: When = &[Clause::SelectIn("frontend.mode", &[1, 2])];
 const ARCHIVE_BACKEND: When = &[Clause::SelectIn("backend.mode", &[0])];
 const DICOMWEB_BACKEND: When = &[Clause::SelectIn("backend.mode", &[1])];
 const DIMSE_BACKEND: When = &[Clause::SelectIn("backend.mode", &[2])];
+const DIMSE_BACKEND_CACHE: When = &[
+    Clause::SelectIn("backend.mode", &[2]),
+    Clause::Checked("dimse_client.retrieve_cache"),
+];
+/// A binary DICOMweb server behind a frontend that offers JSON: where the
+/// DICOMweb backend keeps a retrieve cache (plan 30).
+const DICOMWEB_BACKEND_BINARY_JSON: When = &[
+    Clause::SelectIn("backend.mode", &[1]),
+    Clause::SelectIn("frontend.mode", &[1]),
+    Clause::SelectIn("frontend.encoding", &[0, 2]),
+    Clause::SelectIn("dw_backend.encoding", &[0]),
+];
+const DICOMWEB_BACKEND_CACHE: When = &[
+    Clause::SelectIn("backend.mode", &[1]),
+    Clause::SelectIn("frontend.mode", &[1]),
+    Clause::SelectIn("frontend.encoding", &[0, 2]),
+    Clause::SelectIn("dw_backend.encoding", &[0]),
+    Clause::Checked("dw_backend.retrieve_cache"),
+];
 const ARCHIVE_BROWSER: When = &[
     Clause::SelectIn("backend.mode", &[0]),
     Clause::Checked("archive.browser"),
@@ -565,24 +607,18 @@ pub fn sections(d: &ConfigDraft) -> Vec<Section> {
                     .when(&[Clause::SelectIn("backend.mode", &[2]), Clause::SelectIn("dimse_client.retrieve_method", &[1])]),
                 list("dimse_client.extra_sop_classes", "Extra SOP classes", &d.dimse_client.extra_sop_classes,
                     "one UID per line — private storage classes to propose besides the built-in set"),
-                boolean("dimse_client.retrieve_cache", "Retrieve cache", d.dimse_client.retrieve_cache,
-                    "keep what WADO-RS metadata retrieved for the frame requests that follow; needed for metadata, bulk data and frames"),
-                number("dimse_client.retrieve_cache_max_bytes", "Cache size", &d.dimse_client.retrieve_cache_max_bytes,
-                    "bytes; least recently used evicted beyond it")
-                    .when(&[Clause::SelectIn("backend.mode", &[2]), Clause::Checked("dimse_client.retrieve_cache")]),
-                number("dimse_client.retrieve_cache_idle_secs", "Cache idle expiry", &d.dimse_client.retrieve_cache_idle_secs,
-                    "seconds after last use")
-                    .when(&[Clause::SelectIn("backend.mode", &[2]), Clause::Checked("dimse_client.retrieve_cache")]),
-                number("dimse_client.retrieve_cache_max_age_secs", "Cache max age", &d.dimse_client.retrieve_cache_max_age_secs,
-                    "seconds after the retrieve, whatever the use")
-                    .when(&[Clause::SelectIn("backend.mode", &[2]), Clause::Checked("dimse_client.retrieve_cache")]),
+            ].into_iter().chain(retrieve_cache_fields(
+                ["dimse_client.retrieve_cache", "dimse_client.retrieve_cache_max_bytes",
+                 "dimse_client.retrieve_cache_idle_secs", "dimse_client.retrieve_cache_max_age_secs"],
+                &d.dimse_client.cache, DIMSE_BACKEND, DIMSE_BACKEND_CACHE,
+            )).chain([
                 secret("dimse_client.auth_token", "Bearer token", &d.dimse_client.auth_token, ""),
                 boolean("dimse_client.use_tls", "Use TLS", d.dimse_client.use_tls, ""),
                 text("dimse_client.tls_server_name", "Server name", &d.dimse_client.tls_server_name, "").when(DIMSE_BACKEND_TLS),
                 path("dimse_client.tls_ca_cert", "CA certificate", &d.dimse_client.tls_ca_cert, "").when(DIMSE_BACKEND_TLS),
                 path("dimse_client.tls_client_cert", "Client certificate", &d.dimse_client.tls_client_cert, "").when(DIMSE_BACKEND_TLS),
                 path("dimse_client.tls_client_key", "Client key", &d.dimse_client.tls_client_key, "").when(DIMSE_BACKEND_TLS),
-            ],
+            ]).collect(),
             subsection: Some(Subsection {
                 title: "Services",
                 note: "The gateway never asks the PACS for an unticked service; an operation \
@@ -618,7 +654,11 @@ pub fn sections(d: &ConfigDraft) -> Vec<Section> {
                      (DS formatting, character set)"),
                 number("dw_backend.acquire_timeout_secs", "Acquire timeout",
                     &d.dw_backend.acquire_timeout_secs, "seconds"),
-            ],
+            ].into_iter().chain(retrieve_cache_fields(
+                ["dw_backend.retrieve_cache", "dw_backend.retrieve_cache_max_bytes",
+                 "dw_backend.retrieve_cache_idle_secs", "dw_backend.retrieve_cache_max_age_secs"],
+                &d.dw_backend.cache, DICOMWEB_BACKEND_BINARY_JSON, DICOMWEB_BACKEND_CACHE,
+            )).collect(),
             subsection: Some(Subsection {
                 title: "Services",
                 note: "The gateway never asks the server for an unticked service; an operation \
@@ -775,6 +815,10 @@ pub fn apply(d: &mut ConfigDraft, form: &HashMap<String, String>) {
     text_field!("dw_backend.acquire_timeout_secs" => dw_backend.acquire_timeout_secs);
     d.dw_backend.use_tls = b("dw_backend.use_tls");
     index_field!("dw_backend.encoding", BACKEND_ENCODINGS => dw_backend.encoding);
+    d.dw_backend.cache.retrieve_cache = b("dw_backend.retrieve_cache");
+    text_field!("dw_backend.retrieve_cache_max_bytes" => dw_backend.cache.retrieve_cache_max_bytes);
+    text_field!("dw_backend.retrieve_cache_idle_secs" => dw_backend.cache.retrieve_cache_idle_secs);
+    text_field!("dw_backend.retrieve_cache_max_age_secs" => dw_backend.cache.retrieve_cache_max_age_secs);
 
     text_field!("dimse_client.host" => dimse_client.host);
     text_field!("dimse_client.port" => dimse_client.port);
@@ -789,10 +833,10 @@ pub fn apply(d: &mut ConfigDraft, form: &HashMap<String, String>) {
     text_field!("dimse_client.move_port" => dimse_client.move_port);
     text_field!("dimse_client.auth_token" => dimse_client.auth_token);
     text_field!("dimse_client.extra_sop_classes" => dimse_client.extra_sop_classes);
-    d.dimse_client.retrieve_cache = b("dimse_client.retrieve_cache");
-    text_field!("dimse_client.retrieve_cache_max_bytes" => dimse_client.retrieve_cache_max_bytes);
-    text_field!("dimse_client.retrieve_cache_idle_secs" => dimse_client.retrieve_cache_idle_secs);
-    text_field!("dimse_client.retrieve_cache_max_age_secs" => dimse_client.retrieve_cache_max_age_secs);
+    d.dimse_client.cache.retrieve_cache = b("dimse_client.retrieve_cache");
+    text_field!("dimse_client.retrieve_cache_max_bytes" => dimse_client.cache.retrieve_cache_max_bytes);
+    text_field!("dimse_client.retrieve_cache_idle_secs" => dimse_client.cache.retrieve_cache_idle_secs);
+    text_field!("dimse_client.retrieve_cache_max_age_secs" => dimse_client.cache.retrieve_cache_max_age_secs);
     text_field!("dimse_client.tls_server_name" => dimse_client.tls_server_name);
     text_field!("dimse_client.tls_ca_cert" => dimse_client.tls_ca_cert);
     text_field!("dimse_client.tls_client_cert" => dimse_client.tls_client_cert);

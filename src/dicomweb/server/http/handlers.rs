@@ -43,6 +43,7 @@ pub fn build_capabilities(
     changes_enabled: bool,
     disabled: &[DicomWebService],
     encoding: FrontendEncoding,
+    serves_metadata: bool,
 ) -> serde_json::Value {
     let mut doc = serde_json::json!({
         "studies": {
@@ -80,20 +81,23 @@ pub fn build_capabilities(
         }
     });
 
-    let keep = |mime: &serde_json::Value| {
+    // Metadata, bulk data and frames need a backend that can make them, as
+    // well as a frontend that offers JSON; JSON STOW-RS only needs the latter.
+    let wado_json = encoding.json() && serves_metadata;
+    let keep = |json_side: bool| move |mime: &serde_json::Value| {
         let mime = mime.as_str().unwrap_or_default();
         let json = mime.contains("dicom+json") || mime.contains("octet-stream");
-        if json { encoding.json() } else { encoding.binary() }
+        if json { json_side } else { encoding.binary() }
     };
-    for service in ["WADO-RS", "STOW-RS"] {
+    for (service, json_side) in [("WADO-RS", wado_json), ("STOW-RS", encoding.json())] {
         if let Some(types) = doc["studies"][service]["mimeTypes"].as_array_mut() {
-            types.retain(keep);
+            types.retain(keep(json_side));
         }
     }
     if let Some(resources) = doc["studies"]["WADO-RS"]["resources"].as_array_mut() {
         resources.retain(|r| {
             let json = matches!(r.as_str(), Some("metadata" | "bulkdata" | "frames"));
-            if json { encoding.json() } else { encoding.binary() }
+            if json { wado_json } else { encoding.binary() }
         });
     }
 
@@ -211,9 +215,15 @@ pub async fn options_instance_uid(State(state): State<Arc<AppState>>, headers: H
     options_response(&state, allow_retrieve_resource(&state), &headers)
 }
 
-/// `OPTIONS` of the WADO-RS metadata, bulk data and frames resources.
+/// `OPTIONS` of the WADO-RS metadata, bulk data and frames resources. GET is
+/// left out where the backend cannot make them, and answers 501.
 pub async fn options_wado_get(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    options_response(&state, allow(&state, &[("GET", Some(DicomWebService::Wado))]), &headers)
+    let methods: &[_] = if state.backend.serves_metadata() {
+        &[("GET", Some(DicomWebService::Wado))]
+    } else {
+        &[]
+    };
+    options_response(&state, allow(&state, methods), &headers)
 }
 
 /// `OPTIONS /dicomweb/studies/send-requests/{tx_uid}`

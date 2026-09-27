@@ -10,17 +10,19 @@
  * but WITHOUT ANY WARRANTY. See the GNU Affero General Public License
  * for more details (https://www.gnu.org/licenses/).
  */
-//! Short-lived cache of what a DIMSE backend retrieved for WADO-RS
-//! `/metadata` (plan 28, Phase 4).
+//! Short-lived cache of what a backend without JSON of its own retrieved for
+//! WADO-RS `/metadata`: a DIMSE backend (plan 28, Phase 4), or a DICOMweb
+//! backend that only speaks Part-10 (plan 30).
 //!
-//! A PACS has no headers-only retrieve: `/metadata` is a full C-GET, and a
-//! viewer asks for the pixel data of every instance right after it. Without a
-//! cache that is a second full C-GET of the same data. The instances are kept
+//! Such a server has no headers-only retrieve: `/metadata` is a full C-GET or
+//! WADO-RS retrieve, and a viewer asks for the pixel data of every instance
+//! right after it. Without a cache that is a second full retrieve of the same
+//! data. The instances are kept
 //! as Part-10 files, so bulk data and frames are read from them exactly as
 //! from the archive.
 //!
 //! An entry is served only to a request with the same token as the one that
-//! filled it (Decision 6): with the DIMSE JWT relay the PACS decides access
+//! filled it (Decision 6): with the relayed token the server decides access
 //! per token, and a shared entry would hand data to a caller it never checked.
 
 use std::collections::HashMap;
@@ -36,7 +38,7 @@ use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
 use super::{InstanceData, InstanceId, InstanceUids, Payload};
-use crate::config::DimseClientConfig;
+use crate::config::RetrieveCacheConfig;
 use crate::dicomweb::json::{BulkUris, TagPath};
 use crate::dicomweb::part10::part10_header;
 use crate::dicomweb::part10_read::{self, BulkValue, InstanceMeta};
@@ -45,19 +47,19 @@ use crate::error::GatewayError;
 /// How often expired entries are removed.
 const SWEEP_EVERY: Duration = Duration::from_secs(30);
 
-/// `[dimse_client] retrieve_cache_*`.
+/// `retrieve_cache_*` of `[dimse_client]` or `[dicomweb]`.
 #[derive(Debug, Clone, Copy)]
 pub struct CacheLimits {
     pub max_bytes: u64,
     /// Expiry after the last access.
     pub idle: Duration,
     /// Expiry after the retrieve, whatever the accesses: bounds how stale the
-    /// data can be relative to the PACS.
+    /// data can be relative to the server.
     pub max_age: Duration,
 }
 
 impl CacheLimits {
-    pub fn of(config: &DimseClientConfig) -> Self {
+    pub fn of(config: &RetrieveCacheConfig) -> Self {
         Self {
             max_bytes: config.retrieve_cache_max_bytes,
             idle: Duration::from_secs(config.retrieve_cache_idle_secs),
@@ -204,7 +206,7 @@ impl RetrieveCache {
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(sweep_task(Arc::downgrade(&cache)));
         }
-        info!(dir = %cache.dir.display(), max_bytes = limits.max_bytes, "DIMSE retrieve cache ready");
+        info!(dir = %cache.dir.display(), max_bytes = limits.max_bytes, "WADO-RS retrieve cache ready");
         Ok(cache)
     }
 
@@ -484,7 +486,7 @@ impl RetrieveCache {
             if !sops.is_empty() {
                 self.mark_complete(&fp, &key.1, sops);
             }
-            found.ok_or_else(|| GatewayError::NotFound(format!("the PACS has no instance {}", id.sop_uid)).into())
+            found.ok_or_else(|| GatewayError::NotFound(format!("the backend has no instance {}", id.sop_uid)).into())
         }
         .await;
         drop(held);

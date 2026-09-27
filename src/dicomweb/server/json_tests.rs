@@ -364,7 +364,7 @@ async fn without_origins_there_are_no_cors_headers() {
 
 fn dicomweb_state(base_url: &str) -> AppState {
     // As main.rs runs a relay: the token is passed on, not checked.
-    AppState::new(dicomweb_backend(base_url, Default::default()), gateway(), None, 3600).with_enforce_auth(false)
+    AppState::new(dicomweb_backend(base_url, crate::config::BackendEncoding::Json), gateway(), None, 3600).with_enforce_auth(false)
 }
 
 fn dicomweb_backend(base_url: &str, encoding: crate::config::BackendEncoding) -> Backend {
@@ -381,19 +381,9 @@ fn dicomweb_backend(base_url: &str, encoding: crate::config::BackendEncoding) ->
         acquire_timeout_secs: 300,
         disabled_services: Vec::new(),
         encoding,
+        cache: crate::config::RetrieveCacheConfig::off(),
     };
-    let http = crate::dicomweb::client::build_http_client(&cfg).unwrap();
-    use crate::dicomweb::client::{qido::QidoClient, stow::StowClient, wado::WadoClient};
-    let backend = Backend::DicomWeb {
-        config: Arc::new(cfg.clone()),
-        qido: Arc::new(QidoClient::with_client(&cfg, http.clone())),
-        wado: Arc::new(WadoClient::with_client(&cfg, http.clone())),
-        stow: Arc::new(StowClient::with_client(&cfg, http.clone())),
-        http,
-        retrieve_pool: crate::limits::FairPool::new(20, cfg.acquire_timeout()),
-        listings: Default::default(),
-    };
-    backend
+    Backend::dicomweb(cfg, None).unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -709,4 +699,290 @@ async fn a_json_dicomweb_backend_stores_and_retrieves_through_metadata_and_bulk_
     assert_eq!(back.uid(Tag(0x0010, 0x0010)).as_deref(), Some("Doe^Jane"));
     let frame = decode(&got[1]).read_frames(&[1]).unwrap().parts[0][0].bytes().unwrap();
     assert_eq!(&frame[..6], b"\xFF\xD8jls!");
+}
+
+// ── DICOMweb → DICOMweb (plan 30) ────────────────────────────────────────────
+//
+// The server is an archive frontend whose `encoding` makes it a single-encoding
+// server; the relay is a DICOMweb frontend with a DICOMweb backend pointed at it.
+
+struct Relay {
+    base: String,
+    handle: tokio::task::JoinHandle<()>,
+    state: Arc<AppState>,
+    _dir: tempfile::TempDir,
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+/// A relay to `server` with the given backend and frontend encodings. Its
+/// instance directory is there for a retrieve cache, which is only built for
+/// a binary backend with `retrieve_cache` on.
+async fn relay(
+    server: &str,
+    backend: crate::config::BackendEncoding,
+    frontend: crate::config::FrontendEncoding,
+    configure: impl FnOnce(&mut crate::config::DicomWebConfig),
+) -> Relay {
+    relay_with(server, backend, frontend, configure, |s| s).await
+}
+
+async fn relay_with(
+    server: &str,
+    backend: crate::config::BackendEncoding,
+    frontend: crate::config::FrontendEncoding,
+    configure: impl FnOnce(&mut crate::config::DicomWebConfig),
+    configure_state: impl FnOnce(AppState) -> AppState,
+) -> Relay {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut cfg = crate::config::DicomWebConfig {
+        base_url: format!("{server}/dicomweb"),
+        use_tls: Some(false),
+        tls_server_name: None,
+        tls_ca_cert: None,
+        tls_client_cert: None,
+        tls_client_key: None,
+        auth_token: None,
+        parallel_retrieve_threshold: None,
+        max_parallel_connections: 20,
+        acquire_timeout_secs: 300,
+        disabled_services: Vec::new(),
+        encoding: backend,
+        cache: Default::default(),
+    };
+    configure(&mut cfg);
+    let backend = Backend::dicomweb(cfg, frontend.json().then_some(dir.path())).unwrap();
+    let state = Arc::new(configure_state(
+        AppState::new(backend, gateway(), None, 3600)
+            .with_encoding(frontend)
+            .with_enforce_auth(false),
+    ));
+    let router = build_router(Arc::clone(&state), "/dicomweb", None, None);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let handle = tokio::spawn(async move {
+        axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap();
+    });
+    Relay { base, handle, state, _dir: dir }
+}
+
+async fn get_part10_series(base: &str) -> Vec<(String, Vec<u8>)> {
+    let resp = client()
+        .get(format!("{base}{SERIES}"))
+        .header("Accept", "multipart/related; type=\"application/dicom\"")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let ct = resp.headers()["content-type"].to_str().unwrap().to_string();
+    parts(&ct, &resp.bytes().await.unwrap())
+}
+
+/// Binary client → JSON-only server: binary STOW arrives as JSON STOW, and a
+/// binary retrieve is made from `/metadata` and bulk data.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_binary_client_reaches_a_json_only_server() {
+    use crate::config::{BackendEncoding, FrontendEncoding};
+    let server = archive_with(|s| s.with_encoding(FrontendEncoding::Json)).await;
+    let r = relay(&server.base, BackendEncoding::Json, FrontendEncoding::Binary, |_| {}).await;
+    assert!(r.state.backend.retrieve_cache_stats().is_none(), "a JSON backend has no cache");
+
+    stow_fixtures(&r.base).await;
+    let rows = server.store.get_instances_for_series("1.2.3.4").unwrap();
+    assert_eq!(rows.len(), 2, "stored at the server through JSON STOW");
+
+    let got = get_part10_series(&r.base).await;
+    assert_eq!(got.len(), 2);
+    for (_, bytes) in &got {
+        let obj = dicom_object::from_reader(std::io::Cursor::new(&bytes[128..])).unwrap();
+        let sop = obj.element(Tag(0x0008, 0x0018)).unwrap().to_str().unwrap().trim_end_matches('\0').to_string();
+        let ts = obj.meta().transfer_syntax().trim_end_matches('\0').to_string();
+        match sop.as_str() {
+            "1.1" => {
+                assert_eq!(ts, EXPLICIT);
+                assert_eq!(obj.element(PIXEL_DATA).unwrap().to_bytes().unwrap().as_ref(), native_pixels(3).as_slice());
+            }
+            "1.2" => assert_eq!(ts, JLS),
+            other => panic!("unexpected instance {other}"),
+        }
+    }
+    // The relay offers no JSON, whatever the server does.
+    let meta = client().get(format!("{}{SERIES}/metadata", r.base)).send().await.unwrap();
+    assert_eq!(meta.status(), 404);
+}
+
+/// JSON client → binary-only server: JSON STOW arrives as Part-10, and
+/// `/metadata`, bulk data and frames come from the retrieve cache.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_json_client_reaches_a_binary_only_server_through_the_cache() {
+    use crate::config::{BackendEncoding, FrontendEncoding};
+    let server = archive_with(|s| s.with_encoding(FrontendEncoding::Binary)).await;
+    let r = relay(&server.base, BackendEncoding::Binary, FrontendEncoding::Json, |_| {}).await;
+
+    let native = native_pixels(1);
+    let (status, response) = json_stow(
+        &r.base,
+        json_stow_body(serde_json::json!([ct_dataset("7.7.1.1", "px", 1)]), &[("px", "application/octet-stream", &native)]),
+    )
+    .await;
+    assert_eq!(status, 200, "{response}");
+    assert_eq!(server.store.get_instances_for_series("7.7.1").unwrap().len(), 1, "stored as Part-10");
+
+    stow_fixtures(&server.base).await;
+    let stats = || r.state.backend.retrieve_cache_stats().expect("a binary backend behind JSON has a cache");
+
+    let resp = client().get(format!("{}{SERIES}/metadata", r.base)).bearer_auth("a").send().await.unwrap();
+    assert_eq!(resp.status(), 200);
+    let json: serde_json::Value = resp.json().await.unwrap();
+    let items = json.as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    let native = items.iter().find(|i| i["00080018"]["Value"][0] == "1.1").unwrap();
+    assert_eq!(native["00100010"]["Value"][0]["Alphabetic"], "Doe^Jane");
+    let uri = native["7FE00010"]["BulkDataURI"].as_str().unwrap();
+    assert!(uri.starts_with(&r.base), "bulk data is served by the relay: {uri}");
+
+    // Fifty frame requests after `/metadata`: one retrieve at the server.
+    for n in 0..50 {
+        let frame = n % 3 + 1;
+        let resp = client()
+            .get(format!("{}{SERIES}/instances/1.1/frames/{frame}", r.base))
+            .bearer_auth("a")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let ct = resp.headers()["content-type"].to_str().unwrap().to_string();
+        assert_eq!(parts(&ct, &resp.bytes().await.unwrap())[0].1, vec![frame as u8; 8]);
+    }
+    let resp = client().get(uri).bearer_auth("a").send().await.unwrap();
+    assert_eq!(resp.status(), 200);
+    let jls = client().get(format!("{}{SERIES}/instances/1.2/frames/1", r.base)).bearer_auth("a").send().await.unwrap();
+    assert_eq!(jls.status(), 200);
+    assert_eq!((stats().misses, stats().hits), (1, 52));
+
+    // Another token is another client: its own retrieve.
+    let resp = client().get(format!("{}{SERIES}/instances/1.1/frames/1", r.base)).bearer_auth("b").send().await.unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(stats().misses, 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_json_backend_never_keeps_a_cache() {
+    use crate::config::{BackendEncoding, FrontendEncoding};
+    let server = archive().await;
+    stow_fixtures(&server.base).await;
+    let r = relay(&server.base, BackendEncoding::Json, FrontendEncoding::Json, |_| {}).await;
+    assert!(r.state.backend.retrieve_cache_stats().is_none());
+    let resp = client().get(format!("{}{SERIES}/metadata", r.base)).send().await.unwrap();
+    assert_eq!(resp.status(), 200);
+    let json: serde_json::Value = resp.json().await.unwrap();
+    let uri = json[0]["7FE00010"]["BulkDataURI"].as_str().unwrap();
+    assert!(uri.starts_with(&format!("{}/dicomweb/bulkdata-relay/", r.base)), "passed through: {uri}");
+    assert_eq!(client().get(uri).send().await.unwrap().status(), 200);
+}
+
+/// A binary backend without the cache offers no metadata, bulk data or frames,
+/// and says why.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_binary_backend_without_the_cache_answers_501() {
+    use crate::config::{BackendEncoding, FrontendEncoding};
+    let server = archive().await;
+    stow_fixtures(&server.base).await;
+    let r = relay(&server.base, BackendEncoding::Binary, FrontendEncoding::Both, |c| c.cache.retrieve_cache = false).await;
+    assert!(r.state.backend.retrieve_cache_stats().is_none());
+
+    let resp = client().get(format!("{}{SERIES}/metadata", r.base)).send().await.unwrap();
+    assert_eq!(resp.status(), 501);
+    let text = resp.text().await.unwrap();
+    assert!(text.contains("[dicomweb]") && text.contains("retrieve_cache"), "{text}");
+    let frames = client().get(format!("{}{SERIES}/instances/1.1/frames/1", r.base)).send().await.unwrap();
+    assert_eq!(frames.status(), 501);
+
+    let caps: serde_json::Value = client().get(format!("{}/dicomweb/capabilities", r.base))
+        .send().await.unwrap().json().await.unwrap();
+    let resources = caps["studies"]["WADO-RS"]["resources"].as_array().unwrap();
+    assert!(!resources.iter().any(|v| v == "metadata" || v == "frames"), "{resources:?}");
+    let stow_types = caps["studies"]["STOW-RS"]["mimeTypes"].as_array().unwrap();
+    assert!(stow_types.iter().any(|v| v.as_str().unwrap().contains("dicom+json")), "JSON STOW stays");
+    let options = client()
+        .request(reqwest::Method::OPTIONS, format!("{}{SERIES}/metadata", r.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(options.headers()["allow"], "OPTIONS");
+
+    // A binary retrieve still works: it needs no JSON.
+    assert_eq!(get_part10_series(&r.base).await.len(), 2);
+}
+
+/// QIDO-RS is passed on with its `includefield`, and with the client's token,
+/// or the injected one when the client has none.
+#[tokio::test(flavor = "multi_thread")]
+async fn qido_passes_through_with_includefield_and_tokens() {
+    use crate::config::{BackendEncoding, FrontendEncoding};
+    use wiremock::matchers::query_param;
+    let pacs = MockServer::start().await;
+    let study = serde_json::json!([{
+        "0020000D": {"vr": "UI", "Value": ["1.2.3"]},
+        "00081030": {"vr": "LO", "Value": ["Head"]}
+    }]);
+    for token in ["client", "injected"] {
+        Mock::given(method("GET"))
+            .and(path("/dicomweb/studies"))
+            .and(query_param("00100020", "P1"))
+            .and(header("authorization", format!("Bearer {token}").as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(study.clone()))
+            .mount(&pacs)
+            .await;
+    }
+    let r = relay(&pacs.uri(), BackendEncoding::Json, FrontendEncoding::Both, |c| {
+        c.auth_token = Some("injected".into());
+    })
+    .await;
+    for token in [Some("client"), None] {
+        let mut req = client().get(format!("{}/dicomweb/studies?PatientID=P1&includefield=00081030", r.base));
+        if let Some(t) = token {
+            req = req.bearer_auth(t);
+        }
+        let resp = req.send().await.unwrap();
+        assert_eq!(resp.status(), 200, "{token:?}");
+        let json: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(json[0]["00081030"]["Value"][0], "Head");
+    }
+    let requests = pacs.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2);
+    for req in &requests {
+        let query = req.url.query().unwrap_or_default();
+        assert!(query.contains("includefield=00081030"), "includefield passed on: {query}");
+    }
+}
+
+/// A service is offered only when neither the frontend nor the backend
+/// switches it off.
+#[tokio::test(flavor = "multi_thread")]
+async fn both_switch_sets_apply() {
+    use crate::config::{BackendEncoding, DicomWebService, FrontendEncoding};
+    let server = archive().await;
+    stow_fixtures(&server.base).await;
+    let r = relay(&server.base, BackendEncoding::Binary, FrontendEncoding::Binary, |c| {
+        c.disabled_services = vec![DicomWebService::Wado];
+    })
+    .await;
+    let resp = client().get(format!("{}{SERIES}", r.base)).send().await.unwrap();
+    assert_eq!(resp.status(), 501, "switched off at the backend");
+    let qido = client().get(format!("{}/dicomweb/studies", r.base)).send().await.unwrap();
+    assert_eq!(qido.status(), 200, "the rest is untouched");
+
+
+    let r = relay_with(&server.base, BackendEncoding::Binary, FrontendEncoding::Binary, |_| {}, |s| {
+        s.with_disabled_services(vec![DicomWebService::Qido])
+    })
+    .await;
+    let qido = client().get(format!("{}/dicomweb/studies", r.base)).send().await.unwrap();
+    assert_eq!(qido.status(), 405, "switched off at the frontend: only STOW is left on the path");
+    assert_eq!(client().get(format!("{}{SERIES}", r.base)).send().await.unwrap().status(), 200);
 }

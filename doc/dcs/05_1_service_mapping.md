@@ -17,8 +17,10 @@ The following table maps each implemented DICOM service to the Application Entit
 | Q/R Move (C-MOVE) SCP | DICOM-GATEWAY-SCP | Any |
 | Q/R Move (C-MOVE) SCU | DIMSE SCU backend | `backend.mode = "dimse"` |
 | WADO-RS Retrieve (Origin Server) | DICOM-GATEWAY-HTTP | Any |
-| WADO-RS Retrieve (User Agent) | DICOMWeb backend | `backend.mode = "dicomweb"` |
+| WADO-RS Retrieve (User Agent) | DICOMWeb backend | `backend.mode = "dicom_web"` |
 | STOW-RS Store (Origin Server) | DICOM-GATEWAY-HTTP | Any |
-| STOW-RS Store (User Agent) | DICOMWeb backend | `backend.mode = "dicomweb"` |
+| STOW-RS Store (User Agent) | DICOMWeb backend | `backend.mode = "dicom_web"` |
 | QIDO-RS Search (Origin Server) | DICOM-GATEWAY-HTTP | Any |
-| QIDO-RS Search (User Agent) | DICOMWeb backend | `backend.mode = "dicomweb"` |
+| QIDO-RS Search (User Agent) | DICOMWeb backend | `backend.mode = "dicom_web"` |
+
+The DICOMWeb backend serves either frontend. Behind the DICOMWeb HTTP frontend (`frontend.mode = "dicom_web"`) it translates between the binary (Part-10) and JSON encodings of the Studies Web Service; see [5.3.2.1.4](05_3_dicomweb_services.md#53214-encoding-switches). The WADO-RS metadata, bulk data and frames resources of the Origin Server need a backend that can supply them: the local archive, a DICOMWeb backend with `encoding = "json"`, or a DIMSE or binary DICOMWeb backend with its retrieve cache.

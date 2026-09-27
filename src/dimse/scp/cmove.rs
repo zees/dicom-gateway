@@ -125,10 +125,7 @@ where
             .unwrap_or_default(),
         // The backend's service switches describe the PACS, not this peer.
         disabled_services: Vec::new(),
-        retrieve_cache: false,
-        retrieve_cache_max_bytes: 0,
-        retrieve_cache_idle_secs: 0,
-        retrieve_cache_max_age_secs: 0,
+        cache: crate::config::RetrieveCacheConfig::off(),
     };
 
     let originator_aet = assoc.peer_ae_title().trim().to_string();

@@ -5,7 +5,7 @@ The sequence diagrams for query, retrieve and SEND-RS as a client sees them are 
 ## 6.1 Startup
 
 1. Parse the CLI, load `config.toml`, bring up logging (stdout or rotated file), then run `validate`. An invalid config stops the process with a message naming the table and field. An admin-UI problem only refuses the admin listener.
-2. Build the Tokio runtime and the `Backend`. The DIMSE backend loads its learned SOP classes, opens its retrieve cache and binds the shared C-MOVE listener.
+2. Build the Tokio runtime and the `Backend`. The DIMSE backend loads its learned SOP classes, opens its retrieve cache and binds the shared C-MOVE listener. A DICOMweb backend with `encoding = "binary"` behind a frontend offering JSON opens a retrieve cache too.
 3. The archive backend opens SQLite and schedules **reconcile** in the background, so listeners accept requests immediately while the index and files are synced.
 4. Start the configured listeners: DIMSE SCP, DICOMweb (+ FHIR), admin UI, archive browser, observe endpoint.
 5. Start the config watcher (mtime poll, 2 s).

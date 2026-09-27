@@ -105,7 +105,7 @@ Leaving loopback has requirements. A non-loopback admin `bind_addr` needs `admin
 | `<stem>.toml` (+ `.bak`) | deployment folder | Watched; any change restarts the instance. Editors write a `.bak`, then write and rename atomically |
 | `logs/<date>_<time>_<stem>.log` | `[log] dir`, default `logs/` beside config | New file per start and per `max_file_size`; pruned by `retain_days` / `max_files` |
 | Archive dir + SQLite | `[archive] dir` | Part-10 files are the source of truth; the index is reconciled at startup |
-| `learned-sop-classes.json`, retrieve cache | instance directory | DIMSE backend only |
+| `learned-sop-classes.json`, retrieve cache | instance directory | DIMSE backend; the retrieve cache also for a binary DICOMweb backend behind a JSON frontend |
 | Observe socket | beside config (or `$XDG_RUNTIME_DIR` if the path is too long) | Owner-only |
 
 See [INSTALL.md](../../INSTALL.md) for installation and the [manual](../../doc/manual/index.md) for configuration ([reference](../../doc/manual/03_configuration_reference.md), [TLS](../../doc/manual/05_tls.md), [operations](../../doc/manual/06_operations.md)).

@@ -129,7 +129,47 @@ pub struct DicomWebBackendEdit {
     pub acquire_timeout_secs: String,
     /// Index into [`BACKEND_ENCODINGS`]; 0 = binary, the default.
     pub encoding: usize,
+    /// Used only with a binary server behind a frontend offering JSON.
+    pub cache: RetrieveCacheEdit,
     pub services: ServiceSwitches,
+}
+
+/// The WADO-RS retrieve cache (`retrieve_cache*` of `[dimse_client]` and
+/// `[dicomweb]`).
+#[derive(Clone)]
+pub struct RetrieveCacheEdit {
+    pub retrieve_cache: bool,
+    pub retrieve_cache_max_bytes: String,
+    pub retrieve_cache_idle_secs: String,
+    pub retrieve_cache_max_age_secs: String,
+}
+
+impl Default for RetrieveCacheEdit {
+    fn default() -> Self {
+        Self::of(&config::RetrieveCacheConfig::default())
+    }
+}
+
+impl RetrieveCacheEdit {
+    fn of(c: &config::RetrieveCacheConfig) -> Self {
+        Self {
+            retrieve_cache: c.retrieve_cache,
+            retrieve_cache_max_bytes: c.retrieve_cache_max_bytes.to_string(),
+            retrieve_cache_idle_secs: c.retrieve_cache_idle_secs.to_string(),
+            retrieve_cache_max_age_secs: c.retrieve_cache_max_age_secs.to_string(),
+        }
+    }
+
+    fn write(&self, t: &mut Table) {
+        set_value(t, "retrieve_cache", self.retrieve_cache);
+        for (key, text) in [
+            ("retrieve_cache_max_bytes", &self.retrieve_cache_max_bytes),
+            ("retrieve_cache_idle_secs", &self.retrieve_cache_idle_secs),
+            ("retrieve_cache_max_age_secs", &self.retrieve_cache_max_age_secs),
+        ] {
+            set_optional_int(t, key, text);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -179,11 +219,7 @@ pub struct DimseClientEdit {
     pub auth_token: String,
     /// One UID per line, as for [`ScpEdit::extra_sop_classes`].
     pub extra_sop_classes: String,
-    /// The WADO-RS retrieve cache (`retrieve_cache*`).
-    pub retrieve_cache: bool,
-    pub retrieve_cache_max_bytes: String,
-    pub retrieve_cache_idle_secs: String,
-    pub retrieve_cache_max_age_secs: String,
+    pub cache: RetrieveCacheEdit,
     pub services: ServiceSwitches,
 }
 
@@ -403,10 +439,6 @@ impl ConfigDraft {
                 max_pdu: "262144".into(),
                 parallel_retrieve_threshold: "50".into(),
                 retrieve_associations: "4".into(),
-                retrieve_cache: true,
-                retrieve_cache_max_bytes: (4u64 << 30).to_string(),
-                retrieve_cache_idle_secs: "600".into(),
-                retrieve_cache_max_age_secs: "3600".into(),
                 ..Default::default()
             },
             log: LogEdit { level: 2, ..Default::default() },
@@ -611,6 +643,9 @@ impl ConfigDraft {
         self.dw_backend.encoding = cfg.dicomweb.as_ref()
             .and_then(|c| BackendEncoding::ALL.iter().position(|e| *e == c.encoding))
             .unwrap_or(0);
+        self.dw_backend.cache = cfg.dicomweb.as_ref()
+            .map(|c| RetrieveCacheEdit::of(&c.cache))
+            .unwrap_or_default();
         self.dw_backend.services = cfg.dicomweb.as_ref()
             .map(|c| ServiceSwitches::of(&c.disabled_services, DicomWebService::id))
             .unwrap_or_default();
@@ -655,10 +690,7 @@ impl ConfigDraft {
             self.dimse_client.tls_client_key = dc.tls_client_key.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
             self.dimse_client.auth_token = dc.auth_token.clone().unwrap_or_default();
             self.dimse_client.extra_sop_classes = dc.extra_sop_classes.join("\n");
-            self.dimse_client.retrieve_cache = dc.retrieve_cache;
-            self.dimse_client.retrieve_cache_max_bytes = dc.retrieve_cache_max_bytes.to_string();
-            self.dimse_client.retrieve_cache_idle_secs = dc.retrieve_cache_idle_secs.to_string();
-            self.dimse_client.retrieve_cache_max_age_secs = dc.retrieve_cache_max_age_secs.to_string();
+            self.dimse_client.cache = RetrieveCacheEdit::of(&dc.cache);
             self.dimse_client.services = ServiceSwitches::of(&dc.disabled_services, DimseService::id);
         }
 
@@ -864,6 +896,7 @@ impl ConfigDraft {
                     Some(&encoding) if self.dw_backend.encoding > 0 => set_value(t, "encoding", encoding),
                     _ => { t.remove("encoding"); }
                 }
+                self.dw_backend.cache.write(t);
                 self.dw_backend.services.write(t);
             }
             _ => { doc.remove("dicomweb"); }
@@ -956,14 +989,7 @@ impl ConfigDraft {
                 }
                 set_optional_str(t, "auth_token", &self.dimse_client.auth_token);
                 set_uid_list(t, "extra_sop_classes", &self.dimse_client.extra_sop_classes);
-                set_value(t, "retrieve_cache", self.dimse_client.retrieve_cache);
-                for (key, text) in [
-                    ("retrieve_cache_max_bytes", &self.dimse_client.retrieve_cache_max_bytes),
-                    ("retrieve_cache_idle_secs", &self.dimse_client.retrieve_cache_idle_secs),
-                    ("retrieve_cache_max_age_secs", &self.dimse_client.retrieve_cache_max_age_secs),
-                ] {
-                    set_optional_int(t, key, text);
-                }
+                self.dimse_client.cache.write(t);
                 self.dimse_client.services.write(t);
             }
             _ => { doc.remove("dimse_client"); }
@@ -1492,12 +1518,12 @@ note = "keep me"
     #[test]
     fn public_url_cors_origins_and_the_retrieve_cache_round_trip() {
         let mut draft = draft_of(SAMPLE);
-        assert!(draft.dimse_client.retrieve_cache, "on by default, as in the gateway");
+        assert!(draft.dimse_client.cache.retrieve_cache, "on by default, as in the gateway");
         draft.frontend.public_url = " https://pacs.example.org/dicomweb ".to_string();
         draft.frontend.cors_allowed_origins = "http://localhost:3000\nhttp://viewer:8080".to_string();
         draft.backend.mode = 2;
-        draft.dimse_client.retrieve_cache = false;
-        draft.dimse_client.retrieve_cache_idle_secs = "60".to_string();
+        draft.dimse_client.cache.retrieve_cache = false;
+        draft.dimse_client.cache.retrieve_cache_idle_secs = "60".to_string();
         draft.dimse_client.host = "pacs".to_string();
         draft.dimse_client.port = "104".to_string();
         let out = written(&mut draft, SAMPLE);
@@ -1506,9 +1532,9 @@ note = "keep me"
         assert!(!out.contains("encoding"), "defaults write no key: {out}");
         assert_eq!(reread.frontend.public_url, "https://pacs.example.org/dicomweb");
         assert_eq!(reread.frontend.cors_allowed_origins, "http://localhost:3000\nhttp://viewer:8080");
-        assert!(!reread.dimse_client.retrieve_cache);
-        assert_eq!(reread.dimse_client.retrieve_cache_idle_secs, "60");
-        assert_eq!(reread.dimse_client.retrieve_cache_max_age_secs, "3600");
+        assert!(!reread.dimse_client.cache.retrieve_cache);
+        assert_eq!(reread.dimse_client.cache.retrieve_cache_idle_secs, "60");
+        assert_eq!(reread.dimse_client.cache.retrieve_cache_max_age_secs, "3600");
     }
 
     #[test]
@@ -1533,6 +1559,25 @@ note = "keep me"
         draft.dw_backend.encoding = 0;
         let out = written(&mut draft, &out);
         assert!(!out.contains("encoding ="), "{out}");
+    }
+
+    #[test]
+    fn the_dicomweb_backends_retrieve_cache_round_trips() {
+        let mut draft = draft_of(SAMPLE);
+        draft.frontend.mode = 1;
+        draft.backend.mode = 1;
+        draft.dw_backend.endpoint = "http://pacs:8042".to_string();
+        assert!(draft.dw_backend.cache.retrieve_cache, "on by default, as in the gateway");
+        draft.dw_backend.cache.retrieve_cache = false;
+        draft.dw_backend.cache.retrieve_cache_max_bytes = "1000".to_string();
+        let out = written(&mut draft, SAMPLE);
+        let parsed: Config = toml::from_str(&out).unwrap();
+        let cache = parsed.dicomweb.unwrap().cache;
+        assert!(!cache.retrieve_cache, "{out}");
+        assert_eq!((cache.retrieve_cache_max_bytes, cache.retrieve_cache_idle_secs), (1000, 600));
+        let reread = draft_of(&out);
+        assert!(!reread.dw_backend.cache.retrieve_cache);
+        assert_eq!(reread.dw_backend.cache.retrieve_cache_max_bytes, "1000");
     }
 
     #[test]

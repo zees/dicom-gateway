@@ -46,6 +46,18 @@ Not implemented.
 
 `[frontend.dicomweb] encoding` limits the Origin Server to Part-10 (`"binary"`: no metadata, bulk data or frames, JSON STOW-RS 415) or to DICOM JSON (`"json"`: WADO-RS instance retrieve 406, binary STOW-RS 415); the default `"both"` offers both. `[dicomweb] encoding = "json"` makes the User Agent retrieve through `…/metadata` and bulk data and store through JSON STOW-RS, converting each instance to and from Part-10 (default `"binary"`).
 
+With a DICOMweb frontend and a DICOMweb backend, the two switches combine into a translation between encodings:
+
+| Origin Server offers | User Agent `encoding` | WADO-RS instance retrieve | Metadata, bulk data, frames | Binary STOW-RS | JSON STOW-RS |
+|---|---|---|---|---|---|
+| binary | `json` | built from `/metadata` + bulk data | — | sent as JSON STOW-RS | — |
+| binary | `binary` | passed through | — | passed through | — |
+| json | `binary` | — | from the retrieve cache | — | converted to Part-10, sent as binary STOW-RS |
+| json | `json` | — | passed through, `BulkDataURI`s rewritten | — | converted to Part-10, sent as JSON STOW-RS |
+| both | either | as above | as above | as above | as above |
+
+QIDO-RS is re-issued at the User Agent with the same filters and `includefield`s, in tag form. No transcoding takes place.
+
 ### 5.3.2.2 Retrieve Transaction (WADO-RS)
 
 #### 5.3.2.2.1 User Agent
@@ -98,6 +110,8 @@ The gateway exposes the following WADO-RS endpoints under the configured base pa
 - Responses are `multipart/related`, one part per value or frame. A client asking for the single-part type itself (`Accept: application/octet-stream`) receives the bare value, as long as it is one part.
 
 Through a **DIMSE backend**, `/metadata` retrieves the whole scope by C-GET into a short-lived cache (`[dimse_client] retrieve_cache`), from which the bulk data and frame requests that follow are served, as is a WADO-RS retrieve of a scope `/metadata` retrieved completely. An entry is served only to requests with the same bearer token as the one that filled it. Without the cache these resources answer 501. Through the local archive, they are read from the stored file.
+
+Through a **DICOMweb backend** (plan 30), they depend on `[dicomweb] encoding`. With `"json"` they are passed through, and every `BulkDataURI` under the backend's `base_url` is rewritten to `{path}/bulkdata-relay/…` so that the client never contacts the backend; URIs on other origins are passed on unchanged. With `"binary"` the backend has no `/metadata` to pass through: the scope is retrieved as Part-10 into the same kind of cache (`[dicomweb] retrieve_cache`), which exists only when `[frontend.dicomweb] encoding` offers JSON. Without the cache these resources answer 501 and the capabilities document leaves them out.
 
 ### 5.3.2.3 Store Transaction (STOW-RS)
 

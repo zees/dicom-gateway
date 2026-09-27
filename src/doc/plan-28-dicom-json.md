@@ -400,11 +400,11 @@ something the plan did not know:
 - **B4:** `*/*` receives compressed frames as stored; so does
   octet-stream with `transfer-syntax=*` (what OHIF sends), labelled
   octet-stream.
-- **Phase 3 is not reachable:** the gateway refuses a DICOMweb frontend with
-  a DICOMweb backend (`main.rs`, "not supported with the DICOMWeb HTTP
-  frontend"). The pass-through and `/bulkdata-relay` are built and tested with
-  a wiremock backend only. Verification step 4 cannot be run until that mode
-  exists.
+- **Phase 3 is reachable since plan 30** (2026-09-27): a DICOMweb frontend
+  may relay to a DICOMweb backend, and with `[dicomweb] encoding = "json"`
+  `/metadata` passes through as built here. Verification step 4 can now be
+  run; it has not been yet. (Before plan 30 the gateway refused the mode and
+  the pass-through was tested with a wiremock backend only.)
 - **Phase 4:** the "serve a complete cached scope" shortcut is opt-in via
   `RetrieveOptions::from_cache`, set only by WADO-RS, so C-GET/C-MOVE through
   the DIMSE frontend never use the cache. An empty retrieve is not cached as a

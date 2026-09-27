@@ -29,6 +29,7 @@ fn dw_cfg(base_url: String) -> DicomWebConfig {
         acquire_timeout_secs: 300,
         disabled_services: Vec::new(),
         encoding: Default::default(),
+        cache: crate::config::RetrieveCacheConfig::off(),
     }
 }
 
@@ -42,6 +43,7 @@ fn dicomweb_backend(cfg: &DicomWebConfig) -> Backend {
         http,
         retrieve_pool: FairPool::new(cfg.max_parallel_connections, cfg.acquire_timeout()),
         listings: Default::default(),
+        cache: None,
     }
 }
 
@@ -474,10 +476,7 @@ async fn dimse_backend_retrieve_streams_during_cget() {
             move_port: None,
             extra_sop_classes: Vec::new(),
             disabled_services: Vec::new(),
-            retrieve_cache: false,
-            retrieve_cache_max_bytes: 0,
-            retrieve_cache_idle_secs: 0,
-            retrieve_cache_max_age_secs: 0,
+            cache: crate::config::RetrieveCacheConfig::off(),
         }),
         pool: crate::limits::FairPool::new(1, None),
         learned: Arc::new(super::LearnedClasses::in_memory("TEST", 38)),
@@ -594,10 +593,7 @@ async fn dimse_backend_store_batch_uses_one_association() {
             move_port: None,
             extra_sop_classes: Vec::new(),
             disabled_services: Vec::new(),
-            retrieve_cache: false,
-            retrieve_cache_max_bytes: 0,
-            retrieve_cache_idle_secs: 0,
-            retrieve_cache_max_age_secs: 0,
+            cache: crate::config::RetrieveCacheConfig::off(),
         }),
         pool: crate::limits::FairPool::new(1, None),
         learned: Arc::new(super::LearnedClasses::in_memory("TEST", 38)),
@@ -818,10 +814,7 @@ async fn dimse_backend_store_transcodes_to_the_accepted_syntax() {
             move_port: None,
             extra_sop_classes: Vec::new(),
             disabled_services: Vec::new(),
-            retrieve_cache: false,
-            retrieve_cache_max_bytes: 0,
-            retrieve_cache_idle_secs: 0,
-            retrieve_cache_max_age_secs: 0,
+            cache: crate::config::RetrieveCacheConfig::off(),
         }),
         pool: crate::limits::FairPool::new(1, None),
         learned: Arc::new(super::LearnedClasses::in_memory("TEST", 38)),
@@ -1037,10 +1030,7 @@ fn relay_cfg(port: u16) -> crate::config::DimseClientConfig {
         move_port: None,
         extra_sop_classes: Vec::new(),
         disabled_services: Vec::new(),
-        retrieve_cache: false,
-        retrieve_cache_max_bytes: 0,
-        retrieve_cache_idle_secs: 0,
-        retrieve_cache_max_age_secs: 0,
+        cache: crate::config::RetrieveCacheConfig::off(),
     }
 }
 
@@ -1569,10 +1559,7 @@ async fn a_dimse_backend_refuses_its_disabled_services_before_connecting() {
         move_port: None,
         extra_sop_classes: Vec::new(),
         disabled_services: DimseService::ALL.to_vec(),
-        retrieve_cache: false,
-        retrieve_cache_max_bytes: 0,
-        retrieve_cache_idle_secs: 0,
-        retrieve_cache_max_age_secs: 0,
+        cache: crate::config::RetrieveCacheConfig::off(),
     };
     let backend = Backend::dimse(cfg, None).expect("DIMSE backend");
 

@@ -110,7 +110,7 @@ Nine trust boundaries are relevant for STRIDE:
 In order of patient-safety impact:
 
 1. **Integrity and authenticity of DICOM objects in transit.** RT Plan / RT Struct / pixel data that reach a treatment-delivery system must be the ones the planning system approved. This is the highest-impact asset class; the RTSEC TPS analysis ranks the same data the most safety-critical thing on the wire.
-2. **Confidentiality of PHI.** Patient name, identifiers, study metadata, and pixel data are all PHI under HIPAA and equivalent regimes. Besides the archive, PHI now also lives briefly in the DIMSE retrieve cache and in the admin UI's transfer views (UIDs, AE titles).
+2. **Confidentiality of PHI.** Patient name, identifiers, study metadata, and pixel data are all PHI under HIPAA and equivalent regimes. Besides the archive, PHI now also lives briefly in the retrieve cache (DIMSE backend, and a binary DICOMweb backend behind a JSON frontend) and in the admin UI's transfer views (UIDs, AE titles).
 3. **Availability of the gateway.** Frontends and backends collectively are the critical path between modality and PACS in any deployment that uses them.
 4. **Authentication material.** JWT signing key (`secret_key`), client-token hashes, admin password hashes and live session cookies, TLS private keys, backend OAuth client secrets and `auth_token`s.
 5. **Audit information.** Logs, ring buffers, the changes feed, and any future DICOM Audit Trail messages.
@@ -125,6 +125,8 @@ These flows behave differently from the rest and are referenced repeatedly later
 - **Client-chosen destinations.** A FHIR Subscription's `channel.endpoint`, a SEND-RS `destination`, and an archive-browser send target are all addresses the requester picks and the gateway then sends to. None is checked against private, loopback or metadata addresses. Discussed in [§4](04_findings_dicomweb.md), [§5](05_findings_fhir.md) and [§8](08_findings_management.md).
 
 - **Bearer token forwarding.** In relay mode the gateway validates nothing: a Bearer token (DICOMweb) or User Identity JWT (DIMSE) is forwarded byte-for-byte to the backend, which decides. A backend `auth_token` is used only when the client presented nothing. The gateway is an authentication pass-through, not a re-issuer. Only in archive mode does `[auth]` make the gateway itself the enforcement point.
+
+- **DICOMweb → DICOMweb (plan 30).** A DICOMweb frontend may now relay to a DICOMweb backend, translating between the binary and JSON encodings. With a JSON backend, `/metadata` `BulkDataURI`s are rewritten to `{mount}/bulkdata-relay/…`, which the gateway fetches from the backend. That route faces whatever network the frontend faces. Its host is fixed by `[dicomweb] base_url`: the path is appended to it and cannot climb out of it, so it is no SSRF. The gateway checks no token on it, as on every relayed route; the backend authorises each request. With a binary backend, instances are retrieved into the retrieve cache on disk. `validate` refuses a `base_url` that is the gateway's own listener. Discussed in [§4](04_findings_dicomweb.md).
 
 - **Configuration writes from the network.** The admin UI can rewrite `config.toml` and restart the service. On Linux a file watcher also restarts the process on any change to the file. A change made through the UI therefore takes effect without anyone touching the host. Discussed in [§8](08_findings_management.md).
 

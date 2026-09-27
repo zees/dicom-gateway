@@ -987,10 +987,7 @@ mod tests {
             move_port: None,
             extra_sop_classes: Vec::new(),
             disabled_services: Vec::new(),
-            retrieve_cache: false,
-            retrieve_cache_max_bytes: 0,
-            retrieve_cache_idle_secs: 0,
-            retrieve_cache_max_age_secs: 0,
+            cache: crate::config::RetrieveCacheConfig::off(),
         }
     }
 
@@ -1260,6 +1257,7 @@ mod tests {
             acquire_timeout_secs: 300,
             disabled_services: Vec::new(),
             encoding: Default::default(),
+            cache: crate::config::RetrieveCacheConfig::off(),
         };
         let http = crate::dicomweb::client::build_http_client(&cfg).unwrap();
         let backend = Backend::DicomWeb {
@@ -1270,6 +1268,7 @@ mod tests {
             http,
             retrieve_pool: crate::limits::FairPool::new(4, cfg.acquire_timeout()),
             listings: Default::default(),
+            cache: None,
         };
 
         let (dest_port, _, dest_handle) = start_cstore_dest(1);
@@ -1676,6 +1675,7 @@ mod tests {
             acquire_timeout_secs: 300,
             disabled_services: Vec::new(),
             encoding: Default::default(),
+            cache: crate::config::RetrieveCacheConfig::off(),
         };
         let http = crate::dicomweb::client::build_http_client(&cfg).unwrap();
         let backend = Backend::DicomWeb {
@@ -1685,6 +1685,7 @@ mod tests {
             http,
             retrieve_pool: crate::limits::FairPool::new(cfg.max_parallel_connections, cfg.acquire_timeout()),
             listings: Default::default(),
+            cache: None,
             config: Arc::new(cfg),
         };
 

@@ -13,7 +13,7 @@ First written in July 2026. Revised on 2026-09-27 to match the code as of the DI
 - frontend mTLS and the DIMSE JWT relay;
 - per-service switches (`disabled_services`) and request concurrency caps;
 - the non-standard DICOMweb DELETE, the changes feed, SEND-RS;
-- DICOM JSON (metadata, bulk data, JSON STOW), CORS, and the DIMSE retrieve cache.
+- DICOM JSON (metadata, bulk data, JSON STOW), CORS, the retrieve cache, and DICOMweb → DICOMweb encoding translation (plan 30).
 
 The vendored `dicom-ul-patched` fork is gone; the gateway now uses upstream `dicom-ul` 0.10.
 

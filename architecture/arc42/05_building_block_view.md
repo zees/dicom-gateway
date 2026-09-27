@@ -69,7 +69,7 @@ graph TD
 | **Auth** | JWT validation against `[auth]` for the archive; capture and relay of client tokens (Bearer, PS3.7 User Identity) for gateway backends; `auth_token` fallback |
 | **Push pipeline** | find → retrieve → deliver (STOW-RS or C-STORE) for C-MOVE, SEND-RS and archive-browser sends, with progress counters |
 | **BackendTrait / Backend** | The single contract to the backends (see Level 2) |
-| **DICOMweb backend** | Async QIDO/WADO/STOW clients, streaming multipart parser, parallel instance-level WADO above a threshold, retry on 503/429, per-phase timing |
+| **DICOMweb backend** | Async QIDO/WADO/STOW clients, streaming multipart parser, parallel instance-level WADO above a threshold, retry on 503/429, per-phase timing; binary or JSON encoding; `/metadata` pass-through (JSON) or retrieve cache (binary behind a JSON frontend) |
 | **DIMSE backend** | Outbound associations on blocking threads; C-FIND, C-GET (parallel across associations) or C-MOVE with a shared move listener, C-STORE; capped presentation-context builder, learned SOP classes, retrieve cache for `/metadata` |
 | **Archive backend** | SQLite index + Part-10 files; C-FIND/QIDO matching, streaming retrieve, ingest, delete, change log, FHIR subscriptions, startup reconcile |
 | **FHIR remote push** | Upserts Patient / ImagingStudy on a remote FHIR server after each archive store (`[fhir] mode = "remote"`), optionally with OAuth |
@@ -128,7 +128,7 @@ Callers apply their own terminal-status rules: SEND-RS treats an empty retrieve 
 | `move_listener.rs` | The one C-STORE listener for C-MOVE sub-operations, routed by Move Originator Message ID; fully synchronous |
 | `encode.rs` | Dataset encoding for outbound messages |
 
-Supporting modules in `src/backend/` are `learned.rs` (per-PACS learned SOP classes, persisted in `learned-sop-classes.json`) and `retrieve_cache.rs` (short-lived Part-10 cache of DIMSE retrieves for WADO-RS `/metadata` → bulk data / frames, keyed per token).
+Supporting modules in `src/backend/` are `learned.rs` (per-PACS learned SOP classes, persisted in `learned-sop-classes.json`) and `retrieve_cache.rs` (short-lived Part-10 cache of retrieves for WADO-RS `/metadata` → bulk data / frames, keyed per token). The cache serves the DIMSE backend and a DICOMweb backend with `encoding = "binary"` behind a frontend that offers JSON (plan 30); both configure it with the same `retrieve_cache*` keys.
 
 ### DICOMweb server (`src/dicomweb/server/`)
 

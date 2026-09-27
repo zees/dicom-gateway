@@ -39,7 +39,7 @@ pub use retrieve_cache::RetrieveCache;
 use crate::{
     archive::ArchiveStore,
     dicomweb::{json::{BulkUris, TagPath}, part10_read::BulkValue},
-    config::{DicomWebConfig, DicomWebService, DimseClientConfig, DimseService},
+    config::{BackendEncoding, DicomWebConfig, DicomWebService, DimseClientConfig, DimseService},
     error::GatewayError,
     dicomweb::client::{qido::QidoClient, stow::StowClient, wado::WadoClient},
     limits::FairPool,
@@ -100,8 +100,8 @@ pub struct RetrieveOptions {
     /// storage contexts accepted on a DIMSE C-GET requester's association.
     pub storage_classes: Option<Vec<String>>,
     /// Whether a scope WADO-RS `/metadata` retrieved completely may be served
-    /// from the DIMSE backend's retrieve cache. Only WADO-RS asks; C-GET and
-    /// C-MOVE through the DIMSE frontend always go to the PACS.
+    /// from the backend's retrieve cache. Only WADO-RS asks; C-GET and C-MOVE
+    /// through the DIMSE frontend always go to the server.
     pub from_cache: bool,
 }
 
@@ -153,7 +153,7 @@ pub struct SendResult {
 // ── Backend enum ───────────────────────────────────────────────────────────────
 
 pub enum Backend {
-    /// Forward to a DICOMWeb server (used by DIMSE SCP frontend).
+    /// Forward to a DICOMWeb server (behind either frontend).
     DicomWeb {
         config: Arc<DicomWebConfig>,
         qido: Arc<QidoClient>,
@@ -172,6 +172,10 @@ pub enum Backend {
         /// Instance-level QIDO-RS queries in flight, shared by concurrent
         /// callers asking the same.
         listings: Arc<dicomweb::InstanceListings>,
+        /// What WADO-RS `/metadata` retrieved, when the server only speaks
+        /// Part-10 (`encoding = "binary"`) and the frontend offers JSON (plan
+        /// 30). `None` everywhere else.
+        cache: Option<Arc<RetrieveCache>>,
     },
     /// Reach a PACS via DIMSE SCU (used by DICOMWeb HTTP frontend or DIMSE SCP proxy).
     Dimse {
@@ -287,8 +291,8 @@ impl Backend {
             None => LearnedClasses::in_memory(identity, capacity),
         };
         let cache = match instance_dir {
-            Some(dir) if config.retrieve_cache => {
-                Some(RetrieveCache::open(RetrieveCache::dir_in(dir), retrieve_cache::CacheLimits::of(&config))?)
+            Some(dir) if config.cache.retrieve_cache => {
+                Some(RetrieveCache::open(RetrieveCache::dir_in(dir), retrieve_cache::CacheLimits::of(&config.cache))?)
             }
             _ => None,
         };
@@ -302,17 +306,72 @@ impl Backend {
         })
     }
 
+    /// A DICOMweb backend. `instance_dir` is given where the frontend offers
+    /// JSON; a retrieve cache is kept there only when the server speaks
+    /// Part-10 alone (`encoding = "binary"`) and `retrieve_cache` is on, since
+    /// that is the one case where `/metadata`, bulk data and frames have to be
+    /// made from retrieved instances (plan 30, Decision 5).
+    pub fn dicomweb(config: DicomWebConfig, instance_dir: Option<&std::path::Path>) -> Result<Self> {
+        // One HTTP client shared across QIDO / WADO / STOW / echo: one
+        // connection pool, so TCP+TLS connections are reused between the
+        // request kinds and HTTP/2 can multiplex parallel GETs.
+        let http = crate::dicomweb::client::build_http_client(&config)
+            .map_err(|e| anyhow::anyhow!("Failed to build DICOMWeb HTTP client: {e}"))?;
+        let cache = match instance_dir {
+            Some(dir) if config.encoding == BackendEncoding::Binary && config.cache.retrieve_cache => Some(RetrieveCache::open(
+                RetrieveCache::dir_in(dir),
+                retrieve_cache::CacheLimits::of(&config.cache),
+            )?),
+            _ => None,
+        };
+        Ok(Backend::DicomWeb {
+            qido: Arc::new(QidoClient::with_client(&config, http.clone())),
+            wado: Arc::new(WadoClient::with_client(&config, http.clone())),
+            stow: Arc::new(StowClient::with_client(&config, http.clone())),
+            http,
+            // One semaphore for the whole backend: the parallel retrieve
+            // cap is process-wide, not per request.
+            retrieve_pool: FairPool::new(config.max_parallel_connections, config.acquire_timeout()),
+            listings: Default::default(),
+            cache,
+            config: Arc::new(config),
+        })
+    }
+
     /// File the associations a DIMSE backend opens with the gateway's
-    /// recorder, so they show up in the Performance tab's Associations table.
-    /// Without it they are opened just the same, only not recorded.
+    /// recorder, so they show up in the Performance tab's Associations table,
+    /// and report either proxy backend's retrieve cache there. Without it the
+    /// associations are opened just the same, only not recorded.
     pub fn recording_assocs(mut self, outbound: crate::perf::OutboundAssocs) -> Self {
-        if let Backend::Dimse { assocs, cache, .. } = &mut self {
-            if let (Some(cache), Some(perf)) = (cache.as_ref(), outbound.recorder()) {
-                perf.watch_retrieve_cache(cache);
-            }
+        if let (Some(cache), Some(perf)) = (self.retrieve_cache(), outbound.recorder()) {
+            perf.watch_retrieve_cache(cache);
+        }
+        if let Backend::Dimse { assocs, .. } = &mut self {
             *assocs = outbound;
         }
         self
+    }
+
+    /// The WADO-RS retrieve cache, when this backend keeps one.
+    fn retrieve_cache(&self) -> Option<&Arc<RetrieveCache>> {
+        match self {
+            Backend::Dimse { cache, .. } | Backend::DicomWeb { cache, .. } => cache.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// Whether WADO-RS `/metadata`, bulk data and frames can be answered: a
+    /// source of JSON (the archive, a JSON DICOMweb server) or a retrieve
+    /// cache that makes it from Part-10. Without, those routes answer 501 and
+    /// the capabilities document leaves them out.
+    pub fn serves_metadata(&self) -> bool {
+        match self {
+            Backend::LocalArchive(_) => true,
+            Backend::DicomWeb { config, .. } if config.encoding == BackendEncoding::Json => true,
+            Backend::DicomWeb { .. } | Backend::Dimse { .. } => self.retrieve_cache().is_some(),
+            #[cfg(test)]
+            Backend::Test { .. } => true,
+        }
     }
 
     /// Short name of the backend kind, as the Performance tab shows it.
@@ -432,17 +491,16 @@ impl BackendTrait for Backend {
     ) -> Result<mpsc::Receiver<Result<InstanceData>>> {
         let token = self.effective_token(token);
         match self {
-            Backend::DicomWeb { config, qido, wado, retrieve_pool, listings, .. } => {
+            Backend::DicomWeb { config, qido, wado, retrieve_pool, listings, cache, .. } => {
                 dicomweb_allows(config, DicomWebService::Wado)?;
+                if let Some(rx) = complete_scope(cache.as_ref(), options, id, token) {
+                    return Ok(rx);
+                }
                 dicomweb::retrieve(config, qido, wado, retrieve_pool, listings, id, token).await
             }
             // C-GET or C-MOVE, whichever is enabled; decided there.
             Backend::Dimse { config, pool, learned, assocs, move_listener, cache } => {
-                // A scope `/metadata` retrieved completely is served from there.
-                if options.from_cache
-                    && let Some(cache) = cache
-                    && let Some(rx) = cache.complete_scope_instances(id, token)
-                {
+                if let Some(rx) = complete_scope(cache.as_ref(), options, id, token) {
                     return Ok(rx);
                 }
                 dimse::retrieve(
@@ -581,16 +639,16 @@ impl Backend {
         let token = self.effective_token(token);
         match self {
             Backend::LocalArchive(store) => archive::metadata(store, id, uris).await,
-            Backend::DicomWeb { config, wado, .. } => {
+            Backend::DicomWeb { config, wado, .. } if config.encoding == BackendEncoding::Json => {
                 dicomweb_allows(config, DicomWebService::Wado)?;
                 dicomweb::metadata(wado, id, token, uris).await
             }
-            Backend::Dimse { cache: Some(cache), .. } => {
+            Backend::DicomWeb { .. } | Backend::Dimse { .. } => {
+                let cache = self.retrieve_cache().ok_or_else(|| self.no_retrieve_cache())?;
                 let options = RetrieveOptions::default();
                 let retrieve = || self.retrieve(id, token, &options);
                 cache.metadata(id, token, uris, retrieve).await
             }
-            Backend::Dimse { .. } => Err(no_retrieve_cache()),
             #[cfg(test)]
             Backend::Test { .. } => Err(anyhow!("the test backend has no metadata")),
         }
@@ -606,17 +664,12 @@ impl Backend {
         let token = self.effective_token(token);
         match self {
             Backend::LocalArchive(store) => archive::bulkdata(store, id, path).await.map(BulkResponse::Parts),
-            Backend::DicomWeb { config, wado, .. } => {
+            Backend::DicomWeb { config, wado, .. } if config.encoding == BackendEncoding::Json => {
                 dicomweb_allows(config, DicomWebService::Wado)?;
                 wado.bulkdata(id, path, accept, token).await.map(BulkResponse::Relayed)
             }
-            Backend::Dimse { cache: Some(cache), .. } => {
-                let (scope, options) = (id.id(), RetrieveOptions::default());
-                let retrieve = || self.retrieve(&scope, token, &options);
-                let cached = cache.instance(id, token, retrieve).await?;
-                cached.read_bulk(path).map(BulkResponse::Parts)
-            }
-            Backend::Dimse { .. } => Err(no_retrieve_cache()),
+            Backend::DicomWeb { .. } | Backend::Dimse { .. } =>
+                self.cached_instance(id, token).await?.read_bulk(path).map(BulkResponse::Parts),
             #[cfg(test)]
             Backend::Test { .. } => Err(anyhow!("the test backend has no bulk data")),
         }
@@ -632,20 +685,35 @@ impl Backend {
         let token = self.effective_token(token);
         match self {
             Backend::LocalArchive(store) => archive::frames(store, id, frames).await.map(BulkResponse::Parts),
-            Backend::DicomWeb { config, wado, .. } => {
+            Backend::DicomWeb { config, wado, .. } if config.encoding == BackendEncoding::Json => {
                 dicomweb_allows(config, DicomWebService::Wado)?;
                 wado.frames(id, frames, accept, token).await.map(BulkResponse::Relayed)
             }
-            Backend::Dimse { cache: Some(cache), .. } => {
-                let (scope, options) = (id.id(), RetrieveOptions::default());
-                let retrieve = || self.retrieve(&scope, token, &options);
-                let cached = cache.instance(id, token, retrieve).await?;
-                cached.read_frames(frames).map(BulkResponse::Parts)
-            }
-            Backend::Dimse { .. } => Err(no_retrieve_cache()),
+            Backend::DicomWeb { .. } | Backend::Dimse { .. } =>
+                self.cached_instance(id, token).await?.read_frames(frames).map(BulkResponse::Parts),
             #[cfg(test)]
             Backend::Test { .. } => Err(anyhow!("the test backend has no frames")),
         }
+    }
+
+    /// One instance from the retrieve cache, for bulk data or frames; retrieved
+    /// by this backend at instance level on a miss.
+    async fn cached_instance(&self, id: &InstanceUids, token: Option<&str>) -> Result<retrieve_cache::Cached> {
+        let cache = self.retrieve_cache().ok_or_else(|| self.no_retrieve_cache())?;
+        let (scope, options) = (id.id(), RetrieveOptions::default());
+        let retrieve = || self.retrieve(&scope, token, &options);
+        cache.instance(id, token, retrieve).await
+    }
+
+    fn no_retrieve_cache(&self) -> anyhow::Error {
+        let what = match self {
+            Backend::DicomWeb { .. } => "a DICOMweb backend with encoding = \"binary\" need [dicomweb]",
+            _ => "a DIMSE backend need [dimse_client]",
+        };
+        GatewayError::ServiceDisabled(format!(
+            "WADO-RS metadata, bulk data and frames through {what} retrieve_cache and an instance directory"
+        ))
+        .into()
     }
 
     /// Relay a `BulkDataURI` a DICOMweb backend gave and `/metadata` rewrote
@@ -664,20 +732,22 @@ impl Backend {
 
     /// The retrieve cache's current state, for the Performance tab.
     pub fn retrieve_cache_stats(&self) -> Option<retrieve_cache::CacheStats> {
-        match self {
-            Backend::Dimse { cache: Some(cache), .. } => Some(cache.stats()),
-            _ => None,
-        }
+        self.retrieve_cache().map(|cache| cache.stats())
     }
 }
 
-fn no_retrieve_cache() -> anyhow::Error {
-    GatewayError::ServiceDisabled(
-        "WADO-RS metadata, bulk data and frames through a DIMSE backend need \
-         [dimse_client] retrieve_cache and an instance directory"
-            .into(),
-    )
-    .into()
+/// A WADO-RS retrieve of a scope `/metadata` retrieved completely, served from
+/// the retrieve cache. C-GET and C-MOVE through the DIMSE frontend never ask.
+fn complete_scope(
+    cache: Option<&Arc<RetrieveCache>>,
+    options: &RetrieveOptions,
+    id: &InstanceId,
+    token: Option<&str>,
+) -> Option<mpsc::Receiver<Result<InstanceData>>> {
+    if !options.from_cache {
+        return None;
+    }
+    cache?.complete_scope_instances(id, token)
 }
 
 // ── Shared helpers ───────────────────────────────────────────────────────────────

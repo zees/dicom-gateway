@@ -61,6 +61,15 @@ STOW-RS accepts DICOM objects as multipart parts: Part-10 files, or DICOM JSON w
 - `D12` / `D13`: there is no request-size cap. Each part is read into memory whole (`multer` `.bytes()`) before the memory budget sees it, so a single very large part can exhaust memory regardless of the budget. Plan 18 proposes per-part and total limits enforced while streaming; it is not built.
 - The DICOM JSON parser is new code on the trust boundary. It turns attacker-supplied JSON into DICOM datasets, including bulk-data references between parts, and has no fuzz target.
 
+### DICOMweb → DICOMweb relay
+
+Since plan 30 a DICOMweb frontend can relay to a DICOMweb backend (ADR-20). The gateway then translates between the Part-10 and JSON encodings, or proxies when both sides use the same one. Considerations:
+
+- `/bulkdata-relay/{rest}` fetches `{base_url}/{rest}` from the backend. The host comes from configuration only, and a path with empty or `..` segments is refused (400), so a caller cannot steer the request to another host (`S3`/`E16` do not apply). The route is registered wherever JSON is offered, and exists on the internet-facing listener if the frontend is internet-facing.
+- As on every relayed route, the gateway validates no token (`with_enforce_auth(false)`): the backend decides per request. A backend that accepts anonymous requests is therefore reachable anonymously through the gateway, as before with a DIMSE backend. `[dicomweb] auth_token` is presented for clients without a token, which lends that token's rights to every such client; set it only where anonymous access is intended.
+- With `[dicomweb] encoding = "binary"` behind a JSON frontend, retrieved instances are kept as PHI on disk in the retrieve cache, with the same controls as the DIMSE cache ([§3](03_findings_dimse.md)): mode `0700`, wiped at start and stop, bounded size and age, and each entry served only to the token that filled it (`I4`, `I21`).
+- A `base_url` that points at the gateway itself would loop until the pools ran dry (`D3`). `validate` refuses a local address on the listener's port under the mount, and anything under `public_url`. A loop through another hostname or a reverse proxy is not detected.
+
 ### CORS
 
 Plan 28 added `[frontend.dicomweb] cors_allowed_origins` so that a browser viewer such as OHIF can call the gateway directly. The implementation is conservative:

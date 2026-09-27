@@ -92,6 +92,52 @@ Required when `backend.mode = "dicom_web"`.
 | `acquire_timeout_secs` | integer | `300` | Seconds a retrieve waits for a free connection in that pool before failing the instance. `0` waits indefinitely. Ignored when `parallel_retrieve_threshold` is absent. |
 | `disabled_services` | array of strings | `[]` | DICOMweb services the gateway does not use toward this server, from `"qido"`, `"wado"`, `"stow"`. See [Switching services off](#switching-services-off). |
 | `encoding` | string | `"binary"` | How instances are exchanged with the server. `"binary"`: WADO-RS and STOW-RS with Part-10 parts, passed through byte for byte. `"json"`: a retrieve fetches the scope's `…/metadata`, then every `BulkDataURI` it names (as stored, `transfer-syntax=*`), and rebuilds each instance as Part-10; a store is a JSON STOW-RS with the bulk data as parts named by their `BulkDataURI`s. The bearer token goes only to bulk data on the server's own origin. The conversion is not byte-identical: DS and IS lose their formatting and the character set becomes `ISO_IR 192`; native pixel data travels as Explicit VR Little Endian, compressed pixel data in its own syntax. `parallel_retrieve_threshold` does not apply; four instances are fetched at a time. |
+| `retrieve_cache` | bool | `true` | Used only with `encoding = "binary"` behind `frontend.mode = "dicom_web"` whose `encoding` offers JSON. A server that only speaks Part-10 has no `/metadata`, so the gateway retrieves the scope and makes `/metadata`, bulk data and frames from the retrieved files, keeping them for the requests that follow. Same behaviour, directory and per-token rule as the [DIMSE backend's cache](#dimse_client--dimse-scu-backend). `false` switches `/metadata`, bulk data and frames off for this backend (501). |
+| `retrieve_cache_max_bytes` | integer | `4294967296` | As for `[dimse_client]`. |
+| `retrieve_cache_idle_secs` | integer | `600` | As for `[dimse_client]`. |
+| `retrieve_cache_max_age_secs` | integer | `3600` | As for `[dimse_client]`. |
+
+`base_url` must not point at this gateway's own DICOMWeb listener: a local address (`localhost`, loopback, the bound address) on the listener's port with a path under its mount, or anything under `[frontend.dicomweb] public_url`, is refused at startup.
+
+### DICOMWeb frontend with a DICOMWeb backend
+
+With `frontend.mode = "dicom_web"`, a DICOMWeb backend translates between the binary and the JSON encoding (see [Concepts](02_concepts.md#dicomweb--dicomweb-encoding-translation)). Binary clients in front of a server that only speaks JSON:
+
+```toml
+[frontend]
+mode = "dicom_web"
+
+[frontend.dicomweb]
+bind_addr = "0.0.0.0:8080"
+encoding = "binary"
+
+[backend]
+mode = "dicom_web"
+
+[dicomweb]
+base_url = "https://json-only.example.org/dicomweb"
+encoding = "json"
+```
+
+A JSON viewer (OHIF) in front of a server that only speaks Part-10:
+
+```toml
+[frontend]
+mode = "dicom_web"
+
+[frontend.dicomweb]
+bind_addr = "0.0.0.0:8080"
+encoding = "json"
+cors_allowed_origins = ["http://localhost:3000"]
+
+[backend]
+mode = "dicom_web"
+
+[dicomweb]
+base_url = "https://part10-only.example.org/dicomweb"
+encoding = "binary"
+retrieve_cache_max_bytes = 8589934592
+```
 
 When the server answers a QIDO-RS or WADO-RS request with `503 Service Unavailable` or `429 Too Many Requests`, the gateway sends it again up to three times. It waits as long as `Retry-After` asks, but never more than 2 s per attempt; without that header it waits 100, 500 and 1000 ms. Other errors are reported at once. STOW-RS uploads are not retried.
 

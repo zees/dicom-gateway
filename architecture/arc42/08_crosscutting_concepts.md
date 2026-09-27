@@ -23,7 +23,7 @@ What happens to a client credential depends on the **backend**:
 | Local archive | **Access control.** With `[auth]`, JWTs are required on DICOMweb/FHIR (`Authorization: Bearer`) and DIMSE (PS3.7 User Identity, type 5), and missing or unknown tokens are rejected. Tokens are issued by the editors; only SHA-256 hashes are stored |
 | DICOMweb / DIMSE | **Transparent relay.** The gateway validates nothing. The client's token is forwarded byte-for-byte (Bearer header / User Identity sub-item) and the backend decides. `auth_token` on the backend connection is a fallback used only when the client presented nothing |
 
-On DIMSE, the peer's User Identity is captured during association negotiation through an access-control hook, because `dicom-ul`'s `user_variables` expose the A-ASSOCIATE-AC rather than the RQ. Everything that is cached per retrieve (the DIMSE retrieve cache) is keyed per token, so one caller never receives data the backend checked for another.
+On DIMSE, the peer's User Identity is captured during association negotiation through an access-control hook, because `dicom-ul`'s `user_variables` expose the A-ASSOCIATE-AC rather than the RQ. Everything that is cached per retrieve (the retrieve cache of the DIMSE and the binary DICOMweb backend) is keyed per token, so one caller never receives data the backend checked for another.
 
 The admin UI has its own accounts (`[[admin.users]]`, password hashes from `dicom-gateway admin passwd`), session cookies with a TTL, and a five-failure / five-minute lockout per address. The observe endpoint relies on OS permissions only. The archive browser has no authentication (loopback-only by default, DNS-rebinding guard). See the [manual — Authentication](../../doc/manual/04_authentication.md).
 
@@ -56,7 +56,18 @@ The runtime is built with `Runtime::new()`, so the blocking pool is the tokio de
 ## 8.5 Transfer syntaxes and encodings
 
 - Bytes are forwarded in their original transfer syntax where possible. Transcoding happens only at the send site when the peer accepted a different syntax (C-STORE sub-operations, C-STORE deliveries). `dicom-rs` limits what can be encoded: there is no JPEG Lossless encoder (plan 24).
-- DICOMweb frontend `encoding` = `both` / `binary` / `json` selects which of Part-10, DICOM JSON metadata, bulk data and frames are offered. The DICOMweb backend `encoding` selects binary or JSON STOW. `serde_json` runs with `float_roundtrip` so that FD/FL values survive JSON.
+- DICOMweb frontend `encoding` = `both` / `binary` / `json` selects which of Part-10, DICOM JSON metadata, bulk data and frames are offered. The DICOMweb backend `encoding` selects whether instances are retrieved and stored as Part-10 or as JSON with bulk data. `serde_json` runs with `float_roundtrip` so that FD/FL values survive JSON.
+- DICOMweb → DICOMweb (plan 30) combines the two:
+
+  | Frontend offers | Backend `encoding` | Binary retrieve / STOW | `/metadata`, bulk data, frames / JSON STOW |
+  |---|---|---|---|
+  | binary | `json` | from `/metadata` + bulk data / sent as JSON STOW | not offered |
+  | binary | `binary` | passed on | not offered |
+  | json | `binary` | not offered | from the retrieve cache / sent as Part-10 |
+  | json | `json` | not offered | passed on, `BulkDataURI`s rewritten to `/bulkdata-relay` |
+  | both | either | as the rows above | as the rows above |
+
+  Without a retrieve cache, a binary backend answers `/metadata`, bulk data and frames with 501.
 - Content negotiation (Accept / Content-Type) is recorded per HTTP request and shown in the admin UI.
 
 ## 8.6 Presentation contexts and SOP classes

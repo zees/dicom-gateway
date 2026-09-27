@@ -111,8 +111,8 @@ graph LR
 | Frontend \ Backend | DICOMweb | DIMSE SCU | Local archive |
 |---|---|---|---|
 | DIMSE SCP (`mode = "dimse"`) | ✓ | ✓ | ✓ |
-| DICOMweb HTTP (`mode = "dicom_web"`) | — refused at startup | ✓ | ✓ |
+| DICOMweb HTTP (`mode = "dicom_web"`) | ✓ (encoding translation) | ✓ | ✓ |
 | Both (`mode = "both"`) | — | — | ✓ |
 | FHIR (`[fhir]`) | — | — | ✓ |
 
-DICOMweb → DICOMweb is refused because it would be a plain reverse proxy with no protocol translation. As a consequence, the DICOMweb → DICOMweb metadata path of plan 28 cannot be reached.
+DICOMweb → DICOMweb translates between the two DICOMweb instance encodings (ADR-20, plan 30). A frontend offering binary in front of a JSON-only server makes Part-10 from `/metadata` and bulk data, and turns binary STOW-RS into JSON STOW-RS. A frontend offering JSON in front of a binary-only server serves `/metadata`, bulk data and frames from the retrieve cache, and turns JSON STOW-RS into binary STOW-RS. With the same encoding on both sides the gateway is a plain proxy, which is allowed on purpose.

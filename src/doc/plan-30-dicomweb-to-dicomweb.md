@@ -1,6 +1,6 @@
 # Plan 30 — DICOMweb → DICOMweb: encoding translation
 
-> *Status: plan written 2026-09-27, nothing built.*
+> *Status: phases 1–3 built 2026-09-27; verification steps 1, 2 and 5 pass on scratch instances. Steps 3, 4 and 6 not run. See Implementation notes.*
 
 ## Motivation
 
@@ -203,3 +203,61 @@ gateway instance with an archive is the backend server. Its
 - `mode = "both"` with a non-archive backend.
 - SEND-RS to a DICOMweb backend through this mode. It uses the existing push
   pipeline and is not changed.
+
+## Implementation notes
+
+- **Where Decision 5 lives:** `Backend::dicomweb(config, instance_dir)` builds
+  the cache only for `encoding = "binary"` with `retrieve_cache` on. `main.rs`
+  passes `instance_dir` only when `[frontend.dicomweb] encoding` offers JSON.
+  Behind the DIMSE frontend it passes `None`. So "a JSON backend never
+  touches the cache" is enforced by the constructor, not just by the caller.
+- **Shared cache code:** `Backend::retrieve_cache()`, `cached_instance()` and
+  `complete_scope()` serve both the `Dimse` and the `DicomWeb` arms. The 501
+  message names `[dimse_client]` or `[dicomweb]` depending on the backend.
+  `CacheLimits::of` takes `RetrieveCacheConfig`.
+- **Capabilities and OPTIONS:** a new `Backend::serves_metadata()` (archive,
+  JSON DICOMweb backend, or any backend with a cache). When it is false,
+  `build_capabilities` drops `metadata`/`bulkdata`/`frames` and the WADO-RS
+  JSON media types, and OPTIONS on those resources answers `Allow: OPTIONS`.
+  The routes stay registered and answer 501. JSON STOW-RS is still
+  advertised: it only needs the frontend. This also changes the DIMSE backend
+  without a cache, which used to advertise the resources and then answer 501.
+- **QIDO is not byte-identical:** the frontend parses the query into a C-FIND
+  identifier and the backend rebuilds it. Filters go out in tag form
+  (`00100020=P1`, not `PatientID=P1`), and `includefield` gains the default
+  return keys. It is semantically the same query.
+- **Loop guard:** checks `public_url` by prefix (case-insensitive), then
+  `localhost`, loopback, unspecified or the bound IP on the listener's port
+  with a path under the mount. A loop through another hostname or through a
+  reverse proxy is not caught.
+- **Perf tab:** `recording_assocs` now also registers a DICOMweb backend's
+  cache with the recorder. The DTO was already backend-neutral; only
+  comments changed.
+- **Editor:** `RetrieveCacheEdit` is shared by `DimseClientEdit` and
+  `DwBackendEdit`. The four DICOMweb fields show when the backend is
+  `dicom_web`, the frontend is `dicom_web`, the frontend encoding is `both` or
+  `json`, and the backend encoding is `binary`.
+
+**Verification on scratch instances (2026-09-27):**
+
+1. Binary client → JSON-only server: the server answered binary STOW with
+   415 and binary retrieve with 406. Through the relay, binary STOW of 10 CT,
+   1 RTSTRUCT and 3 JPEG-LS instances stored, and a binary retrieve returned
+   all 14. `dcmdump` differs only in DS formatting (`7.8125e-1` →
+   `0.78125`, `0.0` → `0`) and in sequence lengths (explicit → undefined).
+   The RTSTRUCT arrives as Explicit VR instead of Implicit. JPEG-LS fragments
+   are kept byte for byte.
+2. JSON client → binary-only server: the server's `/metadata` answered 404,
+   the relay's 200 with all 10 CT instances and no attribute difference from
+   `dcm2json` (DS compared numerically). `BulkDataURI`s point at the relay.
+   The JPEG-LS frames equal the stored fragments. After `/metadata` of 3
+   series and 100+ frame requests, the server had sent 14 instances in
+   total, one retrieve per series. JSON STOW through the relay arrived at the
+   server as Explicit VR Little Endian Part-10. The cache directory was
+   removed when the relay stopped.
+5. Loop guard: `base_url = "http://localhost:18182/dicomweb"` on a listener
+   at `127.0.0.1:18182` is refused at startup with the message.
+
+Not run: 3 (OHIF), 4 (Orthanc) and 6 (auth against a server with `[auth]`).
+The handler test `qido_passes_through_with_includefield_and_tokens` covers
+token relay and `auth_token` injection against wiremock only.
