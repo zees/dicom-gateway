@@ -1,16 +1,17 @@
 # 11 — Risks and Technical Debt
 
-The security risks here summarise the STRIDE analysis in [`doc/stride/`](../../doc/stride/index.md). Its prioritised work list is in [Recommendations](../../doc/stride/08_recommendations.md). The threat model for the reference deployment (a public multi-vendor test archive reached without VPN) is **third-party attackers**; the connecting vendors are trusted users.
+The security risks here summarise the STRIDE analysis in [`doc/stride/`](../../doc/stride/index.md). Its prioritised work list is in [Recommendations](../../doc/stride/09_recommendations.md). The threat model for the reference deployment (a public multi-vendor test archive reached without VPN) is **third-party attackers**; the connecting vendors are trusted users.
 
 ## Risks
 
 | Risk | Likelihood | Impact | Mitigation / status |
 |---|---|---|---|
 | **SSRF via FHIR Subscription endpoint.** A client-supplied rest-hook URL is POSTed to without checking where it resolves | Medium | High | STRIDE P1 item 1; **open** |
-| **SSRF via SEND-RS destination.** A client-supplied STOW-RS URL receives archive data | Medium | High | Agreed fix: a switch to disable SEND-RS plus an SSRF check on the destination; **open** |
+| **SSRF via SEND-RS destination.** A client-supplied STOW-RS URL receives archive data | Medium | High | STRIDE P1 item 18. Switch done (`disabled_services = ["send_rs"]`, still on by default); SSRF check **open** |
+| **Admin UI open to DNS rebinding.** A loopback admin UI without accounts or TLS has no `Host` check, so a web page on the host can read the CSRF token and rewrite the configuration | Low (needs a local browser) | High | STRIDE P1 item 17: reuse the archive browser's `Host` allow-list; **open** |
 | **Archive without `[auth]` is unauthenticated.** An absent section silently means "no auth" | Medium | High | STRIDE P1 item 2 (require explicit opt-out); **open** |
 | **`RET<port>` auto-routing.** Plaintext C-STORE to the caller's IP, bypassing `move_destinations` | Low | Medium | Only reachable by a caller that already holds an association; STRIDE P1 item 4 proposes an opt-in switch; **open** |
-| **Archive browser exposed beyond loopback.** No login, no TLS, can send data anywhere | Low (needs a config change) | High | Loopback default plus DNS-rebinding guard; accepted as a test feature (ADR-14) |
+| **Archive browser exposed beyond loopback.** No login, no TLS, can send data anywhere | Low (needs a config change) | High | Loopback default plus DNS-rebinding guard; accepted as a test feature (ADR-14). STRIDE P2 item 19 proposes refusing a non-loopback address without a waiver |
 | **Edge hardening incomplete.** No request-size limit on HTTP frontends, no rate limiting, IP-keyed limits only | Medium | Medium | Plan 18 written, not built; concurrency caps exist (ADR-12) |
 | **No audit trail.** No ATNA-style record of who stored, moved or deleted what | Medium | Medium | STRIDE P2 item 8; **open** |
 | **Windows code paths lightly tested.** SCM, named-pipe ACLs, tray elevation and the config restart are built but seldom exercised | Medium | High | Verify on Windows before relying on it; config restart is plan 27 |
@@ -26,7 +27,7 @@ The security risks here summarise the STRIDE analysis in [`doc/stride/`](../../d
 | Item | Description | Priority | Status |
 |---|---|---|---|
 | Windows config restart | A save through the admin UI or editor does not bring a Windows SCM service back (spawn-and-exit leaves the SCM with a stopped service) | High | Open, plan 27 |
-| FHIR subscription retry / quarantine | A failed rest-hook delivery is not retried; the subscription is marked `error` and is still attempted on every later event. There is no retry policy and no quarantine (STRIDE P2 item 10) | Medium | Open |
+| FHIR subscription retry / quarantine | A failed rest-hook delivery is not retried; the subscription is marked `error` and is still attempted on every later event. There is no retry policy, no quarantine and no delivery timeout (STRIDE P2 item 10) | Medium | Open |
 | Secrets in `config.toml` | JWT `secret_key`, OAuth `client_secret` and `auth_token` live in plaintext; no `*_file` indirection (STRIDE P2 item 6) | Medium | Open |
 | Token hash comparison | `src/auth.rs` compares token hashes with `==`, not in constant time (STRIDE P2 item 5; the admin UI already uses `constant_time_eq`) | Low | Open |
 | Transcoding coverage | Transcoding to an accepted syntax is limited to what `dicom-rs` can encode; JPEG Lossless cannot be produced | Medium | Plan 24 written, not built |

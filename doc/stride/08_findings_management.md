@@ -1,0 +1,88 @@
+# Findings — Management Surfaces
+
+Three listeners sit beside the DICOM data path. None of them existed when this analysis was first written:
+
+- The **admin UI** (`src/admin/`) — a browser UI for live transfers, performance, SOP classes and FHIR subscriptions, plus a configuration editor that can issue tokens, trust certificates and restart the service.
+- The **observe endpoint** (`src/observe/`) — a Unix socket or Windows named pipe that streams the gateway's state to the tray application and to `dicom-gateway attach`.
+- The **archive browser** (`src/archive_browser/`) — a test feature: a study tree over the local archive that can dump, delete and send data.
+
+Each runs on its own address, apart from the DICOMweb router. That separation is deliberate: the data listener's credentials give AE-scoped access to data, not control of the gateway, and nesting the operator UI in it would put both behind one credential. Each of these listeners also fails soft — if it cannot bind, the gateway logs the failure and keeps serving DICOM.
+
+## STRIDE Profile
+
+| STRIDE | Dictionary refs | Manifestation in the gateway |
+|---|---|---|
+| Spoofing | `S2`, `S4`, `S15`, `S17` | Admin UI: argon2id password login with a per-address lockout, optional client certificate. Without accounts it has no login and relies on a loopback binding. On a loopback admin UI without TLS, nothing checks the `Host` header, so a DNS-rebinding page can reach it. Archive browser: no login at all, loopback by default, with a `Host` check. Observe: OS account only. |
+| Tampering | `T2`, `T7`, `T12`, `T16` | Admin UI can rewrite `config.toml` (switch off `[auth]`, repoint backends, add clients) and write a backend's certificate as a trusted CA. Archive browser can delete from the archive when `allow_delete` is on. |
+| Repudiation | `R4`, `R7` | Logins, failed logins, lockouts, configuration saves, token issue/removal and certificate trust are logged with the user name. Archive-browser actions have no user to record. |
+| Information Disclosure | `I1`, `I4`, `I5`, `I11` | The admin UI and observe endpoint show AE titles, peer addresses, UIDs, request routes and timings. The archive browser shows full study trees and can dump objects — full PHI. It can also send them to any address typed into the page. |
+| Denial of Service | `D1`, `D3` | The admin UI can restart the service. A misconfiguration in `[admin]` refuses only the admin listener. |
+| Elevation of Privilege | `E10`, `E11`, `E16` | A session on the admin UI is effectively operator access to the gateway. The archive browser's send turns anyone who can reach it into a SEND-RS caller without a token. |
+
+## Details
+
+### Admin UI: listener rules
+
+`[admin]` is off by default. When on, it binds `127.0.0.1:8443` unless `bind_addr` says otherwise. `AdminConfig::listen_refusal` (`src/config.rs`) enforces the rules for a non-loopback address:
+
+- **TLS is required**, from the admin listener's own `tls_cert` / `tls_key`. It never borrows the frontend certificate, so rotating one does not affect the other. `allow_network_without_tls` waives this for closed test networks.
+- **At least one account is required** (`[[admin.users]]` with a `password_hash`). `allow_network_without_login` waives this.
+- **A client certificate can be demanded** on top of the login (`require_client_cert`, verified against `[frontend] tls_client_ca`).
+
+Both waivers are logged as warnings at startup, and so is a loopback UI without accounts. Those rules make the dangerous configurations explicit rather than accidental, which is the right shape.
+
+### Admin UI: login and sessions
+
+- Passwords are argon2id hashes made by `dicom-gateway admin passwd`. A failed login for an unknown user still costs one argon2 verification, so response timing does not reveal which accounts exist.
+- Five failures from one address within fifteen minutes lock that address out for five minutes (`S17`). The lockout is per address, so an attacker with many addresses is slowed but not stopped. Long random passwords are the real defence.
+- Session cookies are `HttpOnly; SameSite=Strict`, and `Secure` when the listener speaks TLS. Sessions expire after `session_ttl_minutes` (60 by default).
+- Every state-changing request needs a CSRF token: in a header for `fetch` calls, in a hidden field for the configuration form. Both are compared in constant time.
+
+### Admin UI without login is open to DNS rebinding
+
+With no accounts, the UI serves everyone who reaches it, and the CSRF check uses a per-process token (`open_csrf`) that the index page embeds. That is safe only if no one but the local user can load the page. The loopback binding is meant to ensure that, but on its own it is not enough:
+
+1. The operator, on the gateway host, opens a malicious web page.
+2. The page's host name is rebound to `127.0.0.1`, so its scripts can now make same-origin requests to `http://<attacker-name>:8443/`.
+3. The script loads `/`, reads the embedded CSRF token, and posts to `/config` or `/api/...`.
+
+That can rewrite the configuration — switch off `[auth]`, repoint a backend, add a client token — and restart the gateway (`T2`, `S4`, `E11`). Even with only `GET`, the page can read the snapshot and HTTP-request APIs (`I4`).
+
+The archive browser closes exactly this hole: while it is bound to loopback, it answers only requests whose `Host` is a loopback name. The admin UI has no such check (`src/admin/server.rs`). TLS on the admin listener defeats the attack, because the attacker's name does not match the certificate, but TLS is not required on loopback. Configured accounts defeat it too, because the rebinding page has no session. The exposed case is therefore a loopback admin UI with **no accounts and no TLS** — which is the minimal configuration. The fix is the same `Host` allow-list the archive browser uses. See [§9](09_recommendations.md), item 17.
+
+### Admin UI: what a session can do
+
+A logged-in operator can:
+
+- Edit every section of `config.toml` except `[admin]` and `[observe]`, and save it (`allow_config_write`, default on). On Linux the file watcher restarts the gateway on save.
+- Issue and remove client tokens. The UI mints `secret_key` when it first needs one.
+- Restart the service (`allow_restart`, default on).
+- Run connection tests against backends, and, when a TLS handshake fails for want of a CA, write the backend's certificate chain as a trusted CA file. The operator must confirm the certificate's SHA-256 fingerprint as shown. This is trust-on-first-use: it is as good as the network path at that moment and as careful as the operator is in comparing the fingerprint (`S2`, `T16`).
+- Delete FHIR subscriptions, reset performance data, and forget learned SOP classes.
+
+In effect a session is operator access. The two `allow_*` switches are the way to make the UI read-only where that is enough. The connection test makes the gateway open connections to addresses entered in the form. That is an SSRF primitive, but only for someone who can already rewrite the configuration.
+
+### Observe endpoint
+
+The tray and `attach` read state over a local endpoint with no network exposure:
+
+- **Unix:** a socket created with mode `0600`, or `0640` when `[observe] observer` names a group. Permissions are set before the endpoint is announced, and a stale socket from a crashed process is removed only if nothing answers on it.
+- **Windows:** a named pipe with a protected DACL (`D:P`) granting LocalSystem, Administrators and the owner, plus an optional configured observer. This replaces the default DACL, which would have given Everyone read access to transfer metadata.
+
+The endpoint is read-only and carries metadata, not pixel data. It is protected by OS permissions alone, which is appropriate for a local channel. The protocol is versioned, and a tray from a different build may misread it — a correctness risk, not a security one.
+
+### Archive browser
+
+The archive browser is a test feature and is documented as such (arc42 ADR-14):
+
+- **No login and no TLS.** The code says so, and logs it at startup.
+- **Loopback by default** (`127.0.0.1:8090`). While bound to loopback it answers only requests addressed to a loopback name, which stops a DNS-rebinding page from reading the archive.
+- **Delete** follows `[archive] allow_delete` and goes through the same backend path as the DICOMweb DELETE, so the change log records it.
+- **Send** takes a free-text target: `AET@host:port` for C-STORE or an `http(s)://` root for STOW-RS. The retrieve → deliver pipeline is the same one C-MOVE and SEND-RS use. There is no destination allow-list and no SSRF check.
+- Its traffic is deliberately not recorded in the performance view, so it does not appear alongside the DICOM traffic an operator watches.
+
+On loopback this is acceptable: only local users can reach it, and they can typically read the archive files anyway. **Bound to a non-loopback address it is the most dangerous listener in the product.** Anyone who can reach it can read every patient, delete data if deletion is on, and make the gateway send PHI anywhere it can reach (`I1`, `T1`, `S3`, `E16`). Only the `browser_bind_addr` setting stands between the two cases. A non-loopback address gets a startup warning, but nothing refuses it or requires a waiver, as `[admin]` does. The code comment is explicit that sending needs a login or a restriction to configured destinations before the browser is exposed.
+
+---
+
+[← Findings — Platform](07_findings_platform.md) | Next: [Recommendations →](09_recommendations.md)

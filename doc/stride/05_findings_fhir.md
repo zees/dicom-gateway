@@ -1,10 +1,10 @@
 # Findings — FHIR HTTP and Subscriptions
 
-The FHIR frontend (`src/fhir/`) exposes a small slice of FHIR R4 — Patient and ImagingStudy, read and search — alongside `Subscription` for rest-hook delivery. It is only available when the backend is the local archive (see [README](../../README.md)) and mounts on the same listener as the DICOMWeb frontend, sharing TLS and (if configured) Bearer-token middleware.
+The FHIR frontend (`src/fhir/`) exposes a small slice of FHIR R4 — Patient and ImagingStudy, read and search — alongside `Subscription` for rest-hook delivery. It is only available when the backend is the local archive (see [README](../../README.md)) and mounts on the same listener as the DICOMWeb frontend, sharing TLS, client-certificate settings and (if configured) Bearer-token validation. CORS is not applied to the FHIR routes.
 
 Two threats dominate this surface:
 
-1. **Subscription delivery is a server-side request forgery (SSRF) vector.** A client controls the destination URL of an outbound HTTP request the gateway will subsequently make. This is the single most exploitable issue in the current codebase.
+1. **Subscription delivery is a server-side request forgery (SSRF) vector.** A client controls the destination URL of an outbound HTTP request the gateway will subsequently make. Together with SEND-RS ([§4](04_findings_dicomweb.md)), which has the same shape, this is the most exploitable issue in the current codebase.
 2. **FHIR Patient and ImagingStudy responses are PHI**, with the same confidentiality concerns as DICOMWeb.
 
 ## STRIDE Profile
@@ -12,17 +12,17 @@ Two threats dominate this surface:
 | STRIDE | Dictionary refs | Manifestation in the gateway |
 |---|---|---|
 | Spoofing | `S2`, `S3`, `S4`, `S17` | TLS and auth are inherited from the DICOMWeb listener — both opt-in. `S3` (SSRF) is the highest-impact spoofing issue: a Subscription with `channel.endpoint = http://169.254.169.254/...` causes the gateway to issue a request whose source is the gateway host's network identity, bypassing any boundary that trusts the gateway. |
-| Tampering | `T9`, `T11`, `T13`, `T16` | Subscription `criteria` and `headers` are accepted from request bodies and reused on outbound POSTs. Header values are not sanitised against header-splitting or duplicate-`Host` injection patterns; this should be confirmed against the actual reqwest serialisation path. |
+| Tampering | `T9`, `T11`, `T13`, `T16` | Subscription `criteria` and `headers` are accepted from request bodies and reused on outbound POSTs. Header splitting is not possible: `reqwest` rejects names and values containing CR/LF. The subscriber can still set any header, including `Host`, on the request the gateway sends. |
 | Repudiation | `R3`, `R7` | Subscription create / update / delete are logged at info level (sub id, endpoint). There is no signed audit record. |
 | Information Disclosure | `I1`, `I2`, `I3`, `I4`, `I9`, `I11` | FHIR responses embed patient demographics and study identifiers — full PHI. Without TLS, the responses are cleartext. Subscription endpoints may themselves be sensitive (they often encode tokens in URL parameters); these are stored in plaintext in the local archive's `fhir_subscriptions` table. |
-| Denial of Service | `D3`, `D11`, `D12` | A subscription whose endpoint hangs, returns 5xx, or rate-limits the gateway can backpressure the delivery loop. There is no documented circuit breaker or per-endpoint quarantine. |
+| Denial of Service | `D3`, `D11`, `D12` | Deliveries for one event run one after another on a `reqwest` client with no timeout, so an endpoint that accepts the connection and never answers stalls every later delivery. A failed delivery marks the subscription `error` but it is still attempted on every later event; there is no retry, circuit breaker or quarantine. |
 | Elevation of Privilege | `E10`, `E16` | `E16` (SSRF elevation) is the structural concern: the gateway holds a network position — and possibly stored credentials — that an external caller does not. SSRF lets the caller borrow that position. |
 
 ## Details
 
 ### Subscription endpoint URLs are not validated against SSRF
 
-`src/fhir/subscription.rs` validates that `channel.endpoint` parses as a URL and starts with `http://` or `https://`, then stores it. At delivery time the gateway issues a POST to that URL via `reqwest`. There is no check that the resolved host is not:
+`src/fhir/subscription.rs` checks only that `channel.endpoint` is an `http://` or `https://` URL, then stores it. At delivery time the gateway issues a POST to that URL via `reqwest`. There is no check that the resolved host is not:
 
 - **Loopback** (`127.0.0.0/8`, `::1`)
 - **Link-local** (`169.254.0.0/16`, `fe80::/10`)
@@ -37,7 +37,7 @@ Concrete consequences:
 - On a cloud-hosted deployment the gateway becomes a turnkey way to read the instance metadata endpoint and any IAM credentials it exposes.
 - On-prem, the gateway can be used to probe internal HTTP services (admin panels, monitoring endpoints) that trust the gateway host's IP.
 
-This is `S3` and `E16` in the dictionary. It is the single highest-priority finding in this analysis. The mitigation is to filter resolved IPs against a deny-list at *connect* time (so DNS rebinding does not slip past a name-time check) and to default-deny anything that is not a public, routable address. An explicit operator allow-list is appropriate for deployments that need to deliver to an in-cluster service.
+This is `S3` and `E16` in the dictionary. With SEND-RS, it is the highest-priority finding in this analysis. On an archive with `[auth]`, only token holders can create subscriptions, which in the reference deployment are trusted vendors; the residual risk there is a leaked token. Without `[auth]`, anyone who can reach the listener can. The mitigation is to filter resolved IPs against a deny-list at *connect* time (so DNS rebinding does not slip past a name-time check) and to default-deny anything that is not a public, routable address. An explicit operator allow-list is appropriate for deployments that need to deliver to an in-cluster service.
 
 ### Subscription endpoints are stored in plaintext
 
@@ -45,11 +45,11 @@ The `fhir_subscriptions` table holds the endpoint URL and any operator-supplied 
 
 ### Delivery error handling
 
-When delivery fails, the gateway logs the endpoint URL, HTTP status (if any), and a coarse error. Repeated failures do not currently quarantine the subscription, which is convenient for transient outages but compounds availability impact (`D11`, `D12`) if a subscriber is permanently broken. A bounded retry budget plus a "disabled until manually re-enabled" transition would close this.
+When delivery fails, the gateway logs the endpoint URL, HTTP status (if any), and a coarse error, and sets the subscription's status to `error` with that message. The failed notification is not retried, so a transient outage loses it. The subscription is not quarantined either: it is attempted again on every later event, which compounds availability impact (`D11`, `D12`) if a subscriber is permanently broken. A bounded retry budget plus a "disabled until manually re-enabled" transition would close both. The delivery client also needs a timeout: `reqwest::Client::new()` has none, so one silent endpoint blocks the loop indefinitely.
 
 ### Forwarded Bearer tokens and FHIR backend
 
-When the gateway is configured to *push* to a FHIR server (the `[fhir]` outbound mode), it can authenticate via OAuth2 (`client_credentials`). The OAuth client secret lives in `config.toml` in plaintext — see [§7](07_findings_platform.md). Tokens obtained from the FHIR server's token endpoint are held in process memory only and are not persisted.
+When the gateway is configured to *push* to a FHIR server (the FHIR push mode (`src/fhir/backend_push.rs`)), it can authenticate via OAuth2 (`client_credentials`). The OAuth client secret lives in `config.toml` in plaintext — see [§7](07_findings_platform.md). Tokens obtained from the FHIR server's token endpoint are held in process memory only and are not persisted.
 
 ### Read responses are full PHI
 

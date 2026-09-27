@@ -8,57 +8,75 @@ This section is shared between inbound (SCP) and outbound (SCU) because the thre
 
 | STRIDE | Dictionary refs | Manifestation in the gateway |
 |---|---|---|
-| Spoofing | `S2`, `S4`, `S8`, `S18` | When TLS is not configured, the called/calling AE title is the only identity assertion on the wire. The JWT path (PS3.7 User Identity, IdentityType=5) is only checked when `[auth]` is present in `config.toml`; otherwise any peer that can reach the listener is accepted. Default port 11112 is plaintext; DICOM-TLS uses 2762. |
-| Tampering | `T3`, `T4`, `T9`, `T17`, `T18` | Without DICOM-TLS, C-STORE / C-MOVE payloads — including RT Plan beam parameters — can be modified in transit. The vendored `dicom-ul-patched` upper layer is the only PDU parser in the path; integrity of the parsed PDU stream depends on it. |
-| Repudiation | `R3`, `R7` | Operations are logged (SOP UIDs, AE titles, status codes) but no signed transfer record is produced and Storage Commitment is not implemented in the gateway. A peer that denies sending or receiving a study cannot be cryptographically refuted. |
-| Information Disclosure | `I2`, `I4`, `I9` | Plaintext DIMSE on any network the gateway shares with an attacker exposes patient identifiers, study metadata, and pixel data to anyone with traffic visibility. |
-| Denial of Service | `D3`, `D12`, `D13` | `max_associations` caps concurrent associations and `max_associations_per_peer` caps them per source IP, so one caller cannot take the whole pool; `idle_timeout_secs` reclaims slots from peers that connect and go silent. There is still no per-AE *rate* limit (only a concurrency cap), and the cap is keyed on IP, so many AEs behind one proxy share a budget. Malformed PDUs are handled by `dicom-ul-patched`; the parser's behaviour under sustained malformed input is not formally fuzzed. |
+| Spoofing | `S2`, `S4`, `S8`, `S18` | Without TLS, the called/calling AE title is the only identity assertion on the wire. The JWT (PS3.7 User Identity, IdentityType=5) is checked only in archive mode with `[auth]`; in relay mode it is forwarded to the upstream PACS unchecked. DICOM-TLS with `tls_client_auth_dimse = "required"` binds the peer to a certificate from `tls_client_ca`. |
+| Tampering | `T3`, `T4`, `T9`, `T17`, `T18` | Without DICOM-TLS, C-STORE / C-MOVE payloads — including RT Plan beam parameters — can be modified in transit. The upstream `dicom-ul` upper layer is the only PDU parser in the path; integrity of the parsed PDU stream depends on it. |
+| Repudiation | `R3`, `R7` | Operations are logged (SOP UIDs, AE titles, status codes) and shown in the admin UI's association and performance views, but no signed transfer record is produced and Storage Commitment is not implemented in the gateway. A peer that denies sending or receiving a study cannot be cryptographically refuted. |
+| Information Disclosure | `I2`, `I4`, `I9` | Plaintext DIMSE on any network the gateway shares with an attacker exposes patient identifiers, study metadata, and pixel data to anyone with traffic visibility. The retrieve cache keeps C-GET results on disk for a short time; it is keyed on the requesting token. |
+| Denial of Service | `D3`, `D12`, `D13` | `max_associations` caps concurrent associations and `max_associations_per_peer` caps them per source IP; `idle_timeout_secs` reclaims slots from silent peers. There is still no per-AE *rate* limit, and the cap is keyed on IP. Parallel C-GET retrieve opens several associations to the upstream PACS per request, which a caller can use to amplify load on it. Malformed PDUs are handled by `dicom-ul`; the parser is not fuzzed. |
 | Elevation of Privilege | `E4` | A bug in DIMSE parsing or in role-negotiation handling would execute in the gateway process's privilege context (LocalSystem on Windows by default — see [§7](07_findings_platform.md)). Rust mitigates memory-safety classes but does not prevent panics, denial-of-service via resource exhaustion, or logic errors. |
 
 ## Details
 
 ### Identity assertion is AE-title-only by default
 
-DIMSE associations are accepted on the configured `[scp]` port without any cryptographic identity binding unless TLS or auth are turned on (`src/dimse/scp/` listening code; `src/dimse/auth.rs` for JWT enforcement). When `[auth]` is absent, the gateway fast-paths past the access-control check: a peer that sets a calling AE title in the A-ASSOCIATE-RQ is treated as that AE for the duration of the association. This is consistent with the wider DICOM ecosystem — most installations rely on network controls and AE-title allowlists rather than per-association authentication — but it means `S2`, `S8`, and `S18` are open by default.
+DIMSE associations are accepted on the `[frontend.scp]` port without any cryptographic identity binding unless TLS or auth are turned on (`src/dimse/scp/handler.rs` builds the access control; `src/dimse/auth.rs` enforces it). When `[auth]` is absent, a peer that sets a calling AE title in the A-ASSOCIATE-RQ is treated as that AE for the duration of the association. This is consistent with the wider DICOM ecosystem — most installations rely on network controls and AE-title allowlists rather than per-association authentication — but it means `S2`, `S8`, and `S18` are open by default.
 
-The gateway does support a stronger posture: DICOM-TLS (PS3.15) for transport authentication and PS3.7 User Identity sub-item (`IdentityType=5`, JWT bearer) for per-association identity. Both are opt-in. Operators should enable at least DICOM-TLS for any link that crosses a network they do not fully control, and combine it with `[auth]` for any deployment where calling AE titles are not centrally curated.
+Two stronger postures are available, both opt-in:
+
+- **DICOM-TLS with client certificates.** `tls_client_auth_dimse = "optional" | "required"` asks for a client certificate and verifies it against the shared `[frontend] tls_client_ca` at the handshake. A mode other than `off` without a CA, certificate or enabled TLS is refused at startup, so the setting fails closed.
+- **JWT per association.** The PS3.7 User Identity sub-item (`IdentityType=5`). Only the archive backend validates it against `[auth.clients]`.
+
+Operators should enable DICOM-TLS for any link that crosses a network they do not fully control, and combine it with client certificates or `[auth]` wherever calling AE titles are not centrally curated.
+
+### In relay mode the gateway validates nothing
+
+When the backend is an upstream PACS or DICOMweb server, `[auth]` is deliberately not applied to the SCP: the token belongs to the backend. The gateway accepts the association and relays the presented JWT onward. `dicom-ul` does not expose the RQ's user identity to the handler, so the token is captured in the access-control hook and passed along from there. The upstream decides.
+
+The consequence for STRIDE is that in relay mode, the gateway's own listener is open to anyone who can reach it. Its security is that of the upstream's token check plus any mTLS configured on the gateway. An upstream that accepts anonymous requests is reachable anonymously through the gateway. The backend `auth_token` makes this worse when set: it is sent whenever the client presented nothing, so an anonymous caller gets the gateway's own credential.
 
 ### Token comparison is not constant-time
 
-In `src/auth.rs::validate_token`, the presented token's SHA-256 hash is compared to each registered client's `token_hash` using a normal `==` lookup. Token hashes are 32 bytes of high-entropy material, so the practical timing-attack window is small, but a constant-time comparison would close `S17` more cleanly. This applies to the JWT validation path in *all* frontends (DIMSE, DICOMWeb, FHIR), not only DIMSE.
+In `src/auth.rs::validate_token`, the presented token's SHA-256 hash is compared to each registered client's `token_hash` using a normal `==` lookup. Token hashes are 32 bytes of high-entropy material, so the practical timing-attack window is small, but a constant-time comparison would close `S17` more cleanly. This applies to the token validation path in *all* frontends (DIMSE, DICOMWeb, FHIR), not only DIMSE. The admin UI already uses a constant-time comparison for its CSRF tokens.
 
 ### `RET<port>` C-MOVE auto-routing trusts the source IP
 
-When a C-MOVE destination AE title matches the pattern `RET<port>`, the gateway derives the destination address from the *TCP source IP of the requesting association* and the port from the AE title suffix, then opens an outbound C-STORE association *without TLS*. This is documented as a deliberate convenience for in-clinic round-tripping; the risk register flags it. From STRIDE:
+When a C-MOVE destination AE title matches the pattern `RET<port>`, the gateway derives the destination address from the *TCP source IP of the requesting association* and the port from the AE title suffix, then opens an outbound C-STORE association *without TLS* (`src/dimse/scp/cmove.rs`). The path is unconditional and bypasses `move_destinations`. It is a deliberate convenience for in-clinic round-tripping; the risk register flags it. From STRIDE:
 
 - `S2` / `S18`: an attacker who can complete a TCP three-way handshake to the gateway (i.e. controls the source IP, e.g. via L2 attacks or an open VLAN) chooses the destination port the gateway will write to.
 - `T9` / `I2` / `I9`: the resulting C-STORE leg is in cleartext by construction.
 
-This auto-routing path should be disabled unless the network segment between the gateway and the originating AE is treated as trusted-equivalent.
+The destination host is always the caller's own address, so this is not an SSRF towards third parties. It does require a completed association, so where `[auth]` or mTLS is enforced it is reachable only by an authenticated caller. `disabled_services` can switch C-MOVE off on the SCP entirely where it is not needed.
 
-### Vendored `dicom-ul-patched`
+### `dicom-ul` is the PDU parser
 
-The gateway ships a forked copy of the `dicom-ul` upper-layer crate (`dicom-ul-patched/`). The patch addresses C-GET role-negotiation echoing so that strict SCUs (notably `pynetdicom ≥ 2.0`) interoperate. The patch is small and well-scoped, but the presence of a vendored fork has two implications for STRIDE:
+The gateway used to carry a forked copy of `dicom-ul` (`dicom-ul-patched/`) for C-GET role negotiation. The fork is gone; the gateway now depends on upstream `dicom-ul` 0.10, which closes the patch-lag concern (`T18`, `I19`) that the fork raised. What remains:
 
-- **Patch lag relative to upstream (`T18`, `I19`, `E4`).** Security fixes to upstream `dicom-ul` do not flow in automatically. The fork should be tracked against upstream releases and the patch rebased when upstream issues PDU-related advisories.
-- **Parser is on the trust boundary.** PDU reading happens before any of the gateway's higher-level validation. A logic bug here is reachable by anyone who can complete a TCP connect. The repository should grow a structured fuzzing target against the patched PDU reader (`dicom-ul-patched/src/pdu/reader.rs`), and a CI job that runs against a representative malformed-PDU corpus.
+- **The parser is on the trust boundary.** PDU reading happens before any of the gateway's higher-level validation. A logic bug here is reachable by anyone who can complete a TCP connect (or TLS handshake, with mTLS required). Upstream `dicom-ul` advisories should trigger a rebuild. A fuzzing target against the PDU reader, run in CI against a malformed-PDU corpus, would still be worthwhile — see [§9](09_recommendations.md).
+- **Dependency updates change behaviour.** Moving from 0.9 to 0.10 already needed code changes. Upgrades should be treated as security-relevant and re-tested, not auto-merged.
+
+### Retrieve cache
+
+WADO-RS `/metadata` on a DIMSE backend is a full C-GET, and a viewer asks for the pixel data right after. The retrieve cache (`src/backend/retrieve_cache.rs`) keeps the retrieved instances as Part-10 files under the instance directory's `retrieve-cache/`, created with mode `0700` on Unix and wiped at startup. Entries expire after an idle time and a maximum age and are bounded in size.
+
+An entry is served only to a request with the same token as the one that filled it. Without that rule, the cache would hand data to a caller the PACS never checked (`I1`, `E10`). The residual exposure is PHI at rest for the cache's lifetime, with the same filesystem-only protection as the archive ([§6](06_findings_archive.md)). On Windows the directory inherits its parent's ACL.
 
 ### No DICOM Audit Trail emitted
 
-The gateway does not emit DICOM Audit Trail messages (PS3.15 chapter 12 / IHE ATNA). For deployments where the gateway sits in the path between a modality and a PACS, this leaves a gap between what those two devices log and what the gateway did in between. Closing `R3` properly requires either ATNA emission or an equivalent signed transfer log — see [§8](08_recommendations.md).
+The gateway does not emit DICOM Audit Trail messages (PS3.15 chapter 12 / IHE ATNA). For deployments where the gateway sits in the path between a modality and a PACS, this leaves a gap between what those two devices log and what the gateway did in between. The admin UI's association list and performance tab are an operational view, held in memory and lost on restart; they are not an audit record. Closing `R3` properly requires either ATNA emission or an equivalent signed transfer log — see [§9](09_recommendations.md).
 
 ### Connection-flooding caps are per-process *and* per-peer
 
 `max_associations` (in `[frontend.scp]`) caps total concurrent associations, mitigating `D3` and `D12` at the process level. On its own it did not distinguish a single misbehaving peer from many well-behaved ones, so a noisy caller could crowd out legitimate traffic.
 
-`max_associations_per_peer` adds a second cap keyed on source IP, evaluated *before* the global one. A peer at its own cap is rejected with A-ASSOCIATE-RJ (Local Limit Exceeded) while slots remain for everyone else.
+`max_associations_per_peer` adds a second cap keyed on source IP, evaluated *before* the global one. A peer at its own cap is rejected with A-ASSOCIATE-RJ (Local Limit Exceeded) while slots remain for everyone else. The slot is freed before the A-RELEASE-RP is sent, so a peer that releases and immediately reconnects is not refused by its own previous association.
 
 The cap is elastic by default: `max_associations` divided by the number of peers currently connected. A fixed fraction was tried first and rejected — it throttles the ordinary single-client case, which is precisely the case that should run at full speed. DICOM viewers routinely open one association per image and fan out an entire series at once, so a fixed quarter-share rejects most of a normal burst on an otherwise idle gateway.
 
-Two limits remain:
+Three limits remain:
 
 - **The key is the source IP, not the calling AE title.** The association slot is claimed before the A-ASSOCIATE-RQ is parsed, so the AE title is not yet known. Several AEs behind one host or proxy therefore share a single budget.
 - **It is a concurrency cap, not a rate limit.** A peer that opens and closes associations rapidly stays under the cap while still consuming disproportionate service. `idle_timeout_secs` bounds how long a *silent* peer can hold a slot but does not throttle churn.
+- **Backend fan-out is not charged to the caller.** One C-GET can become several upstream associations (parallel retrieve, on by default). The backend pool is fair per operation, not per client, so the upstream PACS sees load proportional to what callers ask for, not to how many callers there are.
 
 ---
 
