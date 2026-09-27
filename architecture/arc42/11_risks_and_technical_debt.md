@@ -35,7 +35,6 @@ The security risks here summarise the STRIDE analysis in [`doc/stride/`](../../d
 | Blocking-thread ceiling not derived from config | `Runtime::new()` keeps `max_blocking_threads` at 512 regardless of `max_associations`; the two should be sized together | Low | Open |
 | Admin UI step 6 | The last step of plan 19 is not built | Low | Open |
 | Fuzzing | No fuzz targets for the DIMSE PDU / DICOM JSON / multipart parsers (STRIDE P3 item 11) | Low | Open |
-| `INSTALL.md` log section | It still says nothing prunes `logs/`; `retain_days` / `max_files` do now | Low | Open |
 | ~~Blocking HTTP client in DIMSE SCU path~~ | ~~`reqwest::blocking` with its own runtime~~ | — | **Resolved**: own async clients (ADR-03) |
 | ~~`dicom-web` crate unused~~ | ~~Could not be used from a blocking context~~ | — | **Resolved**: no longer needed (ADR-03) |
 | ~~Config reloading~~ | ~~Config changes required a manual service restart~~ | — | **Resolved** on Linux: the file watcher restarts the process (ADR-10); Windows see above |

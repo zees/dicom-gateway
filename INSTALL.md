@@ -141,14 +141,21 @@ launchd backend using user-scope LaunchAgents.
 
 ## Logs
 
-With `[log] file = true` the gateway opens a **new** file on every start:
+With `[log] file = true` the gateway opens a **new** file on every start, and
+again whenever the current one reaches `max_file_size`:
 
 ```
 <config dir>/logs/<YYYYMMDD>_<HHMMSS>_<stem>.log
 ```
 
-Nothing prunes that directory automatically; the tray application offers a
-"prune >30d" action per instance.
+Old files are pruned at startup and after every rotation: first those older
+than `retain_days`, then any beyond `max_files`. The file being written is never
+deleted. The defaults (`10MB`, 30 days, 100 files) cap an instance at roughly
+1 GB; `0` disables the respective limit. See
+[Rotation and retention](doc/manual/06_operations.md#rotation-and-retention).
+
+The tray application's per-instance "prune >30d" action applies the same age
+rule on demand, e.g. to a stopped instance or one with `retain_days = 0`.
 
 Services log to their own file exactly as an interactive run does — including
 Windows services, which previously produced no log file at all.
