@@ -8,12 +8,11 @@ Prerequisites: Rust toolchain (stable) — see <https://rustup.rs>.
 cargo build --release
 ```
 
-Three binaries are produced in `target/release`:
+Two binaries are produced in `target/release`:
 
 | Binary | Purpose |
 | --- | --- |
 | `dicom-gateway` | the gateway itself, plus service management and the `attach` observer |
-| `dicom-gateway-config` | GUI configuration editor for a single `.toml` |
 | `dicom-gateway-tray` | tray application managing every instance in a folder |
 
 On Windows the same names carry a `.exe` suffix.
@@ -28,7 +27,6 @@ an instance owns lives beside its config:
 ```
 DICOMGateway/
 ├── dicom-gateway
-├── dicom-gateway-config
 ├── dicom-gateway-tray
 ├── gateway.toml                 ← instance "gateway"
 ├── archive.toml                 ← instance "archive"

@@ -17,7 +17,7 @@ This section consolidates the threats that cut across the frontends and backends
 
 ### `secret_key` and other secrets are plaintext in `config.toml`
 
-The `[auth]` section holds `secret_key` (32 bytes hex, the JWT-signing key used by the configuration GUI) as a plaintext string. Per-client `token_hash` values are stored as SHA-256 hex, so the *Bearer tokens themselves* are not stored — but `secret_key` is sufficient to mint new tokens. Any other secret material that ends up in configuration (a `client_secret` for the FHIR OAuth path, TLS key passphrases if any) follows the same disk-readable pattern.
+The `[auth]` section holds `secret_key` (32 bytes hex, the JWT-signing key the admin UI uses to issue tokens) as a plaintext string. Per-client `token_hash` values are stored as SHA-256 hex, so the *Bearer tokens themselves* are not stored — but `secret_key` is sufficient to mint new tokens. Any other secret material that ends up in configuration (a `client_secret` for the FHIR OAuth path, TLS key passphrases if any) follows the same disk-readable pattern.
 
 For STRIDE this is the worst-case combination of `S14` (Configuration source spoofing — a write to the config file is a write to the security policy), `S15` (Credential spoofing — a read of the config file is sufficient to forge credentials), and `I3` (Configuration and credential disclosure).
 

@@ -150,7 +150,7 @@ FHIR searches (`GET /fhir/Patient`, `/ImagingStudy`) are answered from the archi
 
 ```mermaid
 sequenceDiagram
-    participant OP as Operator (admin UI / config GUI / editor)
+    participant OP as Operator (admin UI / tray / text editor)
     participant F as config.toml
     participant W as Config watcher
     participant GW as Gateway

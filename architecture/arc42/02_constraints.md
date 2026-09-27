@@ -10,7 +10,7 @@
 | Tokio multi-thread runtime | HTTP handlers and backend dispatch are async; the synchronous DIMSE I/O (`dicom-ul`) and SQLite are isolated with `spawn_blocking` / `block_in_place` or on dedicated threads |
 | `dicom-rs` crate family, `0.10` | The only mature Rust DICOM implementation. API quirks are worked around in-process, e.g. `dicom-ul` numbering presentation contexts past 128 without a check, or `user_variables` holding the A-ASSOCIATE-AC rather than the RQ. It cannot encode JPEG Lossless, which limits transcoding (plan 24). |
 | One config file per instance | Every deployment parameter lives in one `.toml`; the file stem is the instance name; no environment-variable sprawl |
-| Three binaries from one crate | `dicom-gateway` (service/CLI), `dicom-gateway-config` (egui editor), `dicom-gateway-tray` (tray app). The GUIs link the library, not the service. |
+| Two binaries from one crate | `dicom-gateway` (service/CLI, with the browser admin UI in-process) and `dicom-gateway-tray` (egui tray app). The tray links the library, not the service. |
 
 ## Organisational Constraints
 

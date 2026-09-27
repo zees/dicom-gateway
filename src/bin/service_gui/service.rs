@@ -34,8 +34,8 @@ use super::elevate;
 /// call per instance every couple of seconds, so without this the desktop
 /// flickers continuously.
 ///
-/// Only for the calls whose output the tray reads itself.  `Observe` and the
-/// config editor are launched to be *seen*, and must keep their window.
+/// Only for the calls whose output the tray reads itself.  `Observe` is
+/// launched to be *seen*, and must keep its window.
 fn quiet(cmd: &mut Command) -> &mut Command {
     #[cfg(windows)]
     {
@@ -233,23 +233,10 @@ pub fn status(scope: Scope, config: &Path) -> Result<ServiceStatus, String> {
         .map_err(|e| format!("cannot parse status output: {e}"))
 }
 
-/// Launch the configuration editor for an instance.
-pub fn open_config_editor(config: &Path) -> Result<(), String> {
-    let exe_name = if cfg!(windows) {
-        "dicom-gateway-config.exe"
-    } else {
-        "dicom-gateway-config"
-    };
-
-    let binary = std::env::current_exe()
-        .ok()
-        .and_then(|me| me.parent().map(|d| d.join(exe_name)))
-        .filter(|p| p.is_file())
-        .unwrap_or_else(|| PathBuf::from(exe_name));
-
-    Command::new(&binary)
-        .arg(config)
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| format!("cannot launch {}: {e}", binary.display()))
+/// Open an instance's configuration file in the desktop's default editor.
+///
+/// Also the way to repair a configuration that no longer starts, which the
+/// browser UI cannot do because such an instance serves no page.
+pub fn open_config_file(config: &Path) -> Result<(), String> {
+    opener::open(config).map_err(|e| format!("cannot open {}: {e}", config.display()))
 }

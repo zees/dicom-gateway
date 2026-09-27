@@ -11,13 +11,13 @@
 
 ## Deployment folder: several instances per host
 
-A deployment folder holds the three binaries and one `.toml` per instance. The file stem is the **instance name**, which appears in the service name, log file names and observe socket. Each instance runs *in place*: relative paths in its config resolve against the config's directory, so `logs/` and the archive stay beside it.
+A deployment folder holds the two binaries and one `.toml` per instance. The file stem is the **instance name**, which appears in the service name, log file names and observe socket. Each instance runs *in place*: relative paths in its config resolve against the config's directory, so `logs/` and the archive stay beside it.
 
 ```mermaid
 graph TD
     subgraph Host
         subgraph "DICOMGateway/ (deployment folder)"
-            BIN["dicom-gateway<br/>dicom-gateway-config<br/>dicom-gateway-tray"]
+            BIN["dicom-gateway<br/>dicom-gateway-tray"]
             C1["gateway.toml"]
             C2["archive.toml"]
             L["logs/&lt;date&gt;_&lt;time&gt;_&lt;stem&gt;.log"]

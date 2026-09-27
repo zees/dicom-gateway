@@ -665,6 +665,7 @@ body.centered {
 
 .probe {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 10px;
   margin-top: 14px;
@@ -676,6 +677,22 @@ body.centered {
 .probe-result.ok   { color: var(--ok); }
 .probe-result.bad  { color: var(--error); }
 .probe-result.busy { color: var(--muted); }
+
+.cert-offer {
+  flex-basis: 100%;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+.cert-offer p { margin: 0 0 6px; }
+.cert-offer dl {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 2px 12px;
+  margin: 0 0 8px;
+}
+.cert-offer dt { color: var(--muted); }
+.cert-offer dd { margin: 0; font-family: var(--mono); overflow-wrap: anywhere; }
 
 .save-bar {
   position: sticky;
@@ -889,23 +906,27 @@ button.primary {
   }
 }
 
-/* ── JWT clients ─────────────────────────────────────────────────────────── */
+/* ── JWT clients, archive allowed callers ─────────────────────────────────── */
 
-.clients {
+.clients,
+.callers {
   margin-top: 18px;
   padding-top: 14px;
   border-top: 1px solid var(--border);
 }
 
-.clients h3 {
+.clients h3,
+.callers h3 {
   margin: 0 0 4px;
   font-size: 13px;
   font-weight: 600;
 }
 
-.clients-table td { max-width: none; }
+.clients-table td,
+.callers-table td { max-width: none; }
 
-.clients-table input[type="text"] {
+.clients-table input[type="text"],
+.callers-table input[type="text"] {
   font: inherit;
   font-size: 12px;
   font-family: var(--mono);
@@ -922,14 +943,16 @@ button.primary {
   white-space: nowrap;
 }
 
-.clients-table .row-actions {
+.clients-table .row-actions,
+.callers-table .row-actions {
   display: flex;
   gap: 6px;
   justify-content: flex-end;
   white-space: nowrap;
 }
 
-.clients .add { margin-top: 10px; }
+.clients .add,
+.callers .add { margin-top: 10px; }
 
 /* ── Sub-sections (service switches, archive browser), C-MOVE destinations ─ */
 

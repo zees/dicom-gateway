@@ -55,16 +55,16 @@ level = "info"
 
 ---
 
-## Config GUI setup
+## Admin UI setup
 
-> _**[Screenshot needed]** — Config GUI Gateway tab: frontend mode = DIMSE, backend mode = DICOMWeb, AE title, host, port filled in._
+> _**[Screenshot needed]** — Admin UI Configuration, Backend → DICOMWeb Backend: endpoint and path filled in._
 
-1. Open `dicom-gateway-config`.
-2. Set **Frontend mode** to `DIMSE`.
-3. Set **Backend mode** to `DICOMWeb`.
-4. Under **DIMSE SCP**, enter the AE title, bind address (`0.0.0.0`), and port (`11112`).
-5. Under **DICOMWeb backend**, enter the base URL of the DICOMWeb server.
-6. Save and restart the gateway.
+1. Enable the browser admin UI as in [Getting started](../01_getting_started.md#editing-the-configuration-in-the-browser), start the instance and open **Configuration** (the tray's **Web UI** button).
+2. Under **Frontend → Mode**, set **Mode** to `dimse`.
+3. Under **Frontend → DIMSE Frontend**, enter the **AE title**, **Host** (`0.0.0.0`) and **Port** (`11112`).
+4. Under **Backend → Mode**, set **Mode** to `dicom_web`.
+5. Under **Backend → DICOMWeb Backend**, enter the **Endpoint** and **Path** of the DICOMWeb server, and check it with **Test connection**.
+6. Click **Save**. The instance restarts with the new configuration.
 
 ---
 

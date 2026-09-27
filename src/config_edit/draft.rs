@@ -20,7 +20,7 @@
 //!
 //! Writing goes through `toml_edit` onto the document already on disk, so an
 //! operator's comments, ordering and unrelated keys survive a save made from
-//! either editor.
+//! the browser editor or the tray.
 //!
 //! [`Config`]: crate::config::Config
 

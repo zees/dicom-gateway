@@ -42,4 +42,4 @@ The gateway is configured via a TOML file (`config.toml` by default).
 dicom-gateway --config /etc/dicom-gateway/config.toml run
 ```
 
-The **Config GUI** application (`dicom-gateway-config`) provides a graphical editor for the TOML file. See [Configuration Reference](03_configuration_reference.md) for the complete key reference and [the Config GUI section](03_configuration_reference.md#config-gui) for build instructions.
+A running instance edits its own TOML file in the browser admin UI; the tray application opens the file in a text editor and creates certificates. See [Configuration Reference](03_configuration_reference.md) for the complete key reference and [Editing the configuration](03_configuration_reference.md#editing-the-configuration) for the three ways to change it.

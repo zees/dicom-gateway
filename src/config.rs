@@ -1334,9 +1334,9 @@ pub struct PerfOperation {
 
 /// Every recordable operation kind, in the order the Performance tab lists them.
 ///
-/// Here rather than beside the gateway's own `OpKind`, because the desktop
-/// configuration editor offers the same list and does not link the gateway.
-/// A test in the gateway pins the two to each other.
+/// Plain data beside the configuration that names it, apart from the gateway's
+/// own `OpKind`, so the config editor's form can list it without the
+/// measurement code. A test in the gateway pins the two to each other.
 pub const PERF_OPERATIONS: &[PerfOperation] = &[
     PerfOperation { id: "c_echo", label: "C-ECHO" },
     PerfOperation { id: "c_find", label: "C-FIND" },

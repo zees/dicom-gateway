@@ -1347,7 +1347,7 @@ components:
       scheme: bearer
       bearerFormat: JWT
       description: >
-        JWT issued by the dicom-gateway-config GUI. Enforced only when the
+        JWT issued in the gateway's browser admin UI. Enforced only when the
         backend is the local archive and the `[auth]` section is present in the
         gateway configuration; otherwise all requests are accepted without a
         token.

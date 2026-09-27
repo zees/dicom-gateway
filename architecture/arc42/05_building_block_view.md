@@ -2,15 +2,14 @@
 
 ## Level 0 — Deliverables
 
-The crate builds a library (`src/lib.rs`) and three binaries:
+The crate builds a library (`src/lib.rs`) and two binaries:
 
 | Binary | Source | Role |
 |---|---|---|
 | `dicom-gateway` | `src/main.rs` | The gateway itself. Subcommands: `run` (interactive with TUI), `service` (install / start / stop / … a per-config OS service), `attach` (TUI or `--json` against a running instance), `admin passwd` (hash an admin UI password), plus the Windows SCM entry points |
-| `dicom-gateway-config` | `src/bin/config_gui/` | egui desktop config editor, with connectivity probes (`src/probe/`) and self-signed certificate generation (`src/pki.rs`) |
-| `dicom-gateway-tray` | `src/bin/service_gui/` | Tray application. It discovers every `.toml` in a deployment folder, shows per-instance state via the observe endpoint, checks for port clashes, and starts, stops, installs or elevates by shelling out to `dicom-gateway service …` |
+| `dicom-gateway-tray` | `src/bin/service_gui/` | Tray application. It discovers every `.toml` in a deployment folder, shows per-instance state via the observe endpoint, checks for port clashes, and starts, stops, installs or elevates by shelling out to `dicom-gateway service …`. **Edit** opens a config in the desktop's text editor; **Certificate** writes self-signed pairs for the frontend or admin listener (`src/pki.rs`) and saves the paths through `config_edit` |
 
-The GUIs link the library (`config`, `config_edit`, `snapshot`, `observe_client`, `service_ctl`, `probe`, `pki`), not the service internals.
+The tray links the library (`config`, `config_edit`, `snapshot`, `observe_client`, `service_ctl`, `pki`), not the service internals.
 
 ## Level 1 — The gateway process
 
@@ -163,12 +162,12 @@ graph LR
 ```
 
 - **Observe endpoint** (`src/observe/`, client in `src/observe_client/`): unix socket or named pipe, restricted to the owning user (optionally a group), read-only unless `[observe] allow_control`.
-- **Admin UI** (`src/admin/`): in-process axum listener with static assets in `admin/assets/`. Tabs are Overview, Transfers, Associations (DIMSE + HTTP requests), Performance, SOP Classes, Log, TLS and Subscriptions. It also offers a config editor (`config_routes.rs`, `config_page.rs`, `form.rs`), connection tests, a file browser limited to known directories, and session login with lockout (`auth.rs`, `passwd.rs`).
+- **Admin UI** (`src/admin/`): in-process axum listener with static assets in `admin/assets/`. Tabs are Overview, Transfers, Associations (DIMSE + HTTP requests), Performance, SOP Classes, Log, TLS and Subscriptions. It also offers a config editor (`config_routes.rs`, `config_page.rs`, `form.rs`), connection tests (`src/probe/`, with trust-on-first-use of a backend CA after a failed handshake), a file browser limited to known directories, and session login with lockout (`auth.rs`, `passwd.rs`).
 - **PerfRecorder** (`src/perf.rs`): an `OpMeter` follows each request from first byte in to last byte out (receive / backend wait / deliver phases, backend request rows, outbound associations) and feeds recent records and per-kind aggregates to the Performance tab.
 
 ### Configuration (`src/config.rs`, `src/config_edit/`)
 
-`Config` is the typed model, and `validate` refuses impossible combinations at startup (see [§3](03_context_and_scope.md#supported-frontend--backend-combinations)). `config_edit` holds everything an editor needs on *unparsed* text (drafts, normalisation, warnings, `toml_edit` round-trip), shared by the desktop editor and the admin UI so the two cannot drift apart.
+`Config` is the typed model, and `validate` refuses impossible combinations at startup (see [§3](03_context_and_scope.md#supported-frontend--backend-combinations)). `config_edit` holds everything an editor needs on *unparsed* text (drafts, normalisation, warnings, `toml_edit` round-trip), shared by the admin UI form and the tray's certificate dialog so they save the same way.
 
 ### Service control (`src/service_ctl/`, `src/service.rs`)
 

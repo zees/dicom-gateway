@@ -12,7 +12,7 @@ All network paths support TLS independently via `rustls`:
 | FHIR remote push | CA, client cert/key, OAuth |
 | Admin UI | Its own `[admin] tls_cert` / `tls_key`; it never borrows the frontend certificate |
 
-`dicom-gateway-config` can generate a self-signed frontend certificate (`src/pki.rs`) for closed networks and probe a TLS peer before saving. See the [manual — TLS](../../doc/manual/05_tls.md).
+The tray generates self-signed certificates for the frontend and admin listeners (`src/pki.rs`) for closed networks; it works while the instance is stopped. The admin UI's connection test fetches a backend's certificate when the handshake fails without a CA, and on the operator's say-so writes it as a trusted CA file (`src/probe/cert.rs`). See the [manual — TLS](../../doc/manual/05_tls.md).
 
 ## 8.2 Authentication and credential flow
 
@@ -111,7 +111,7 @@ The runtime is built with `Runtime::new()`, so the blocking pool is the tokio de
 - One TOML file per instance, strongly typed via `serde` and validated as a whole before anything starts.
 - A problem in the admin section refuses only the admin listener, so a typo in UI settings never takes DICOM service off the air.
 - The file is watched, and a change restarts the process (see [ADR-10](09_architecture_decisions.md#adr-10-configuration-changes-apply-by-restart)).
-- Both editors, the desktop `dicom-gateway-config` and the admin UI form, use the shared `config_edit` library and a `toml_edit` round-trip, so comments, key order and foreign tables survive a save.
+- The admin UI form and the tray's certificate dialog save through the shared `config_edit` library and a `toml_edit` round-trip, so comments, key order and foreign tables survive a save.
 - `[admin]` and `[observe]` cannot be edited from the browser.
 
 See the [configuration reference](../../doc/manual/03_configuration_reference.md).

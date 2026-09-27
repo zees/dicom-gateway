@@ -14,9 +14,9 @@
 | Authentication | JWT access control only for the archive; transparent relay for gateway backends | The gateway must not become a second, weaker authority in front of a PACS | [ADR-08](09_architecture_decisions.md#adr-08-authenticate-for-the-archive-relay-for-gateway-backends) |
 | Admission control | `PeerLimiter` (per source IP) at the frontends, `FairPool` at the backends, shedding instead of queueing | One client cannot starve the others | [ADR-12](09_architecture_decisions.md#adr-12-shed-load-at-the-edge-share-backend-pools-per-operation) |
 | HTTP server | `axum` + `axum-server` (rustls) | Tokio-native, type-safe routing | — |
-| Config | TOML + `serde`; `toml_edit` round-trip in a shared `config_edit` library; restart on file change | One source of truth, two editors that cannot disagree | [ADR-10](09_architecture_decisions.md#adr-10-configuration-changes-apply-by-restart) |
+| Config | TOML + `serde`; `toml_edit` round-trip in a shared `config_edit` library; restart on file change | One source of truth; the admin UI form and the tray's certificate dialog save through the same code | [ADR-10](09_architecture_decisions.md#adr-10-configuration-changes-apply-by-restart) |
 | Observability | `GatewayState` in-process → `Snapshot` wire type → TUI, attach, tray, admin UI | One adapter, so every view shows the same state | [ADR-09](09_architecture_decisions.md#adr-09-one-snapshot-many-views) |
-| UIs | `ratatui` TUI, `egui` config editor, `tray-icon` tray app, dependency-free HTML/JS admin UI served in-process | No external services, works offline | [ADR-09](09_architecture_decisions.md#adr-09-one-snapshot-many-views) |
+| UIs | `ratatui` TUI, `egui` + `tray-icon` tray app, dependency-free HTML/JS admin UI (with the config editor) served in-process | No external services, works offline | [ADR-09](09_architecture_decisions.md#adr-09-one-snapshot-many-views) |
 | Archive | SQLite index + Part-10 files per instance, reconciled at startup | Files are the truth; the index can be rebuilt | [ADR-04](09_architecture_decisions.md#adr-04-sqlite-bundled-for-the-local-archive) |
 
 ## Guiding Principles

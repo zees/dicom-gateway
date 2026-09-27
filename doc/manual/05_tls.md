@@ -104,6 +104,10 @@ tls_client_key  = "/etc/certs/me.key"
 
 ## Generating a self-signed certificate (for testing)
 
+On a desktop, use the tray's **Certificate** menu: **Frontend listeners…** creates a pair for the DIMSE and DICOMWeb listeners, **Admin UI…** one for the browser admin UI. Both write the files next to the configuration and set the paths in it, and both work while the instance is stopped. See [Certificates from the tray](06_operations.md#certificates-from-the-tray).
+
+On a server without a desktop, use `openssl`:
+
 ```bash
 openssl req -x509 -newkey rsa:4096 -days 365 -nodes \
   -keyout key.pem -out cert.pem \
@@ -111,4 +115,8 @@ openssl req -x509 -newkey rsa:4096 -days 365 -nodes \
   -addext "subjectAltName=IP:127.0.0.1,DNS:dicom-gateway.example.org"
 ```
 
-> _**[Screenshot needed]** — Config GUI TLS tab: certificate path field, key path field, TLS version selector, per-frontend enable/disable toggles._
+> _**[Screenshot needed]** — Tray: the Certificate dialog with subject fields, subject alternative names and the listener checkboxes._
+
+## Trusting a backend's certificate
+
+When a backend presents a certificate from a CA the gateway does not know, the admin UI's **Test connection** fails and shows that certificate with a **Trust & retry** button. It writes the chain as a CA file next to the configuration and fills in the CA certificate field. See [Testing a connection](06_operations.md#testing-a-connection).

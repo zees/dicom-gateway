@@ -49,7 +49,7 @@ graph LR
 | SEND-RS / browser send target | Receives STOW-RS or C-STORE pushes; for SEND-RS the requester supplies the URL |
 | Remote FHIR server | Receives Patient / ImagingStudy create/update after each archive store (`[fhir] mode = "remote"`), optionally with OAuth client credentials |
 | FHIR subscriber | Receives rest-hook POSTs; the requester supplies the URL |
-| Operator | Edits the config (file, `dicom-gateway-config`, admin UI), controls the service (tray, `dicom-gateway service`), watches it (TUI, `attach`, admin UI) |
+| Operator | Edits the config (admin UI, or the file via the tray's Edit; certificates via the tray), controls the service (tray, `dicom-gateway service`), watches it (TUI, `attach`, admin UI) |
 
 ## Technical Context
 
@@ -76,7 +76,6 @@ graph LR
         LOG["logs/"]
         TRAY["dicom-gateway-tray"]
         ATT["dicom-gateway attach"]
-        CGUI["dicom-gateway-config"]
     end
 
     C1 -->|"TCP, DICOM-TLS opt., mTLS opt."| SCP
@@ -84,7 +83,8 @@ graph LR
     BR -->|"HTTP/HTTPS + session login"| ADM
     BR -->|"HTTP, loopback, no login"| ABR
     TRAY & ATT -->|"owner-only local IPC"| OBS
-    CGUI -->|"read / write"| CFG
+    TRAY -->|"certificates, open in editor"| CFG
+    ADM -->|"read / write"| CFG
     gateway -->|"watches mtime"| CFG
     gateway --> ARC & LOG
 ```

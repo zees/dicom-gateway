@@ -23,7 +23,7 @@ Each finding cites the source it is derived from, either as `file:line` against 
 
 - Cryptographic primitives shipped by `rustls`, `aws-lc-rs`, `ring`, `sha2`, `jsonwebtoken` — assumed correct, only their *use* by this codebase is in scope.
 - Hospital-network attacks against shared infrastructure (DNS, AD, NTP) — treated as environmental assumptions, not gateway findings.
-- The companion configuration GUI binary (`dicom-gateway-config`) — referenced where it owns a secret-handling step but not threat-modelled here.
+- The browser admin UI (`src/admin/`) — it issues tokens, edits the configuration and can write trusted CA files, but postdates this analysis and is not threat-modelled here yet.
 
 ---
 

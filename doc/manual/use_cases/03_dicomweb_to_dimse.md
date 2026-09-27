@@ -60,16 +60,16 @@ level = "info"
 
 ---
 
-## Config GUI setup
+## Admin UI setup
 
-> _**[Screenshot needed]** — Config GUI Gateway tab: frontend mode = DICOMWeb, backend mode = DIMSE, bind address, DIMSE client host/port/AE titles filled in._
+> _**[Screenshot needed]** — Admin UI Configuration, Backend → DIMSE Backend: PACS host, port and AE titles filled in._
 
-1. Open `dicom-gateway-config`.
-2. Set **Frontend mode** to `DICOMWeb`.
-3. Set **Backend mode** to `DIMSE`.
-4. Under **DICOMWeb frontend**, enter the bind address and URL path.
-5. Under **DIMSE client**, enter the PACS host, port, calling AE title, and called AE title.
-6. Save and restart the gateway.
+1. Enable the browser admin UI as in [Getting started](../01_getting_started.md#editing-the-configuration-in-the-browser), start the instance and open **Configuration** (the tray's **Web UI** button).
+2. Under **Frontend → Mode**, set **Mode** to `dicom_web`.
+3. Under **Frontend → DICOMWeb Frontend**, enter the **Bind address** and **Mount path**.
+4. Under **Backend → Mode**, set **Mode** to `dimse`.
+5. Under **Backend → DIMSE Backend**, enter the PACS **Host**, **Port**, **Calling AE title** and **Called AE title**, and check them with **Test connection** (a C-ECHO).
+6. Click **Save**. The instance restarts with the new configuration.
 
 ---
 

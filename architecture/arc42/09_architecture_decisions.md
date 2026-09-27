@@ -145,7 +145,7 @@ The detailed reasoning for most decisions lives in the plan documents (`src/doc/
 - A refused admin config refuses only this listener.
 - `[admin]` and `[observe]` are not editable from the browser.
 
-**Consequences:** A stopped instance serves no page, so first-time setup and diagnosis of a failed start stay with `dicom-gateway-config` and the logs. Every instance has the same default port, so the tray has to detect clashes.
+**Consequences:** A stopped instance serves no page, so first-time setup and diagnosis of a failed start stay with the tray (Edit, Certificate) and the logs (see [ADR-19](#adr-19-no-desktop-config-editor)). Every instance has the same default port, so the tray has to detect clashes.
 
 ---
 
@@ -233,3 +233,15 @@ The detailed reasoning for most decisions lives in the plan documents (`src/doc/
 - Services run in place (user scope by default on Linux).
 
 **Consequences:** There is one scriptable implementation of service control and a single elevation boundary, and the tray stays unprivileged. The Windows tray and SCM code are built but see little testing.
+
+## ADR-19: No desktop config editor
+
+**Context:** The egui `dicom-gateway-config` and the admin UI form edited the same file through the same `config_edit` library, so every setting was built twice. The desktop editor could do three things the browser could not: work on a stopped instance, create self-signed certificates, and trust a backend's CA after a failed test. Plan 29.
+
+**Decision:**
+- The desktop editor is removed. The admin UI form is the only form editor.
+- The tray's **Edit** opens the `.toml` in the desktop's text editor. That covers `[admin]`, `[observe]` and a config that no longer starts.
+- The tray's **Certificate** menu creates self-signed pairs for the frontend and admin listeners, because the admin listener's certificate must exist before the admin UI can.
+- CA trust moves into the admin UI's connection test. The server fetches the chain again and writes it only if the leaf fingerprint matches what the operator was shown.
+
+**Consequences:** One form to maintain. A headless server with neither a desktop nor a running instance has only a text editor and `openssl`. The trust endpoint writes a file beside the config before Save, so an abandoned trust leaves a CA file behind that nothing references.

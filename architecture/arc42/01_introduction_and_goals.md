@@ -16,7 +16,7 @@ The project is developed as IHE-RO tooling. The main deployment is a public mult
 | Backends | DICOMweb server; DIMSE PACS (C-FIND, C-GET or C-MOVE, C-STORE); local archive |
 | Archive extras | Non-standard DELETE and `/changes` feed, FHIR rest-hook subscriptions, push to a remote FHIR server, startup reconciliation of index and files, archive browser page |
 | Security | TLS on every network path, frontend mTLS, JWT access control on the archive, transparent credential relay to gateway backends |
-| Operations | systemd / Windows SCM service, several instances per host, TUI, browser admin UI, tray application, desktop config editor, log rotation |
+| Operations | systemd / Windows SCM service, several instances per host, TUI, browser admin UI with config editor, tray application, log rotation |
 | Observability | Live associations, transfers, log ring, per-operation performance timings, SOP-class negotiation diagnostics |
 
 ## Quality Goals

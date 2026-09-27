@@ -139,6 +139,28 @@ pub fn service_warnings(draft: &ConfigDraft) -> Vec<String> {
     warnings
 }
 
+/// What the archive's allowed callers let through that the operator may not
+/// have meant to.
+///
+/// A caller entry matches on each field it has, so one with neither an AE
+/// title nor an IP matches everybody. That is what an added row left empty
+/// turns into on save.
+pub fn allowed_caller_warnings(draft: &ConfigDraft) -> Vec<String> {
+    let archive = &draft.archive;
+    if draft.backend.mode != 0 || archive.accept_any_aet {
+        return Vec::new();
+    }
+    let blank = archive
+        .allowed_callers
+        .iter()
+        .any(|c| c.aet.trim().is_empty() && c.ip.trim().is_empty());
+    if blank {
+        vec!["archive: an allowed caller with neither AE title nor IP admits every caller".to_string()]
+    } else {
+        Vec::new()
+    }
+}
+
 /// Eagerly check that a client CA path is readable PEM with at least one
 /// certificate, so misconfiguration surfaces at save time instead of at the
 /// gateway's (fail-closed) startup.
@@ -239,6 +261,24 @@ pub fn admin_warnings(admin: &AdminEdit, accounts: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_blank_allowed_caller_is_flagged() {
+        use crate::config_edit::draft::AllowedCallerEdit;
+
+        let mut draft = ConfigDraft::new();
+        draft.backend.mode = 0; // archive
+        draft.archive.accept_any_aet = false;
+        draft.archive.allowed_callers.push(AllowedCallerEdit { aet: "CT1".into(), ip: String::new() });
+        assert!(allowed_caller_warnings(&draft).is_empty());
+
+        draft.archive.allowed_callers.push(AllowedCallerEdit { aet: " ".into(), ip: String::new() });
+        assert_eq!(allowed_caller_warnings(&draft).len(), 1);
+
+        // Accepting everybody anyway makes the list, and the warning, moot.
+        draft.archive.accept_any_aet = true;
+        assert!(allowed_caller_warnings(&draft).is_empty());
+    }
 
     #[test]
     fn a_disabled_retrieve_method_is_said_out_loud() {

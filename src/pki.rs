@@ -10,10 +10,10 @@
  * but WITHOUT ANY WARRANTY. See the GNU Affero General Public License
  * for more details (https://www.gnu.org/licenses/).
  */
-//! Self-signed certificate generation for the frontend listeners.
+//! Self-signed certificate generation for the frontend and admin listeners.
 //!
 //! A gateway on a closed network still has to speak TLS, and there is often no
-//! CA to ask. Generating the pair from the editor keeps that case from becoming
+//! CA to ask. Generating the pair from the tray keeps that case from becoming
 //! a detour through `openssl` incantations.
 
 use std::net::IpAddr;

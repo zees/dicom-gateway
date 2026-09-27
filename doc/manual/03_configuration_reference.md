@@ -278,13 +278,13 @@ These accounts are **not** the `[auth]` JWT clients. Those are AE-title-scoped c
 
 Two pages. The dashboard shows live state; the configuration form edits `config.toml`.
 
-The form writes through the same library code as `dicom-gateway-config`, so both editors normalise, warn and round-trip identically. A save is checked against the real configuration parser first and writes nothing if the result would not start, keeps the previous contents in `config.toml.bak`, and renames the new file into place rather than writing over the old one.
+The form writes through the library's configuration editing code, which the tray's certificate dialog uses too. A save is checked against the real configuration parser first and writes nothing if the result would not start, keeps the previous contents in `config.toml.bak`, and renames the new file into place rather than writing over the old one.
 
 Because the gateway watches its configuration file, a save restarts the instance — which ends every session.
 
 `[admin]` itself is not editable from the browser, and neither is `[observe]`: both are left exactly as they are by a save. Locking yourself out of the UI from inside the UI would be a poor way to find out it works.
 
-`dicom-gateway-config` does edit `[admin]`, under **Browser admin UI**: whether to serve it, the bind address, and the certificate and key. That is the right place for it, because choosing a port means choosing one no *other* instance is using — see [Assigning the ports](06_operations.md#assigning-the-ports). Accounts stay out of both editors; `dicom-gateway admin passwd` writes the hash.
+Edit `[admin]` in the file instead, with the tray's **Edit** button: whether to serve the UI, the bind address, the certificate and the key. The tray is the right place for it, because choosing a port means choosing one no *other* instance is using, and only the tray sees them all — see [Assigning the ports](06_operations.md#assigning-the-ports). The tray's **Certificate → Admin UI…** creates a self-signed certificate and key and sets both paths. Accounts are never edited by a form; `dicom-gateway admin passwd` writes the hash.
 
 A configuration that has never carried an `[admin]` table does not grow one by being saved.
 
@@ -337,7 +337,7 @@ allow_network_without_login = true
 allow_network_without_tls   = true
 ```
 
-Pages — and a password, if accounts are configured — then travel in clear, and the gateway logs a `WARN` for that too. Neither editor changes these two keys; set them in the file.
+Pages — and a password, if accounts are configured — then travel in clear, and the gateway logs a `WARN` for that too. The browser form does not change these two keys; set them in the file.
 
 A refusal disables *the listener only*. The gateway logs the reason at `ERROR` and keeps serving DICOM: a mistake in a UI setting must never take clinical traffic off the air. The same applies to a malformed `bind_addr`.
 
@@ -345,26 +345,10 @@ The admin listener is always separate from the DICOMWeb frontend — its own por
 
 ---
 
-## Config GUI
+## Editing the configuration
 
-The `dicom-gateway-config` graphical application provides a point-and-click editor for `config.toml`. It also handles JWT token generation (plaintext shown once, hash stored). Build with:
+There are three ways to change `config.toml`:
 
-```bash
-cargo build --release --bin dicom-gateway-config
-```
-
-### Gateway Configuration tab
-
-![Gateway Configuration](images/config_gateway.png)
-
-> _**[Screenshot]** — The Gateway Configuration tab shows frontend/backend mode selection, AE title, host and port fields, and backend URL._
-
-### Archive Configuration tab
-
-![Archive Configuration](images/config_archive.png)
-
-> _**[Screenshot]** — The Archive Configuration tab shows the archive directory path and allowed-callers list._
-
-> _**[Screenshot needed]** — Auth tab: list of registered clients, "Generate token" button, token hash display._
-
-> _**[Screenshot needed]** — TLS tab: certificate and key path fields, TLS version selector._
+- **A text editor.** The tray's **Edit** button opens an instance's `.toml` in the desktop's default editor. This is the only way to edit `[admin]`, `[observe]` and accounts, and the way to repair a configuration that no longer starts.
+- **The browser admin UI** of a running instance, under **Configuration**. See [Editing the configuration](06_operations.md#editing-the-configuration). JWT tokens are issued there (plaintext shown once, hash stored).
+- **The tray's Certificate menu**, which creates self-signed certificates for the frontend and admin listeners and points the configuration at them. See [Certificates from the tray](06_operations.md#certificates-from-the-tray).

@@ -33,7 +33,7 @@ const FHIR_KEY: &str = "frontend.fhir";
 const DIMSE_FRONTEND_KEY: &str = "frontend.dimse";
 const DIMSE_BACKEND_KEY: &str = "backend.dimse";
 const DICOMWEB_BACKEND_KEY: &str = "backend.dicomweb";
-const LISTS_KEY: &str = "backend.lists";
+const ARCHIVE_KEY: &str = "backend.archive";
 
 /// One entry in a tab bar.
 struct Tab {
@@ -162,12 +162,8 @@ pub fn render(
     let all = sections(draft);
 
     // Every tab, in bar order, as (key, group, title, rule, reason, available).
-    //
-    // The read-only lists join the Backend group rather than standing alone:
-    // allowed callers belong to the archive, so that is where an operator goes
-    // looking for them.
     let available = |section: &Section| form::holds(section.when, &values);
-    let mut tabs: Vec<Tab> = all
+    let tabs: Vec<Tab> = all
         .iter()
         .map(|s| Tab {
             key: s.key,
@@ -178,23 +174,6 @@ pub fn render(
             enabled: available(s),
         })
         .collect();
-    if has_lists(draft) {
-        let after_backend = tabs
-            .iter()
-            .rposition(|t| t.group == Group::Backend)
-            .map_or(tabs.len(), |i| i + 1);
-        tabs.insert(
-            after_backend,
-            Tab {
-                key: LISTS_KEY,
-                group: Group::Backend,
-                title: "Lists",
-                when: String::new(),
-                reason: "",
-                enabled: true,
-            },
-        );
-    }
 
     // The tab to open: the one the operator was last on, when it is still
     // available, otherwise the first that is.
@@ -324,11 +303,13 @@ pub fn render(
         if section.key == DIMSE_FRONTEND_KEY {
             render_move_destinations(&mut body, draft, read_only);
         }
+        if section.key == ARCHIVE_KEY {
+            render_allowed_callers(&mut body, draft, read_only);
+        }
         render_probe(&mut body, section.key, read_only);
         body.push_str("</section>");
     }
 
-    render_lists(&mut body, draft, &active);
     body.push_str("</div></div>");
 
     if !read_only {
@@ -630,38 +611,51 @@ fn render_probe(body: &mut String, section: &str, read_only: bool) {
     );
 }
 
-/// Whether this configuration has any read-only entries to show.
-fn has_lists(draft: &ConfigDraft) -> bool {
-    !draft.archive.allowed_callers.is_empty()
-}
-
-/// The repeating entries still shown but not editable here: the archive's
-/// allowed callers.
+/// The archive's allowed callers: editable rows, plus add and remove.
 ///
-/// They are kept verbatim through a save, so an operator is never silently
-/// relieved of an allowed caller by visiting this page.
-fn render_lists(body: &mut String, draft: &ConfigDraft, active: &str) {
-    let mut rows = String::new();
+/// Only consulted while "Accept any AE title" is off. A row matches on each
+/// field it has, so a row left entirely blank admits everybody — the warnings
+/// above the form say so.
+fn render_allowed_callers(body: &mut String, draft: &ConfigDraft, read_only: bool) {
+    let disabled = if read_only { " disabled" } else { "" };
+    let prefix = form::CALLER_PREFIX;
 
-    for caller in &draft.archive.allowed_callers {
-        let _ = write!(
-            rows,
-            "<tr><td>Allowed caller</td><td>{}</td><td>{}</td></tr>",
-            escape(&caller.aet),
-            escape(&caller.ip)
+    let _ = write!(
+        body,
+        r#"<div class="callers"><h3>Allowed callers</h3>
+        <p class="note">With "Accept any AE title" off, only these may associate.
+        A caller matches on every field it sets; leave one blank to match any.</p>
+        <input type="hidden" name="{marker}" value="1">"#,
+        marker = form::list_marker(prefix)
+    );
+
+    if draft.archive.allowed_callers.is_empty() {
+        body.push_str(r#"<p class="note">No callers yet.</p>"#);
+    } else {
+        body.push_str(
+            r#"<table class="grid callers-table"><thead><tr>
+            <th>AE title</th><th>IP address</th><th></th>
+            </tr></thead><tbody>"#,
         );
-    }
-    if rows.is_empty() {
-        return;
+        for (row, caller) in draft.archive.allowed_callers.iter().enumerate() {
+            let _ = write!(
+                body,
+                r#"<tr>
+                <td><input type="text" name="{prefix}.{row}.aet" value="{aet}"{disabled}></td>
+                <td><input type="text" name="{prefix}.{row}.ip" value="{ip}"{disabled}></td>
+                <td class="row-actions">
+                    <button type="submit" name="action" value="remove-caller:{row}"{disabled}>Remove</button>
+                </td></tr>"#,
+                aet = escape(&caller.aet),
+                ip = escape(&caller.ip),
+            );
+        }
+        body.push_str("</tbody></table>");
     }
 
     let _ = write!(
         body,
-        r#"<section class="panel lists{open}" role="tabpanel" data-panel="backend.lists" data-group="backend"><h2>Backend · Lists</h2>
-        <p class="note">Kept as they are by a save. Edit these in
-        <code>dicom-gateway-config</code> or in the file.</p>
-        <table class="grid"><tbody>{rows}</tbody></table></section>"#,
-        open = if active == LISTS_KEY { " open" } else { "" },
+        r#"<button type="submit" name="action" value="add-caller" class="add"{disabled}>Add caller</button></div>"#
     );
 }
 
@@ -712,11 +706,9 @@ mod tests {
     fn every_dispatch_key_names_a_real_section() {
         let draft = ConfigDraft::new();
         let keys: Vec<&str> = sections(&draft).iter().map(|s| s.key).collect();
-        for key in [AUTH_KEY, FHIR_KEY, DIMSE_BACKEND_KEY, DICOMWEB_BACKEND_KEY] {
+        for key in [AUTH_KEY, FHIR_KEY, DIMSE_FRONTEND_KEY, DIMSE_BACKEND_KEY, DICOMWEB_BACKEND_KEY, ARCHIVE_KEY] {
             assert!(keys.contains(&key), "{key} matches no section");
         }
-        // The lists panel is synthesised here rather than by `sections`.
-        assert!(!keys.contains(&LISTS_KEY));
     }
 
     #[test]
@@ -759,7 +751,7 @@ mod tests {
         let mut open = Vec::new();
         for chunk in html.split("<section class=\"panel").skip(1) {
             let head = &chunk[..chunk.find('>').unwrap_or(0)];
-            if head.starts_with(" open") || head.contains(" lists open") {
+            if head.starts_with(" open") {
                 let key = head.split("data-panel=\"").nth(1).unwrap_or("");
                 open.push(key[..key.find('"').unwrap_or(0)].to_string());
             }
@@ -789,15 +781,28 @@ mod tests {
         }
     }
 
-    /// The lists panel is emitted separately, so it has its own chance to miss
-    /// the active tab and leave the area blank.
+    /// Allowed callers are edited in the Archive panel, as inputs the form
+    /// posts back.
     #[test]
-    fn the_lists_section_opens_when_it_is_the_active_tab() {
+    fn allowed_callers_are_editable_in_the_archive_panel() {
         let mut draft = ConfigDraft::new();
-        draft.archive.allowed_callers.push(Default::default());
-        let html = page(&draft, Some(LISTS_KEY));
+        draft.backend.mode = 0; // archive
+        draft.archive.allowed_callers.push(dicom_gateway::config_edit::draft::AllowedCallerEdit {
+            aet: "CT<1>".into(),
+            ip: "10.0.0.7".into(),
+        });
+        let html = page(&draft, Some(ARCHIVE_KEY));
 
-        assert_eq!(open_panels(&html), vec![LISTS_KEY.to_string()]);
+        let panel = html.find(r#"data-panel="backend.archive""#).expect("no Archive panel");
+        let panel_end = panel + html[panel..].find("</section>").unwrap();
+        let inside = &html[panel..panel_end];
+
+        assert!(inside.contains(r#"name="archive.caller.listed""#), "no list marker");
+        assert!(inside.contains(r#"name="archive.caller.0.aet" value="CT&lt;1&gt;""#));
+        assert!(inside.contains(r#"name="archive.caller.0.ip" value="10.0.0.7""#));
+        assert!(inside.contains(r#"value="remove-caller:0""#));
+        assert!(inside.contains(r#"value="add-caller""#));
+        assert!(!html.contains("dicom-gateway-config"));
     }
 
     /// C-MOVE destinations are edited in the DIMSE Frontend panel, as inputs
@@ -824,8 +829,6 @@ mod tests {
         assert!(inside.contains(r#"value="add-move-dest""#));
         assert!(inside.contains(r#"data-for="f-move_dest.0.tls_ca_cert""#), "no Browse");
 
-        // ...and no longer only as a read-only Lists tab.
-        assert!(!html.contains(r#"data-panel="backend.lists""#));
     }
 
     /// An empty list still posts its marker, or removing the last entry and
@@ -835,6 +838,7 @@ mod tests {
         let html = page(&ConfigDraft::new(), None);
         assert!(html.contains(r#"name="move_dest.listed""#));
         assert!(html.contains(r#"name="auth.client.listed""#));
+        assert!(html.contains(r#"name="archive.caller.listed""#));
     }
 
     /// The sub-tabs and the panel they switch live in one card, so the group
@@ -854,10 +858,6 @@ mod tests {
 
         assert!(card < nav && nav < panels, "the sub-nav belongs inside the card");
         assert!(panels < close, "the panels belong inside the card");
-
-        // Including the synthesised Lists panel, which is emitted separately.
-        let lists = html.find(r#"data-panel="backend.lists""#).expect("no lists panel");
-        assert!(panels < lists && lists < close, "Lists escaped the card");
 
         // The sub-navs are no longer a horizontal tab strip.
         assert!(!html.contains(r#"class="tabs sub-tabs""#));

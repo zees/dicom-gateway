@@ -19,7 +19,7 @@ In scope:
 Out of scope (see also [index.md](index.md)):
 
 - Hospital network attacks against shared infrastructure (DNS, ARP, NTP, AD).
-- The `dicom-gateway-config` GUI binary, which holds the JWT signing key during token generation. Threats it inherits as a sibling binary (e.g. plaintext `secret_key` on disk) are noted in [§7](07_findings_platform.md) but the GUI itself is not analysed.
+- The browser admin UI (`src/admin/`), which postdates this analysis. It issues JWTs with `secret_key`, rewrites `config.toml`, and writes a backend's certificate chain as a trusted CA file when an operator accepts it after a failed connection test. It needs its own analysis. Threats it shares with the rest of the platform (e.g. plaintext `secret_key` on disk) are noted in [§7](07_findings_platform.md).
 - Cryptographic primitive correctness in upstream crates (`rustls`, `aws-lc-rs`, `ring`, `sha2`, `jsonwebtoken`).
 
 ## Methodology

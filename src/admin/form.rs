@@ -18,14 +18,14 @@
 //! what the operator typed, and the two lists only stay in step by sitting next
 //! to each other.
 //!
-//! The draft itself is the library's, shared with the desktop editor — this
-//! module is only the web presentation of it.
+//! The draft itself is the library's, shared with the tray's certificate
+//! dialog — this module is only the web presentation of it.
 
 use std::collections::HashMap;
 
 use crate::config::{DicomWebService, DimseService, PERF_OPERATIONS};
 use dicom_gateway::config_edit::draft::{
-    ClientAuthEdit, ConfigDraft, MoveDestEdit, ServiceSwitches, AUTH_MODES, BACKEND_ENCODINGS, BACKEND_MODES, FHIR_MODES,
+    AllowedCallerEdit, ClientAuthEdit, ConfigDraft, MoveDestEdit, ServiceSwitches, AUTH_MODES, BACKEND_ENCODINGS, BACKEND_MODES, FHIR_MODES,
     FRONTEND_CLIENT_AUTH_MODES, FRONTEND_ENCODINGS, FRONTEND_MODES, FRONTEND_TLS_VERSION_MODE_LABELS, LOG_LEVELS,
     RETRIEVE_METHODS,
 };
@@ -638,7 +638,7 @@ pub fn sections(d: &ConfigDraft) -> Vec<Section> {
             fields: vec![
                 path("archive.dir", "Directory", &d.archive.dir, ""),
                 boolean("archive.accept_any_aet", "Accept any AE title", d.archive.accept_any_aet,
-                    "off restricts storage to the callers listed in the file"),
+                    "off admits only the allowed callers below"),
                 boolean("archive.allow_delete", "Allow delete", d.archive.allow_delete, ""),
                 boolean("archive.changes", "Change feed", d.archive.changes, ""),
                 number("archive.changes_retain", "Change entries kept", &d.archive.changes_retain,
@@ -835,6 +835,7 @@ pub fn apply(d: &mut ConfigDraft, form: &HashMap<String, String>) {
 
     apply_clients(d, form);
     apply_move_destinations(d, form);
+    apply_allowed_callers(d, form);
 }
 
 /// Prefix of the repeating JWT client fields: `auth.client.<row>.<field>`.
@@ -842,6 +843,9 @@ pub const CLIENT_PREFIX: &str = "auth.client";
 
 /// Prefix of the repeating C-MOVE destination fields: `move_dest.<row>.<field>`.
 pub const MOVE_DEST_PREFIX: &str = "move_dest";
+
+/// Prefix of the repeating archive caller fields: `archive.caller.<row>.<field>`.
+pub const CALLER_PREFIX: &str = "archive.caller";
 
 /// Hidden field rendered with every repeating list, rows or not.
 ///
@@ -926,6 +930,17 @@ fn apply_move_destinations(d: &mut ConfigDraft, form: &HashMap<String, String>) 
                 }
             },
         )
+        .collect();
+}
+
+/// Rebuild the archive's allowed callers from the submitted rows.
+fn apply_allowed_callers(d: &mut ConfigDraft, form: &HashMap<String, String>) {
+    let Some(rows) = submitted_rows(form, CALLER_PREFIX, ["aet", "ip"]) else {
+        return;
+    };
+    d.archive.allowed_callers = rows
+        .into_iter()
+        .map(|[aet, ip]| AllowedCallerEdit { ip, aet })
         .collect();
 }
 
@@ -1499,5 +1514,50 @@ mod move_dest_tests {
         apply(&mut d, &form);
 
         assert!(d.move_destinations.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod caller_tests {
+    use super::*;
+
+    #[test]
+    fn caller_rows_round_trip() {
+        let mut form = HashMap::new();
+        form.insert(list_marker(CALLER_PREFIX), "1".to_string());
+        form.insert(format!("{CALLER_PREFIX}.0.aet"), "CT1".to_string());
+        form.insert(format!("{CALLER_PREFIX}.0.ip"), "".to_string());
+        form.insert(format!("{CALLER_PREFIX}.1.aet"), "".to_string());
+        form.insert(format!("{CALLER_PREFIX}.1.ip"), "10.0.0.7".to_string());
+
+        let mut d = ConfigDraft::new();
+        apply(&mut d, &form);
+
+        assert_eq!(d.archive.allowed_callers.len(), 2);
+        assert_eq!(d.archive.allowed_callers[0].aet, "CT1");
+        assert_eq!(d.archive.allowed_callers[0].ip, "");
+        assert_eq!(d.archive.allowed_callers[1].ip, "10.0.0.7");
+    }
+
+    #[test]
+    fn a_form_without_the_list_leaves_it_alone() {
+        let mut d = ConfigDraft::new();
+        d.archive.allowed_callers.push(AllowedCallerEdit { aet: "KEEP".into(), ip: String::new() });
+
+        apply(&mut d, &HashMap::new());
+
+        assert_eq!(d.archive.allowed_callers.len(), 1);
+    }
+
+    #[test]
+    fn the_marker_alone_empties_the_list() {
+        let mut d = ConfigDraft::new();
+        d.archive.allowed_callers.push(AllowedCallerEdit { aet: "GONE".into(), ip: String::new() });
+
+        let mut form = HashMap::new();
+        form.insert(list_marker(CALLER_PREFIX), "1".to_string());
+        apply(&mut d, &form);
+
+        assert!(d.archive.allowed_callers.is_empty());
     }
 }

@@ -22,7 +22,9 @@ use dicom_gateway::instance::{RunState, Scope};
 use eframe::egui;
 
 use super::{
-    autostart, discovery, logs,
+    autostart,
+    cert::{self, CertDialog, CertTarget},
+    discovery, logs,
     model::{Instance, Message},
     poll::{Poller, Target, Update},
     service::{self, Verb},
@@ -62,6 +64,7 @@ pub struct TrayApp {
     explained_hide: bool,
 
     viewer: Option<LogViewer>,
+    cert_dialog: Option<CertDialog>,
     visible: bool,
     quitting: bool,
 }
@@ -130,6 +133,7 @@ impl TrayApp {
             tray_available,
             explained_hide: false,
             viewer: None,
+            cert_dialog: None,
             visible: start_visible,
             quitting: false,
         };
@@ -454,6 +458,7 @@ impl eframe::App for TrayApp {
         }
 
         super::render::window(self, ui);
+        self.show_cert_dialog(&ctx);
 
         // A transient state (starting/stopping) needs a follow-up frame to
         // settle; otherwise repaint on the poll thread's schedule.
@@ -522,6 +527,26 @@ impl TrayApp {
 
     pub fn on_open_web_ui(&mut self, name: &str) {
         self.open_web_ui(name);
+    }
+
+    pub fn on_open_cert(&mut self, name: &str, target: CertTarget) {
+        let Some(inst) = self.instances.iter().find(|i| i.name == name) else { return };
+        match cert::open(name, &inst.config, target) {
+            Ok(dialog) => self.cert_dialog = Some(dialog),
+            Err(e) => self.note(name, Message::err(e)),
+        }
+    }
+
+    fn show_cert_dialog(&mut self, ctx: &egui::Context) {
+        let Some(dialog) = self.cert_dialog.as_mut() else { return };
+        let Some(outcome) = cert::show(ctx, dialog) else { return };
+        let name = dialog.instance.clone();
+        self.cert_dialog = None;
+        match outcome {
+            cert::Outcome::Close => {}
+            cert::Outcome::Done(Ok(text)) => self.note(&name, Message::ok(text)),
+            cert::Outcome::Done(Err(e)) => self.note(&name, Message::err(e)),
+        }
     }
 
     pub fn set_scope(&mut self, name: &str, scope: Scope) {
