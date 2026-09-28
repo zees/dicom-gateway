@@ -845,7 +845,7 @@ mod tests {
     #[test]
     fn probe_paths_are_anchored_at_the_config() {
         let base = Path::new("/etc/gw");
-        assert_eq!(anchored(base, "ca.pem"), Path::new("/etc/gw/ca.pem").display().to_string());
+        assert_eq!(anchored(base, "ca.pem"), base.join("ca.pem").display().to_string());
         assert_eq!(anchored(base, "/pki/ca.pem"), "/pki/ca.pem");
         assert_eq!(anchored(base, "  "), "  ");
     }
