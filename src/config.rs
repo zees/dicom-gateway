@@ -3404,9 +3404,9 @@ mode = "foobar""#).is_err());
         let cfg = parse(&format!(
             r#"
             [frontend]
-            tls_cert = "{cert}"
-            tls_key = "{key}"
-            tls_client_ca = "{cert}"
+            tls_cert = '{cert}'
+            tls_key = '{key}'
+            tls_client_ca = '{cert}'
             tls_client_auth_dimse = "required"
             tls_client_auth_dicomweb = "optional"
             [archive]
@@ -3450,8 +3450,8 @@ mode = "foobar""#).is_err());
             r#"
             [frontend]
             mode = "dimse"
-            tls_cert = "{key}"
-            tls_key = "{key}"
+            tls_cert = '{key}'
+            tls_key = '{key}'
             tls_dimse_enabled = true
             [backend]
             mode = "archive"
