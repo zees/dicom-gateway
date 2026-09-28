@@ -58,7 +58,7 @@ The page updates about once a second over server-sent events, and reconnects on 
 
 Two limits are worth knowing before relying on it:
 
-- **A stopped instance serves no page.** The UI lives inside the gateway process, so first-time setup and diagnosing an instance that will not start still belong to `dicom-gateway-config` or the log files.
+- **A stopped instance serves no page.** The UI lives inside the gateway process, so first-time setup and repairing an instance that will not start happen in the tray: **Edit** opens the `.toml` in a text editor, and **Certificate** creates the admin UI's own certificate (see [Certificates from the tray](#certificates-from-the-tray)). The log files say why an instance did not start.
 - **Leaving loopback has requirements.** A non-loopback `bind_addr` needs `admin.tls_cert`/`admin.tls_key` and at least one `[[admin.users]]` account, or the listener refuses to start; see `[admin]` in the configuration reference. On a closed test network, `allow_network_without_login = true` waives the account and `allow_network_without_tls = true` waives TLS.
 
 ### Finding an instance's UI
@@ -83,18 +83,33 @@ The tray reports this before it happens. Its port check covers the DIMSE, DICOMW
 ⚠ Port 8443 is claimed by gateway and archive — only one can bind it.
 ```
 
-An instance can only ever check its own ports, which is why this check lives in the tray. To fix a clash, open the instance in `dicom-gateway-config` and give it its own port under **Browser admin UI**; that panel also carries the certificate and key fields, and warns about the same conditions the gateway refuses on.
+An instance can only ever check its own ports, which is why this check lives in the tray. To fix a clash, click the instance's **Edit** button, which opens its `.toml` in the desktop's default text editor, and give `[admin] bind_addr` a port of its own. The tray rereads the file on **Refresh**, and the **Web UI** button's tooltip names any condition the gateway would refuse the `[admin]` section for.
+
+### Certificates from the tray
+
+The tray's per-instance **Certificate** menu creates a self-signed certificate and key. It works while the instance is stopped, which matters for the admin UI: its certificate has to exist before there is a web page to create it from.
+
+| Entry | Writes | Sets |
+|---|---|---|
+| Frontend listeners… | `<instance>-frontend-selfsigned-cert.pem` and `-key.pem` | `[frontend] tls_cert`/`tls_key`, and TLS on the DIMSE and DICOMWeb listeners ticked in the dialog |
+| Admin UI… | `<instance>-admin-selfsigned-cert.pem` and `-key.pem` | `[admin] tls_cert`/`tls_key` |
+
+The dialog is filled in from the configuration: the common name is the instance name, and the listener's bind address is added to `localhost`, `127.0.0.1` and `::1` as a subject alternative name unless it is a wildcard. The certificate is valid for ten years from today. The files go next to the `.toml` and are referenced relative to it. On Linux the key is readable by its owner only.
+
+The configuration is saved through the same code as the browser form, so comments survive, the old file is kept as `.toml.bak`, and a result the gateway would refuse to start with is not written. In that case the certificate files are removed again, or put back if the dialog replaced existing ones. The dialog asks before it overwrites existing files. On Linux a running instance restarts itself to pick the change up; on Windows, restart it from the tray.
+
+**Admin UI…** is only offered when `[admin] enabled = true`.
 
 ### Editing the configuration
 
-The **Configuration** link opens a form over the same `config.toml` the desktop editor writes, through the same code — normalisation, warnings and the `toml_edit` round-trip all live in the library both editors share. Comments, key order and tables the gateway does not own survive a save.
+The **Configuration** link opens a form over the instance's `config.toml`. Normalisation, warnings and the `toml_edit` round-trip live in the library, which the tray's certificate dialog uses too. Comments, key order and tables the gateway does not own survive a save.
 
 The form is organised in two levels, following the two halves a gateway has — what it accepts, and where it sends — with logging left over as its own thing:
 
 | Tab | Sections |
 |---|---|
 | Frontend | Mode, DIMSE Frontend, DICOMWeb Frontend, FHIR, Authentication, TLS |
-| Backend | Mode, DIMSE Backend, DICOMWeb Backend, Archive, and Lists when the file has any |
+| Backend | Mode, DIMSE Backend, DICOMWeb Backend, Archive |
 | Logging | — |
 
 Only the top level is a tab strip. Choosing one opens its own area below, with that group's sections listed down the left-hand side and the open one filling the rest — so the second level reads as navigation within the area it controls rather than as a competing row of tabs. On a narrow window the list becomes a scrollable strip above the fields.
@@ -117,13 +132,24 @@ The gateway watches its own configuration file, so **saving restarts the instanc
 
 You do not have to reload the page yourself, and should not: the page waits out the restart on its own. It watches the instance's liveness endpoint until a different process answers, then returns to the tab you saved from — which, since the session is gone, means the sign-in page. If nothing has answered after two minutes it says so and offers a **Reload now** button; a gateway that does not come back has usually refused the new configuration for a reason only its log states, even though the form checked it before writing.
 
-JWT clients are added, removed and issued tokens under **Frontend → Authentication**, and C-MOVE destinations are added, edited and removed under **Frontend → DIMSE Frontend**. None of those buttons writes to the file; only Save does. The archive's allowed callers are shown but not editable here, under **Backend → Lists**, and are preserved verbatim by a save; edit those in `dicom-gateway-config` or in the file.
+JWT clients are added, removed and issued tokens under **Frontend → Authentication**, C-MOVE destinations are added, edited and removed under **Frontend → DIMSE Frontend**, and the archive's allowed callers under **Backend → Archive**. None of those buttons writes to the file; only Save does. An allowed caller matches on each of AE title and IP that it sets, so a row with both left blank admits every caller; the form warns about one.
+
+The `[admin]` section itself is not in the form. Choosing its port means choosing one no other instance uses, which only the tray can see, so edit it with the tray's **Edit** button.
 
 Set `[admin] allow_config_write = false` to serve the form read-only.
 
 ### Testing a connection
 
 Each backend sub-tab has a **Test connection** button, and so does FHIR. It probes the values currently in the form rather than the ones on disk, so a change can be checked before it is saved: a C-ECHO for the DIMSE backend, an OPTIONS/health/HEAD sequence for DICOMWeb, and a metadata request for FHIR.
+
+When a TLS connection fails and no CA certificate is configured for it, the result also shows the certificate the server presents: subject, issuer, validity, names and SHA-256 fingerprint. **Trust & retry** writes that chain next to the configuration as a CA file, puts its name into the section's CA certificate field and runs the test again. For DICOMWeb it also fills in the TLS server name and, when the endpoint is an IP address the certificate does not name, switches the endpoint to a DNS name from the certificate. The gateway fetches the chain again for this and refuses if its fingerprint is no longer the one shown. The CA file is written straight away; the configuration only changes when you Save. The button is not offered when `allow_config_write = false`.
+
+| Section | CA file |
+|---|---|
+| DIMSE Backend | `dimse-backend-trusted-ca.pem` |
+| DICOMWeb Backend | `dicomweb-backend-trusted-ca.pem` |
+| FHIR | `fhir-endpoint-trusted-ca.pem` |
+| FHIR with OAuth | `fhir-oauth-trusted-ca.pem` (for the token endpoint) |
 
 ### Choosing a file
 

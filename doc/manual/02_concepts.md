@@ -50,6 +50,22 @@ Each frontend works with every backend. Running both frontends simultaneously (`
 | DICOMWeb HTTP | ✓ | ✓ | ✓ |
 | Both (concurrent) | — | — | ✓ |
 
+### DICOMWeb → DICOMWeb: encoding translation
+
+DICOMWeb has two ways to carry an instance. **Binary** sends Part-10 files (`multipart/related; type="application/dicom"`). **JSON** sends DICOM JSON from `/metadata`, with the pixel data and other large values as separate bulk data and frames; STOW-RS can take the same form. Not every client or server supports both. OHIF, for example, only uses JSON, and some archives only speak Part-10.
+
+A DICOMWeb frontend in front of a DICOMWeb backend translates between the two. `[frontend.dicomweb] encoding` sets what clients are offered, and `[dicomweb] encoding` sets what the server speaks:
+
+| Clients use | Server speaks | Set | The gateway |
+|---|---|---|---|
+| Binary | JSON only | frontend `binary` (or `both`), backend `json` | builds Part-10 from `/metadata` and bulk data; sends binary STOW-RS on as JSON STOW-RS |
+| JSON | Binary only | frontend `json` (or `both`), backend `binary` | retrieves Part-10 once and serves `/metadata`, bulk data and frames from the retrieve cache; sends JSON STOW-RS on as Part-10 |
+| Either | Both | same encoding on both sides | passes requests on as a proxy, adding its own TLS, service switches and observation |
+
+The retrieve cache for a binary server is configured with `[dicomweb] retrieve_cache*`, the same keys as for a DIMSE backend. Without it, `/metadata`, bulk data and frames answer `501 Not Implemented`. The gateway does not transcode: a frame is delivered in the transfer syntax the server stored it in.
+
+A `base_url` that points back at the gateway's own DICOMWeb listener is refused at startup.
+
 ---
 
 ## Operation Mapping

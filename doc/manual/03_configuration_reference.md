@@ -62,6 +62,9 @@ Required when `frontend.mode = "dicom_web"` or `"both"`.
 | `max_concurrent_requests` | integer | `100` | HTTP requests handled at once. Requests above the cap are answered `503 Service Unavailable` with `Retry-After: 1` instead of being queued, so callers back off rather than piling work onto the much smaller backend connection pool. `0` disables the cap. |
 | `max_concurrent_requests_per_client` | integer | elastic | Concurrent requests allowed from a single source IP, so one client cannot consume the whole request budget. Omitted (the default) shares the budget: `max_concurrent_requests` divided by the number of clients currently connected, so a lone client may use all of it. A number sets a fixed ceiling; `0` disables the per-client cap. Ignored when `max_concurrent_requests = 0`. |
 | `disabled_services` | array of strings | `[]` | DICOMweb services this frontend does not offer, from `"qido"`, `"wado"`, `"stow"`, `"send_rs"`. See [Switching services off](#switching-services-off). |
+| `public_url` | string | — | The URL clients reach this DICOMweb service at, mount path included, e.g. `"https://pacs.example.org/dicomweb"`. WADO-RS `/metadata` builds its `BulkDataURI`s on it, and STOW-RS its Retrieve URLs. Needed behind a reverse proxy, where the gateway's own scheme and `Host` are not what the client used. Omitted, they are built from the listener's scheme (`http` or `https`), the request's `Host` and `path`. |
+| `cors_allowed_origins` | array of strings | `[]` | Origins allowed to call the DICOMweb routes from a browser, e.g. `["http://localhost:3000"]` for an OHIF viewer served on its own port. Only listed origins are answered — there is no wildcard — and preflight requests are answered for `Authorization`, `Accept` and `Content-Type`. Empty sends no CORS headers at all. |
+| `encoding` | string | `"both"` | Which instance encodings the frontend serves and accepts. `"binary"`: Part-10 only — WADO-RS study/series/instance retrieve and STOW-RS of `application/dicom`; metadata, bulk data and frames are not offered (404) and a JSON STOW-RS is answered 415. `"json"`: DICOM JSON only — metadata, bulk data, frames and JSON STOW-RS; a WADO-RS instance retrieve is answered 406 and a binary STOW-RS 415. `"both"` offers everything. QIDO-RS answers in JSON whatever this says. The capabilities document lists only what is offered. |
 
 ---
 
@@ -88,6 +91,53 @@ Required when `backend.mode = "dicom_web"`.
 | `max_parallel_connections` | integer | `20` | Ceiling on concurrent WADO-RS GETs. Process-wide: the cap is shared by every retrieve in flight, not applied per request. The pool divides itself between concurrent retrieves, so a large one cannot monopolise it and a retrieve starting mid-transfer gets connections straight away. Ignored when `parallel_retrieve_threshold` is absent. |
 | `acquire_timeout_secs` | integer | `300` | Seconds a retrieve waits for a free connection in that pool before failing the instance. `0` waits indefinitely. Ignored when `parallel_retrieve_threshold` is absent. |
 | `disabled_services` | array of strings | `[]` | DICOMweb services the gateway does not use toward this server, from `"qido"`, `"wado"`, `"stow"`. See [Switching services off](#switching-services-off). |
+| `encoding` | string | `"binary"` | How instances are exchanged with the server. `"binary"`: WADO-RS and STOW-RS with Part-10 parts, passed through byte for byte. `"json"`: a retrieve fetches the scope's `…/metadata`, then every `BulkDataURI` it names (as stored, `transfer-syntax=*`), and rebuilds each instance as Part-10; a store is a JSON STOW-RS with the bulk data as parts named by their `BulkDataURI`s. The bearer token goes only to bulk data on the server's own origin. The conversion is not byte-identical: DS and IS lose their formatting and the character set becomes `ISO_IR 192`; native pixel data travels as Explicit VR Little Endian, compressed pixel data in its own syntax. `parallel_retrieve_threshold` does not apply; four instances are fetched at a time. |
+| `retrieve_cache` | bool | `true` | Used only with `encoding = "binary"` behind `frontend.mode = "dicom_web"` whose `encoding` offers JSON. A server that only speaks Part-10 has no `/metadata`, so the gateway retrieves the scope and makes `/metadata`, bulk data and frames from the retrieved files, keeping them for the requests that follow. Same behaviour, directory and per-token rule as the [DIMSE backend's cache](#dimse_client--dimse-scu-backend). `false` switches `/metadata`, bulk data and frames off for this backend (501). |
+| `retrieve_cache_max_bytes` | integer | `4294967296` | As for `[dimse_client]`. |
+| `retrieve_cache_idle_secs` | integer | `600` | As for `[dimse_client]`. |
+| `retrieve_cache_max_age_secs` | integer | `3600` | As for `[dimse_client]`. |
+
+`base_url` must not point at this gateway's own DICOMWeb listener: a local address (`localhost`, loopback, the bound address) on the listener's port with a path under its mount, or anything under `[frontend.dicomweb] public_url`, is refused at startup.
+
+### DICOMWeb frontend with a DICOMWeb backend
+
+With `frontend.mode = "dicom_web"`, a DICOMWeb backend translates between the binary and the JSON encoding (see [Concepts](02_concepts.md#dicomweb--dicomweb-encoding-translation)). Binary clients in front of a server that only speaks JSON:
+
+```toml
+[frontend]
+mode = "dicom_web"
+
+[frontend.dicomweb]
+bind_addr = "0.0.0.0:8080"
+encoding = "binary"
+
+[backend]
+mode = "dicom_web"
+
+[dicomweb]
+base_url = "https://json-only.example.org/dicomweb"
+encoding = "json"
+```
+
+A JSON viewer (OHIF) in front of a server that only speaks Part-10:
+
+```toml
+[frontend]
+mode = "dicom_web"
+
+[frontend.dicomweb]
+bind_addr = "0.0.0.0:8080"
+encoding = "json"
+cors_allowed_origins = ["http://localhost:3000"]
+
+[backend]
+mode = "dicom_web"
+
+[dicomweb]
+base_url = "https://part10-only.example.org/dicomweb"
+encoding = "binary"
+retrieve_cache_max_bytes = 8589934592
+```
 
 When the server answers a QIDO-RS or WADO-RS request with `503 Service Unavailable` or `429 Too Many Requests`, the gateway sends it again up to three times. It waits as long as `Retry-After` asks, but never more than 2 s per attempt; without that header it waits 100, 500 and 1000 ms. Other errors are reported at once. STOW-RS uploads are not retried.
 
@@ -117,6 +167,10 @@ Required when `backend.mode = "dimse"`.
 | `move_port` | integer | — | TCP port for the local C-MOVE listener; optional when encoded in `move_aet` via `RET<port>`. Bound once at startup, not per retrieve, so concurrent retrieves share it; a port already in use stops the instance starting with a clear message. Sub-operations are routed to their retrieve by Move Originator Message ID, so several retrieves can be in flight at once. |
 | `extra_sop_classes` | array of strings | `[]` | Private (vendor) storage SOP Class UIDs to propose on outbound associations to the PACS, on top of the built-in set. Also added to the classes proposed when forwarding PACS instances to a C-MOVE destination. A C-GET that is missing a class not listed here recovers the instances and learns the class on its own (see [SOP Classes Tab](08_sop_classes_tab.md)); listing a class here keeps it proposed for good. The built-in list, these classes and learned classes share the 127 places an association has beside Study Root GET. |
 | `disabled_services` | array of strings | `[]` | DIMSE services the gateway does not use toward the PACS, from `"c_echo"`, `"c_find"`, `"c_get"`, `"c_move"`, `"c_store"`. See [Switching services off](#switching-services-off). |
+| `retrieve_cache` | bool | `true` | Keep what WADO-RS `/metadata` retrieved. A PACS has no headers-only retrieve, so `/metadata` is a full C-GET — and a viewer asks for every instance's pixel data right after it. With the cache, those bulk data and frame requests, and a WADO-RS retrieve of the same scope, are served from the retrieved files instead of a second C-GET. The cache is in `retrieve-cache/` in the instance directory, readable only by the gateway's user, wiped at every start and stop. An entry is served only to requests with the same bearer token as the one that filled it: with a relayed JWT the PACS decides access per token. `false` switches `/metadata`, bulk data and frames off for this backend (501). |
+| `retrieve_cache_max_bytes` | integer | `4294967296` | Largest total size of the cached files (4 GiB); the least recently used instances are evicted beyond it. A series larger than this is retrieved again when its evicted instances are asked for. |
+| `retrieve_cache_idle_secs` | integer | `600` | Seconds after its last use a cached instance expires. |
+| `retrieve_cache_max_age_secs` | integer | `3600` | Seconds after its retrieve a cached instance expires, however often it is used — bounding how stale it can be relative to the PACS. |
 
 When the PACS turns an association away as transient — typically because it is at its association limit — the gateway retries after 10, 50, 200, 500 and 1000 ms before failing the C-FIND, C-GET, C-MOVE or C-STORE. The operation keeps its connection permit while it waits. A permanent rejection or a failed connection is reported at once, and C-ECHO is never retried.
 
@@ -270,13 +324,13 @@ These accounts are **not** the `[auth]` JWT clients. Those are AE-title-scoped c
 
 Two pages. The dashboard shows live state; the configuration form edits `config.toml`.
 
-The form writes through the same library code as `dicom-gateway-config`, so both editors normalise, warn and round-trip identically. A save is checked against the real configuration parser first and writes nothing if the result would not start, keeps the previous contents in `config.toml.bak`, and renames the new file into place rather than writing over the old one.
+The form writes through the library's configuration editing code, which the tray's certificate dialog uses too. A save is checked against the real configuration parser first and writes nothing if the result would not start, keeps the previous contents in `config.toml.bak`, and renames the new file into place rather than writing over the old one.
 
 Because the gateway watches its configuration file, a save restarts the instance — which ends every session.
 
 `[admin]` itself is not editable from the browser, and neither is `[observe]`: both are left exactly as they are by a save. Locking yourself out of the UI from inside the UI would be a poor way to find out it works.
 
-`dicom-gateway-config` does edit `[admin]`, under **Browser admin UI**: whether to serve it, the bind address, and the certificate and key. That is the right place for it, because choosing a port means choosing one no *other* instance is using — see [Assigning the ports](06_operations.md#assigning-the-ports). Accounts stay out of both editors; `dicom-gateway admin passwd` writes the hash.
+Edit `[admin]` in the file instead, with the tray's **Edit** button: whether to serve the UI, the bind address, the certificate and the key. The tray is the right place for it, because choosing a port means choosing one no *other* instance is using, and only the tray sees them all — see [Assigning the ports](06_operations.md#assigning-the-ports). The tray's **Certificate → Admin UI…** creates a self-signed certificate and key and sets both paths. Accounts are never edited by a form; `dicom-gateway admin passwd` writes the hash.
 
 A configuration that has never carried an `[admin]` table does not grow one by being saved.
 
@@ -329,7 +383,7 @@ allow_network_without_login = true
 allow_network_without_tls   = true
 ```
 
-Pages — and a password, if accounts are configured — then travel in clear, and the gateway logs a `WARN` for that too. Neither editor changes these two keys; set them in the file.
+Pages — and a password, if accounts are configured — then travel in clear, and the gateway logs a `WARN` for that too. The browser form does not change these two keys; set them in the file.
 
 A refusal disables *the listener only*. The gateway logs the reason at `ERROR` and keeps serving DICOM: a mistake in a UI setting must never take clinical traffic off the air. The same applies to a malformed `bind_addr`.
 
@@ -337,26 +391,10 @@ The admin listener is always separate from the DICOMWeb frontend — its own por
 
 ---
 
-## Config GUI
+## Editing the configuration
 
-The `dicom-gateway-config` graphical application provides a point-and-click editor for `config.toml`. It also handles JWT token generation (plaintext shown once, hash stored). Build with:
+There are three ways to change `config.toml`:
 
-```bash
-cargo build --release --bin dicom-gateway-config
-```
-
-### Gateway Configuration tab
-
-![Gateway Configuration](images/config_gateway.png)
-
-> _**[Screenshot]** — The Gateway Configuration tab shows frontend/backend mode selection, AE title, host and port fields, and backend URL._
-
-### Archive Configuration tab
-
-![Archive Configuration](images/config_archive.png)
-
-> _**[Screenshot]** — The Archive Configuration tab shows the archive directory path and allowed-callers list._
-
-> _**[Screenshot needed]** — Auth tab: list of registered clients, "Generate token" button, token hash display._
-
-> _**[Screenshot needed]** — TLS tab: certificate and key path fields, TLS version selector._
+- **A text editor.** The tray's **Edit** button opens an instance's `.toml` in the desktop's default editor. This is the only way to edit `[admin]`, `[observe]` and accounts, and the way to repair a configuration that no longer starts.
+- **The browser admin UI** of a running instance, under **Configuration**. See [Editing the configuration](06_operations.md#editing-the-configuration). JWT tokens are issued there (plaintext shown once, hash stored).
+- **The tray's Certificate menu**, which creates self-signed certificates for the frontend and admin listeners and points the configuration at them. See [Certificates from the tray](06_operations.md#certificates-from-the-tray).

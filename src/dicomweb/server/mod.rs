@@ -27,7 +27,7 @@ use std::{net::SocketAddr, sync::{Arc, atomic::{AtomicBool, Ordering}}};
 
 use anyhow::{Context, Result};
 use axum::{
-    extract::{ConnectInfo, State},
+    extract::{ConnectInfo, Extension, State},
     http::{header, StatusCode},
     middleware,
     response::{IntoResponse, Response},
@@ -188,6 +188,8 @@ pub fn build_router(
         on(DicomWebService::Stow),
         on(DicomWebService::SendRs),
     );
+    // Metadata, bulk data and frames are the JSON side of WADO-RS.
+    let wado_json = wado && state.encoding.json();
 
     let dicomweb_routes = Router::new()
         // ── Capabilities (PS3.18 §8.9) ───────────────────────────────────────
@@ -213,6 +215,29 @@ pub fn build_router(
     let dicomweb_routes = add_route(dicomweb_routes, "/studies/{study_uid}/series/{series_uid}/instances/{sop_uid}",
         [(wado, get(wado::handlers::retrieve_instance)), (true, delete(delete::handlers::delete_instance))],
         options(http::handlers::options_instance_uid));
+    // ── WADO-RS metadata, bulk data, frames (PS3.18 §10.4) ───────────────────
+    let dicomweb_routes = add_route(dicomweb_routes, "/studies/{study_uid}/metadata",
+        [(wado_json, get(wado::bulk::metadata_study))],
+        options(http::handlers::options_wado_get));
+    let dicomweb_routes = add_route(dicomweb_routes, "/studies/{study_uid}/series/{series_uid}/metadata",
+        [(wado_json, get(wado::bulk::metadata_series))],
+        options(http::handlers::options_wado_get));
+    let dicomweb_routes = add_route(dicomweb_routes,
+        "/studies/{study_uid}/series/{series_uid}/instances/{sop_uid}/metadata",
+        [(wado_json, get(wado::bulk::metadata_instance))],
+        options(http::handlers::options_wado_get));
+    let dicomweb_routes = add_route(dicomweb_routes,
+        "/studies/{study_uid}/series/{series_uid}/instances/{sop_uid}/bulkdata/{*path}",
+        [(wado_json, get(wado::bulk::bulkdata))],
+        options(http::handlers::options_wado_get));
+    let dicomweb_routes = add_route(dicomweb_routes,
+        "/studies/{study_uid}/series/{series_uid}/instances/{sop_uid}/frames/{frames}",
+        [(wado_json, get(wado::bulk::frames))],
+        options(http::handlers::options_wado_get));
+    // BulkDataURIs of a DICOMweb backend, rewritten to come through here.
+    let dicomweb_routes = add_route(dicomweb_routes, "/bulkdata-relay/{*rest}",
+        [(wado_json, get(wado::bulk::bulkdata_relay))],
+        options(http::handlers::options_wado_get));
     // ── SEND-RS (Supplement 248) ────────────────────────────────────────────
     let dicomweb_routes = add_route(dicomweb_routes, "/studies/send-requests/{tx_uid}",
         [(send, post(send::handlers::send_studies).get(send::handlers::check_send_studies))],
@@ -242,7 +267,13 @@ pub fn build_router(
     };
 
     let dicomweb_routes = dicomweb_routes
-        .layer(middleware::from_fn_with_state(Arc::clone(&state), auth::require_auth));
+        .layer(middleware::from_fn_with_state(Arc::clone(&state), auth::require_auth))
+        .layer(Extension(wado::bulk::MountPath(mount_path.clone())));
+    // Outside the auth layer: a browser's preflight carries no credential.
+    let dicomweb_routes = match cors_layer(&state.cors_allowed_origins) {
+        Some(cors) => dicomweb_routes.layer(cors),
+        None => dicomweb_routes,
+    };
 
     let mut router = Router::new()
         .route("/health", get(http::handlers::get_health))
@@ -284,6 +315,44 @@ pub fn build_router(
     router
         .layer(TraceLayer::new_for_http())
         .with_state(state)
+}
+
+/// CORS for the listed origins only; `None` (no headers at all) without any.
+/// An origin that is not a valid header value is logged and left out.
+fn cors_layer(origins: &[String]) -> Option<tower_http::cors::CorsLayer> {
+    use axum::http::{HeaderName, HeaderValue, Method};
+    use tower_http::cors::{AllowOrigin, CorsLayer};
+    let origins: Vec<HeaderValue> = origins
+        .iter()
+        .map(|o| o.trim().trim_end_matches('/'))
+        .filter(|o| !o.is_empty())
+        .filter_map(|o| match HeaderValue::from_str(o) {
+            Ok(value) if o != "*" => Some(value),
+            _ => {
+                warn!(origin = %o, "Ignoring cors_allowed_origins entry: not an origin");
+                None
+            }
+        })
+        .collect();
+    if origins.is_empty() {
+        return None;
+    }
+    info!(origins = origins.len(), "DICOMweb CORS enabled");
+    Some(
+        CorsLayer::new()
+            .allow_origin(AllowOrigin::list(origins))
+            .allow_methods([Method::GET, Method::POST, Method::DELETE, Method::OPTIONS])
+            .allow_headers([header::AUTHORIZATION, header::ACCEPT, header::CONTENT_TYPE])
+            .expose_headers([
+                header::CONTENT_TYPE,
+                header::CONTENT_LENGTH,
+                header::CONTENT_LOCATION,
+                header::LOCATION,
+                header::RETRY_AFTER,
+                HeaderName::from_static("warning"),
+            ])
+            .max_age(std::time::Duration::from_secs(600)),
+    )
 }
 
 /// Register `path` with the handlers of its enabled services, plus OPTIONS.
@@ -352,6 +421,9 @@ pub async fn run(
         ServerTls::Disabled => None,
     };
 
+    let scheme = wado::bulk::ListenerScheme(if tls.is_some() { "https" } else { "http" });
+    let router = router.layer(Extension(scheme));
+
     if let Some((tls_cfg, client_auth)) = tls {
         let tls = RustlsConfig::from_config(tls_cfg);
         info!(addr = %addr, client_auth = client_auth.as_str(), "DICOMWeb server listening (HTTPS)");
@@ -407,4 +479,6 @@ pub async fn run(
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod json_tests;
 

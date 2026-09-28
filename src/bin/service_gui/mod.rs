@@ -27,6 +27,7 @@
 
 mod app;
 mod autostart;
+mod cert;
 mod discovery;
 mod elevate;
 #[cfg(target_os = "linux")]

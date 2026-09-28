@@ -303,6 +303,7 @@ pub(super) fn build_router(state: AdminState) -> Router {
         .route("/logout", post(logout))
         .route("/config", get(super::config_routes::get_config).post(super::config_routes::post_config))
         .route("/api/probe/{kind}", post(super::config_routes::post_probe))
+        .route("/api/probe/{kind}/trust", post(super::config_routes::post_trust))
         .route("/api/paths", get(super::config_routes::get_paths))
         .route("/assets/app.js", get(app_js))
         .route("/assets/config.js", get(config_js))

@@ -149,6 +149,67 @@ impl DimseService {
     }
 }
 
+/// Which instance encodings the DICOMweb frontend serves and accepts
+/// (`[frontend.dicomweb] encoding`). QIDO-RS is JSON whatever this says.
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FrontendEncoding {
+    /// Part-10 and DICOM JSON alike.
+    #[default]
+    Both,
+    /// Part-10 only: WADO-RS instance retrieve and binary STOW-RS. Metadata,
+    /// bulk data and frames are not offered, and a JSON STOW-RS is refused.
+    Binary,
+    /// DICOM JSON only: metadata, bulk data, frames and JSON STOW-RS. A
+    /// WADO-RS instance retrieve is answered 406, a binary STOW-RS 415.
+    Json,
+}
+
+impl FrontendEncoding {
+    pub const ALL: [FrontendEncoding; 3] = [Self::Both, Self::Binary, Self::Json];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Both => "both",
+            Self::Binary => "binary",
+            Self::Json => "json",
+        }
+    }
+
+    pub fn binary(self) -> bool {
+        self != Self::Json
+    }
+
+    pub fn json(self) -> bool {
+        self != Self::Binary
+    }
+}
+
+/// How the gateway exchanges instances with a DICOMweb backend
+/// (`[dicomweb] encoding`).
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BackendEncoding {
+    /// WADO-RS and STOW-RS with Part-10 parts, byte for byte.
+    #[default]
+    Binary,
+    /// WADO-RS metadata plus bulk data, and JSON STOW-RS. Each instance is
+    /// converted between DICOM JSON and Part-10 on the way, which is not
+    /// byte-identical: DS/IS formatting and the character set change.
+    Json,
+}
+
+impl BackendEncoding {
+    pub const ALL: [BackendEncoding; 2] = [Self::Binary, Self::Json];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Binary => "binary",
+            Self::Json => "json",
+        }
+    }
+}
+
 /// A DICOMweb service, as named in `disabled_services` of `[frontend.dicomweb]`
 /// and `[dicomweb]`. SEND-RS is a frontend service only.
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
@@ -291,6 +352,21 @@ pub struct DicomWebFrontendConfig {
     /// document leave them out.
     #[serde(default)]
     pub disabled_services: Vec<DicomWebService>,
+    /// The URL clients reach this DICOMweb service at, mount path included
+    /// (e.g. `https://pacs.example.org/dicomweb`). `BulkDataURI`s in WADO-RS
+    /// `/metadata` are built on it. Needed behind a reverse proxy; without it
+    /// they are built from the listener's scheme and the request's `Host`.
+    #[serde(default)]
+    pub public_url: Option<String>,
+    /// Origins allowed to call the DICOMweb routes from a browser (CORS),
+    /// e.g. `["http://localhost:3000"]` for an OHIF viewer on its own port.
+    /// Only listed origins are answered; there is no wildcard. Empty (the
+    /// default) sends no CORS headers at all.
+    #[serde(default)]
+    pub cors_allowed_origins: Vec<String>,
+    /// `"both"` (the default), `"binary"` or `"json"`: see [`FrontendEncoding`].
+    #[serde(default)]
+    pub encoding: FrontendEncoding,
 }
 
 impl DicomWebFrontendConfig {
@@ -606,6 +682,13 @@ pub struct DicomWebConfig {
     /// without it. SEND-RS is not a backend service.
     #[serde(default)]
     pub disabled_services: Vec<DicomWebService>,
+    /// `"binary"` (the default) or `"json"`: see [`BackendEncoding`].
+    #[serde(default)]
+    pub encoding: BackendEncoding,
+    /// `retrieve_cache*`: see [`RetrieveCacheConfig`]. Used only behind the
+    /// DICOMweb frontend offering JSON, with `encoding = "binary"`.
+    #[serde(flatten)]
+    pub cache: RetrieveCacheConfig,
 }
 
 fn default_max_parallel_connections() -> usize {
@@ -820,6 +903,53 @@ pub struct DimseClientConfig {
     /// disabled it uses the other of C-GET and C-MOVE.
     #[serde(default)]
     pub disabled_services: Vec<DimseService>,
+    /// `retrieve_cache*`: see [`RetrieveCacheConfig`].
+    #[serde(flatten)]
+    pub cache: RetrieveCacheConfig,
+}
+
+/// The WADO-RS retrieve cache of a backend that has no `/metadata` of its own
+/// (`retrieve_cache*`, flattened into `[dimse_client]` and `[dicomweb]`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct RetrieveCacheConfig {
+    /// Keep what WADO-RS `/metadata` retrieved, so the bulk data and frame
+    /// requests a viewer sends next are served without a second retrieve. The
+    /// cache lives in `{instance_dir}/retrieve-cache/`, is wiped at every
+    /// start and stop, and serves an entry only to the token that filled it.
+    /// Without it `/metadata`, bulk data and frames are not offered through a
+    /// DIMSE backend, nor through a DICOMweb backend with `encoding =
+    /// "binary"`. Default: true.
+    #[serde(default = "default_true")]
+    pub retrieve_cache: bool,
+    /// Largest total size of the cached files; the least recently used are
+    /// evicted beyond it. Default: 4 GiB.
+    #[serde(default = "default_retrieve_cache_max_bytes")]
+    pub retrieve_cache_max_bytes: u64,
+    /// Seconds after its last use a cached instance expires. Default: 600.
+    #[serde(default = "default_retrieve_cache_idle_secs")]
+    pub retrieve_cache_idle_secs: u64,
+    /// Seconds after its retrieve a cached instance expires whatever its use,
+    /// bounding how stale it can be relative to the server. Default: 3600.
+    #[serde(default = "default_retrieve_cache_max_age_secs")]
+    pub retrieve_cache_max_age_secs: u64,
+}
+
+impl Default for RetrieveCacheConfig {
+    fn default() -> Self {
+        Self {
+            retrieve_cache: true,
+            retrieve_cache_max_bytes: default_retrieve_cache_max_bytes(),
+            retrieve_cache_idle_secs: default_retrieve_cache_idle_secs(),
+            retrieve_cache_max_age_secs: default_retrieve_cache_max_age_secs(),
+        }
+    }
+}
+
+impl RetrieveCacheConfig {
+    /// No cache, for tests that build a backend config by hand.
+    pub fn off() -> Self {
+        Self { retrieve_cache: false, ..Self::default() }
+    }
 }
 
 impl DimseClientConfig {
@@ -1236,9 +1366,9 @@ pub struct PerfOperation {
 
 /// Every recordable operation kind, in the order the Performance tab lists them.
 ///
-/// Here rather than beside the gateway's own `OpKind`, because the desktop
-/// configuration editor offers the same list and does not link the gateway.
-/// A test in the gateway pins the two to each other.
+/// Plain data beside the configuration that names it, apart from the gateway's
+/// own `OpKind`, so the config editor's form can list it without the
+/// measurement code. A test in the gateway pins the two to each other.
 pub const PERF_OPERATIONS: &[PerfOperation] = &[
     PerfOperation { id: "c_echo", label: "C-ECHO" },
     PerfOperation { id: "c_find", label: "C-FIND" },
@@ -1251,6 +1381,9 @@ pub const PERF_OPERATIONS: &[PerfOperation] = &[
     PerfOperation { id: "wado_study", label: "WADO-RS study" },
     PerfOperation { id: "wado_series", label: "WADO-RS series" },
     PerfOperation { id: "wado_instance", label: "WADO-RS instance" },
+    PerfOperation { id: "wado_metadata", label: "WADO-RS metadata" },
+    PerfOperation { id: "wado_bulkdata", label: "WADO-RS bulk data" },
+    PerfOperation { id: "wado_frames", label: "WADO-RS frames" },
     PerfOperation { id: "stow", label: "STOW-RS" },
     PerfOperation { id: "delete", label: "DELETE" },
     PerfOperation { id: "send_rs", label: "SEND-RS" },
@@ -1280,6 +1413,9 @@ impl Default for PerformanceConfig {
 // ── Defaults ──────────────────────────────────────────────────────────────────
 
 fn default_perf_exclude() -> Vec<String> { vec!["changes".to_string()] }
+fn default_retrieve_cache_max_bytes() -> u64 { 4 << 30 }
+fn default_retrieve_cache_idle_secs() -> u64 { 600 }
+fn default_retrieve_cache_max_age_secs() -> u64 { 3600 }
 fn default_ae_title() -> String { "DICOM-GATEWAY".to_string() }
 fn default_host() -> String { "0.0.0.0".to_string() }
 fn default_port() -> u16 { 11112 }
@@ -1578,6 +1714,46 @@ fn listeners(config: &Config) -> Vec<Listener> {
     listeners
 }
 
+/// Refuse a DICOMweb backend `base_url` that is this gateway's own DICOMweb
+/// listener: every request would come back to it until a pool ran dry.
+///
+/// Caught are the URL clients are given (`public_url`) and a local address —
+/// loopback, `localhost`, the unspecified or the bound address — on the
+/// listener's port with a path under its mount. Another port on the same host
+/// is another server.
+fn check_not_self(frontend: &DicomWebFrontendConfig, base_url: &str) -> Result<()> {
+    let refuse = |why: &str| {
+        Err(anyhow!(
+            "[dicomweb] base_url {base_url:?} {why}: the gateway would send every \
+             request back to itself. Point it at another DICOMweb server"
+        ))
+    };
+    let lower = |u: &str| u.trim().trim_end_matches('/').to_ascii_lowercase();
+    if let Some(public) = frontend.public_url.as_deref().map(lower).filter(|p| !p.is_empty()) {
+        let base = lower(base_url);
+        if base == public || base.starts_with(&format!("{public}/")) {
+            return refuse("is under [frontend.dicomweb] public_url");
+        }
+    }
+    let (Ok(url), Ok(bound)) = (reqwest::Url::parse(base_url.trim()), frontend.socket_addr()) else {
+        return Ok(());
+    };
+    if url.port_or_known_default() != Some(bound.port()) {
+        return Ok(());
+    }
+    let host = url.host_str().unwrap_or_default();
+    let local = host.eq_ignore_ascii_case("localhost")
+        || host.trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified() || ip == bound.ip());
+    let mount = format!("/{}", frontend.path.trim().trim_matches('/'));
+    let path = url.path().trim_end_matches('/');
+    let under_mount = mount == "/" || path == mount || path.starts_with(&format!("{mount}/"));
+    if local && under_mount {
+        return refuse("is this gateway's own DICOMweb listener");
+    }
+    Ok(())
+}
+
 pub fn validate(config: &Config) -> Result<()> {
     let extra_lists = std::iter::once(("frontend.scp", &config.frontend.scp.extra_sop_classes))
         .chain(config.dimse_client.as_ref().map(|dc| ("dimse_client", &dc.extra_sop_classes)));
@@ -1623,17 +1799,13 @@ pub fn validate(config: &Config) -> Result<()> {
                     "frontend.mode = \"dicom_web\" requires a [frontend.dicomweb] section"
                 ));
             }
-            if config.backend.mode == BackendMode::Archive {
-                if config.archive.is_none() {
-                    return Err(anyhow!(
-                    "backend.mode = \"archive\" requires an [archive] section"
-                    ));
-                }
-            }
-            else if config.dimse_client.is_none() {
-                return Err(anyhow!(
-                    "frontend.mode = \"dicom_web\" requires a [dimse_client] section"
-                ));
+            // Each backend's own section is checked below; a DICOMweb backend
+            // is allowed for encoding translation (plan 30), but not one that
+            // is this very listener.
+            if config.backend.mode == BackendMode::DicomWeb
+                && let (Some(frontend), Some(backend)) = (&config.frontend.dicomweb, &config.dicomweb)
+            {
+                check_not_self(frontend, &backend.base_url)?;
             }
         }
         FrontendMode::Dimse => {
@@ -2969,6 +3141,96 @@ acquire_timeout_secs = 45
         assert!(validate(&cfg).is_err());
     }
 
+    // ── DICOMweb → DICOMweb (plan 30) ─────────────────────────────────────────
+
+    fn relay_config(base_url: &str, frontend: &str) -> Config {
+        parse(&format!(
+            r#"
+            [frontend]
+            mode = "dicom_web"
+            [frontend.dicomweb]
+            {frontend}
+            [backend]
+            mode = "dicom_web"
+            [dicomweb]
+            base_url = "{base_url}"
+            "#
+        ))
+    }
+
+    #[test]
+    fn a_dicomweb_frontend_takes_a_dicomweb_backend_without_dimse_client() {
+        let cfg = relay_config("https://pacs.example.org/dicomweb", "");
+        validate(&cfg).unwrap();
+        let mut no_section = cfg.clone();
+        no_section.dicomweb = None;
+        let err = validate(&no_section).unwrap_err().to_string();
+        assert!(err.contains("[dicomweb]"), "{err}");
+    }
+
+    #[test]
+    fn a_dicomweb_backend_pointing_at_its_own_listener_is_refused() {
+        for url in [
+            "http://127.0.0.1:8080/dicomweb",
+            "http://localhost:8080/dicomweb/",
+            "http://[::1]:8080/dicomweb/studies",
+            "http://0.0.0.0:8080/dicomweb",
+        ] {
+            let err = validate(&relay_config(url, "")).unwrap_err().to_string();
+            assert!(err.contains("own DICOMweb listener"), "{url}: {err}");
+        }
+        let bound = relay_config("http://10.1.2.3:9000/dicomweb", r#"bind_addr = "10.1.2.3:9000""#);
+        assert!(validate(&bound).is_err(), "the bound address is local too");
+        let public = relay_config(
+            "https://Gateway.example.org/dicomweb/",
+            r#"public_url = "https://gateway.example.org/dicomweb""#,
+        );
+        let err = validate(&public).unwrap_err().to_string();
+        assert!(err.contains("public_url"), "{err}");
+    }
+
+    #[test]
+    fn another_port_or_path_on_the_same_host_is_another_server() {
+        for url in [
+            "http://127.0.0.1:8081/dicomweb",
+            "http://localhost:8042/dicom-web",
+            "http://localhost:8080/other",
+            "http://localhost/dicomweb",
+            "https://pacs.example.org:8080/dicomweb",
+        ] {
+            validate(&relay_config(url, "")).unwrap_or_else(|e| panic!("{url}: {e}"));
+        }
+        let public = relay_config(
+            "https://pacs.example.org/dicomweb",
+            r#"public_url = "https://gateway.example.org/dicomweb""#,
+        );
+        validate(&public).unwrap();
+    }
+
+    #[test]
+    fn retrieve_cache_keys_are_shared_by_both_backends() {
+        let cfg = parse(
+            r#"
+            [dimse_client]
+            host = "pacs"
+            port = 104
+            calling_ae_title = "GW"
+            called_ae_title = "PACS"
+            retrieve_cache_max_bytes = 1000
+            [dicomweb]
+            base_url = "http://pacs"
+            retrieve_cache = false
+            retrieve_cache_idle_secs = 5
+            "#,
+        );
+        let dimse = &cfg.dimse_client.unwrap().cache;
+        assert!(dimse.retrieve_cache);
+        assert_eq!((dimse.retrieve_cache_max_bytes, dimse.retrieve_cache_idle_secs), (1000, 600));
+        let dicomweb = &cfg.dicomweb.unwrap().cache;
+        assert!(!dicomweb.retrieve_cache);
+        assert_eq!((dicomweb.retrieve_cache_idle_secs, dicomweb.retrieve_cache_max_age_secs), (5, 3600));
+    }
+
     // ── Invalid TOML ──────────────────────────────────────────────────────────
 
     #[test]
@@ -2999,6 +3261,8 @@ mode = "foobar""#).is_err());
             max_parallel_connections: 20,
             acquire_timeout_secs: 300,
             disabled_services: Vec::new(),
+            encoding: Default::default(),
+            cache: crate::config::RetrieveCacheConfig::off(),
         };
         assert!(cfg.use_tls_enabled());
     }
@@ -3017,6 +3281,8 @@ mode = "foobar""#).is_err());
             max_parallel_connections: 20,
             acquire_timeout_secs: 300,
             disabled_services: Vec::new(),
+            encoding: Default::default(),
+            cache: crate::config::RetrieveCacheConfig::off(),
         };
         assert!(!cfg.use_tls_enabled());
     }
@@ -3035,6 +3301,8 @@ mode = "foobar""#).is_err());
             max_parallel_connections: 20,
             acquire_timeout_secs: 300,
             disabled_services: Vec::new(),
+            encoding: Default::default(),
+            cache: crate::config::RetrieveCacheConfig::off(),
         };
         assert!(cfg.use_tls_enabled());
     }

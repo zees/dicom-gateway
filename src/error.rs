@@ -73,6 +73,15 @@ pub enum GatewayError {
     #[error("Service disabled: {0}")]
     ServiceDisabled(String),
 
+    /// What was asked for does not exist: an instance, a bulk data element,
+    /// a frame.
+    #[error("Not found: {0}")]
+    NotFound(String),
+
+    /// The data exists but not in a form the request's `Accept` admits.
+    #[error("Not acceptable: {0}")]
+    NotAcceptable(String),
+
     /// The PACS completed a retrieve but failed this many of its
     /// sub-operations: instances the requester will not receive.
     #[error("the PACS failed {0} sub-operation(s) of the retrieve")]
@@ -92,6 +101,8 @@ impl GatewayError {
                 Some(GatewayError::BackendBusy(m)) => return GatewayError::BackendBusy(m.clone()),
                 Some(GatewayError::BackendTimeout(m)) => return GatewayError::BackendTimeout(m.clone()),
                 Some(GatewayError::ServiceDisabled(m)) => return GatewayError::ServiceDisabled(m.clone()),
+                Some(GatewayError::NotFound(m)) => return GatewayError::NotFound(m.clone()),
+                Some(GatewayError::NotAcceptable(m)) => return GatewayError::NotAcceptable(m.clone()),
                 _ => {}
             }
         }
@@ -123,6 +134,8 @@ impl IntoResponse for GatewayError {
             GatewayError::ServiceDisabled(_) => StatusCode::NOT_IMPLEMENTED,
             GatewayError::Backend(_) => StatusCode::BAD_GATEWAY,
             GatewayError::DicomParse(_) => StatusCode::BAD_REQUEST,
+            GatewayError::NotFound(_) => StatusCode::NOT_FOUND,
+            GatewayError::NotAcceptable(_) => StatusCode::NOT_ACCEPTABLE,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };
         if matches!(self, GatewayError::BackendBusy(_)) {

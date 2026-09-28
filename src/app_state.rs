@@ -20,7 +20,7 @@ use tokio::sync::RwLock;
 
 use crate::{
     backend::{Backend, SendResult, SendStatus},
-    config::{AuthConfig, DicomWebService},
+    config::{AuthConfig, DicomWebService, FrontendEncoding},
     tui::GatewayState,
 };
 
@@ -66,6 +66,14 @@ pub struct AppState {
     /// `disabled_services`).
     /// Handlers clone the `Arc`, not the JSON.
     pub capabilities: Arc<serde_json::Value>,
+    /// `[frontend.dicomweb] public_url`: the base of the `BulkDataURI`s
+    /// `/metadata` sends. `None` builds them from the request.
+    pub public_url: Option<String>,
+    /// `[frontend.dicomweb] cors_allowed_origins`; empty sends no CORS headers.
+    pub cors_allowed_origins: Vec<String>,
+    /// `[frontend.dicomweb] encoding`: which of Part-10 and DICOM JSON the
+    /// frontend serves and accepts.
+    pub encoding: FrontendEncoding,
 }
 
 impl AppState {
@@ -75,6 +83,7 @@ impl AppState {
         auth: Option<AuthConfig>,
         send_request_ttl_secs: u64,
     ) -> Self {
+        let serves_metadata = backend.serves_metadata();
         Self {
             backend: Arc::new(backend),
             gateway,
@@ -86,7 +95,12 @@ impl AppState {
             allow_delete: false,
             changes_enabled: false,
             disabled_services: Vec::new(),
-            capabilities: Arc::new(crate::dicomweb::server::http::handlers::build_capabilities(false, &[])),
+            capabilities: Arc::new(crate::dicomweb::server::http::handlers::build_capabilities(
+                false, &[], FrontendEncoding::default(), serves_metadata,
+            )),
+            public_url: None,
+            cors_allowed_origins: Vec::new(),
+            encoding: FrontendEncoding::default(),
         }
     }
 
@@ -101,6 +115,23 @@ impl AppState {
 
     pub fn with_fhir_endpoint(mut self, url: Option<String>) -> Self {
         self.fhir_dicomweb_endpoint = url;
+        self
+    }
+
+    pub fn with_public_url(mut self, url: Option<String>) -> Self {
+        self.public_url = url.map(|u| u.trim().trim_end_matches('/').to_string()).filter(|u| !u.is_empty());
+        self
+    }
+
+    pub fn with_cors_allowed_origins(mut self, origins: Vec<String>) -> Self {
+        self.cors_allowed_origins = origins;
+        self
+    }
+
+    /// Serve and accept only `encoding`; the capabilities document follows.
+    pub fn with_encoding(mut self, encoding: FrontendEncoding) -> Self {
+        self.encoding = encoding;
+        self.rebuild_capabilities();
         self
     }
 
@@ -130,6 +161,8 @@ impl AppState {
         self.capabilities = Arc::new(crate::dicomweb::server::http::handlers::build_capabilities(
             self.changes_enabled,
             &self.disabled_services,
+            self.encoding,
+            self.backend.serves_metadata(),
         ));
     }
 

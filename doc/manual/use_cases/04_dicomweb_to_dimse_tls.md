@@ -64,19 +64,18 @@ level = "info"
 
 ---
 
-## Config GUI setup
+## Admin UI setup
 
-> _**[Screenshot needed]** — Config GUI TLS tab: cert and key paths set, both frontend TLS toggles on, DICOMWeb bind address set to 8443._
+> _**[Screenshot needed]** — Admin UI Configuration, Frontend → TLS: certificate and key set, TLS for DICOMWeb ticked._
 
-> _**[Screenshot needed]** — Config GUI DIMSE client section: tls_server_name field filled with PACS hostname._
+> _**[Screenshot needed]** — Admin UI Configuration, Backend → DIMSE Backend: Use TLS ticked, server name filled with the PACS hostname, and the certificate offered by a failed Test connection._
 
-1. Open `dicom-gateway-config`.
-2. Set **Frontend mode** to `DICOMWeb` and enter bind address `0.0.0.0:8443`.
-3. Set **Backend mode** to `DIMSE` and enter PACS host, port `2762`, AE titles.
-4. Navigate to the **TLS** tab.
-5. Enter the gateway certificate and key paths (for the frontend HTTPS).
-6. Enter the PACS TLS server name (SNI) in the DIMSE client section. Optionally add a custom CA cert for the PACS.
-7. Save and restart the gateway.
+1. Enable the browser admin UI as in [Getting started](../01_getting_started.md#editing-the-configuration-in-the-browser), start the instance and open **Configuration** (the tray's **Web UI** button).
+2. Under **Frontend → Mode**, set **Mode** to `dicom_web`; under **Frontend → DICOMWeb Frontend**, set **Bind address** to `0.0.0.0:8443`.
+3. Under **Backend → Mode**, set **Mode** to `dimse`; under **Backend → DIMSE Backend**, enter the PACS **Host**, **Port** `2762` and AE titles.
+4. Under **Frontend → TLS**, enter the gateway **Certificate** and **Private key** for the frontend HTTPS and tick **TLS for DICOMWeb** (or create a test pair with the tray's **Certificate → Frontend listeners…**).
+5. Under **Backend → DIMSE Backend**, tick **Use TLS** and enter the PACS TLS **Server name** (SNI). For a PACS with a private CA, set **CA certificate**, or run **Test connection** and use **Trust & retry** on the certificate it shows.
+6. Click **Save**. The instance restarts with the new configuration.
 
 ---
 

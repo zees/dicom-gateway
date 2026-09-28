@@ -263,6 +263,21 @@ impl PoolLease {
         Ok(PoolPermit { lease: Arc::clone(self), _permit: permit })
     }
 
+    /// Take one permit if one is free right now, within this lease's share;
+    /// `None` rather than waiting.
+    pub fn try_acquire(self: &Arc<Self>) -> Option<PoolPermit> {
+        if !self.try_reserve_slot() {
+            return None;
+        }
+        match Arc::clone(&self.pool.sem).try_acquire_owned() {
+            Ok(permit) => Some(PoolPermit { lease: Arc::clone(self), _permit: permit }),
+            Err(_) => {
+                self.release_slot();
+                None
+            }
+        }
+    }
+
     /// Claim a slot inside this lease's share, if one is free.
     fn try_reserve_slot(&self) -> bool {
         let share = self.pool.share();
@@ -437,6 +452,25 @@ mod pool_tests {
 
     fn pool(total: usize) -> Arc<FairPool> {
         FairPool::new(total, Some(Duration::from_millis(200)))
+    }
+
+    #[tokio::test]
+    async fn try_acquire_takes_a_free_permit_and_never_waits() {
+        let pool = pool(2);
+        let lease = pool.lease();
+        let first = lease.try_acquire().expect("the pool is free");
+        let second = lease.try_acquire().expect("one left");
+        assert!(lease.try_acquire().is_none(), "the pool is full");
+        assert_eq!(lease.held(), 2, "a refused try leaves no slot reserved");
+        drop(first);
+        assert!(lease.try_acquire().is_some());
+        drop(second);
+
+        // Within the lease's share only: a second operation halves it.
+        let other = pool.lease();
+        let _mine = lease.try_acquire().unwrap();
+        assert!(lease.try_acquire().is_none(), "over its share of one");
+        assert!(other.try_acquire().is_some());
     }
 
     #[tokio::test]

@@ -9,10 +9,6 @@ name = "dicom-gateway"
 path = "src/main.rs"
 
 [[bin]]
-name = "dicom-gateway-config"
-path = "src/bin/config_gui/mod.rs"
-
-[[bin]]
 name = "dicom-gateway-tray"
 path = "src/bin/service_gui/mod.rs"
 
@@ -45,7 +41,9 @@ tokio = { version = "1", features = ["full"] }
 
 # Serialization / config
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# float_roundtrip: DICOM JSON carries FD/FL values as JSON numbers, and the
+# default parser can land one ULP off, which a JSON STOW-RS would store.
+serde_json = { version = "1", features = ["float_roundtrip"] }
 toml = "1"
 # Parse FHIR If-None-Exist / search query strings (already in-tree via reqwest)
 form_urlencoded = "1"
@@ -96,20 +94,15 @@ uuid = { version = "1", features = ["v4"] }
 ratatui = "0.30"
 crossterm = { version = "0.29", features = ["event-stream"] }
 
-# Config editing — shared by the desktop editor and the browser one, so these
-# live in the library rather than behind a GUI binary. `toml_edit` round-trips a
-# configuration without losing its comments, `rcgen` issues self-signed frontend
-# certificates, `time` dates them.
+# Config editing — used by the browser editor and the tray, so these live in the
+# library. `toml_edit` round-trips a configuration without losing its comments,
+# `rcgen` issues self-signed certificates, `time` dates them.
 toml_edit = "0.25"
 rcgen = "0.14"
 time = "0.3"
 
-# Config GUI (dicom-gateway-config binary)
-eframe = { version = "0.35", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
-egui = "0.35"
-rfd = "0.17"
-
 # Tray application (dicom-gateway-tray binary)
+eframe = { version = "0.35", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
 # Opens log files / folders in the desktop's default handler.
 opener = "0.8"
 http-body = "1"

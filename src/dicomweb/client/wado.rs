@@ -28,10 +28,18 @@ use memchr::memmem;
 use tokio::sync::mpsc;
 use tracing::info;
 
-use crate::backend::InstanceData;
+use crate::backend::{InstanceData, InstanceId, InstanceUids};
 use crate::config::DicomWebConfig;
+use crate::dicomweb::json::TagPath;
+use crate::error::GatewayError;
 use crate::dicomweb::part10::parse_part;
 use crate::perf::{self, BackendRequest, RequestKind};
+
+/// Instances of a JSON retrieve fetched and converted at once.
+const JSON_INSTANCES_IN_FLIGHT: usize = 4;
+
+/// Bulk data and frames exactly as the server holds them.
+const ACCEPT_AS_STORED: &str = "multipart/related; type=\"application/octet-stream\"; transfer-syntax=*";
 
 /// Async WADO-RS client.
 #[derive(Clone)]
@@ -110,6 +118,196 @@ impl WadoClient {
         match first {
             Some(part) => parse_part(part?),
             None => Err(anyhow!("WADO-RS returned no data for instance {sop_uid}")),
+        }
+    }
+
+    /// Scheme, authority and path of the backend, without a trailing slash.
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    /// The backend's WADO-RS `/metadata` of a scope: one JSON object per
+    /// instance, as it answered them.
+    pub async fn metadata(&self, id: &InstanceId, token: Option<&str>) -> Result<Vec<serde_json::Value>> {
+        let url = match id {
+            InstanceId::Study { study_uid } => format!("{}/studies/{study_uid}/metadata", self.base_url),
+            InstanceId::Series { study_uid, series_uid } => {
+                format!("{}/studies/{study_uid}/series/{series_uid}/metadata", self.base_url)
+            }
+            InstanceId::Instance { study_uid, series_uid, sop_uid } => {
+                format!("{}/metadata", self.instance_url(study_uid, series_uid, sop_uid))
+            }
+        };
+        let mut request = BackendRequest::current(RequestKind::Wado);
+        let resp = self.get(&url, Some("application/dicom+json"), token, &mut request).await?;
+        if resp.status() == reqwest::StatusCode::NO_CONTENT {
+            request.complete();
+            return Ok(Vec::new());
+        }
+        let body = request.download(resp.bytes()).await.map_err(|e| {
+            request.failed(super::describe(&e));
+            anyhow!("WADO-RS metadata body failed: {}", e.without_url())
+        })?;
+        request.received(body.len());
+        request.complete();
+        let items: Vec<serde_json::Value> = request
+            .decode(|| serde_json::from_slice(&body))
+            .map_err(|e| anyhow!("WADO-RS metadata is not a JSON array: {e}"))?;
+        Ok(items)
+    }
+
+    /// Retrieve a scope as DICOM JSON — its `/metadata`, then every bulk data
+    /// value it names — each instance converted to Part-10 as its bulk data
+    /// is in (`[dicomweb] encoding = "json"`). Several instances are fetched
+    /// at once, and handed on in the order of the metadata.
+    pub async fn retrieve_json(&self, id: &InstanceId, token: Option<&str>) -> Result<mpsc::Receiver<Result<InstanceData>>> {
+        let items = self.metadata(id, token).await?;
+        let (tx, rx) = mpsc::channel(JSON_INSTANCES_IN_FLIGHT);
+        let this = self.clone();
+        let token = token.map(String::from);
+        tokio::spawn(perf::carry(async move {
+            let conversions = futures_util::stream::iter(items)
+                .map(|item| {
+                    let (this, token) = (this.clone(), token.clone());
+                    async move { this.instance_from_json(item, token.as_deref()).await }
+                })
+                .buffered(JSON_INSTANCES_IN_FLIGHT);
+            let mut conversions = std::pin::pin!(conversions);
+            while let Some(result) = conversions.next().await {
+                perf::handoff();
+                if tx.send(result).await.is_err() {
+                    return;
+                }
+            }
+            perf::handoff();
+        }));
+        Ok(rx)
+    }
+
+    /// One instance of a JSON retrieve: its bulk data fetched, then the
+    /// whole converted to Part-10.
+    async fn instance_from_json(&self, value: serde_json::Value, token: Option<&str>) -> Result<InstanceData> {
+        use crate::dicomweb::json::{bulk_refs, from_json, BulkPart};
+        let mut parts: std::collections::HashMap<String, BulkPart> = std::collections::HashMap::new();
+        for r in bulk_refs(&value) {
+            if let std::collections::hash_map::Entry::Vacant(slot) = parts.entry(r.uri) {
+                let part = self.fetch_bulk(slot.key(), token).await?;
+                slot.insert(part);
+            }
+        }
+        tokio::task::spawn_blocking(move || from_json(value, |uri| parts.get(uri).cloned())?.into_instance())
+            .await
+            .map_err(|e| anyhow!("JSON conversion task failed: {e}"))?
+    }
+
+    /// A bulk data value the backend named, as stored. The token goes only to
+    /// the backend's own origin, never to a storage host elsewhere.
+    async fn fetch_bulk(&self, uri: &str, token: Option<&str>) -> Result<crate::dicomweb::json::BulkPart> {
+        let base = reqwest::Url::parse(&format!("{}/", self.base_url))
+            .map_err(|e| anyhow!("backend base_url is not a URL: {e}"))?;
+        let url = base.join(uri).map_err(|e| anyhow!("BulkDataURI {uri:?} is not a URL: {e}"))?;
+        let token = token.filter(|_| url.origin() == base.origin());
+        let mut request = BackendRequest::current(RequestKind::Wado);
+        let resp = self.get(url.as_str(), Some(ACCEPT_AS_STORED), token, &mut request).await?;
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("application/octet-stream")
+            .to_string();
+        let body = request.download(resp.bytes()).await.map_err(|e| {
+            request.failed(super::describe(&e));
+            anyhow!("WADO-RS bulk data body failed: {}", e.without_url())
+        })?;
+        request.received(body.len());
+        request.complete();
+        let parts = crate::dicomweb::media::split_multipart(&content_type, body)
+            .map_err(|e| anyhow!("WADO-RS bulk data {uri}: {e}"))?;
+        let first = parts.first().and_then(|(t, _)| t.clone());
+        Ok(crate::dicomweb::json::BulkPart {
+            media_type: first.as_ref().map_or("application/octet-stream".to_string(), |t| t.media_type.clone()),
+            transfer_syntax: first.and_then(|t| t.transfer_syntax),
+            parts: parts.into_iter().map(|(_, data)| data).collect(),
+        })
+    }
+
+    /// One bulk data element, relayed with the client's `Accept`.
+    pub async fn bulkdata(
+        &self,
+        id: &InstanceUids,
+        path: &TagPath,
+        accept: Option<&str>,
+        token: Option<&str>,
+    ) -> Result<reqwest::Response> {
+        let url = format!("{}/bulkdata/{path}", self.instance_url(&id.study_uid, &id.series_uid, &id.sop_uid));
+        self.relay_get(&url, accept, token).await
+    }
+
+    /// Frames of an instance, relayed with the client's `Accept`.
+    pub async fn frames(
+        &self,
+        id: &InstanceUids,
+        frames: &[u32],
+        accept: Option<&str>,
+        token: Option<&str>,
+    ) -> Result<reqwest::Response> {
+        let list: Vec<String> = frames.iter().map(u32::to_string).collect();
+        let url = format!(
+            "{}/frames/{}",
+            self.instance_url(&id.study_uid, &id.series_uid, &id.sop_uid),
+            list.join(",")
+        );
+        self.relay_get(&url, accept, token).await
+    }
+
+    /// `base_url` + `rest`: a `BulkDataURI` the backend gave, which the
+    /// gateway's `/metadata` rewrote to point at itself. `rest` starts with
+    /// `/` and was checked by the caller; the host is the configured one, so
+    /// this reaches nothing but the backend.
+    pub async fn relay(&self, rest: &str, accept: Option<&str>, token: Option<&str>) -> Result<reqwest::Response> {
+        self.relay_get(&format!("{}{rest}", self.base_url), accept, token).await
+    }
+
+    async fn relay_get(&self, url: &str, accept: Option<&str>, token: Option<&str>) -> Result<reqwest::Response> {
+        let mut request = BackendRequest::current(RequestKind::Wado);
+        let resp = self.get(url, accept, token, &mut request).await?;
+        request.complete();
+        Ok(resp)
+    }
+
+    /// A GET whose failure statuses are the frontend's to answer: 404 and 406
+    /// keep their meaning, the rest are the backend failing.
+    async fn get(
+        &self,
+        url: &str,
+        accept: Option<&str>,
+        token: Option<&str>,
+        request: &mut BackendRequest,
+    ) -> Result<reqwest::Response> {
+        info!(method = "GET", url = %url, "WADO-RS request");
+        request.target("GET", &self.base_url, url, &[]);
+        let mut req = self.client.get(url);
+        if let Some(accept) = accept {
+            req = req.header(reqwest::header::ACCEPT, accept);
+        }
+        if let Some(tok) = token {
+            req = req.header(reqwest::header::AUTHORIZATION, format!("Bearer {tok}"));
+        }
+        let resp = super::retry::send_retrying(req, request)
+            .await
+            .map_err(|e| super::request_failed("WADO-RS", e))?;
+        match resp.status() {
+            reqwest::StatusCode::NOT_FOUND => {
+                Err(GatewayError::NotFound(format!("the DICOMweb backend has no {}", resp.url().path())).into())
+            }
+            reqwest::StatusCode::NOT_ACCEPTABLE => {
+                let body = resp.text().await.unwrap_or_default();
+                Err(GatewayError::NotAcceptable(format!("the DICOMweb backend: {body}")).into())
+            }
+            _ => {
+                super::check_status("WADO-RS", &resp)?;
+                Ok(resp)
+            }
         }
     }
 
@@ -442,6 +640,8 @@ mod tests {
             max_parallel_connections: 20,
             acquire_timeout_secs: 300,
             disabled_services: Vec::new(),
+            encoding: Default::default(),
+            cache: crate::config::RetrieveCacheConfig::off(),
         }
     }
 

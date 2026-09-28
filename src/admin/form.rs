@@ -18,15 +18,16 @@
 //! what the operator typed, and the two lists only stay in step by sitting next
 //! to each other.
 //!
-//! The draft itself is the library's, shared with the desktop editor — this
-//! module is only the web presentation of it.
+//! The draft itself is the library's, shared with the tray's certificate
+//! dialog — this module is only the web presentation of it.
 
 use std::collections::HashMap;
 
 use crate::config::{DicomWebService, DimseService, PERF_OPERATIONS};
 use dicom_gateway::config_edit::draft::{
-    ClientAuthEdit, ConfigDraft, MoveDestEdit, ServiceSwitches, AUTH_MODES, BACKEND_MODES, FHIR_MODES, FRONTEND_CLIENT_AUTH_MODES, FRONTEND_MODES,
-    FRONTEND_TLS_VERSION_MODE_LABELS, LOG_LEVELS, RETRIEVE_METHODS,
+    AllowedCallerEdit, ClientAuthEdit, ConfigDraft, MoveDestEdit, RetrieveCacheEdit, ServiceSwitches, AUTH_MODES, BACKEND_ENCODINGS, BACKEND_MODES, FHIR_MODES,
+    FRONTEND_CLIENT_AUTH_MODES, FRONTEND_ENCODINGS, FRONTEND_MODES, FRONTEND_TLS_VERSION_MODE_LABELS, LOG_LEVELS,
+    RETRIEVE_METHODS,
 };
 
 /// One condition on another control's value.
@@ -211,6 +212,29 @@ fn secret(name: &'static str, label: &'static str, value: &str, hint: &'static s
     Field { name, label, kind: Kind::Secret, value: value.to_string(), hint, when: &[] }
 }
 
+/// The four `retrieve_cache*` fields: the switch shown under `on`, the limits
+/// under `limits` (which includes the switch being ticked).
+fn retrieve_cache_fields(
+    [switch, max_bytes, idle, max_age]: [&'static str; 4],
+    cache: &RetrieveCacheEdit,
+    on: When,
+    limits: When,
+) -> [Field; 4] {
+    [
+        boolean(switch, "Retrieve cache", cache.retrieve_cache,
+            "keep what WADO-RS metadata retrieved for the frame requests that follow; needed for metadata, bulk data and frames")
+            .when(on),
+        number(max_bytes, "Cache size", &cache.retrieve_cache_max_bytes,
+            "bytes; least recently used evicted beyond it")
+            .when(limits),
+        number(idle, "Cache idle expiry", &cache.retrieve_cache_idle_secs, "seconds after last use")
+            .when(limits),
+        number(max_age, "Cache max age", &cache.retrieve_cache_max_age_secs,
+            "seconds after the retrieve, whatever the use")
+            .when(limits),
+    ]
+}
+
 fn boolean(name: &'static str, label: &'static str, value: bool, hint: &'static str) -> Field {
     Field { name, label, kind: Kind::Bool, value: value.to_string(), hint, when: &[] }
 }
@@ -241,6 +265,25 @@ const DICOMWEB_FRONTEND: When = &[Clause::SelectIn("frontend.mode", &[1, 2])];
 const ARCHIVE_BACKEND: When = &[Clause::SelectIn("backend.mode", &[0])];
 const DICOMWEB_BACKEND: When = &[Clause::SelectIn("backend.mode", &[1])];
 const DIMSE_BACKEND: When = &[Clause::SelectIn("backend.mode", &[2])];
+const DIMSE_BACKEND_CACHE: When = &[
+    Clause::SelectIn("backend.mode", &[2]),
+    Clause::Checked("dimse_client.retrieve_cache"),
+];
+/// A binary DICOMweb server behind a frontend that offers JSON: where the
+/// DICOMweb backend keeps a retrieve cache (plan 30).
+const DICOMWEB_BACKEND_BINARY_JSON: When = &[
+    Clause::SelectIn("backend.mode", &[1]),
+    Clause::SelectIn("frontend.mode", &[1]),
+    Clause::SelectIn("frontend.encoding", &[0, 2]),
+    Clause::SelectIn("dw_backend.encoding", &[0]),
+];
+const DICOMWEB_BACKEND_CACHE: When = &[
+    Clause::SelectIn("backend.mode", &[1]),
+    Clause::SelectIn("frontend.mode", &[1]),
+    Clause::SelectIn("frontend.encoding", &[0, 2]),
+    Clause::SelectIn("dw_backend.encoding", &[0]),
+    Clause::Checked("dw_backend.retrieve_cache"),
+];
 const ARCHIVE_BROWSER: When = &[
     Clause::SelectIn("backend.mode", &[0]),
     Clause::Checked("archive.browser"),
@@ -284,7 +327,7 @@ const AUTH_ON: When = &[Clause::Checked("auth.enabled")];
 ///
 /// Spelled out because field names are `&'static str`; a test pins each to
 /// `performance.<id>` so the two lists cannot drift.
-const PERF_FIELDS: [&str; 16] = [
+const PERF_FIELDS: [&str; 19] = [
     "performance.c_echo",
     "performance.c_find",
     "performance.c_get",
@@ -296,6 +339,9 @@ const PERF_FIELDS: [&str; 16] = [
     "performance.wado_study",
     "performance.wado_series",
     "performance.wado_instance",
+    "performance.wado_metadata",
+    "performance.wado_bulkdata",
+    "performance.wado_frames",
     "performance.stow",
     "performance.delete",
     "performance.send_rs",
@@ -439,6 +485,15 @@ pub fn sections(d: &ConfigDraft) -> Vec<Section> {
                 number("frontend.max_concurrent_requests_per_client", "Max per client",
                     &d.frontend.max_concurrent_requests_per_client,
                     "blank shares the cap between clients; 0 disables it"),
+                text("frontend.public_url", "Public URL", &d.frontend.public_url,
+                    "the URL clients reach this service at, mount path included — needed behind a \
+                     reverse proxy for WADO-RS metadata; blank uses the request's Host"),
+                list("frontend.cors_allowed_origins", "CORS origins", &d.frontend.cors_allowed_origins,
+                    "one origin per line, e.g. http://localhost:3000 for a browser viewer; blank sends no CORS headers"),
+                select("frontend.encoding", "Encoding", FRONTEND_ENCODINGS, d.frontend.encoding,
+                    "what the frontend serves and accepts: binary is Part-10 (WADO-RS instances, STOW-RS of \
+                     application/dicom); json is DICOM JSON (metadata, bulk data, frames, JSON STOW-RS). \
+                     QIDO-RS is JSON either way"),
             ],
             subsection: Some(Subsection {
                 title: "Services",
@@ -552,13 +607,18 @@ pub fn sections(d: &ConfigDraft) -> Vec<Section> {
                     .when(&[Clause::SelectIn("backend.mode", &[2]), Clause::SelectIn("dimse_client.retrieve_method", &[1])]),
                 list("dimse_client.extra_sop_classes", "Extra SOP classes", &d.dimse_client.extra_sop_classes,
                     "one UID per line — private storage classes to propose besides the built-in set"),
+            ].into_iter().chain(retrieve_cache_fields(
+                ["dimse_client.retrieve_cache", "dimse_client.retrieve_cache_max_bytes",
+                 "dimse_client.retrieve_cache_idle_secs", "dimse_client.retrieve_cache_max_age_secs"],
+                &d.dimse_client.cache, DIMSE_BACKEND, DIMSE_BACKEND_CACHE,
+            )).chain([
                 secret("dimse_client.auth_token", "Bearer token", &d.dimse_client.auth_token, ""),
                 boolean("dimse_client.use_tls", "Use TLS", d.dimse_client.use_tls, ""),
                 text("dimse_client.tls_server_name", "Server name", &d.dimse_client.tls_server_name, "").when(DIMSE_BACKEND_TLS),
                 path("dimse_client.tls_ca_cert", "CA certificate", &d.dimse_client.tls_ca_cert, "").when(DIMSE_BACKEND_TLS),
                 path("dimse_client.tls_client_cert", "Client certificate", &d.dimse_client.tls_client_cert, "").when(DIMSE_BACKEND_TLS),
                 path("dimse_client.tls_client_key", "Client key", &d.dimse_client.tls_client_key, "").when(DIMSE_BACKEND_TLS),
-            ],
+            ]).collect(),
             subsection: Some(Subsection {
                 title: "Services",
                 note: "The gateway never asks the PACS for an unticked service; an operation \
@@ -588,9 +648,17 @@ pub fn sections(d: &ConfigDraft) -> Vec<Section> {
                     &d.dw_backend.parallel_retrieve_threshold, "blank disables parallel retrieval"),
                 number("dw_backend.max_parallel_connections", "Max parallel connections",
                     &d.dw_backend.max_parallel_connections, ""),
+                select("dw_backend.encoding", "Encoding", BACKEND_ENCODINGS, d.dw_backend.encoding,
+                    "binary exchanges Part-10 as it is; json retrieves via metadata and bulk data and \
+                     stores via JSON STOW-RS, converting each instance — not byte-identical \
+                     (DS formatting, character set)"),
                 number("dw_backend.acquire_timeout_secs", "Acquire timeout",
                     &d.dw_backend.acquire_timeout_secs, "seconds"),
-            ],
+            ].into_iter().chain(retrieve_cache_fields(
+                ["dw_backend.retrieve_cache", "dw_backend.retrieve_cache_max_bytes",
+                 "dw_backend.retrieve_cache_idle_secs", "dw_backend.retrieve_cache_max_age_secs"],
+                &d.dw_backend.cache, DICOMWEB_BACKEND_BINARY_JSON, DICOMWEB_BACKEND_CACHE,
+            )).collect(),
             subsection: Some(Subsection {
                 title: "Services",
                 note: "The gateway never asks the server for an unticked service; an operation \
@@ -610,7 +678,7 @@ pub fn sections(d: &ConfigDraft) -> Vec<Section> {
             fields: vec![
                 path("archive.dir", "Directory", &d.archive.dir, ""),
                 boolean("archive.accept_any_aet", "Accept any AE title", d.archive.accept_any_aet,
-                    "off restricts storage to the callers listed in the file"),
+                    "off admits only the allowed callers below"),
                 boolean("archive.allow_delete", "Allow delete", d.archive.allow_delete, ""),
                 boolean("archive.changes", "Change feed", d.archive.changes, ""),
                 number("archive.changes_retain", "Change entries kept", &d.archive.changes_retain,
@@ -712,6 +780,9 @@ pub fn apply(d: &mut ConfigDraft, form: &HashMap<String, String>) {
     text_field!("frontend.path" => frontend.path);
     text_field!("frontend.max_concurrent_requests" => frontend.max_concurrent_requests);
     text_field!("frontend.max_concurrent_requests_per_client" => frontend.max_concurrent_requests_per_client);
+    text_field!("frontend.public_url" => frontend.public_url);
+    text_field!("frontend.cors_allowed_origins" => frontend.cors_allowed_origins);
+    index_field!("frontend.encoding", FRONTEND_ENCODINGS => frontend.encoding);
 
     text_field!("frontend.tls_cert" => frontend.tls_cert);
     text_field!("frontend.tls_key" => frontend.tls_key);
@@ -743,6 +814,11 @@ pub fn apply(d: &mut ConfigDraft, form: &HashMap<String, String>) {
     text_field!("dw_backend.max_parallel_connections" => dw_backend.max_parallel_connections);
     text_field!("dw_backend.acquire_timeout_secs" => dw_backend.acquire_timeout_secs);
     d.dw_backend.use_tls = b("dw_backend.use_tls");
+    index_field!("dw_backend.encoding", BACKEND_ENCODINGS => dw_backend.encoding);
+    d.dw_backend.cache.retrieve_cache = b("dw_backend.retrieve_cache");
+    text_field!("dw_backend.retrieve_cache_max_bytes" => dw_backend.cache.retrieve_cache_max_bytes);
+    text_field!("dw_backend.retrieve_cache_idle_secs" => dw_backend.cache.retrieve_cache_idle_secs);
+    text_field!("dw_backend.retrieve_cache_max_age_secs" => dw_backend.cache.retrieve_cache_max_age_secs);
 
     text_field!("dimse_client.host" => dimse_client.host);
     text_field!("dimse_client.port" => dimse_client.port);
@@ -757,6 +833,10 @@ pub fn apply(d: &mut ConfigDraft, form: &HashMap<String, String>) {
     text_field!("dimse_client.move_port" => dimse_client.move_port);
     text_field!("dimse_client.auth_token" => dimse_client.auth_token);
     text_field!("dimse_client.extra_sop_classes" => dimse_client.extra_sop_classes);
+    d.dimse_client.cache.retrieve_cache = b("dimse_client.retrieve_cache");
+    text_field!("dimse_client.retrieve_cache_max_bytes" => dimse_client.cache.retrieve_cache_max_bytes);
+    text_field!("dimse_client.retrieve_cache_idle_secs" => dimse_client.cache.retrieve_cache_idle_secs);
+    text_field!("dimse_client.retrieve_cache_max_age_secs" => dimse_client.cache.retrieve_cache_max_age_secs);
     text_field!("dimse_client.tls_server_name" => dimse_client.tls_server_name);
     text_field!("dimse_client.tls_ca_cert" => dimse_client.tls_ca_cert);
     text_field!("dimse_client.tls_client_cert" => dimse_client.tls_client_cert);
@@ -799,6 +879,7 @@ pub fn apply(d: &mut ConfigDraft, form: &HashMap<String, String>) {
 
     apply_clients(d, form);
     apply_move_destinations(d, form);
+    apply_allowed_callers(d, form);
 }
 
 /// Prefix of the repeating JWT client fields: `auth.client.<row>.<field>`.
@@ -806,6 +887,9 @@ pub const CLIENT_PREFIX: &str = "auth.client";
 
 /// Prefix of the repeating C-MOVE destination fields: `move_dest.<row>.<field>`.
 pub const MOVE_DEST_PREFIX: &str = "move_dest";
+
+/// Prefix of the repeating archive caller fields: `archive.caller.<row>.<field>`.
+pub const CALLER_PREFIX: &str = "archive.caller";
 
 /// Hidden field rendered with every repeating list, rows or not.
 ///
@@ -890,6 +974,17 @@ fn apply_move_destinations(d: &mut ConfigDraft, form: &HashMap<String, String>) 
                 }
             },
         )
+        .collect();
+}
+
+/// Rebuild the archive's allowed callers from the submitted rows.
+fn apply_allowed_callers(d: &mut ConfigDraft, form: &HashMap<String, String>) {
+    let Some(rows) = submitted_rows(form, CALLER_PREFIX, ["aet", "ip"]) else {
+        return;
+    };
+    d.archive.allowed_callers = rows
+        .into_iter()
+        .map(|[aet, ip]| AllowedCallerEdit { ip, aet })
         .collect();
 }
 
@@ -1463,5 +1558,50 @@ mod move_dest_tests {
         apply(&mut d, &form);
 
         assert!(d.move_destinations.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod caller_tests {
+    use super::*;
+
+    #[test]
+    fn caller_rows_round_trip() {
+        let mut form = HashMap::new();
+        form.insert(list_marker(CALLER_PREFIX), "1".to_string());
+        form.insert(format!("{CALLER_PREFIX}.0.aet"), "CT1".to_string());
+        form.insert(format!("{CALLER_PREFIX}.0.ip"), "".to_string());
+        form.insert(format!("{CALLER_PREFIX}.1.aet"), "".to_string());
+        form.insert(format!("{CALLER_PREFIX}.1.ip"), "10.0.0.7".to_string());
+
+        let mut d = ConfigDraft::new();
+        apply(&mut d, &form);
+
+        assert_eq!(d.archive.allowed_callers.len(), 2);
+        assert_eq!(d.archive.allowed_callers[0].aet, "CT1");
+        assert_eq!(d.archive.allowed_callers[0].ip, "");
+        assert_eq!(d.archive.allowed_callers[1].ip, "10.0.0.7");
+    }
+
+    #[test]
+    fn a_form_without_the_list_leaves_it_alone() {
+        let mut d = ConfigDraft::new();
+        d.archive.allowed_callers.push(AllowedCallerEdit { aet: "KEEP".into(), ip: String::new() });
+
+        apply(&mut d, &HashMap::new());
+
+        assert_eq!(d.archive.allowed_callers.len(), 1);
+    }
+
+    #[test]
+    fn the_marker_alone_empties_the_list() {
+        let mut d = ConfigDraft::new();
+        d.archive.allowed_callers.push(AllowedCallerEdit { aet: "GONE".into(), ip: String::new() });
+
+        let mut form = HashMap::new();
+        form.insert(list_marker(CALLER_PREFIX), "1".to_string());
+        apply(&mut d, &form);
+
+        assert!(d.archive.allowed_callers.is_empty());
     }
 }

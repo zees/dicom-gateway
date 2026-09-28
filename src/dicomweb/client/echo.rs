@@ -112,6 +112,8 @@ mod tests {
             max_parallel_connections: 20,
             acquire_timeout_secs: 300,
             disabled_services: Vec::new(),
+            encoding: Default::default(),
+            cache: crate::config::RetrieveCacheConfig::off(),
         }
     }
 

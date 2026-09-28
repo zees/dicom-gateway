@@ -1,35 +1,51 @@
 # Findings — Local Archive
 
-The local archive backend (`src/archive/`) is a SQLite database (metadata, subscriptions) plus a filesystem tree of `.dcm` files (pixel data and the rest of the DICOM object), both stored under a single operator-configured directory. The arc42 risk register flags the archive as suitable for testing or small deployments only — see [architecture/arc42/11_risks_and_technical_debt.md](../../architecture/arc42/11_risks_and_technical_debt.md) — so the analysis here treats the archive as a *correct* component with an *operator-bounded* deployment.
+The local archive backend (`src/archive/`) is a SQLite database (index, subscriptions, change log) plus a filesystem tree of `.dcm` files (pixel data and the rest of the DICOM object), both stored under a single operator-configured directory. The arc42 risk register flags the archive as suitable for testing or small deployments only — see [architecture/arc42/11_risks_and_technical_debt.md](../../architecture/arc42/11_risks_and_technical_debt.md) — so the analysis here treats the archive as a *correct* component with an *operator-bounded* deployment.
+
+Since the first version of this analysis the archive has gained three things that matter for STRIDE:
+
+- A non-standard **delete** (`src/archive/delete.rs`), gated by `[archive] allow_delete`.
+- A **change log** (`src/archive/changes.rs`) that records every store and delete.
+- A **startup reconcile** (`src/archive/reconcile.rs`) that syncs the index with the files on disk in both directions.
+
+The archive browser, which reads, deletes and sends from the archive through its own listener, is covered in [§8](08_findings_management.md).
 
 ## STRIDE Profile
 
 | STRIDE | Dictionary refs | Manifestation in the gateway |
 |---|---|---|
-| Spoofing | `S1`, `S14` | The SQLite file's identity is its filesystem path. A process able to write to the archive directory can replace it. There is no integrity check (no signing, no hash-on-open) — the gateway trusts the file it opens. |
-| Tampering | `T1`, `T2`, `T11` | SQL queries are parameterised throughout `src/archive/store.rs` (rusqlite `?N` bind parameters). DICOM SOP/Series/Study UIDs are passed through `sanitize_uid` before being interpolated into filesystem paths, which closes path-traversal at the source. Files are written with `std::fs::write` (truncating, not appending), so a colliding SOP UID overwrites silently — see Repudiation below. |
-| Repudiation | `R5` | `INSERT OR REPLACE` is used on the instance table; a re-stored object overwrites the previous one with no historical trace. The on-disk `.dcm` file is overwritten the same way. There is no per-row audit column and no append-only journal independent of SQLite's WAL. |
+| Spoofing | `S1`, `S14` | The SQLite file's identity is its filesystem path. A process able to write to the archive directory can replace it, or drop `.dcm` files into the tree, which the startup reconcile then indexes as if the gateway had stored them. There is no signing and no hash-on-open. |
+| Tampering | `T1`, `T2`, `T11` | SQL queries use bind parameters throughout. DICOM UIDs are passed through `sanitize_uid` before being joined into filesystem paths, which closes path traversal at the source. Files are written with `File::create` (truncating), so a colliding SOP UID overwrites silently. With `allow_delete`, a token holder can remove data. |
+| Repudiation | `R5` | `INSERT OR REPLACE` is used on the instance table; a re-stored object overwrites the previous one with no copy of it kept. The change log records *that* an instance was stored or deleted, but not by whom, and it is pruned by retention. |
 | Information Disclosure | `I1`, `I2`, `I3`, `I21` | Both the SQLite file and every `.dcm` file are PHI at rest. File mode is inherited from the process umask; there is no explicit `chmod` in the create path. A backup taken without encryption is, in effect, a clear copy of every patient stored. |
-| Denial of Service | `D2`, `D9`, `D10` | SQLite scales poorly under heavy concurrent write load (documented). The gateway has no built-in backup, no encryption-at-rest, and therefore no encryption-key management — ransomware (`D9`) and accidental loss (`D10`) are entirely operator concerns. |
-| Elevation of Privilege | `E2`, `E9` | A process with write access to the archive directory can substitute or modify objects that the gateway will later serve as authoritative. Filesystem ACLs are the only barrier; the gateway does not detect tampering on read. |
+| Denial of Service | `D2`, `D9`, `D10` | SQLite scales poorly under heavy concurrent write load (documented). The gateway has no built-in backup and no encryption-at-rest. Ransomware (`D9`) and accidental loss (`D10`) are operator concerns — and with `allow_delete` on, so is deliberate loss through the API. |
+| Elevation of Privilege | `E2`, `E9` | A process with write access to the archive directory can substitute or add objects that the gateway will later serve as authoritative. Filesystem ACLs are the only barrier; the gateway does not detect tampering on read. |
 
 ## Details
 
 ### Parameterised SQL and UID sanitisation
 
-The two classic web-app issues — SQL injection and path traversal — are addressed by construction. Every SQL statement in `src/archive/store.rs` uses positional bind parameters; no statement builds a `WHERE` clause from formatted user input. UIDs that become file or directory names are passed through a sanitiser that strips them to the DICOM-permitted character set (digits, `.`, etc.) before being joined onto the archive root. This is the right way to do it, and the analysis flags it as a positive finding rather than just an absent risk.
+The two classic web-app issues — SQL injection and path traversal — are addressed by construction. SQL statements use positional bind parameters; no statement builds a `WHERE` clause from formatted user input. UIDs that become file or directory names are passed through `sanitize_uid` (`src/archive/part10.rs`, used by `src/archive/ingest.rs`), which strips them to the DICOM-permitted character set before they are joined onto the archive root. This is the right way to do it, and the analysis flags it as a positive finding rather than just an absent risk.
 
 ### Overwrite semantics deserve a second look
 
-`INSERT OR REPLACE` on the instances table and truncating writes on `.dcm` files mean that an attacker (or a misbehaving SCU) that re-stores a SOP UID can overwrite an existing object with no record kept. For most deployments this is the expected behaviour — the SOP UID is supposed to be unique — but in the presence of an attacker who can author DICOM objects (because `[auth]` is off or because `S18` was achieved), it becomes a way to mutate the archive after the fact, undetectably. `R5` and `T1` in the dictionary.
+`INSERT OR REPLACE` on the instances table and truncating writes on `.dcm` files mean that an attacker (or a misbehaving SCU) that re-stores a SOP UID can overwrite an existing object without trace. For most deployments this is the expected behaviour — the SOP UID is supposed to be unique. But an attacker who can author DICOM objects (because `[auth]` is off, or because `S18` was achieved) can use it to change the archive after the fact. `R5` and `T1` in the dictionary.
 
-A small mitigation: log overwrites at warning level with the previous and new ingress timestamps and source AE; an installation that observes any overwrite at all in normal operation has an easy detection signal.
+The change log now gives a partial detection signal: every store appends a row, so a store of a SOP UID that already existed shows up as a second change for the same instance. It does not record the previous content, the source AE or the token, and retention pruning removes old rows. A dedicated `warn` log line on overwrite, with the previous and new source, would still be the simple, explicit signal.
+
+### Delete is irreversible
+
+With `[archive] allow_delete = true`, the DICOMweb `DELETE` routes and the archive browser remove studies, series or instances. Files are unlinked first, then index rows; the startup reconcile relies on that order, and would otherwise bring deleted instances back. There is no soft delete, trash or retention hold. The switch is off by default, which is the right default. With it on, every token holder — or everyone, without `[auth]` — has permanent delete rights over every patient (`T1`, `D10`). The change log records deletions, which is useful for a client that mirrors the archive, but it is not an audit record ([§9](09_recommendations.md), item 8).
+
+### Startup reconcile trusts the directory
+
+On startup, `reconcile` re-indexes any `.dcm` file without a row and prunes any row without a file. This makes the archive robust against a lost or stale database. It also means the directory, not the database, is the source of truth. Anyone who can write into the archive tree can add objects that the gateway will serve after the next restart, with no ingest path, no auth check and no change-log entry for the injection itself (`S1`, `E2`). Filesystem permissions are the only control, which makes the next point more important.
 
 ### Filesystem mode is umask-dependent
 
 The archive directory is created with `std::fs::create_dir_all`, which respects the process umask but does not explicitly set a mode. On a default Linux umask (`022`), the resulting directory and the files inside it are world-readable. On Windows under LocalSystem, the parent directory's ACL determines the result; LocalSystem-owned files placed in user-writable directories may be readable by any local user depending on inherited ACLs.
 
-For `I1`, `I2`, and `I3`, the install procedure should explicitly set restrictive permissions on the archive root and require the gateway process user to own it. See [§7](07_findings_platform.md) for the deployment-side concerns.
+The DIMSE retrieve cache ([§3](03_findings_dimse.md)) does set mode `0700` on its directory on Unix, which shows the pattern the archive root should follow. For `I1`, `I2`, and `I3`, the install procedure should explicitly set restrictive permissions on the archive root and require the gateway process user to own it. See [§7](07_findings_platform.md) for the deployment-side concerns.
 
 ### No encryption-at-rest, no integrity tag
 

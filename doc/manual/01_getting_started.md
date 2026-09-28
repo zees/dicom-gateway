@@ -17,13 +17,9 @@ cargo build --release
 
 The binary is at `target/release/dicom-gateway` (Linux) or `target\release\dicom-gateway.exe` (Windows).
 
-### Config GUI
+### Tray application
 
-```bash
-cargo build --release --bin dicom-gateway-config
-```
-
-The binary is at `target/release/dicom-gateway-config` (Linux) or `target\release\dicom-gateway-config.exe` (Windows).
+The same `cargo build --release` also builds the tray application, at `target/release/dicom-gateway-tray` (Linux) or `target\release\dicom-gateway-tray.exe` (Windows). It manages every instance in a folder: install, start and stop, logs, **Edit** to open a configuration in a text editor, and **Certificate** to create self-signed certificates. The Linux packages listed under Prerequisites are for the tray.
 
 ---
 
@@ -34,6 +30,18 @@ dicom-gateway --config config.toml run
 ```
 
 Press `Ctrl-C` to stop. The terminal UI shows live associations, transfer counters, and a log tail. See [Operations](06_operations.md) for details.
+
+### Editing the configuration in the browser
+
+Once the instance runs, most of the configuration can be edited in its browser admin UI. Turn the UI on in the file first, with a port no other instance in the folder uses:
+
+```toml
+[admin]
+enabled = true
+bind_addr = "127.0.0.1:8443"
+```
+
+Restart the instance and open the URL the startup log prints, or use the tray's **Web UI** button. The **Configuration** page edits everything except `[admin]` and `[observe]`. To reach the UI from another machine, it needs a certificate and an account: create the certificate with the tray's **Certificate → Admin UI…** and the account with `dicom-gateway admin passwd <name>`. See [Operations](06_operations.md#browser-ui) for the details.
 
 ---
 

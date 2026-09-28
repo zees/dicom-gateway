@@ -1,8 +1,5 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# build the gateway
+# build the gateway and the tray application
 cargo build --release
-
-# and the config GUI
-cargo build --release --bin=dicom-gateway-config

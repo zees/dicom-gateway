@@ -113,6 +113,89 @@ impl StowClient {
     }
 }
 
+impl StowClient {
+    /// Store a DICOM instance via JSON STOW-RS (`[dicomweb] encoding =
+    /// "json"`): the dataset as DICOM JSON, then its bulk data, each part
+    /// named by the `BulkDataURI` it answers. Compressed pixel data goes as
+    /// one part per frame in its own media type.
+    pub async fn store_instance_json(&self, instance: &InstanceData, token: Option<&str>) -> Result<()> {
+        let url = format!("{}/studies", self.base_url);
+        let mut request = BackendRequest::current(RequestKind::Stow);
+        request.target("POST", &self.base_url, &url, &[]);
+
+        let payload = instance.payload.clone();
+        let ts = instance.transfer_syntax.clone();
+        let sop = instance.sop_instance_uid.clone();
+        let base = self.base_url.clone();
+        let body = tokio::task::spawn_blocking(move || json_stow_body(&payload.bytes()?, &ts, &sop, &base))
+            .await
+            .map_err(|e| anyhow!("JSON STOW-RS encoding task failed: {e}"))??;
+        info!(method = "POST", url = %url, bytes = body.len(), "JSON STOW-RS request");
+
+        use futures_util::StreamExt as _;
+        let chunks = futures_util::stream::iter([Ok::<Bytes, std::io::Error>(Bytes::from(body))]).boxed();
+        let mut req = self
+            .client
+            .post(&url)
+            .header(
+                "Content-Type",
+                format!("multipart/related; type=\"application/dicom+json\"; boundary={BOUNDARY}"),
+            )
+            .body(reqwest::Body::wrap_stream(request.upload(chunks)));
+        if let Some(tok) = token {
+            req = req.header(reqwest::header::AUTHORIZATION, format!("Bearer {tok}"));
+        }
+        let resp = request.uploading(req.send()).await.map_err(|e| {
+            request.failed(super::describe(&e));
+            anyhow!("JSON STOW-RS request failed: {}", e)
+        })?;
+        request.responded(resp.status().as_u16());
+        // One instance per request: anything but 200 means it was not stored.
+        if resp.status() != reqwest::StatusCode::OK {
+            let status = resp.status();
+            let answer = resp.text().await.unwrap_or_default();
+            return Err(anyhow!("JSON STOW-RS failed: HTTP {status} {}", answer.chars().take(300).collect::<String>()));
+        }
+        request.complete();
+        Ok(())
+    }
+}
+
+/// The multipart body of a JSON STOW-RS of one bare dataset.
+fn json_stow_body(dataset: &[u8], ts_uid: &str, sop_uid: &str, base_url: &str) -> Result<Vec<u8>> {
+    use crate::dicomweb::{json::BulkUris, part10_read::InstanceMeta};
+    let meta = InstanceMeta::from_bytes(dataset, ts_uid)?;
+    let uid = |tag| meta.uid(tag).unwrap_or_default();
+    let uris = BulkUris::new(base_url).instance(&uid(dicom_core::Tag(0x0020, 0x000D)), &uid(dicom_core::Tag(0x0020, 0x000E)), sop_uid);
+    let json = serde_json::to_vec(&[meta.to_json(&uris)])?;
+
+    let mut body = format!("--{BOUNDARY}\r\nContent-Type: application/dicom+json\r\n\r\n").into_bytes();
+    body.extend_from_slice(&json);
+    body.extend_from_slice(b"\r\n");
+    let mut paths: Vec<_> = meta.bulk.iter().collect();
+    paths.sort();
+    for path in paths {
+        let value = meta.read_bulk(path)?;
+        let content_type = if value.native {
+            "application/octet-stream".to_string()
+        } else {
+            format!("{}; transfer-syntax={}", value.media_type, value.transfer_syntax)
+        };
+        for part in &value.parts {
+            body.extend_from_slice(
+                format!("--{BOUNDARY}\r\nContent-Type: {content_type}\r\nContent-Location: {}\r\n\r\n", uris.uri(path))
+                    .as_bytes(),
+            );
+            for piece in part {
+                body.extend_from_slice(&piece.bytes()?);
+            }
+            body.extend_from_slice(b"\r\n");
+        }
+    }
+    body.extend_from_slice(format!("--{BOUNDARY}--\r\n").as_bytes());
+    Ok(body)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -132,6 +215,8 @@ mod tests {
             max_parallel_connections: 20,
             acquire_timeout_secs: 300,
             disabled_services: Vec::new(),
+            encoding: Default::default(),
+            cache: crate::config::RetrieveCacheConfig::off(),
         }
     }
 

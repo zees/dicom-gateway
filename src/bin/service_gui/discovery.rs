@@ -23,8 +23,7 @@ use super::model::{AdminLink, Instance};
 
 /// Scan `folder` for configuration files.
 ///
-/// Mirrors the rule `dicom-gateway-config` already uses: every `*.toml` in the
-/// directory is a candidate.  A file that fails to parse is kept as a row with
+/// Every `*.toml` in the directory is a candidate.  A file that fails to parse is kept as a row with
 /// its error attached rather than dropped, so a typo shows up as a broken
 /// instance instead of a vanished one.
 pub fn scan(folder: &Path, default_scope: Scope) -> (Vec<Instance>, Option<String>) {

@@ -36,7 +36,8 @@ pub enum AuthError {
 }
 
 /// Generate a cryptographically random 32-byte secret key, returned as hex.
-// Called from dicom-gateway-config GUI binary, not from the main binary.
+// Called by the admin config editor through the library; the gateway
+// binary's own copy of this module never issues tokens.
 #[allow(dead_code)]
 pub fn generate_secret_key() -> String {
     // ThreadRng (used by `random()`) is a CSPRNG, suitable for key material.
@@ -47,7 +48,8 @@ pub fn generate_secret_key() -> String {
 /// Generate an HMAC-SHA256 signed JWT for the given AE title.
 ///
 /// `secret_key_hex` must be 64 hex characters (32 bytes).
-// Called from dicom-gateway-config GUI binary, not from the main binary.
+// Called by the admin config editor through the library; the gateway
+// binary's own copy of this module never issues tokens.
 #[allow(dead_code)]
 pub fn generate_token(secret_key_hex: &str, ae_title: &str) -> Result<String> {
     let key_bytes = hex::decode(secret_key_hex)

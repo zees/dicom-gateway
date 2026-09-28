@@ -176,6 +176,7 @@ fn delivery(target: &Target, settings: &SendSettings, gateway: &Arc<GatewayState
                 move_port: None,
                 extra_sop_classes: settings.extra_sop_classes.clone(),
                 disabled_services: Vec::new(),
+                cache: crate::config::RetrieveCacheConfig::off(),
             },
             gateway: Arc::clone(gateway),
             move_originator: None,

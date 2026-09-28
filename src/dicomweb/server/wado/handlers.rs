@@ -81,8 +81,15 @@ async fn retrieve_response(
     series_uid: String,
     meter: OpMeter,
 ) -> Response {
+    if !state.encoding.binary() {
+        return (
+            StatusCode::NOT_ACCEPTABLE,
+            "This frontend serves DICOM JSON only: ask for …/metadata and the bulk data it names\n",
+        )
+            .into_response();
+    }
     meter.scope_id(&id);
-    let mut rx = match meter.backend(state.backend.retrieve(&id, token, &crate::backend::RetrieveOptions::default())).await {
+    let mut rx = match meter.backend(state.backend.retrieve(&id, token, &crate::backend::RetrieveOptions { from_cache: true, ..Default::default() })).await {
         Ok(rx) => rx,
         Err(e) => {
             error!(error = %e, "WADO-RS retrieve failed");

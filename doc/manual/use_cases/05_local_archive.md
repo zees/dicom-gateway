@@ -87,23 +87,22 @@ level = "info"
 
 The SQLite database holds all metadata needed for C-FIND / QIDO-RS queries. The `.dcm` files hold the full DICOM datasets.
 
-> _**[Screenshot needed]** — Config GUI Archive tab: archive directory path field, accept_any_aet toggle, allowed-callers table._
+> _**[Screenshot needed]** — Admin UI Configuration, Backend → Archive: directory field, Accept any AE title, allowed callers table._
 
 ---
 
-## Config GUI setup
+## Admin UI setup
 
-> _**[Screenshot needed]** — Config GUI Gateway tab: frontend mode = Both, backend mode = Archive, both SCP and DICOMWeb sections visible._
+> _**[Screenshot needed]** — Admin UI Configuration, Backend → Archive: directory, Accept any AE title, and the allowed callers table._
 
-1. Open `dicom-gateway-config`.
-2. Set **Frontend mode** to `Both`.
-3. Set **Backend mode** to `Archive`.
-4. Under **DIMSE SCP**, enter the AE title, bind address, and port.
-5. Under **DICOMWeb frontend**, enter the bind address and URL path.
-6. Navigate to the **Archive** tab. Enter the archive directory path.
-7. Optionally disable `accept_any_aet` and add allowed callers.
-8. Optionally navigate to the **TLS** tab to enable TLS on both frontends.
-9. Save and restart the gateway.
+1. Enable the browser admin UI as in [Getting started](../01_getting_started.md#editing-the-configuration-in-the-browser), start the instance and open **Configuration** (the tray's **Web UI** button).
+2. Under **Frontend → Mode**, set **Mode** to `both`.
+3. Under **Frontend → DIMSE Frontend**, enter the **AE title**, **Host** and **Port**; under **Frontend → DICOMWeb Frontend**, the **Bind address** and **Mount path**.
+4. Under **Backend → Mode**, set **Mode** to `archive`.
+5. Under **Backend → Archive**, enter the archive **Directory**.
+6. Optionally untick **Accept any AE title** and add allowed callers with **Add caller**.
+7. Optionally enable TLS on both frontends under **Frontend → TLS**.
+8. Click **Save**. The instance restarts with the new configuration.
 
 ---
 

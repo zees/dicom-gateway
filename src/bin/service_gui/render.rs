@@ -19,7 +19,9 @@ use eframe::egui;
 
 use super::{
     app::{state_color, TrayApp},
-    autostart, logs,
+    autostart,
+    cert::CertTarget,
+    logs,
     model::Message,
     service::{self, Verb},
 };
@@ -33,6 +35,7 @@ enum Intent {
     Observe(String),
     OpenWebUi(String),
     EditConfig(String),
+    Certificate(String, CertTarget),
     SetScope(String, Scope),
     Prune(String),
     Refresh,
@@ -143,11 +146,12 @@ pub fn window(app: &mut TrayApp, ui: &mut egui::Ui) {
             Intent::EditConfig(name) => {
                 if let Some(inst) = app.instances().iter().find(|i| i.name == name) {
                     let config = inst.config.clone();
-                    if let Err(e) = super::service::open_config_editor(&config) {
+                    if let Err(e) = super::service::open_config_file(&config) {
                         app.note(&name, Message::err(e));
                     }
                 }
             }
+            Intent::Certificate(name, target) => app.on_open_cert(&name, target),
             Intent::SetScope(name, scope) => app.set_scope(&name, scope),
             Intent::Prune(name) => {
                 if let Some(inst) = app.instances().iter().find(|i| i.name == name) {
@@ -308,12 +312,37 @@ fn instance_row(ui: &mut egui::Ui, inst: &super::model::Instance, intents: &mut 
         }
 
         if ui
-            .add_enabled(!broken, egui::Button::new("Edit"))
-            .on_hover_text("Open this configuration in dicom-gateway-config")
+            .button("Edit")
+            .on_hover_text("Open this configuration file in the default text editor")
             .clicked()
         {
             intents.push(Intent::EditConfig(inst.name.clone()));
         }
+
+        // Works while the instance is stopped, which is the point: the admin
+        // UI's own certificate has to exist before there is an admin UI.
+        ui.add_enabled_ui(!broken, |ui| {
+            ui.menu_button("Certificate", |ui| {
+                if ui
+                    .button("Frontend listeners…")
+                    .on_hover_text("Self-signed pair for DICOM-TLS and HTTPS")
+                    .clicked()
+                {
+                    intents.push(Intent::Certificate(inst.name.clone(), CertTarget::Frontend));
+                    ui.close();
+                }
+                let admin = ui
+                    .add_enabled(inst.admin.is_some(), egui::Button::new("Admin UI…"))
+                    .on_hover_text("Self-signed pair for the browser admin UI")
+                    .on_disabled_hover_text("Set [admin] enabled = true first (Edit)");
+                if admin.clicked() {
+                    intents.push(Intent::Certificate(inst.name.clone(), CertTarget::Admin));
+                    ui.close();
+                }
+            });
+        })
+        .response
+        .on_disabled_hover_text("Fix the configuration first (Edit)");
     });
 
     // What this instance is. Live counters are left to the web UI.

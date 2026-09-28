@@ -22,7 +22,7 @@ use futures_util::future::{BoxFuture, FutureExt, Shared};
 use tokio::sync::mpsc;
 use tracing::warn;
 
-use crate::config::{DicomWebConfig, DicomWebService};
+use crate::config::{BackendEncoding, DicomWebConfig, DicomWebService};
 use crate::error::GatewayError;
 use crate::limits::{FairPool, PoolError};
 use crate::perf::{self, BackendRequest, RequestKind};
@@ -34,6 +34,62 @@ use crate::dimse::scp::mapping::{
 };
 
 use super::{FindQuery, InstanceData, InstanceId, ScopeInventory};
+
+/// Path segment under which rewritten `BulkDataURI`s reach the relay.
+pub const BULKDATA_RELAY: &str = "/bulkdata-relay";
+
+/// WADO-RS `/metadata`, passed through with every `BulkDataURI` on the
+/// backend's origin rewritten to go through the gateway, so a browser never
+/// needs to reach the backend itself.
+pub(super) async fn metadata(
+    wado: &WadoClient,
+    id: &InstanceId,
+    token: Option<&str>,
+    uris: &crate::dicomweb::json::BulkUris,
+) -> Result<mpsc::Receiver<Result<serde_json::Value>>> {
+    let items = wado.metadata(id, token).await?;
+    let (tx, rx) = mpsc::channel(items.len().max(1));
+    for mut item in items {
+        rewrite_bulk_uris(&mut item, wado.base_url(), uris.base());
+        let _ = tx.try_send(Ok(item));
+    }
+    Ok(rx)
+}
+
+/// Point each `BulkDataURI` under `backend_base` at `{own_base}/bulkdata-relay`.
+/// URIs anywhere else — some cloud archives keep bulk data on a storage host —
+/// are left as they are, and logged once.
+pub(crate) fn rewrite_bulk_uris(value: &mut serde_json::Value, backend_base: &str, own_base: &str) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static FOREIGN_LOGGED: AtomicBool = AtomicBool::new(false);
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, v) in map.iter_mut() {
+                if key == "BulkDataURI"
+                    && let serde_json::Value::String(uri) = v
+                {
+                    match uri.strip_prefix(backend_base).filter(|rest| rest.starts_with('/')) {
+                        Some(rest) => *uri = format!("{own_base}{BULKDATA_RELAY}{rest}"),
+                        None => {
+                            if !FOREIGN_LOGGED.swap(true, Ordering::Relaxed) {
+                                warn!(uri = %uri, backend = %backend_base,
+                                      "DICOMweb backend gives BulkDataURIs outside its base_url; they are passed on unchanged");
+                            }
+                        }
+                    }
+                } else {
+                    rewrite_bulk_uris(v, backend_base, own_base);
+                }
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                rewrite_bulk_uris(item, backend_base, own_base);
+            }
+        }
+        _ => {}
+    }
+}
 
 const STUDY_UID_TAG: Tag = Tag(0x0020, 0x000D);
 const SERIES_UID_TAG: Tag = Tag(0x0020, 0x000E);
@@ -190,6 +246,9 @@ pub(super) async fn retrieve(
     id: &InstanceId,
     token: Option<&str>,
 ) -> Result<mpsc::Receiver<Result<InstanceData>>> {
+    if config.encoding == BackendEncoding::Json {
+        return wado.retrieve_json(id, token).await;
+    }
     // Parallel path: for large series, pre-fetch instance UIDs via QIDO
     // and issue concurrent instance-level WADO-RS GETs.
     // The instance list comes from QIDO-RS; without it only the serial path is left.
@@ -237,12 +296,15 @@ pub(super) async fn retrieve(
 }
 
 pub(super) async fn store(
+    config: &DicomWebConfig,
     stow: &Arc<StowClient>,
     instance: &InstanceData,
     token: Option<&str>,
 ) -> Result<()> {
-    stow.store_instance(instance, token).await?;
-    Ok(())
+    match config.encoding {
+        BackendEncoding::Binary => stow.store_instance(instance, token).await,
+        BackendEncoding::Json => stow.store_instance_json(instance, token).await,
+    }
 }
 
 /// Retrieve a set of instances in parallel, each via a dedicated WADO-RS instance-level GET.
@@ -342,6 +404,8 @@ mod tests {
             max_parallel_connections: 4,
             acquire_timeout_secs: 300,
             disabled_services: Vec::new(),
+            encoding: Default::default(),
+            cache: crate::config::RetrieveCacheConfig::off(),
         }
     }
 

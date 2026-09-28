@@ -74,16 +74,15 @@ The calling DICOM AE must trust this certificate (import it into its CA trust st
 
 ---
 
-## Config GUI setup
+## Admin UI setup
 
-> _**[Screenshot needed]** — Config GUI TLS tab: cert path, key path, TLS version selector set to TLS 1.3, DIMSE TLS enabled._
+> _**[Screenshot needed]** — Admin UI Configuration, Frontend → TLS: certificate and key set, protocol versions TLS 1.3, TLS for DIMSE ticked._
 
-1. Open `dicom-gateway-config`.
-2. Set **Frontend mode** to `DIMSE`.
-3. Navigate to the **TLS** tab.
-4. Enter the certificate and key paths. The TUI will show TLS as active on the DIMSE frontend.
-5. Set **DIMSE SCP port** to `2762`.
-6. Save and restart the gateway.
+1. Enable the browser admin UI as in [Getting started](../01_getting_started.md#editing-the-configuration-in-the-browser), start the instance and open **Configuration** (the tray's **Web UI** button).
+2. Under **Frontend → Mode**, set **Mode** to `dimse`.
+3. Under **Frontend → DIMSE Frontend**, set **Port** to `2762`.
+4. Under **Frontend → TLS**, enter the **Certificate** and **Private key** paths and tick **TLS for DIMSE**. For a test certificate, use the tray's **Certificate → Frontend listeners…** instead, which fills in both paths and the tick.
+5. Click **Save**. The instance restarts, and the TUI shows TLS as active on the DIMSE frontend.
 
 ---
 

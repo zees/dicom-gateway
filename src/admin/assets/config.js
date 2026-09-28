@@ -18,12 +18,16 @@ function formBody() {
 
 // ── Connectivity probes ─────────────────────────────────────────────────────
 
+/** What a trust just did, shown once beside the retry it set off, by probe. */
+const trustNotes = {};
+
 for (const button of document.querySelectorAll('.probe-run')) {
   button.addEventListener('click', async () => {
     const kind = button.dataset.probe;
     const out = document.querySelector(`[data-probe-result="${kind}"]`);
 
     button.disabled = true;
+    for (const old of button.parentElement.querySelectorAll('.cert-offer, .trust-note')) old.remove();
     out.className = 'probe-result busy';
     out.textContent = 'testing…';
 
@@ -45,6 +49,14 @@ for (const button of document.querySelectorAll('.probe-run')) {
       const answer = await res.json();
       out.className = `probe-result ${answer.ok ? 'ok' : 'bad'}`;
       out.textContent = answer.message || answer.error || 'no answer';
+      if (trustNotes[kind]) {
+        const note = document.createElement('span');
+        note.className = 'note trust-note';
+        note.textContent = trustNotes[kind];
+        out.after(note);
+        delete trustNotes[kind];
+      }
+      if (answer.cert) button.parentElement.appendChild(certOffer(kind, answer.cert, button));
     } catch (e) {
       out.className = 'probe-result bad';
       out.textContent = String(e);
@@ -52,6 +64,90 @@ for (const button of document.querySelectorAll('.probe-run')) {
       button.disabled = false;
     }
   });
+}
+
+/**
+ * The certificate a failed TLS probe fetched, with the button that trusts it.
+ *
+ * Trusting writes the chain beside the configuration and points the form's CA
+ * field at it; the configuration itself only changes on Save. The server
+ * fetches the chain again and refuses if it is no longer the one shown here.
+ */
+function certOffer(kind, cert, probeButton) {
+  const box = document.createElement('div');
+  box.className = 'cert-offer';
+
+  const intro = document.createElement('p');
+  intro.textContent = 'The server presents this certificate, and no CA certificate is configured to check it:';
+  box.appendChild(intro);
+
+  const rows = [
+    ['Server', `${cert.host}:${cert.port}`],
+    ['Subject', cert.subject],
+    ['Issuer', cert.issuer],
+    ['Serial', cert.serial],
+    ['Valid', `${cert.not_before} – ${cert.not_after}`],
+    ['Names', (cert.sans || []).join(', ')],
+    ['SHA-256', cert.sha256],
+  ];
+  const dl = document.createElement('dl');
+  for (const [label, value] of rows) {
+    if (!value) continue;
+    const dt = document.createElement('dt');
+    dt.textContent = label;
+    const dd = document.createElement('dd');
+    dd.textContent = value;
+    dl.append(dt, dd);
+  }
+  box.appendChild(dl);
+
+  const trust = document.createElement('button');
+  trust.type = 'button';
+  trust.textContent = 'Trust & retry';
+  const status = document.createElement('span');
+  status.className = 'note';
+  box.append(trust, ' ', status);
+
+  trust.addEventListener('click', async () => {
+    trust.disabled = true;
+    status.textContent = 'trusting…';
+    try {
+      const body = formBody();
+      body.set('trust_sha256', cert.sha256);
+      const res = await fetch(`/api/probe/${encodeURIComponent(kind)}/trust`, {
+        method: 'POST',
+        headers: {
+          'X-CSRF-Token': csrf,
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
+        body,
+      });
+      if (res.status === 401) {
+        window.location.href = '/login';
+        return;
+      }
+      const answer = await res.json();
+      if (!res.ok) {
+        status.textContent = answer.error || answer.message || `HTTP ${res.status}`;
+        trust.disabled = false;
+        return;
+      }
+      for (const [name, value] of answer.set) {
+        const field = formEl.querySelector(`[name="${CSS.escape(name)}"]`);
+        if (!field) continue;
+        if (field.type === 'checkbox') field.checked = value === 'true';
+        else field.value = value;
+        field.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+      trustNotes[kind] = answer.message;
+      probeButton.click();
+    } catch (e) {
+      status.textContent = String(e);
+      trust.disabled = false;
+    }
+  });
+
+  return box;
 }
 
 // ── Path picker ─────────────────────────────────────────────────────────────

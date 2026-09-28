@@ -32,7 +32,7 @@ Recording is worth switching off for kinds that would otherwise flood the list. 
 exclude = ["changes"]   # the default: the changes feed is polled continuously
 ```
 
-Valid ids: `c_echo`, `c_find`, `c_get`, `c_move`, `c_store`, `qido_studies`, `qido_series`, `qido_instances`, `wado_study`, `wado_series`, `wado_instance`, `stow`, `delete`, `send_rs`, `changes`, `fhir`. An unknown id is logged as a warning at startup and ignored. A kind listed here is marked *off in config* in the menu. A DIMSE operation that is not recorded still counts towards its association's **Ops**.
+Valid ids: `c_echo`, `c_find`, `c_get`, `c_move`, `c_store`, `qido_studies`, `qido_series`, `qido_instances`, `wado_study`, `wado_series`, `wado_instance`, `wado_metadata`, `wado_bulkdata`, `wado_frames`, `stow`, `delete`, `send_rs`, `changes`, `fhir`. An unknown id is logged as a warning at startup and ignored. A kind listed here is marked *off in config* in the menu. A DIMSE operation that is not recorded still counts towards its association's **Ops**.
 
 ---
 
@@ -57,6 +57,8 @@ Not recorded: SEND-RS status polls, `OPTIONS`, `/capabilities`, `/health`, and t
 
 **Units.** Durations are shown in µs, ms, s, or minutes and hours, whichever keeps the number short. Sizes use decimal units: 1 kB = 1000 bytes, 1 MB = 1000 kB. A dash (—) means zero, or nothing to show.
 
+**Retrieve cache.** With a DIMSE backend, a line under the time range shows its WADO-RS retrieve cache (`[dimse_client] retrieve_cache`): instances and bytes held against the cap, and how many `/metadata`, bulk data, frame and WADO-RS retrieve requests it answered (hits) or had to retrieve from the PACS for (misses) since the start. A viewer loading a series should show one miss for the `/metadata`, then hits.
+
 ---
 
 ## Operations (summary)
@@ -65,7 +67,7 @@ One row per operation kind that has been measured, in a fixed order: DIMSE first
 
 | Column | Meaning |
 |---|---|
-| **Operation** | The kind of request: `C-ECHO`, `C-FIND`, `C-GET`, `C-MOVE`, `C-STORE`, `QIDO-RS studies` / `series` / `instances`, `WADO-RS study` / `series` / `instance`, `STOW-RS`, `DELETE`, `SEND-RS`, `Changes feed`, `FHIR`. |
+| **Operation** | The kind of request: `C-ECHO`, `C-FIND`, `C-GET`, `C-MOVE`, `C-STORE`, `QIDO-RS studies` / `series` / `instances`, `WADO-RS study` / `series` / `instance`, `WADO-RS metadata` / `bulk data` / `frames`, `STOW-RS`, `DELETE`, `SEND-RS`, `Changes feed`, `FHIR`. |
 | **Via** | The backend that served it: `archive` (local archive), `dicomweb` (DICOMweb backend) or `dimse` (DIMSE backend). |
 | **OK** | Operations that succeeded: DIMSE status `0x0000`, or an HTTP `2xx`. |
 | **Warn** | Operations that completed only partly. DIMSE: a warning status — `0x0001`, `0x0107`, `0x0116`, or any `0xBxxx`, e.g. a C-GET where some sub-operations failed. HTTP: a STOW-RS answered with `202`, meaning only some instances were stored. For SEND-RS: a transaction that ended with a warning. |

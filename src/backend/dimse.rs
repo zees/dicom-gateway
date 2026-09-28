@@ -297,9 +297,6 @@ pub(super) async fn retrieve(
         .ok_or_else(|| super::service_disabled("DIMSE", "C-GET and C-MOVE"))?;
     let phases = BackendPhases::dimse();
     let slot = phases.permit(acquire_permit(config, pool)).await?;
-    // The workers of a split retrieve take their permits from a blocking
-    // thread, which needs a handle on the runtime this call is made from.
-    let runtime = tokio::runtime::Handle::current();
     let cfg = Arc::clone(config);
     let learned = Arc::clone(learned);
     let assocs = assocs.clone();
@@ -345,7 +342,6 @@ pub(super) async fn retrieve(
                         assocs: &assocs,
                         token: tok.as_deref(),
                         lease: &slot.lease,
-                        runtime: runtime.clone(),
                     },
                     &learned, &id, requester.as_deref(), &forward,
                 ),
@@ -754,21 +750,13 @@ struct Scu<'a> {
     /// association of a split retrieve takes another permit on the same lease,
     /// so the pool's fair share bounds the retrieve as a whole.
     lease: &'a Arc<PoolLease>,
-    /// For taking those permits from a worker thread, which cannot await.
-    runtime: tokio::runtime::Handle,
 }
 
 impl Scu<'_> {
-    /// A permit for one more association of this retrieve. Blocks the calling
-    /// thread, as everything on the C-GET path does.
-    fn permit(&self) -> Result<PoolPermit> {
-        self.runtime.block_on(self.lease.acquire()).map_err(|e| match e {
-            PoolError::Timeout => anyhow::Error::new(GatewayError::BackendBusy(format!(
-                "no outbound DIMSE association free after {}s for another retrieve association",
-                self.cfg.acquire_timeout_secs,
-            ))),
-            PoolError::Closed => anyhow!("outbound DIMSE association pool closed"),
-        })
+    /// A permit for one more association of this retrieve, if the pool has
+    /// one free right now.
+    fn try_permit(&self) -> Option<PoolPermit> {
+        self.lease.try_acquire()
     }
 }
 
@@ -978,24 +966,36 @@ fn run_split_cget(
                     if worker > 0 && !extras_wanted.load(Ordering::Relaxed) {
                         return;
                     }
+                    // The first worker's association is the one the operation's
+                    // own permit stands for. Each further one needs a permit of
+                    // its own, taken before a share so that a busy pool leaves
+                    // the work to the associations already open: waiting for a
+                    // permit would hold the retrieve up to the acquire timeout,
+                    // and with a pool of one it could never be granted.
+                    let permit = if worker == 0 {
+                        None
+                    } else {
+                        match scu.try_permit() {
+                            Some(permit) => Some(permit),
+                            None => {
+                                if extras_wanted.swap(false, Ordering::Relaxed) {
+                                    info!(worker, "No free association for another share of a split retrieve");
+                                }
+                                return;
+                            }
+                        }
+                    };
                     let Some(mut share) =
                         pending.lock().unwrap_or_else(PoisonError::into_inner).pop()
                     else {
                         return;
                     };
                     share.attempts += 1;
-                    // One permit per association, all on this retrieve's lease.
-                    let out = match scu.permit() {
-                        Ok(permit) => {
-                            let out = run_cget(scu, contexts, id, &share.requests, &mut |r| {
-                                delivered.fetch_add(1, Ordering::Relaxed);
-                                on_instance(r)
-                            });
-                            drop(permit);
-                            out
-                        }
-                        Err(e) => Err(e),
-                    };
+                    let out = run_cget(scu, contexts, id, &share.requests, &mut |r| {
+                        delivered.fetch_add(1, Ordering::Relaxed);
+                        on_instance(r)
+                    });
+                    drop(permit);
                     match out {
                         Ok(outcomes) => {
                             for outcome in &outcomes {
@@ -1554,6 +1554,7 @@ mod tests {
             move_port: None,
             extra_sop_classes: Vec::new(),
             disabled_services: Vec::new(),
+            cache: crate::config::RetrieveCacheConfig::off(),
         };
         assert_eq!(cfg.retrieve_associations_for(49), 1);
         assert_eq!(cfg.retrieve_associations_for(50), 4);

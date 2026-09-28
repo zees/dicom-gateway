@@ -6,31 +6,47 @@ The dicom-gateway translates between DIMSE (legacy DICOM-over-TCP) and DICOMWeb 
 
 The analysis uses **STRIDE** — Spoofing, Tampering, Repudiation, Information disclosure, Denial of service, Elevation of privilege — as the categorisation. Specific threats are referenced by their code in the AAPM RTSEC *Medical Device STRIDE Threats Dictionary* (draft 0.1.1) so that this report can be read side-by-side with the RTSEC TPS analysis without re-defining vocabulary.
 
+## Revision
+
+First written in July 2026. Revised on 2026-09-27 to match the code as of the DICOM JSON work (plan 28). The revision adds the operator and test surfaces that did not exist in July — the browser admin UI, the observe endpoint, the archive browser — as [§8](08_findings_management.md). It also covers the features added to the data surfaces since then:
+
+- frontend mTLS and the DIMSE JWT relay;
+- per-service switches (`disabled_services`) and request concurrency caps;
+- the non-standard DICOMweb DELETE, the changes feed, SEND-RS;
+- DICOM JSON (metadata, bulk data, JSON STOW), CORS, the retrieve cache, and DICOMweb → DICOMweb encoding translation (plan 30).
+
+The vendored `dicom-ul-patched` fork is gone; the gateway now uses upstream `dicom-ul` 0.10.
+
+## Threat Model
+
+The reference deployment is a public multi-vendor test archive, reached over the internet without a VPN. There, the connecting vendors are trusted users, and the attackers are **third parties** who can reach the listeners but hold no credentials. Clinical deployments behind a hospital network differ mainly in who can reach the listeners, not in which threats apply, so the findings are written for both.
+
 ## Scope
 
 In scope:
 
 - The gateway frontends: DIMSE SCP, DICOMWeb HTTP, FHIR HTTP.
-- The gateway backends: DIMSE SCU, DICOMWeb client, FHIR client, Local Archive (SQLite + filesystem).
-- The vendored `dicom-ul-patched` upper-layer parser. This is custom DICOM protocol code shipped inside the gateway and so is part of its trusted computing base.
+- The gateway backends: DIMSE SCU, DICOMWeb client, FHIR client, Local Archive (SQLite + filesystem), and the DIMSE retrieve cache.
+- The operator and test surfaces: the browser admin UI (`src/admin/`), the observe endpoint (Unix socket / named pipe) used by the tray and `attach`, and the archive browser (`src/archive_browser/`).
+- The upstream `dicom-ul` upper-layer parser, which reads every DIMSE PDU before any of the gateway's own validation.
 - The configuration file, secret material handled by the gateway, and the service-install posture on Windows and Linux.
 - Operational logs and what they contain.
 
 Out of scope (see also [index.md](index.md)):
 
 - Hospital network attacks against shared infrastructure (DNS, ARP, NTP, AD).
-- The `dicom-gateway-config` GUI binary, which holds the JWT signing key during token generation. Threats it inherits as a sibling binary (e.g. plaintext `secret_key` on disk) are noted in [§7](07_findings_platform.md) but the GUI itself is not analysed.
-- Cryptographic primitive correctness in upstream crates (`rustls`, `aws-lc-rs`, `ring`, `sha2`, `jsonwebtoken`).
+- The tray application's desktop UI itself (`src/bin/service_gui/`). It is a local program run by the operator. Its certificate dialog writes key files and config, and those writes are covered where they matter ([§7](07_findings_platform.md), [§8](08_findings_management.md)).
+- Cryptographic primitive correctness in upstream crates (`rustls`, `aws-lc-rs`, `ring`, `sha2`, `argon2`, `jsonwebtoken`).
 
 ## Methodology
 
 1. **Component decomposition.** [§2](02_system_overview.md) breaks the gateway into the frontends, backends, internal modules, and external trust boundaries identified by reading the arc42 building-block view ([architecture/arc42/05_building_block_view.md](../../architecture/arc42/05_building_block_view.md)) and walking the `src/` tree.
 
-2. **Per-component STRIDE walk.** Sections [§3](03_findings_dimse.md) through [§7](07_findings_platform.md) take one trust boundary at a time. For each, a STRIDE table maps the relevant dictionary entries to the way the threat actually manifests in this codebase, and the prose underneath each table cites the specific code paths or configuration knobs involved.
+2. **Per-component STRIDE walk.** Sections [§3](03_findings_dimse.md) through [§8](08_findings_management.md) take one trust boundary at a time. For each, a STRIDE table maps the relevant dictionary entries to the way the threat actually manifests in this codebase, and the prose underneath each table cites the specific code paths or configuration knobs involved.
 
-3. **Cross-cutting summary and recommendations.** [§8](08_recommendations.md) consolidates the findings into a prioritised list, distinguishing items that have a code or configuration fix from items that need a design decision.
+3. **Cross-cutting summary and recommendations.** [§9](09_recommendations.md) consolidates the findings into a prioritised list, distinguishing items that have a code or configuration fix from items that need a design decision.
 
-The analysis does not produce numeric risk scores. The RTSEC report scores per-link severity for the TPS using an Occurrence × Severity × Detectability triplet; for a gateway product that is operator-deployed into many different clinical contexts, severity and occurrence are determined by the deployment, not by the code. Where qualitative ratings are useful ("High / Medium / Low"), they appear in [§8](08_recommendations.md).
+The analysis does not produce numeric risk scores. The RTSEC report scores per-link severity for the TPS using an Occurrence × Severity × Detectability triplet; for a gateway product that is operator-deployed into many different clinical contexts, severity and occurrence are determined by the deployment, not by the code. Where qualitative ratings are useful ("High / Medium / Low"), they appear in [§9](09_recommendations.md).
 
 ## How to Read
 

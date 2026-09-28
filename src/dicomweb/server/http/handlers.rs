@@ -22,7 +22,7 @@ use axum::{
 };
 use tracing::{info, warn};
 
-use crate::{backend::BackendTrait, config::DicomWebService, AppState};
+use crate::{backend::BackendTrait, config::{DicomWebService, FrontendEncoding}, AppState};
 
 /// PS3.18 Annex H — Capabilities Representation, returned for OPTIONS requests
 /// when the client sends `Accept: application/dicom+json`.
@@ -36,7 +36,15 @@ use crate::{backend::BackendTrait, config::DicomWebService, AppState};
 ///
 /// A service in `disabled` is left out the same way: the document describes
 /// the routes that are actually registered.
-pub fn build_capabilities(changes_enabled: bool, disabled: &[DicomWebService]) -> serde_json::Value {
+///
+/// `encoding` leaves out the media types and resources the frontend does not
+/// serve.
+pub fn build_capabilities(
+    changes_enabled: bool,
+    disabled: &[DicomWebService],
+    encoding: FrontendEncoding,
+    serves_metadata: bool,
+) -> serde_json::Value {
     let mut doc = serde_json::json!({
         "studies": {
             "QIDO-RS": {
@@ -51,12 +59,20 @@ pub fn build_capabilities(changes_enabled: bool, disabled: &[DicomWebService]) -
                 ]
             },
             "WADO-RS": {
-                "description": "Retrieve Studies, Series, and Instances",
-                "mimeTypes": ["multipart/related; type=\"application/dicom\""]
+                "description": "Retrieve Studies, Series, and Instances, their metadata, bulk data and frames",
+                "mimeTypes": [
+                    "multipart/related; type=\"application/dicom\"",
+                    "application/dicom+json",
+                    "multipart/related; type=\"application/octet-stream\""
+                ],
+                "resources": ["study", "series", "instance", "metadata", "bulkdata", "frames"]
             },
             "STOW-RS": {
                 "description": "Store Instances",
-                "mimeTypes": ["multipart/related; type=\"application/dicom\""]
+                "mimeTypes": [
+                    "multipart/related; type=\"application/dicom\"",
+                    "multipart/related; type=\"application/dicom+json\""
+                ]
             },
             "SEND-RS": {
                 "description": "Server-side push to a STOW-RS destination (Supplement 248)",
@@ -64,6 +80,26 @@ pub fn build_capabilities(changes_enabled: bool, disabled: &[DicomWebService]) -
             }
         }
     });
+
+    // Metadata, bulk data and frames need a backend that can make them, as
+    // well as a frontend that offers JSON; JSON STOW-RS only needs the latter.
+    let wado_json = encoding.json() && serves_metadata;
+    let keep = |json_side: bool| move |mime: &serde_json::Value| {
+        let mime = mime.as_str().unwrap_or_default();
+        let json = mime.contains("dicom+json") || mime.contains("octet-stream");
+        if json { json_side } else { encoding.binary() }
+    };
+    for (service, json_side) in [("WADO-RS", wado_json), ("STOW-RS", encoding.json())] {
+        if let Some(types) = doc["studies"][service]["mimeTypes"].as_array_mut() {
+            types.retain(keep(json_side));
+        }
+    }
+    if let Some(resources) = doc["studies"]["WADO-RS"]["resources"].as_array_mut() {
+        resources.retain(|r| {
+            let json = matches!(r.as_str(), Some("metadata" | "bulkdata" | "frames"));
+            if json { wado_json } else { encoding.binary() }
+        });
+    }
 
     if let Some(studies) = doc["studies"].as_object_mut() {
         for service in disabled {
@@ -177,6 +213,17 @@ pub async fn options_instances(State(state): State<Arc<AppState>>, headers: Head
 /// `OPTIONS /dicomweb/studies/{study_uid}/series/{series_uid}/instances/{sop_uid}`
 pub async fn options_instance_uid(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     options_response(&state, allow_retrieve_resource(&state), &headers)
+}
+
+/// `OPTIONS` of the WADO-RS metadata, bulk data and frames resources. GET is
+/// left out where the backend cannot make them, and answers 501.
+pub async fn options_wado_get(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let methods: &[_] = if state.backend.serves_metadata() {
+        &[("GET", Some(DicomWebService::Wado))]
+    } else {
+        &[]
+    };
+    options_response(&state, allow(&state, methods), &headers)
 }
 
 /// `OPTIONS /dicomweb/studies/send-requests/{tx_uid}`

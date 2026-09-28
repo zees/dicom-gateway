@@ -1,6 +1,6 @@
 # Use Cases
 
-Six annotated deployment scenarios covering all supported frontend/backend combinations. Each scenario includes an architecture diagram, a complete `config.toml`, and Config GUI setup notes.
+Six annotated deployment scenarios covering all supported frontend/backend combinations. Each scenario includes an architecture diagram, a complete `config.toml`, and setup notes for the browser admin UI.
 
 | # | Scenario | Frontend | Backend | TLS |
 |---|---|---|---|---|

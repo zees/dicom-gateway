@@ -25,12 +25,15 @@ use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
 use dicom_gateway::{
-    config_edit::{validate, ConfigDraft},
-    probe,
+    config_edit::{apply_dns_san_fallback, validate, ConfigDraft},
+    probe::{
+        self,
+        cert::{BackendTlsTarget, RetrievedServerCert},
+    },
 };
 
 use super::auth::SessionInfo;
-use super::config_page::{self, Banner};
+use super::config_page::{self, Banner, PageContext};
 use super::form;
 use super::server::{AdminState, ApiError};
 
@@ -69,7 +72,7 @@ pub async fn get_config(
             return Html(format!(
                 "<!doctype html><meta charset=\"utf-8\"><title>Configuration</title>\
                  <p>Cannot read {}:<br><code>{}</code></p>\
-                 <p>Fix the file, or use <code>dicom-gateway-config</code>.</p>",
+                 <p>Fix the file in a text editor.</p>",
                 config_page::escape(&path.display().to_string()),
                 config_page::escape(&format!("{e:#}"))
             ))
@@ -98,11 +101,7 @@ pub async fn get_config(
     let (csrf, user) = identity(&state, session.as_deref());
     Html(config_page::render(
         &draft,
-        &path.display().to_string(),
-        state.opts.name.as_deref(),
-        &csrf,
-        &user,
-        !state.opts.allow_config_write,
+        &page_context(&state, &csrf, &user),
         saved.as_ref(),
         &page_warnings,
         view.tab.as_deref(),
@@ -160,11 +159,7 @@ pub async fn post_config(
         let banner = apply_action(action, &mut draft, &user);
         return Html(config_page::render(
             &draft,
-            &path_text,
-            state.opts.name.as_deref(),
-            &csrf,
-            &user,
-            false,
+            &page_context(&state, &csrf, &user),
             banner.as_ref(),
             &warnings(&draft),
             fields.get("tab").map(String::as_str),
@@ -178,11 +173,7 @@ pub async fn post_config(
         warn!(user = %user, error = %format!("{e:#}"), "Rejected a configuration change");
         return Html(config_page::render(
             &draft,
-            &path_text,
-            state.opts.name.as_deref(),
-            &csrf,
-            &user,
-            false,
+            &page_context(&state, &csrf, &user),
             Some(&Banner {
                 kind: "error",
                 text: format!("Not saved — {e:#}"),
@@ -270,6 +261,21 @@ fn apply_action(action: &str, draft: &mut ConfigDraft, user: &str) -> Option<Ban
             None
         }
 
+        "add-caller" => {
+            draft.archive.allowed_callers.push(Default::default());
+            None
+        }
+
+        "remove-caller" => {
+            if let Some(row) = row
+                && row < draft.archive.allowed_callers.len()
+            {
+                let removed = draft.archive.allowed_callers.remove(row);
+                info!(user = %user, aet = %removed.aet, ip = %removed.ip, "allowed caller removed in the editor");
+            }
+            None
+        }
+
         "generate-token" => {
             let Some(row) = row.filter(|row| *row < draft.auth.clients.len()) else {
                 return Some(Banner { kind: "error", text: "No such client.".to_string() });
@@ -326,11 +332,7 @@ fn refuse(state: &AdminState, csrf: &str, user: &str, message: &str) -> Response
         StatusCode::BAD_REQUEST,
         Html(config_page::render(
             &draft,
-            &path.display().to_string(),
-            state.opts.name.as_deref(),
-            csrf,
-            user,
-            !state.opts.allow_config_write,
+            &page_context(state, csrf, user),
             Some(&Banner { kind: "error", text: message.to_string() }),
             &warnings(&draft),
             None,
@@ -352,6 +354,7 @@ fn warnings(draft: &ConfigDraft) -> Vec<String> {
         client_auth_dicomweb: client_auth(draft.frontend.tls_client_auth_dicomweb),
     });
     warnings.extend(validate::service_warnings(draft));
+    warnings.extend(validate::allowed_caller_warnings(draft));
     warnings
 }
 
@@ -361,6 +364,16 @@ fn client_auth(index: usize) -> dicom_gateway::config::FrontendClientAuthMode {
         1 => M::Optional,
         2 => M::Required,
         _ => M::Off,
+    }
+}
+
+fn page_context<'a>(state: &'a AdminState, csrf: &'a str, user: &'a str) -> PageContext<'a> {
+    PageContext {
+        config_path: &state.opts.config_path,
+        name: state.opts.name.as_deref(),
+        csrf,
+        user,
+        read_only: !state.opts.allow_config_write,
     }
 }
 
@@ -377,6 +390,140 @@ fn identity(state: &AdminState, session: Option<&SessionInfo>) -> (String, Strin
 pub struct ProbeAnswer {
     ok: bool,
     message: String,
+    /// The server's certificate, when a TLS test failed with no CA configured
+    /// and this instance lets the browser change its configuration — what the
+    /// page shows beside its "Trust" button.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cert: Option<CertSummary>,
+}
+
+/// A peer's certificate, described for the operator to judge.
+#[derive(Debug, Serialize)]
+pub struct CertSummary {
+    host: String,
+    port: u16,
+    subject: String,
+    issuer: String,
+    serial: String,
+    not_before: String,
+    not_after: String,
+    sans: Vec<String>,
+    /// SHA-256 of the leaf, which the trust request has to repeat: the server
+    /// fetches the chain again and trusts it only if it is still this one.
+    sha256: String,
+}
+
+impl CertSummary {
+    fn of(cert: &RetrievedServerCert) -> Self {
+        Self {
+            host: cert.host.clone(),
+            port: cert.port,
+            subject: cert.subject.clone(),
+            issuer: cert.issuer.clone(),
+            serial: cert.serial.clone(),
+            not_before: cert.not_before.clone(),
+            not_after: cert.not_after.clone(),
+            sans: cert.sans.clone(),
+            sha256: leaf_fingerprint(cert),
+        }
+    }
+}
+
+fn leaf_fingerprint(cert: &RetrievedServerCert) -> String {
+    use sha2::Digest;
+    cert.chain_der
+        .first()
+        .map(|leaf| hex::encode(sha2::Sha256::digest(leaf)))
+        .unwrap_or_default()
+}
+
+/// A certificate path as the gateway will read it: relative to the
+/// configuration's folder, not to whatever directory this process runs in.
+fn anchored(base: &Path, path: &str) -> String {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || Path::new(trimmed).is_absolute() {
+        return path.to_string();
+    }
+    base.join(trimmed).display().to_string()
+}
+
+fn config_dir(state: &AdminState) -> PathBuf {
+    state
+        .opts
+        .config_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn dimse_target(draft: &ConfigDraft, base: &Path) -> probe::DimseTarget {
+    probe::DimseTarget {
+        host: draft.dimse_client.host.clone(),
+        port: draft.dimse_client.port.clone(),
+        calling_aet: draft.dimse_client.calling_aet.clone(),
+        called_aet: draft.dimse_client.called_aet.clone(),
+        auth_token: draft.dimse_client.auth_token.clone(),
+        use_tls: draft.dimse_client.use_tls,
+        tls_server_name: draft.dimse_client.tls_server_name.clone(),
+        tls_ca_cert: anchored(base, &draft.dimse_client.tls_ca_cert),
+        tls_client_cert: anchored(base, &draft.dimse_client.tls_client_cert),
+        tls_client_key: anchored(base, &draft.dimse_client.tls_client_key),
+    }
+}
+
+fn dicomweb_target(draft: &ConfigDraft, base: &Path) -> probe::DicomWebTarget {
+    probe::DicomWebTarget {
+        endpoint: draft.dw_backend.endpoint.clone(),
+        path: draft.dw_backend.path.clone(),
+        auth_token: draft.dw_backend.auth_token.clone(),
+        use_tls: draft.dw_backend.use_tls,
+        tls_server_name: draft.dw_backend.tls_server_name.clone(),
+        tls_ca_cert: anchored(base, &draft.dw_backend.tls_ca_cert),
+        tls_client_cert: anchored(base, &draft.dw_backend.tls_client_cert),
+        tls_client_key: anchored(base, &draft.dw_backend.tls_client_key),
+    }
+}
+
+/// The TLS peer behind one probe whose CA the operator could still choose to
+/// trust: TLS in use and no CA configured. `None` otherwise — a configured CA
+/// that fails is a real failure, not a question.
+enum TlsPeer {
+    Dimse(probe::DimseTarget),
+    DicomWeb(probe::DicomWebTarget),
+    Https(String),
+}
+
+fn untrusted_peer(kind: &str, draft: &ConfigDraft, base: &Path) -> Option<(TlsPeer, BackendTlsTarget)> {
+    let https = |url: &str| url.trim().to_ascii_lowercase().starts_with("https://");
+    let blank = |ca: &str| ca.trim().is_empty();
+    match kind {
+        "dimse" if draft.dimse_client.use_tls && blank(&draft.dimse_client.tls_ca_cert) => {
+            Some((TlsPeer::Dimse(dimse_target(draft, base)), BackendTlsTarget::Dimse))
+        }
+        "dicomweb"
+            if (draft.dw_backend.use_tls || https(&draft.dw_backend.endpoint))
+                && blank(&draft.dw_backend.tls_ca_cert) =>
+        {
+            Some((TlsPeer::DicomWeb(dicomweb_target(draft, base)), BackendTlsTarget::DicomWeb))
+        }
+        "fhir" if draft.fhir.oauth_enabled && !draft.fhir.token_endpoint.trim().is_empty() => {
+            (https(&draft.fhir.token_endpoint) && blank(&draft.fhir.oauth_tls_ca_cert)).then(|| {
+                (TlsPeer::Https(draft.fhir.token_endpoint.clone()), BackendTlsTarget::FhirOAuth)
+            })
+        }
+        "fhir" if https(&draft.fhir.endpoint) && blank(&draft.fhir.tls_ca_cert) => {
+            Some((TlsPeer::Https(draft.fhir.endpoint.clone()), BackendTlsTarget::FhirEndpoint))
+        }
+        _ => None,
+    }
+}
+
+fn retrieve(peer: &TlsPeer) -> Result<RetrievedServerCert, String> {
+    match peer {
+        TlsPeer::Dimse(target) => probe::cert::retrieve_dimse(target),
+        TlsPeer::DicomWeb(target) => probe::cert::retrieve_dicomweb(target),
+        TlsPeer::Https(endpoint) => probe::cert::retrieve_https(endpoint),
+    }
 }
 
 /// Run a connectivity check against the values currently in the form, not the
@@ -388,45 +535,38 @@ pub async fn post_probe(
 ) -> Result<Json<ProbeAnswer>, ApiError> {
     let mut draft = ConfigDraft::read(&state.opts.config_path).unwrap_or_else(|_| ConfigDraft::new());
     form::apply(&mut draft, &fields);
+    let base = config_dir(&state);
+
+    let peer = if state.opts.allow_config_write {
+        untrusted_peer(&kind, &draft, &base).map(|(peer, _)| peer)
+    } else {
+        None
+    };
 
     // Every probe is synchronous, and the DICOMWeb and FHIR ones build a
     // runtime of their own — which panics on a runtime worker thread. They also
     // block for as long as a handshake takes, which is not a reactor's to
     // spend. So the whole probe runs on a blocking thread.
-    let answer = match kind.as_str() {
-        "dimse" => blocking(move || probe::dimse_echo(&probe::DimseTarget {
-            host: draft.dimse_client.host.clone(),
-            port: draft.dimse_client.port.clone(),
-            calling_aet: draft.dimse_client.calling_aet.clone(),
-            called_aet: draft.dimse_client.called_aet.clone(),
-            auth_token: draft.dimse_client.auth_token.clone(),
-            use_tls: draft.dimse_client.use_tls,
-            tls_server_name: draft.dimse_client.tls_server_name.clone(),
-            tls_ca_cert: draft.dimse_client.tls_ca_cert.clone(),
-            tls_client_cert: draft.dimse_client.tls_client_cert.clone(),
-            tls_client_key: draft.dimse_client.tls_client_key.clone(),
-        })
-        .map(|()| "C-ECHO-RSP status 0x0000".to_string()))
-        .await?,
+    let mut answer = match kind.as_str() {
+        "dimse" => {
+            let target = dimse_target(&draft, &base);
+            blocking(move || probe::dimse_echo(&target).map(|()| "C-ECHO-RSP status 0x0000".to_string()))
+                .await?
+        }
 
-        "dicomweb" => blocking(move || probe::dicomweb_echo(&probe::DicomWebTarget {
-            endpoint: draft.dw_backend.endpoint.clone(),
-            path: draft.dw_backend.path.clone(),
-            auth_token: draft.dw_backend.auth_token.clone(),
-            use_tls: draft.dw_backend.use_tls,
-            tls_server_name: draft.dw_backend.tls_server_name.clone(),
-            tls_ca_cert: draft.dw_backend.tls_ca_cert.clone(),
-            tls_client_cert: draft.dw_backend.tls_client_cert.clone(),
-            tls_client_key: draft.dw_backend.tls_client_key.clone(),
-        })
-        .map(|o| format!("{} {} — {}", o.method, o.status, o.url)))
-        .await?,
+        "dicomweb" => {
+            let target = dicomweb_target(&draft, &base);
+            blocking(move || {
+                probe::dicomweb_echo(&target).map(|o| format!("{} {} — {}", o.method, o.status, o.url))
+            })
+            .await?
+        }
 
         "fhir" => {
             let ca = if draft.fhir.oauth_enabled && !draft.fhir.oauth_tls_ca_cert.trim().is_empty() {
-                draft.fhir.oauth_tls_ca_cert.clone()
+                anchored(&base, &draft.fhir.oauth_tls_ca_cert)
             } else {
-                draft.fhir.tls_ca_cert.clone()
+                anchored(&base, &draft.fhir.tls_ca_cert)
             };
             let oauth = draft.fhir.oauth_enabled && !draft.fhir.token_endpoint.trim().is_empty();
             let token_endpoint = draft.fhir.token_endpoint.clone();
@@ -450,7 +590,110 @@ pub async fn post_probe(
         }
     };
 
+    // A failed handshake against an unknown CA: fetch what the server presents
+    // so the operator can decide. Not being able to fetch it either is not
+    // worth a second error — the probe's own message already says what broke.
+    if !answer.ok
+        && let Some(peer) = peer
+    {
+        answer.cert = tokio::task::spawn_blocking(move || retrieve(&peer))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .map(|cert| CertSummary::of(&cert));
+    }
+
     Ok(Json(answer))
+}
+
+#[derive(Debug, Serialize)]
+pub struct TrustAnswer {
+    /// Form fields to change, by name. A checkbox is set by `"true"`.
+    set: Vec<(String, String)>,
+    message: String,
+}
+
+/// Trust the certificate a failed probe showed: write its chain beside the
+/// configuration and tell the page which fields to point at it.
+///
+/// The chain is fetched again here rather than taken from the browser, and
+/// trusted only if its leaf is still the one the operator was shown. Nothing
+/// in the configuration changes until the form is saved; the CA file is
+/// written now so the retry can use it.
+pub async fn post_trust(
+    State(state): State<AdminState>,
+    axum::extract::Path(kind): axum::extract::Path<String>,
+    session: Option<Extension<SessionInfo>>,
+    Form(fields): Form<HashMap<String, String>>,
+) -> Result<Json<TrustAnswer>, ApiError> {
+    if !state.opts.allow_config_write {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "This instance does not permit configuration changes from the browser.",
+        ));
+    }
+    let shown = fields.get("trust_sha256").cloned().unwrap_or_default();
+
+    let mut draft = ConfigDraft::read(&state.opts.config_path).unwrap_or_else(|_| ConfigDraft::new());
+    form::apply(&mut draft, &fields);
+    let config_dir = config_dir(&state);
+    let Some((peer, target)) = untrusted_peer(&kind, &draft, &config_dir) else {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "Nothing to trust: this connection does not use TLS, or already has a CA certificate.",
+        ));
+    };
+
+    let cert = tokio::task::spawn_blocking(move || retrieve(&peer))
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("the fetch did not finish: {e}")))?
+        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e))?;
+
+    let fingerprint = leaf_fingerprint(&cert);
+    if shown.is_empty() || !fingerprint.eq_ignore_ascii_case(shown.trim()) {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "The server now presents a different certificate than the one shown. Test again.",
+        ));
+    }
+
+    let path = probe::cert::persist_trusted_ca(&config_dir, target, &cert.chain_der)
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    // Relative, like every path the gateway resolves against its config.
+    let file = target.ca_file_name().to_string();
+
+    let user = session.map(|s| s.user.clone()).unwrap_or_default();
+    info!(user = %user, file = %path.display(), sha256 = %fingerprint, subject = %cert.subject,
+          "backend certificate trusted in the editor");
+
+    let mut set = Vec::new();
+    match target {
+        BackendTlsTarget::Dimse => {
+            set.push(("dimse_client.tls_ca_cert".to_string(), file));
+            if draft.dimse_client.tls_server_name.trim().is_empty() {
+                set.push(("dimse_client.tls_server_name".to_string(), cert.server_name_hint.clone()));
+            }
+        }
+        BackendTlsTarget::DicomWeb => {
+            set.push(("dw_backend.tls_ca_cert".to_string(), file));
+            set.push(("dw_backend.use_tls".to_string(), "true".to_string()));
+            if draft.dw_backend.tls_server_name.trim().is_empty() {
+                set.push(("dw_backend.tls_server_name".to_string(), cert.server_name_hint.clone()));
+            }
+            // An endpoint given by IP against a certificate issued for names
+            // fails verification however trusted the CA is.
+            if let Ok(Some(endpoint)) = apply_dns_san_fallback(&draft.dw_backend.endpoint, &cert.sans) {
+                set.push(("dw_backend.endpoint".to_string(), endpoint));
+            }
+        }
+        BackendTlsTarget::FhirEndpoint => set.push(("fhir.tls_ca_cert".to_string(), file)),
+        BackendTlsTarget::FhirOAuth => set.push(("fhir.oauth_tls_ca_cert".to_string(), file)),
+    }
+
+    Ok(Json(TrustAnswer {
+        set,
+        message: format!("Trusted — wrote {}. Save to keep it.", target.ca_file_name()),
+    }))
 }
 
 /// Run one probe off the reactor and turn its answer into something the page
@@ -467,8 +710,8 @@ where
     })?;
 
     Ok(match outcome {
-        Ok(message) => ProbeAnswer { ok: true, message },
-        Err(message) => ProbeAnswer { ok: false, message },
+        Ok(message) => ProbeAnswer { ok: true, message, cert: None },
+        Err(message) => ProbeAnswer { ok: false, message, cert: None },
     })
 }
 
@@ -568,6 +811,44 @@ fn is_within(candidate: &Path, roots: &[PathBuf]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Trust is offered only where it could help: TLS in use, no CA yet.
+    #[test]
+    fn trust_is_offered_only_for_tls_without_a_ca() {
+        let target = |kind: &str, d: &ConfigDraft| untrusted_peer(kind, d, Path::new("/etc/gw")).map(|(_, t)| t);
+
+        let mut d = ConfigDraft::new();
+        d.dimse_client.use_tls = false;
+        assert_eq!(target("dimse", &d), None);
+        d.dimse_client.use_tls = true;
+        assert_eq!(target("dimse", &d), Some(BackendTlsTarget::Dimse));
+        d.dimse_client.tls_ca_cert = "ca.pem".into();
+        assert_eq!(target("dimse", &d), None);
+
+        d.dw_backend.use_tls = false;
+        d.dw_backend.endpoint = "http://pacs:8080".into();
+        assert_eq!(target("dicomweb", &d), None);
+        d.dw_backend.endpoint = "HTTPS://pacs".into();
+        assert_eq!(target("dicomweb", &d), Some(BackendTlsTarget::DicomWeb));
+
+        d.fhir.endpoint = "https://fhir".into();
+        assert_eq!(target("fhir", &d), Some(BackendTlsTarget::FhirEndpoint));
+        d.fhir.oauth_enabled = true;
+        d.fhir.token_endpoint = "https://idp/token".into();
+        assert_eq!(target("fhir", &d), Some(BackendTlsTarget::FhirOAuth));
+        d.fhir.oauth_tls_ca_cert = "idp.pem".into();
+        assert_eq!(target("fhir", &d), None);
+    }
+
+    /// The probe reads a relative path where the gateway will: beside the
+    /// configuration, not in the admin process's working directory.
+    #[test]
+    fn probe_paths_are_anchored_at_the_config() {
+        let base = Path::new("/etc/gw");
+        assert_eq!(anchored(base, "ca.pem"), Path::new("/etc/gw/ca.pem").display().to_string());
+        assert_eq!(anchored(base, "/pki/ca.pem"), "/pki/ca.pem");
+        assert_eq!(anchored(base, "  "), "  ");
+    }
 
     #[test]
     fn only_paths_under_a_root_are_reachable() {

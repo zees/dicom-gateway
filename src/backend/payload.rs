@@ -100,7 +100,7 @@ impl Payload {
     /// The dataset as a stream of chunks, for sending from async code. File
     /// reads run on the blocking pool, [`FILE_CHUNK`] bytes at a time; a read
     /// error ends the stream after it is yielded.
-    pub fn stream(&self) -> impl Stream<Item = io::Result<Bytes>> + Send + 'static {
+    pub fn stream(&self) -> impl Stream<Item = io::Result<Bytes>> + Send + use<> {
         let payload = self.clone();
         futures_util::stream::unfold(Some(0u64), move |pos| {
             let payload = payload.clone();
@@ -166,6 +166,13 @@ impl FileSlice {
             len: self.len - from,
             phases: self.phases.clone(),
         }
+    }
+
+    /// `len` bytes from `from` bytes in (both clamped to this slice), sharing
+    /// the open file.
+    pub fn slice(&self, from: u64, len: u64) -> FileSlice {
+        let tail = self.tail(from);
+        FileSlice { len: tail.len.min(len), ..tail }
     }
 
     /// Up to `max` bytes starting `pos` bytes into the slice (fewer only at its end).

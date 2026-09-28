@@ -291,7 +291,7 @@ async fn check_host(State(state): State<BrowserState>, req: Request, next: Next)
             .and_then(|v| v.to_str().ok())
             .unwrap_or_default()
             .to_ascii_lowercase();
-        if !allowed.iter().any(|a| *a == host) {
+        if !allowed.contains(&host) {
             warn!(host = %host, "Archive browser refused a request for a foreign host name");
             return (StatusCode::MISDIRECTED_REQUEST, "unknown host").into_response();
         }

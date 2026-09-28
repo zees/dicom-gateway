@@ -42,7 +42,6 @@ use x509_parser::{extensions::GeneralName, prelude::parse_x509_certificate};
 
 use backend::Backend;
 use config::{BackendMode, FrontendMode};
-use dicomweb::client::{qido::QidoClient, stow::StowClient, wado::WadoClient};
 use tui::{GatewayConfig, GatewayState, state::FrontendTlsCertInfo};
 
 // ── CLI definition ────────────────────────────────────────────────────────────
@@ -380,7 +379,11 @@ pub async fn run_frontend(
                     Backend::LocalArchive(store)
                 }
                 BackendMode::DicomWeb => {
-                    return Err(anyhow!("backend.mode = \"dicomweb\" is not supported with the DICOMWeb HTTP frontend"));
+                    let dw = config.dicomweb.as_ref()
+                        .ok_or_else(|| anyhow!("[dicomweb] section missing"))?;
+                    log_encoding_translation(fe_cfg.encoding, dw.encoding);
+                    // Only a frontend offering JSON may need the retrieve cache.
+                    build_dicomweb_backend(&config, fe_cfg.encoding.json().then_some(&instance_dir), &gateway)?
                 }
             };
             info!(addr = %fe_cfg.bind_addr, "Frontend: DICOMWeb HTTP server");
@@ -405,6 +408,9 @@ pub async fn run_frontend(
                     .with_fhir_endpoint(fhir_dicomweb_endpoint)
                     .with_allow_delete(allow_delete)
                     .with_changes(changes_enabled)
+                    .with_public_url(fe_cfg.public_url.clone())
+                    .with_cors_allowed_origins(fe_cfg.cors_allowed_origins.clone())
+                    .with_encoding(fe_cfg.encoding)
                     .with_enforce_auth(is_archive),
             );
             // Independent of [fhir]: the change feed is the pull complement for
@@ -458,6 +464,9 @@ pub async fn run_frontend(
                 .with_fhir_endpoint(fhir_dicomweb_endpoint)
                 .with_allow_delete(arc_cfg.allow_delete)
                 .with_changes(arc_cfg.changes)
+                .with_public_url(fe_cfg.public_url.clone())
+                .with_cors_allowed_origins(fe_cfg.cors_allowed_origins.clone())
+                    .with_encoding(fe_cfg.encoding)
                 .with_enforce_auth(true),
             );
             if arc_cfg.changes {
@@ -653,6 +662,42 @@ fn share_learned_sop_classes(backend: &Backend, gateway: &GatewayState) {
     }
 }
 
+/// Build the DICOMweb backend; `instance_dir` is where a retrieve cache may be
+/// kept (see [`Backend::dicomweb`]).
+fn build_dicomweb_backend(
+    config: &config::Config,
+    instance_dir: Option<&Path>,
+    gateway: &Arc<GatewayState>,
+) -> Result<Backend> {
+    let dw = config.dicomweb.as_ref()
+        .ok_or_else(|| anyhow!("[dicomweb] section missing"))?;
+    let backend = Backend::dicomweb(dw.clone(), instance_dir)?
+        .recording_assocs(gateway.outbound_assocs());
+    info!(max_parallel_connections = dw.max_parallel_connections,
+          acquire_timeout_secs = dw.acquire_timeout_secs,
+          encoding = dw.encoding.id(),
+          retrieve_cache = backend.retrieve_cache_stats().is_some(),
+          "Backend: DICOMWeb — {}", dw.base_url);
+    Ok(backend)
+}
+
+/// Name the encoding pair of a DICOMweb → DICOMweb gateway, and what it
+/// translates (plan 30, Decision 1).
+fn log_encoding_translation(frontend: config::FrontendEncoding, backend: config::BackendEncoding) {
+    use config::BackendEncoding;
+    let translated = match backend {
+        BackendEncoding::Json if frontend.binary() => Some("binary clients are translated to JSON"),
+        BackendEncoding::Binary if frontend.json() => Some("JSON clients are translated to Part-10"),
+        _ => None,
+    };
+    match translated {
+        Some(what) => info!(frontend = frontend.id(), backend = backend.id(),
+                            "DICOMweb → DICOMweb: {what}"),
+        None => info!(frontend = frontend.id(), backend = backend.id(),
+                      "DICOMweb → DICOMweb without translation: a proxy"),
+    }
+}
+
 /// Build the backend for the DIMSE SCP frontend from config.
 fn build_scp_backend(
     config: &config::Config,
@@ -660,32 +705,7 @@ fn build_scp_backend(
     gateway: &Arc<GatewayState>,
 ) -> Result<Backend> {
     match config.backend.mode {
-        BackendMode::DicomWeb => {
-            let dw = config.dicomweb.as_ref()
-                .ok_or_else(|| anyhow!("[dicomweb] section missing"))?;
-            info!(max_parallel_connections = dw.max_parallel_connections,
-                  acquire_timeout_secs = dw.acquire_timeout_secs,
-                  "Backend: DICOMWeb — {}", dw.base_url);
-            // One HTTP client shared across QIDO / WADO / STOW / echo: one
-            // connection pool, so TCP+TLS connections are reused between the
-            // request kinds and HTTP/2 can multiplex parallel GETs.
-            let http = crate::dicomweb::client::build_http_client(dw)
-                .map_err(|e| anyhow!("Failed to build DICOMWeb HTTP client: {e}"))?;
-            Ok(Backend::DicomWeb {
-                config: Arc::new(dw.clone()),
-                qido: Arc::new(QidoClient::with_client(dw, http.clone())),
-                wado: Arc::new(WadoClient::with_client(dw, http.clone())),
-                stow: Arc::new(StowClient::with_client(dw, http.clone())),
-                http,
-                // One semaphore for the whole backend: the parallel retrieve
-                // cap is process-wide, not per request.
-                retrieve_pool: crate::limits::FairPool::new(
-                    dw.max_parallel_connections,
-                    dw.acquire_timeout(),
-                ),
-                listings: Default::default(),
-            })
-        }
+        BackendMode::DicomWeb => build_dicomweb_backend(config, None, gateway),
         BackendMode::Dimse => {
             let dmc = config.dimse_client.as_ref()
                 .ok_or_else(|| anyhow!("[dimse_client] section missing for DIMSE backend"))?;
