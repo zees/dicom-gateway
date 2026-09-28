@@ -124,6 +124,25 @@ Alternatively use `services.msc`, `sc.exe`, or PowerShell.
 dicom-gateway.exe uninstall
 ```
 
+**Automatic restart (recovery)**
+
+The service registers recovery actions with the SCM, the Windows counterpart of `Restart=on-failure` above:
+
+| Setting | Value |
+|---|---|
+| First / second / subsequent failure | Restart after 5 s / 10 s / 30 s |
+| Reset failure count after | 1 day |
+| Enable actions for stops with errors | On |
+
+The SCM restarts the service after a crash, after a start that fails (for example a configuration edited by hand into an invalid state; the log says why, and the SCM retries every 30 s until the file is fixed), and after a **configuration change**: when `config.toml` changes, whether saved from the admin web UI or edited by hand, the service stops with service-specific exit code 3 and the SCM starts it again with the new configuration. Event Viewer → System shows this as event 7024 (service-specific error 3), followed by 7036. A stop requested through `stop`, `services.msc`, or the tray is not restarted.
+
+The actions are set at install time and again by the service each time it starts, so an existing installation picks them up after the executable is replaced, without a reinstall. To inspect them:
+
+```cmd
+sc.exe qfailure "DicomGateway$<instance>"
+sc.exe qfailureflag "DicomGateway$<instance>"
+```
+
 Logs are written to the path configured under `[log] file` in `config.toml`. If no file path is configured, output goes to stdout (visible when running interactively).
 
 ---

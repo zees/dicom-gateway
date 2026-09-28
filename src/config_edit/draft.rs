@@ -24,6 +24,7 @@
 //!
 //! [`Config`]: crate::config::Config
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -1164,8 +1165,12 @@ impl ConfigDraft {
     /// most needs the old file, and the browser editor cannot offer them an
     /// "undo" once the service has restarted around it.
     ///
-    /// The new file is written beside the target and renamed over it, so a
-    /// crash mid-write cannot leave a half-written configuration behind.
+    /// The file is rewritten in place, not replaced by a renamed new one. A new
+    /// file belongs to whoever writes it — LocalSystem, for the Windows
+    /// service — and loses the original's owner and ACL. The observe endpoint
+    /// admits the configuration's owner, so after the restart that follows a
+    /// save the operator's tray would be locked out. The backup covers a crash
+    /// mid-write.
     pub fn write(&mut self, path: &Path) -> Result<()> {
         let original = std::fs::read_to_string(path)
             .with_context(|| format!("Cannot read {}", path.display()))?;
@@ -1179,11 +1184,16 @@ impl ConfigDraft {
         std::fs::write(&backup, &original)
             .with_context(|| format!("Cannot write backup {}", backup.display()))?;
 
-        let temp = path.with_extension("toml.new");
-        std::fs::write(&temp, doc.to_string())
-            .with_context(|| format!("Cannot write {}", temp.display()))?;
-        std::fs::rename(&temp, path)
-            .with_context(|| format!("Cannot replace {}", path.display()))?;
+        // Truncate an existing file rather than create one: `OpenOptions`
+        // without `create` keeps the security descriptor intact.
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(path)
+            .with_context(|| format!("Cannot open {} for writing", path.display()))?;
+        file.write_all(doc.to_string().as_bytes())
+            .and_then(|()| file.sync_all())
+            .with_context(|| format!("Cannot write {}", path.display()))?;
 
         Ok(())
     }

@@ -275,8 +275,11 @@ fn instance_row(ui: &mut egui::Ui, inst: &super::model::Instance, intents: &mut 
         // Gated on the admin listener rather than the observe one, and a
         // refusal is spelled out here rather than left in the instance's
         // log — which is not where someone wondering "why is there no web
-        // UI" thinks to look.
-        let web_blocked = match (inst.admin.as_ref(), inst.is_reachable()) {
+        // UI" thinks to look. A running service counts even when its observe
+        // endpoint does not answer: that pipe admits only the config's owner,
+        // and the browser UI does not depend on it.
+        let alive = inst.is_reachable() || inst.is_running();
+        let web_blocked = match (inst.admin.as_ref(), alive) {
             (None, _) => Some(
                 "This instance has no browser UI: set [admin] enabled = true \
                  in its configuration."
