@@ -223,6 +223,7 @@ pub(super) mod tests {
                 config_path: "config.toml".into(),
                 allow_config_write: false,
                 browse_roots: Vec::new(),
+                archive_browser: None,
             }),
             started_unix: 0,
             stop_rx,

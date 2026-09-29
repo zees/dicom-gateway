@@ -89,6 +89,7 @@ pub fn prepare(config: &Config, config_path: &Path) -> Option<AdminOptions> {
         config_path: config_path.to_path_buf(),
         allow_config_write: config.admin.allow_config_write,
         browse_roots: browse_roots(config, config_path),
+        archive_browser: config.archive_browser().and_then(|a| a.browser_socket_addr().ok()),
     })
 }
 

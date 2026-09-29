@@ -99,6 +99,9 @@ pub struct AdminOptions {
     pub allow_config_write: bool,
     /// Directories the path picker may list. Everything else is refused.
     pub browse_roots: Vec<PathBuf>,
+    /// Where the archive browser listens, when it is served — for the
+    /// Overview's link to it.
+    pub archive_browser: Option<SocketAddr>,
 }
 
 impl AdminOptions {
@@ -582,7 +585,8 @@ async fn index(State(state): State<AdminState>, req: Request) -> Html<String> {
             .replace("{{user}}", &attr_escape(user))
             .replace("{{name}}", &attr_escape(opts.title_name()))
             .replace("{{heading}}", &attr_escape(opts.name.as_deref().unwrap_or(&file)))
-            .replace("{{config_file}}", &attr_escape(if opts.name.is_some() { &file } else { "" })),
+            .replace("{{config_file}}", &attr_escape(if opts.name.is_some() { &file } else { "" }))
+            .replace("{{archive_browser}}", &opts.archive_browser.map(|a| a.to_string()).unwrap_or_default()),
     )
 }
 

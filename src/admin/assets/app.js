@@ -226,6 +226,25 @@ function box(key, role, title, active, tags, lines) {
 
 const counters = {};
 
+/**
+ * The archive browser's URL, or null when it is not served.
+ *
+ * It listens on a port of its own, plain HTTP. A wildcard bind address is not
+ * somewhere to point a browser, so the host this page was loaded from stands in.
+ */
+function archiveBrowserUrl() {
+  const meta = document.querySelector('meta[name="archive-browser"]');
+  const addr = meta && meta.content;
+  if (!addr) return null;
+  const split = addr.lastIndexOf(':');
+  let host = addr.slice(0, split);
+  const port = addr.slice(split + 1);
+  if (host === '0.0.0.0' || host === '[::]') {
+    host = location.hostname;
+  }
+  return `http://${host}:${port}/`;
+}
+
 function renderConfig() {
   const cfg = state.hello.cfg;
 
@@ -263,6 +282,16 @@ function renderConfig() {
     cfg.auth_enabled ? [{ kind: 'jwt', text: 'JWT' }] : [],
     [orDash(cfg.archive)]);
   counters.archive = archive.counter;
+  const browserUrl = archiveBrowserUrl();
+  if (cfg.archive && browserUrl) {
+    const line = el('div', 'card-line');
+    const link = el('a', 'link', 'Archive browser →');
+    link.href = browserUrl;
+    link.target = '_blank';
+    link.rel = 'noopener';
+    line.appendChild(link);
+    archive.node.insertBefore(line, archive.counter);
+  }
   backend.appendChild(archive.node);
 
   const dwc = box('dicomweb-backend', 'backend', 'DICOMWeb client', Boolean(cfg.dicomweb_backend),
