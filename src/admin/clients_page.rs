@@ -140,15 +140,25 @@ pub fn render_issued(bundle: &Bundle, ctx: &ClientsContext, run: &str, what: &st
     }
     let _ = write!(
         body,
-        r#"<p class="note">Send the bundle to the client's operator over a channel you trust.
+        r#"<p class="note">Send the bundle to the client's operator over a channel you trust. {help}
         <code>connection.txt</code> in it says how to connect.</p>
         <p class="note" id="issued-restart" data-was="{run}">The instance restarts to apply the
         change; this page stays usable meanwhile.</p>
         <p><a href="/clients" class="link">← Back to clients</a></p>
         </div></main><script src="/assets/clients.js"></script>"#,
-        run = escape(run)
+        run = escape(run),
+        help = help("bundle"),
     );
     page(&body, ctx.title_name, "Client issued")
+}
+
+/// The explanations behind the ☰ menu: static, and readable without script —
+/// the menu is a `<details>` element.
+const HELP: &str = include_str!("assets/clients_help.html");
+
+/// A "?" beside a heading, opening the help at `section`.
+fn help(section: &str) -> String {
+    format!(r##"<a href="#help-{section}" class="help-link" title="What is this?" aria-label="Help on this section">?</a>"##)
 }
 
 fn topbar(body: &mut String, ctx: &ClientsContext) {
@@ -162,11 +172,14 @@ fn topbar(body: &mut String, ctx: &ClientsContext) {
   <div class="status">
     <a href="/" class="link">← Dashboard</a>
     <a href="/config" class="link">Configuration →</a>{signout}
+    <details class="help-menu"><summary title="What the settings mean" aria-label="Help">☰</summary>
+    <aside class="help-panel">{help}</aside></details>
   </div>
 </header>
 <input type="hidden" id="csrf" value="{csrf}">"#,
         identity = escape(&ctx.identity),
         csrf = escape(ctx.csrf),
+        help = HELP,
         signout = if ctx.user.is_empty() {
             String::new()
         } else {
@@ -189,7 +202,7 @@ fn disabled(on: bool) -> &'static str {
 }
 
 fn render_clients(body: &mut String, draft: &ConfigDraft, ctx: &ClientsContext, issuing_disabled: bool) {
-    body.push_str(r#"<section class="panel clients-page"><h2>Clients</h2>"#);
+    let _ = write!(body, r#"<section class="panel clients-page"><h2>Clients{}</h2>"#, help("actions"));
     if draft.auth.clients.is_empty() {
         body.push_str(r#"<p class="note">No clients yet. Onboard the first one below.</p></section>"#);
         return;
@@ -352,11 +365,13 @@ fn render_unlinked(body: &mut String, draft: &ConfigDraft, ctx: &ClientsContext)
     if unlinked.is_empty() {
         return;
     }
-    body.push_str(
-        r#"<section class="panel"><h2>Unlinked entries</h2>
+    let _ = write!(
+        body,
+        r#"<section class="panel"><h2>Unlinked entries{hu}</h2>
         <p class="note">Move destinations and allowed callers that belong to no client. Adopting
         one creates the client record, which can then be issued a token and a certificate.</p>
         <table class="grid"><thead><tr><th>AE title</th><th>C-MOVE destination</th><th>Allowed caller</th><th></th></tr></thead><tbody>"#,
+        hu = help("unlinked"),
     );
     for aet in unlinked {
         let _ = write!(
@@ -380,13 +395,13 @@ fn render_unlinked(body: &mut String, draft: &ConfigDraft, ctx: &ClientsContext)
 fn render_new_client(body: &mut String, draft: &ConfigDraft, ctx: &ClientsContext, issuing_disabled: bool) {
     let d = disabled(issuing_disabled);
     let open = if draft.auth.clients.is_empty() { " open" } else { "" };
-    let _ = write!(body, r#"<section class="panel"><details class="new-client"{open}><summary><h2>New client</h2></summary>"#);
+    let _ = write!(body, r#"<section class="panel"><details class="new-client"{open}><summary><h2>New client</h2></summary>{h}"#, h = help("overview"));
     form_open(body, ctx, "new-client-form");
     body.push_str(r#"<input type="hidden" name="action" value="create">"#);
 
     let _ = write!(
         body,
-        r#"<h3>Identity</h3><div class="fields-grid">
+        r#"<h3>Identity{hi}</h3><div class="fields-grid">
         <div class="field"><label for="nc-aet">AE title</label>
         <input type="text" id="nc-aet" name="ae_title" maxlength="16" required{d}>
         <span class="hint">Up to 16 characters. The token's subject and the certificate's name; DICOMweb-only clients get one too.</span></div>
@@ -394,18 +409,20 @@ fn render_new_client(body: &mut String, draft: &ConfigDraft, ctx: &ClientsContex
         <div class="field"><label for="nc-days">Certificate valid for (days)</label>
         <input type="number" id="nc-days" name="validity_days" value="365" min="1" max="3650"{d}>
         <span class="hint">The token expires with the certificate.</span></div>
-        </div><h3>Key</h3><div class="fields-grid">"#
+        </div><h3>Key{hk}</h3><div class="fields-grid">"#,
+        hi = help("identity"),
+        hk = help("key"),
     );
     key_fields(body, "new", issuing_disabled);
     let dimse = draft.frontend.mode == 0 || draft.frontend.mode == 2;
     let dicomweb = draft.frontend.mode == 1 || draft.frontend.mode == 2;
     let _ = write!(
         body,
-        r#"</div><h3>Access</h3><div class="fields-grid">
+        r#"</div><h3>Access{ha}</h3><div class="fields-grid">
         <label class="check"><input type="checkbox" name="dimse"{dimse}{d}> DIMSE</label>
         <label class="check"><input type="checkbox" name="dicomweb"{dicomweb}{d}> DICOMweb</label>
         <span class="hint">Decides what connection.txt describes.</span>
-        </div><h3>Network</h3><div class="fields-grid">
+        </div><h3>Network{hn}</h3><div class="fields-grid">
         <div class="field"><label for="nc-host">Client IP address or host name</label>
         <input type="text" id="nc-host" name="client_host"{d}>
         <span class="hint">The move destination's host, and optionally an allowed-caller address and a certificate SAN.</span></div>
@@ -416,12 +433,14 @@ fn render_new_client(body: &mut String, draft: &ConfigDraft, ctx: &ClientsContex
         dimse = if dimse { " checked" } else { "" },
         dicomweb = if dicomweb && !dimse { " checked" } else { "" },
         host = escape(&ctx.gateway_host),
+        ha = help("access"),
+        hn = help("network"),
     );
 
     if dimse {
         let _ = write!(
             body,
-            r#"<h3>Retrieve (C-MOVE)</h3><div class="fields-grid">
+            r#"<h3>Retrieve (C-MOVE){}</h3><div class="fields-grid">
             <label class="check"><input type="checkbox" name="move_dest" checked{d}> Create a move destination for this AE title</label>
             <div class="field"><label for="nc-port">Port of the client's SCP</label>
             <input type="text" id="nc-port" name="move_port" placeholder="from RET&lt;port&gt; when blank"{d}></div>
@@ -430,31 +449,34 @@ fn render_new_client(body: &mut String, draft: &ConfigDraft, ctx: &ClientsContex
             <label class="check"><input type="checkbox" name="move_tls"{d}> The client's SCP uses TLS</label>
             <div class="field"><label for="nc-tlsname">Its TLS server name</label><input type="text" id="nc-tlsname" name="move_tls_server_name" placeholder="the host when blank"{d}></div>
             <div class="field"><label for="nc-tlsca">Its CA certificate (path)</label><input type="text" id="nc-tlsca" name="move_tls_ca_cert" placeholder="system trust when blank"{d}></div>
-            </div>"#
+            </div>"#,
+            help("retrieve")
         );
     }
 
     if draft.backend.mode == 0 && !draft.archive.accept_any_aet {
         let _ = write!(
             body,
-            r#"<h3>Archive</h3><div class="fields-grid">
+            r#"<h3>Archive{}</h3><div class="fields-grid">
             <label class="check"><input type="checkbox" name="allowed_caller" checked{d}> Add to the allowed callers</label>
             <label class="check"><input type="checkbox" name="caller_ip_from_host"{d}> Only from the client's IP address</label>
-            </div>"#
+            </div>"#,
+            help("archive")
         );
     }
 
     let _ = write!(
         body,
-        r#"<h3>Browser client</h3><div class="fields-grid">
+        r#"<h3>Browser client{}</h3><div class="fields-grid">
         <div class="field"><label for="nc-origin">Origin</label><input type="text" id="nc-origin" name="browser_origin" placeholder="https://viewer.example.org"{d}>
-        <span class="hint">Optional: added to the DICOMweb frontend's CORS origins.</span></div></div>"#
+        <span class="hint">Optional, only for a web page calling DICOMweb from a browser. Added to the CORS origins.</span></div></div>"#,
+        help("browser")
     );
 
     let client_auth_off = (draft.frontend.tls_dimse_enabled && draft.frontend.tls_client_auth_dimse == 0)
         || (draft.frontend.tls_dicomweb_enabled && draft.frontend.tls_client_auth_dicomweb == 0);
     if !draft.auth.enabled || client_auth_off {
-        body.push_str(r#"<h3>Changes to the gateway</h3><div class="fields-grid">"#);
+        let _ = write!(body, r#"<h3>Changes to the gateway{}</h3><div class="fields-grid">"#, help("changes"));
         if !draft.auth.enabled {
             let _ = write!(
                 body,
@@ -479,7 +501,7 @@ fn render_new_client(body: &mut String, draft: &ConfigDraft, ctx: &ClientsContex
 }
 
 fn render_ca(body: &mut String, ctx: &ClientsContext, issuing_disabled: bool) {
-    body.push_str(r#"<section class="panel"><h2>Gateway CA</h2>"#);
+    let _ = write!(body, r#"<section class="panel"><h2>Gateway CA{}</h2>"#, help("ca"));
     match &ctx.ca_subject {
         Some(subject) => {
             let _ = write!(
@@ -518,7 +540,7 @@ fn render_ca(body: &mut String, ctx: &ClientsContext, issuing_disabled: bool) {
     let _ = write!(
         body,
         r#"<input type="hidden" name="action" value="server-cert">
-        <h3>Reissue the server certificate from the gateway CA</h3><div class="fields-grid">
+        <h3>Reissue the server certificate from the gateway CA{hc}</h3><div class="fields-grid">
         <div class="field"><label>DNS names</label><input type="text" name="san_dns" value="{dns}"{d}>
         <span class="hint">Comma-separated; the first is also the common name.</span></div>
         <div class="field"><label>IP addresses</label><input type="text" name="san_ip" value="{ip}"{d}></div>
@@ -529,6 +551,7 @@ fn render_ca(body: &mut String, ctx: &ClientsContext, issuing_disabled: bool) {
         dns = escape(&dns),
         ip = escape(&ip),
         d = disabled(issuing_disabled),
+        hc = help("ca"),
     );
 }
 
@@ -606,6 +629,31 @@ mod tests {
         assert_eq!(html.matches(r#"name="csrf" value="tok&quot;en""#).count(), forms);
         assert!(html.contains("CT&lt;1&gt;") && !html.contains("CT<1>"));
         assert!(html.contains(r#"<span class="tag">expired</span>"#));
+    }
+
+    /// Every "?" on the page lands on a section of the help, and the help is
+    /// on every page that has the top bar.
+    #[test]
+    fn every_help_link_has_a_section_to_open() {
+        let mut d = draft();
+        d.archive.accept_any_aet = false;
+        d.move_destinations.push(Default::default());
+        d.move_destinations[0].ae_title = "OLD".into();
+        let html = render(&d, &ctx(), None);
+        let targets: Vec<&str> = html
+            .match_indices(r##"href="#help-"##)
+            .map(|(i, m)| {
+                let rest = &html[i + m.len()..];
+                &rest[..rest.find('"').unwrap()]
+            })
+            .collect();
+        assert!(targets.len() > 20, "{}", targets.len());
+        for t in targets {
+            assert!(html.contains(&format!(r#"id="help-{t}""#)), "no help section {t}");
+        }
+        for heading in ["Identity", "Key", "Network", "Retrieve (C-MOVE)", "Archive", "Browser client", "Unlinked entries"] {
+            assert!(html.contains(&format!("{heading}<a href=\"#help-")), "{heading} has no ?");
+        }
     }
 
     #[test]

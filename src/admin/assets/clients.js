@@ -28,9 +28,52 @@ for (const input of document.querySelectorAll('input.csr-file')) {
     const target = document.getElementById(input.dataset.for);
     if (!file || !target) return;
     target.value = await file.text();
-    // Choosing a CSR file means signing it: select that option too.
-    const select = input.closest('form').querySelector('select[name="key"]');
-    if (select) select.value = 'csr';
+  });
+}
+
+// The CSR text area and file picker only apply to "Sign the client's CSR".
+// Disabled here rather than in the markup, so that a CSR can still be pasted
+// with scripts off. A form the server rendered disabled stays disabled.
+for (const select of document.querySelectorAll('select[name="key"]')) {
+  const field = select.closest('form').querySelector('.csr-field');
+  if (!field || select.disabled) continue;
+  const sync = () => {
+    const on = select.value === 'csr';
+    for (const el of field.querySelectorAll('textarea, input')) el.disabled = !on;
+    field.classList.toggle('inactive', !on);
+  };
+  select.addEventListener('change', sync);
+  sync();
+}
+
+// ── Help ────────────────────────────────────────────────────────────────────
+//
+// The ☰ menu is a <details> element, so it opens without script. This adds the
+// "?" links beside the headings, which open it at their section, a close
+// button, and Escape.
+
+const helpMenu = document.querySelector('details.help-menu');
+if (helpMenu) {
+  const showHelp = (id) => {
+    helpMenu.open = true;
+    const section = document.getElementById(id);
+    if (!section) return;
+    section.scrollIntoView({ block: 'start' });
+    section.classList.remove('flash');
+    void section.offsetWidth; // restart the animation
+    section.classList.add('flash');
+  };
+  // Every link to a help section: the "?"s and the panel's own contents list.
+  for (const link of document.querySelectorAll('a[href^="#help-"]')) {
+    link.addEventListener('click', (event) => {
+      event.preventDefault();
+      showHelp(link.getAttribute('href').slice(1));
+    });
+  }
+  const close = helpMenu.querySelector('.help-close');
+  if (close) close.addEventListener('click', () => { helpMenu.open = false; });
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && helpMenu.open) helpMenu.open = false;
   });
 }
 

@@ -1408,6 +1408,7 @@ button.primary {
 .server-cert-form h3 { margin: 18px 0 8px; font-size: 14px; }
 
 .csr-field textarea { font-family: var(--mono); font-size: 11px; width: 100%; }
+.csr-field.inactive { opacity: 0.5; }
 
 .issued a.button {
   display: inline-block;
@@ -1421,3 +1422,70 @@ button.primary {
 .issued a.button:hover { filter: brightness(1.1); }
 
 form.inline { display: inline; }
+
+/* ── Clients page help ───────────────────────────────────────────────────── */
+
+.help-menu > summary {
+  list-style: none;
+  cursor: pointer;
+  font-size: 18px;
+  line-height: 1;
+  padding: 5px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  user-select: none;
+}
+.help-menu > summary::-webkit-details-marker { display: none; }
+.help-menu > summary:hover,
+.help-menu[open] > summary { border-color: var(--accent); color: var(--accent); }
+
+.help-panel {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: min(460px, 100vw);
+  overflow-y: auto;
+  padding: 14px 22px 40px;
+  background: var(--surface);
+  color: var(--text);
+  border-left: 1px solid var(--border);
+  box-shadow: -6px 0 24px rgba(0, 0, 0, 0.18);
+  z-index: 60;
+  text-align: left;
+  font-size: 13px;
+  line-height: 1.55;
+}
+.help-head { display: flex; align-items: center; justify-content: space-between; }
+.help-head h2 { margin: 0; }
+.help-close { font-size: 14px; padding: 2px 8px; }
+.help-toc { display: flex; flex-wrap: wrap; gap: 4px 12px; margin: 10px 0 4px; font-size: 12px; }
+.help-toc a, .help-panel a { color: var(--accent); text-decoration: none; }
+.help-toc a:hover, .help-panel a:hover { text-decoration: underline; }
+.help-panel section { padding-top: 6px; border-top: 1px solid var(--border); margin-top: 14px; scroll-margin-top: 8px; }
+.help-panel section.flash { animation: help-flash 1.2s ease-out; }
+@keyframes help-flash { from { background: color-mix(in srgb, var(--accent) 18%, transparent); } to { background: transparent; } }
+.help-panel h3 { margin: 6px 0; font-size: 14px; }
+.help-panel dt { font-weight: 600; margin-top: 8px; }
+.help-panel dd { margin: 2px 0 0 0; }
+.help-panel ul { padding-left: 18px; margin: 6px 0; }
+.help-panel p { margin: 6px 0; }
+.help-panel code { font-family: var(--mono); font-size: 12px; }
+
+.help-link {
+  display: inline-block;
+  width: 17px;
+  height: 17px;
+  margin-left: 7px;
+  border: 1px solid var(--border);
+  border-radius: 50%;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 15px;
+  text-align: center;
+  vertical-align: middle;
+  color: var(--muted);
+  text-decoration: none;
+}
+.help-link:hover { border-color: var(--accent); color: var(--accent); }

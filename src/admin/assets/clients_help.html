@@ -1,0 +1,258 @@
+<div class="help-head">
+  <h2>Help</h2>
+  <button type="button" class="help-close" aria-label="Close help">✕</button>
+</div>
+<nav class="help-toc">
+  <a href="#help-overview">Overview</a>
+  <a href="#help-identity">Identity</a>
+  <a href="#help-key">Key</a>
+  <a href="#help-access">Access</a>
+  <a href="#help-network">Network</a>
+  <a href="#help-retrieve">Retrieve (C-MOVE)</a>
+  <a href="#help-archive">Archive</a>
+  <a href="#help-browser">Browser client</a>
+  <a href="#help-changes">Changes to the gateway</a>
+  <a href="#help-bundle">The bundle</a>
+  <a href="#help-actions">Actions on a client</a>
+  <a href="#help-unlinked">Unlinked entries</a>
+  <a href="#help-ca">Gateway CA</a>
+  <a href="#help-binding">Identity binding</a>
+</nav>
+
+<section id="help-overview">
+  <h3>Overview</h3>
+  <p>A <em>client</em> is anything that connects to this gateway: a modality, a
+  workstation, a PACS, a viewer, a script. Creating one here does all of this at once:</p>
+  <ul>
+    <li>issues a <strong>bearer token</strong> (JWT) the client presents on every request,</li>
+    <li>issues a <strong>client certificate</strong> from this gateway's own CA, for mutual TLS,</li>
+    <li>optionally creates the client's <strong>C-MOVE destination</strong> and <strong>allowed-caller</strong> entry,</li>
+    <li>saves the configuration and restarts the instance,</li>
+    <li>hands you one ZIP file to send to the client's operator.</li>
+  </ul>
+  <p>Everything is tied together by the client's <strong>AE title</strong>. Most fields can be
+  left as they are; the ones you normally fill in are the AE title, the client's
+  address and, for DIMSE clients that use C-MOVE, the port of its own SCP.</p>
+</section>
+
+<section id="help-identity">
+  <h3>Identity</h3>
+  <dl>
+    <dt>AE title</dt>
+    <dd>The client's name, up to 16 characters, no backslash. It becomes the token's
+    subject and the certificate's common name (CN), and names the move destination and
+    the allowed caller. A DIMSE client must use exactly this as its <em>calling</em> AE
+    title — the token is refused under any other (see <a href="#help-binding">Identity
+    binding</a>). A DICOMweb-only client needs one too; pick any short name, such as
+    <code>VIEWER1</code>.</dd>
+    <dt>Description</dt>
+    <dd>Free text for you: the device, room or vendor. Shown in the client list only.</dd>
+    <dt>Certificate valid for</dt>
+    <dd>Days until the certificate expires; 365 by default. <strong>The token expires at
+    the same moment.</strong> Before then, use <em>New bundle</em> on the client to renew
+    both.</dd>
+  </dl>
+</section>
+
+<section id="help-key">
+  <h3>Key</h3>
+  <p>A certificate belongs to a key pair. Either the gateway makes the pair, or the
+  client makes it and sends you a certificate signing request (CSR).</p>
+  <dl>
+    <dt>Generate ECDSA P-256</dt>
+    <dd>The default. Small and fast; supported by every current TLS library.</dd>
+    <dt>Generate RSA 2048</dt>
+    <dd>For older toolkits and devices that cannot use ECDSA keys. Choose it if the
+    client reports a handshake or key-format error with the default.</dd>
+    <dt>Sign the client's CSR</dt>
+    <dd>The client keeps its private key; it never passes through this gateway. Paste the
+    CSR (a PEM block starting with <code>-----BEGIN CERTIFICATE REQUEST-----</code>) or
+    choose the file. Only the CSR's public key is used: whatever name or usage it asks for,
+    the certificate names the AE title and is valid for client authentication only.
+    Accepted keys: ECDSA P-256 or P-384, RSA 2048 or larger. The bundle then contains no
+    private key and no <code>client.p12</code>.</dd>
+  </dl>
+  <p>With a generated key, the bundle holds the only copy of the private key. The gateway
+  keeps none.</p>
+</section>
+
+<section id="help-access">
+  <h3>Access</h3>
+  <p>Tick the protocols the client uses: <strong>DIMSE</strong> (C-ECHO, C-FIND, C-MOVE,
+  C-GET, C-STORE) and/or <strong>DICOMweb</strong> (QIDO-RS, WADO-RS, STOW-RS over HTTP).</p>
+  <p>This only decides what <code>connection.txt</code> in the bundle describes and which
+  warnings apply. It does not restrict the client: the token and certificate work on both
+  listeners either way.</p>
+</section>
+
+<section id="help-network">
+  <h3>Network</h3>
+  <dl>
+    <dt>Client IP address or host name</dt>
+    <dd>Where the client runs. Used as the host of its C-MOVE destination (the gateway
+    connects there to deliver images), and optionally as the address its allowed-caller
+    entry is restricted to, and as a name in its certificate. Leave it empty for a client
+    that needs none of these, such as a DICOMweb-only client.</dd>
+    <dt>Put it in the certificate as a SAN</dt>
+    <dd>Adds the address as a subject alternative name. Client certificates are checked
+    against the CA, not against the client's address, so this is rarely needed. Some
+    organisations' policies require it.</dd>
+    <dt>Gateway host, as clients reach it</dt>
+    <dd>The host name or address the client should use to reach this gateway. It is only
+    written into <code>connection.txt</code>. If the client checks the gateway's
+    certificate by name (HTTPS clients do), it must be a name the server certificate
+    carries.</dd>
+  </dl>
+</section>
+
+<section id="help-retrieve">
+  <h3>Retrieve (C-MOVE)</h3>
+  <p>With C-MOVE, the client asks the gateway to send images, and the gateway opens a
+  <em>new</em> connection to the client's own Storage SCP to deliver them. For that the
+  gateway needs a <em>move destination</em>: the client's AE title mapped to an address
+  and port. Clients that retrieve with C-GET or DICOMweb do not need one; untick the box.</p>
+  <dl>
+    <dt>Port of the client's SCP</dt>
+    <dd>The port the client listens on for incoming C-STORE (often 104 or 11112). Left
+    blank, an AE title of the form <code>RET&lt;port&gt;</code> supplies it:
+    <code>RET4006</code> means port 4006.</dd>
+    <dt>STOW-RS URL</dt>
+    <dd>Optional. A DICOMweb address to deliver to instead of, or as well as, C-STORE
+    (Supplement 248). Leave empty for ordinary DIMSE clients.</dd>
+    <dt>C-MOVE associations</dt>
+    <dd>How many parallel connections the gateway opens to the client while delivering.
+    Blank uses the gateway-wide setting. Lower it if the client struggles with parallel
+    connections.</dd>
+    <dt>The client's SCP uses TLS</dt>
+    <dd>Tick if the client's own listener speaks DICOM-TLS. Then the gateway verifies it
+    using the <em>TLS server name</em> (blank: the host above) and <em>CA certificate</em>
+    (a file path on the gateway; blank: the system's trusted CAs).</dd>
+  </dl>
+</section>
+
+<section id="help-archive">
+  <h3>Archive</h3>
+  <p>Shown when the local archive accepts only listed callers
+  (<code>accept_any_aet = false</code>). The client must then be on the list to connect.</p>
+  <dl>
+    <dt>Add to the allowed callers</dt>
+    <dd>Lists the AE title. Leave it ticked unless you manage the list yourself.</dd>
+    <dt>Only from the client's IP address</dt>
+    <dd>Also requires the connection to come from the address under <em>Network</em>.
+    That address must then be an IP address, not a host name.</dd>
+  </dl>
+</section>
+
+<section id="help-browser">
+  <h3>Browser client</h3>
+  <p>Only for a client that runs <strong>as a web page</strong> in a browser and calls the
+  gateway's DICOMweb from JavaScript — a web viewer such as OHIF served from another
+  address. A browser refuses to hand such a page the gateway's responses unless the page's
+  <em>origin</em> is on the gateway's CORS list; this adds it.</p>
+  <p>Enter the origin exactly: scheme, host and port, no path —
+  <code>https://viewer.example.org</code> or <code>http://localhost:3000</code>.</p>
+  <p><strong>Leave it empty</strong> for everything else: modalities, PACS, scripts,
+  <code>curl</code>, and desktop applications that make their HTTP requests themselves
+  (a Rust application using <code>reqwest</code>, for instance). CORS does not apply to
+  them. The exception is a desktop application whose requests come from JavaScript inside
+  an embedded web view (Tauri, Electron); enter the web view's origin then.</p>
+  <p>The origin grants nothing by itself: the page still needs the token, and a
+  certificate where the gateway requires one.</p>
+</section>
+
+<section id="help-changes">
+  <h3>Changes to the gateway</h3>
+  <p>Shown only when creating the client needs a gateway-wide change.</p>
+  <dl>
+    <dt>Switch on token authentication</dt>
+    <dd>Token authentication is off, so the gateway accepts anyone. Issuing a token turns
+    it on — and from then on <strong>every</strong> client needs a token, including the
+    ones already connecting without. Onboard those too before you rely on them.</dd>
+    <dt>Set client certificates to optional</dt>
+    <dd>A listener with TLS that does not ask for client certificates never checks the one
+    you issue. <em>Optional</em> asks for one and checks it when presented, but still admits
+    clients without — safe while others have no certificate yet. <em>Required</em>, which
+    admits only clients with a valid certificate, is set on the Configuration page
+    (Frontend → TLS) once every client has one.</dd>
+  </dl>
+</section>
+
+<section id="help-bundle">
+  <h3>The bundle</h3>
+  <p>After <em>Create</em>, the next page offers a ZIP file once. Download it before you
+  leave the page; it cannot be shown again.</p>
+  <dl>
+    <dt><code>client.crt.pem</code>, <code>client.key.pem</code></dt>
+    <dd>The client's certificate and private key, for DICOM toolkits and <code>curl</code>.</dd>
+    <dt><code>client.p12</code></dt>
+    <dd>The same as one PKCS#12 file, for browsers and Windows. Its password is shown on the
+    download page only.</dd>
+    <dt><code>ca.pem</code></dt>
+    <dd>The gateway CA.</dd>
+    <dt><code>server.crt.pem</code></dt>
+    <dd>The gateway's own certificate, which the client trusts to be sure it talks to this
+    gateway.</dd>
+    <dt><code>token.jwt</code></dt>
+    <dd>The bearer token. DIMSE clients send it as User Identity (type JWT); DICOMweb
+    clients send it as <code>Authorization: Bearer …</code>.</dd>
+    <dt><code>connection.txt</code></dt>
+    <dd>Everything the client's operator needs to set up the connection, in plain text.</dd>
+  </dl>
+  <p>The key and the token are secrets: send the bundle over a channel you trust, and the
+  password separately. Issuing is only possible when this page is served over HTTPS or on
+  this machine.</p>
+</section>
+
+<section id="help-actions">
+  <h3>Actions on a client</h3>
+  <p>Open <em>Actions</em> in a client's row. The key, validity and SAN fields apply to
+  the actions that issue a certificate.</p>
+  <dl>
+    <dt>New bundle</dt>
+    <dd>New certificate and new token, in a new download. The old certificate is revoked
+    and the old token stops working. Use it to renew before expiry, or when the client lost
+    its bundle.</dd>
+    <dt>New token</dt>
+    <dd>Only a new token; the certificate stays.</dd>
+    <dt>New / Add certificate</dt>
+    <dd>Only a new certificate; the token stays. The old certificate is revoked.</dd>
+    <dt>Revoke certificate</dt>
+    <dd>The certificate stops working after the restart. The token still works.</dd>
+    <dt>Remove</dt>
+    <dd>Revokes the certificate and deletes the token, the move destination and the
+    allowed-caller entry.</dd>
+  </dl>
+  <p>Every action saves the configuration and restarts the instance.</p>
+</section>
+
+<section id="help-unlinked">
+  <h3>Unlinked entries</h3>
+  <p>Move destinations and allowed callers that were set up by hand and belong to no
+  client. <em>Adopt</em> creates a client of that AE title without token or certificate;
+  then issue it a bundle from its Actions.</p>
+</section>
+
+<section id="help-ca">
+  <h3>Gateway CA</h3>
+  <p>This gateway's own certificate authority. It is created with the first client and
+  signs every client certificate. The listeners trust it, so a client certificate from it
+  is accepted; a certificate it revoked is refused.</p>
+  <p><strong>Back up its folder.</strong> If its key is lost, every client needs a new
+  bundle. Anyone who can read the key can make certificates the gateway trusts.</p>
+  <p><em>Issue server certificate</em> replaces the gateway's own TLS certificate with one
+  from this CA. Clients then need only <code>ca.pem</code>, and a renewed server
+  certificate needs no new client material. Enter every name and address clients use to
+  reach the gateway.</p>
+</section>
+
+<section id="help-binding">
+  <h3>Identity binding</h3>
+  <p>A token only works for the client it was issued to:</p>
+  <ul>
+    <li>on DIMSE, the calling AE title must be the token's AE title;</li>
+    <li>when the client also presents a certificate, its name must be that AE title too.</li>
+  </ul>
+  <p>So a stolen token cannot be used under another name, and one client's certificate
+  cannot carry another's token. It can be switched off on the Configuration page
+  (Frontend → Authentication, “Bind tokens to their client”).</p>
+</section>
