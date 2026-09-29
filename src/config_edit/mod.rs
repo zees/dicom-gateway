@@ -23,6 +23,7 @@
 //! valid, and an editor still has to do something sensible with it.
 
 pub mod draft;
+pub mod onboard;
 pub mod validate;
 
 pub use draft::ConfigDraft;

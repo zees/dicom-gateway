@@ -8,12 +8,12 @@ DICOMWeb's threat profile differs from DIMSE in three structurally important way
 
 | STRIDE | Dictionary refs | Manifestation in the gateway |
 |---|---|---|
-| Spoofing | `S2`, `S3`, `S4`, `S10`, `S17` | TLS is opt-in (no TLS = `http://` listener). `tls_client_auth_dicomweb` adds client-certificate authentication. Bearer tokens are validated only in archive mode with `[auth]`; in relay mode they are forwarded unchecked. `S3`: SEND-RS makes the gateway STOW to a URL chosen by the caller. |
+| Spoofing | `S2`, `S3`, `S4`, `S10`, `S17` | TLS is opt-in (no TLS = `http://` listener). `tls_client_auth_dicomweb` adds client-certificate authentication; a certificate presented with a token must name the token's AE title (`bind_identity`, `403` otherwise). Bearer tokens are validated only in archive mode with `[auth]`; in relay mode they are forwarded unchecked. `S3`: SEND-RS makes the gateway STOW to a URL chosen by the caller. |
 | Tampering | `T3`, `T4`, `T9`, `T11`, `T13`, `T16` | STOW-RS accepts user-supplied DICOM objects as multipart `application/dicom` or DICOM JSON with bulk-data parts, and forwards them to the configured backend. UIDs are passed through `sanitize_uid` before they reach a filesystem path. SQL is parameterised. DELETE removes studies, series or instances from the archive when `[archive] allow_delete` is on. |
 | Repudiation | `R3`, `R5`, `R7`, `R8` | Requests are logged and listed in the admin UI (method, route, status, negotiated media types, timings) but no signed access record exists. A DELETE is recorded in the changes feed and the log, not in a tamper-evident store. |
 | Information Disclosure | `I1`, `I2`, `I4`, `I9`, `I12`, `I17` | Without TLS, QIDO-RS results and WADO-RS payloads are cleartext PHI. SEND-RS can push backend data to any URL the gateway can reach. The changes feed reveals which studies changed and when. Error responses carry short messages, not paths or traces. |
 | Denial of Service | `D3`, `D12`, `D13` | Request concurrency is capped globally and per source IP (`max_concurrent_requests`, `max_concurrent_requests_per_client`), shedding excess with `503` + `Retry-After`. There is still no request-size limit and no rate limit. A STOW part is read whole into memory before it is admitted to the memory budget. |
-| Elevation of Privilege | `E10`, `E11`, `E16`, `E17` | Every valid archive token has the same rights: a token that can query can also STOW, DELETE (if enabled) and SEND-RS. There is no per-token expiry. `E16`: SEND-RS lends the gateway's network position to the caller. |
+| Elevation of Privilege | `E10`, `E11`, `E16`, `E17` | Every valid archive token has the same rights: a token that can query can also STOW, DELETE (if enabled) and SEND-RS. Tokens issued on the Clients page expire with their certificate and are then also verified against the signing key; tokens from before carry no expiry. `E16`: SEND-RS lends the gateway's network position to the caller. |
 
 ## Details
 

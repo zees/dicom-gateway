@@ -1388,3 +1388,36 @@ button.primary {
   white-space: nowrap;
 }
 .sop-table td.muted { color: var(--muted, inherit); font-style: italic; }
+
+/* ── Clients page ────────────────────────────────────────────────────────── */
+
+.clients-page .clients-table td { vertical-align: top; }
+
+/* A row's actions open underneath it instead of widening the table. */
+.client-actions summary { cursor: pointer; color: var(--accent); white-space: nowrap; }
+.client-actions[open] { min-width: 420px; }
+.client-actions form { margin-top: 8px; text-align: left; }
+.client-actions .row-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+
+.new-client > summary { cursor: pointer; list-style: none; }
+.new-client > summary::-webkit-details-marker { display: none; }
+.new-client > summary h2 { display: inline; }
+.new-client > summary h2::after { content: " ▸"; color: var(--muted); }
+.new-client[open] > summary h2::after { content: " ▾"; }
+.new-client-form h3,
+.server-cert-form h3 { margin: 18px 0 8px; font-size: 14px; }
+
+.csr-field textarea { font-family: var(--mono); font-size: 11px; width: 100%; }
+
+.issued a.button {
+  display: inline-block;
+  padding: 8px 14px;
+  border-radius: 6px;
+  font-weight: 600;
+  color: #fff;
+  background: var(--accent);
+  text-decoration: none;
+}
+.issued a.button:hover { filter: brightness(1.1); }
+
+form.inline { display: inline; }

@@ -230,22 +230,6 @@ fn apply_action(action: &str, draft: &mut ConfigDraft, user: &str) -> Option<Ban
     let row = argument.and_then(|a| a.parse::<usize>().ok());
 
     match verb {
-        "add-client" => {
-            draft.auth.clients.push(Default::default());
-            draft.auth.enabled = true;
-            None
-        }
-
-        "remove-client" => {
-            if let Some(row) = row
-                && row < draft.auth.clients.len()
-            {
-                let removed = draft.auth.clients.remove(row);
-                info!(user = %user, client = %removed.ae_title, "JWT client removed in the editor");
-            }
-            None
-        }
-
         "add-move-dest" => {
             draft.move_destinations.push(Default::default());
             None
@@ -274,48 +258,6 @@ fn apply_action(action: &str, draft: &mut ConfigDraft, user: &str) -> Option<Ban
                 info!(user = %user, aet = %removed.aet, ip = %removed.ip, "allowed caller removed in the editor");
             }
             None
-        }
-
-        "generate-token" => {
-            let Some(row) = row.filter(|row| *row < draft.auth.clients.len()) else {
-                return Some(Banner { kind: "error", text: "No such client.".to_string() });
-            };
-
-            let ae_title = draft.auth.clients[row].ae_title.trim().to_string();
-            if ae_title.is_empty() {
-                return Some(Banner {
-                    kind: "error",
-                    text: "Give the client an AE title before issuing a token.".to_string(),
-                });
-            }
-
-            // A token has to be signed by something. Minting the key here rather
-            // than at save time means the token issued now stays valid.
-            if draft.auth.secret_key.trim().is_empty() {
-                draft.auth.secret_key = dicom_gateway::auth::generate_secret_key();
-            }
-
-            match dicom_gateway::auth::generate_token(&draft.auth.secret_key, &ae_title) {
-                Ok(token) => {
-                    draft.auth.clients[row].token_hash = dicom_gateway::auth::hash_token(&token);
-                    draft.auth.enabled = true;
-                    // The token itself is never logged: the hash is all this
-                    // gateway keeps, and a log file is not where a credential
-                    // should end up.
-                    info!(user = %user, client = %ae_title, "JWT token issued in the editor");
-                    Some(Banner {
-                        kind: "token",
-                        text: format!(
-                            "Token for {ae_title} — copy it now, it is not shown again \
-                             and is not saved until you press Save:\n{token}"
-                        ),
-                    })
-                }
-                Err(e) => Some(Banner {
-                    kind: "error",
-                    text: format!("Could not issue a token: {e}"),
-                }),
-            }
         }
 
         other => Some(Banner {

@@ -18,6 +18,7 @@ use dicom_ul::{
     association::server::AccessControl,
     pdu::{AssociationRJServiceUserReason, UserIdentity, UserIdentityType},
 };
+use tracing::warn;
 
 use crate::{auth, config::AuthConfig};
 
@@ -37,11 +38,20 @@ pub struct GatewayAccessControl {
 /// association's `user_variables()` are the gateway's own A-ASSOCIATE-AC items,
 /// not the peer's. Recorded here so the handler can relay the token onward.
 #[derive(Clone, Default)]
-pub struct PresentedIdentity(Arc<Mutex<Option<UserIdentity>>>);
+pub struct PresentedIdentity {
+    identity: Arc<Mutex<Option<UserIdentity>>>,
+    /// The AE title the token was issued for, once it has been validated.
+    subject: Arc<Mutex<Option<String>>>,
+}
 
 impl PresentedIdentity {
     pub fn get(&self) -> Option<UserIdentity> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.identity.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// The validated token's subject: `None` when no token was checked.
+    pub fn subject(&self) -> Option<String> {
+        self.subject.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// The token, when the identity presented was a JWT.
@@ -67,11 +77,11 @@ impl AccessControl for GatewayAccessControl {
     fn check_access(
         &self,
         _this_ae_title: &str,
-        _calling_ae_title: &str,
+        calling_ae_title: &str,
         _called_ae_title: &str,
         user_identity: Option<&UserIdentity>,
     ) -> Result<(), AssociationRJServiceUserReason> {
-        *self.presented.0.lock().unwrap_or_else(|e| e.into_inner()) = user_identity.cloned();
+        *self.presented.identity.lock().unwrap_or_else(|e| e.into_inner()) = user_identity.cloned();
 
         let Some(auth_cfg) = self.auth.as_deref() else {
             return Ok(());
@@ -89,8 +99,24 @@ impl AccessControl for GatewayAccessControl {
         let token = std::str::from_utf8(&primary_field)
             .map_err(|_| AssociationRJServiceUserReason::NoReasonGiven)?;
 
-        auth::validate_token(auth_cfg, token)
-            .map(|_| ())
-            .map_err(|_| AssociationRJServiceUserReason::NoReasonGiven)
+        let subject = auth::validate_token(auth_cfg, token).map_err(|_| {
+            warn!(calling_ae = %calling_ae_title.trim(), "Association refused: the token is not recognised or has expired");
+            AssociationRJServiceUserReason::NoReasonGiven
+        })?;
+
+        // Identity binding (plan 31): a token opens associations only for the
+        // AE title it was issued for.
+        if auth_cfg.bind_identity && calling_ae_title.trim() != subject {
+            warn!(
+                calling_ae = %calling_ae_title.trim(),
+                token_for = %subject,
+                "Association refused: the calling AE title is not the one the token was issued for \
+                 ([auth] bind_identity)"
+            );
+            return Err(AssociationRJServiceUserReason::CallingAETitleNotRecognized);
+        }
+
+        *self.presented.subject.lock().unwrap_or_else(|e| e.into_inner()) = Some(subject);
+        Ok(())
     }
 }

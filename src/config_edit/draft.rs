@@ -81,6 +81,8 @@ pub struct FrontendEdit {
     pub tls_cert: String,
     pub tls_key: String,
     pub tls_client_ca: String,
+    /// `tls_crl`: CRLs checked for client certificates; empty = none.
+    pub tls_crl: String,
     pub tls_client_auth_dimse: usize, // index into FRONTEND_CLIENT_AUTH_MODES
     pub tls_client_auth_dicomweb: usize,
     /// Services of the DICOMweb listener (`[frontend.dicomweb]`).
@@ -235,6 +237,8 @@ pub struct MoveDestEdit {
     pub tls_client_key: String,
     /// Parallel C-STORE associations; empty = key absent, i.e. `cmove_associations`.
     pub max_associations: String,
+    /// STOW-RS URL for delivery over DICOMweb; empty = key absent.
+    pub send_rs_url: String,
 }
 
 /// The browser administration UI.
@@ -248,6 +252,11 @@ pub struct AdminEdit {
     pub bind_addr: String,
     pub tls_cert: String,
     pub tls_key: String,
+    /// `tls_client_ca`: the operators' CA, kept apart from the frontend's once
+    /// that trusts the gateway CA. Empty = key absent.
+    pub tls_client_ca: String,
+    /// `require_client_cert`. Read-only, like `accounts`.
+    pub require_client_cert: bool,
     /// How many `[[admin.users]]` the file carries. Read-only: never written
     /// back, but whether there are any decides whether the listener starts, so
     /// an editor needs it to warn accurately.
@@ -325,19 +334,39 @@ pub struct LogEdit {
     pub file: bool,
 }
 
-#[derive(Default, Clone)]
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
 pub struct ClientAuthEdit {
     pub ae_title: String,
     pub description: String,
     pub token_hash: String,
+    /// The certificate the gateway CA issued, when it did: serial and SHA-256
+    /// in hex, expiry in RFC 3339. Empty = key absent.
+    pub cert_serial: String,
+    pub cert_fingerprint: String,
+    pub cert_not_after: String,
+    /// When the client was onboarded, RFC 3339; empty = key absent.
+    pub created: String,
 }
 
-#[derive(Default)]
 pub struct AuthEdit {
     pub enabled: bool,
     pub mode: usize, // 0=local 1=remote (remote not yet implemented)
     pub secret_key: String,
     pub clients: Vec<ClientAuthEdit>,
+    /// `bind_identity`; written only when switched off, the default being on.
+    pub bind_identity: bool,
+}
+
+impl Default for AuthEdit {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mode: 0,
+            secret_key: String::new(),
+            clients: Vec::new(),
+            bind_identity: true,
+        }
+    }
 }
 
 pub const FHIR_MODES: &[&str] = &["local", "remote"];
@@ -524,6 +553,8 @@ impl ConfigDraft {
             .as_ref().map(|p| p.display().to_string()).unwrap_or_default();
         self.frontend.tls_client_ca = cfg.frontend.tls_client_ca
             .as_ref().map(|p| p.display().to_string()).unwrap_or_default();
+        self.frontend.tls_crl = cfg.frontend.tls_crl
+            .as_ref().map(|p| p.display().to_string()).unwrap_or_default();
         let client_auth_index = |m: FrontendClientAuthMode| match m {
             FrontendClientAuthMode::Off => 0,
             FrontendClientAuthMode::Optional => 1,
@@ -705,6 +736,7 @@ impl ConfigDraft {
             tls_client_cert: m.tls_client_cert.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
             tls_client_key: m.tls_client_key.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
             max_associations: m.max_associations.map(|n| n.to_string()).unwrap_or_default(),
+            send_rs_url: m.send_rs_url.clone().unwrap_or_default(),
         }).collect();
 
         // Log
@@ -718,6 +750,9 @@ impl ConfigDraft {
             .as_ref().map(|p| p.display().to_string()).unwrap_or_default();
         self.admin.tls_key = cfg.admin.tls_key
             .as_ref().map(|p| p.display().to_string()).unwrap_or_default();
+        self.admin.tls_client_ca = cfg.admin.tls_client_ca
+            .as_ref().map(|p| p.display().to_string()).unwrap_or_default();
+        self.admin.require_client_cert = cfg.admin.require_client_cert;
         self.admin.accounts = cfg.admin.users
             .iter().filter(|u| !u.password_hash.trim().is_empty()).count();
         self.admin.allow_network_without_login = cfg.admin.allow_network_without_login;
@@ -730,10 +765,15 @@ impl ConfigDraft {
         if let Some(auth_cfg) = &cfg.auth {
             self.auth.enabled = true;
             self.auth.secret_key = auth_cfg.secret_key.clone();
+            self.auth.bind_identity = auth_cfg.bind_identity;
             self.auth.clients = auth_cfg.clients.iter().map(|c| ClientAuthEdit {
                 ae_title: c.ae_title.clone(),
                 description: c.description.clone(),
                 token_hash: c.token_hash.clone(),
+                cert_serial: c.cert_serial.clone().unwrap_or_default(),
+                cert_fingerprint: c.cert_fingerprint.clone().unwrap_or_default(),
+                cert_not_after: c.cert_not_after.clone().unwrap_or_default(),
+                created: c.created.clone().unwrap_or_default(),
             }).collect();
         } else {
             self.auth = AuthEdit::default();
@@ -832,6 +872,7 @@ impl ConfigDraft {
             set_value(t, "tls_dimse_enabled", self.frontend.tls_dimse_enabled);
             set_value(t, "tls_dicomweb_enabled", self.frontend.tls_dicomweb_enabled);
             set_optional_str(t, "tls_client_ca", &self.frontend.tls_client_ca);
+            set_optional_str(t, "tls_crl", &self.frontend.tls_crl);
             // Omit the client-auth keys at "off" so existing configs stay untouched.
             for (key, mode) in [
                 ("tls_client_auth_dimse", self.frontend.tls_client_auth_dimse),
@@ -1011,6 +1052,7 @@ impl ConfigDraft {
                 set_optional_str(&mut t, "tls_client_cert", &dest.tls_client_cert);
                 set_optional_str(&mut t, "tls_client_key", &dest.tls_client_key);
                 set_optional_int(&mut t, "max_associations", &dest.max_associations);
+                set_optional_str(&mut t, "send_rs_url", &dest.send_rs_url);
                 arr.push(t);
             }
             doc["move_destinations"] = Item::ArrayOfTables(arr);
@@ -1031,13 +1073,17 @@ impl ConfigDraft {
         // into every configuration that has never wanted one — while a file
         // that *does* have the table must still be able to record
         // `enabled = false`, so the presence check cannot be on the flag alone.
-        if self.admin.enabled || doc.get("admin").is_some() {
+        if self.admin.enabled
+            || doc.get("admin").is_some()
+            || !self.admin.tls_client_ca.trim().is_empty()
+        {
             let admin = doc["admin"].or_insert(Item::Table(Table::new()));
             let t = admin.as_table_mut().unwrap();
             set_value(t, "enabled", self.admin.enabled);
             set_value(t, "bind_addr", self.admin.bind_addr.trim());
             set_optional_str(t, "tls_cert", &self.admin.tls_cert);
             set_optional_str(t, "tls_key", &self.admin.tls_key);
+            set_optional_str(t, "tls_client_ca", &self.admin.tls_client_ca);
         }
 
         // [performance]
@@ -1061,6 +1107,11 @@ impl ConfigDraft {
             let auth = doc["auth"].or_insert(Item::Table(Table::new()));
             let t = auth.as_table_mut().unwrap();
             set_value(t, "secret_key", self.auth.secret_key.trim());
+            if self.auth.bind_identity {
+                t.remove("bind_identity");
+            } else {
+                set_value(t, "bind_identity", false);
+            }
             // Write clients as an array of inline tables
             if self.auth.clients.is_empty() {
                 t.remove("clients");
@@ -1073,6 +1124,16 @@ impl ConfigDraft {
                         inner.insert("description", c.description.trim().into());
                     }
                     inner.insert("token_hash", c.token_hash.trim().into());
+                    for (key, text) in [
+                        ("cert_serial", &c.cert_serial),
+                        ("cert_fingerprint", &c.cert_fingerprint),
+                        ("cert_not_after", &c.cert_not_after),
+                        ("created", &c.created),
+                    ] {
+                        if !text.trim().is_empty() {
+                            inner.insert(key, text.trim().into());
+                        }
+                    }
                     arr.push(toml_edit::Value::InlineTable(inner));
                 }
                 t["clients"] = Item::Value(toml_edit::Value::Array(arr));
@@ -1662,6 +1723,45 @@ note = "keep me"
         let out = written(&mut draft, SAMPLE);
         assert_eq!(draft.auth.secret_key.len(), 64, "32 bytes of hex");
         assert!(out.contains(&draft.auth.secret_key), "{out}");
+    }
+
+    /// Everything plan 31 records survives a write and read, and the defaults
+    /// write no keys.
+    #[test]
+    fn onboarding_fields_round_trip() {
+        let mut draft = draft_of(SAMPLE);
+        let text = written(&mut draft, SAMPLE);
+        for key in ["bind_identity", "tls_crl", "send_rs_url", "tls_client_ca", "cert_serial"] {
+            assert!(!text.contains(key), "{key} written by default:\n{text}");
+        }
+
+        draft.auth.enabled = true;
+        draft.auth.bind_identity = false;
+        draft.auth.clients = vec![ClientAuthEdit {
+            ae_title: "CT1".into(),
+            description: "Scanner".into(),
+            token_hash: "ab".repeat(32),
+            cert_serial: "0a0b".into(),
+            cert_fingerprint: "cd".repeat(32),
+            cert_not_after: "2027-09-29T00:00:00Z".into(),
+            created: "2026-09-29T00:00:00Z".into(),
+        }];
+        draft.frontend.tls_crl = "pki/config/crl.pem".into();
+        draft.admin.tls_client_ca = "operator-ca.pem".into();
+        draft.move_destinations = vec![MoveDestEdit {
+            ae_title: "CT1".into(),
+            host: "10.0.0.9".into(),
+            port: "104".into(),
+            send_rs_url: "https://ct1.example.org/dicomweb".into(),
+            ..Default::default()
+        }];
+        let text = written(&mut draft, SAMPLE);
+        let reread = draft_of(&text);
+        assert!(!reread.auth.bind_identity);
+        assert_eq!(reread.auth.clients, draft.auth.clients);
+        assert!(reread.frontend.tls_crl.ends_with("pki/config/crl.pem"), "{}", reread.frontend.tls_crl);
+        assert!(reread.admin.tls_client_ca.ends_with("operator-ca.pem"));
+        assert_eq!(reread.move_destinations[0].send_rs_url, "https://ct1.example.org/dicomweb");
     }
 
     #[test]

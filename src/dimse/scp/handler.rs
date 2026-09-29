@@ -119,11 +119,10 @@ pub async fn handle_connection(
     // Only the archive backend validates the presented JWT. In gateway mode the
     // token belongs to the backend target, so the association is accepted here
     // and the token relayed onward from what the access check recorded.
-    let access_ctrl = GatewayAccessControl::new(
-        config.auth.as_ref()
-            .filter(|_| config.backend.mode == BackendMode::Archive)
-            .map(|a| Arc::new(a.clone()))
-    );
+    let enforced_auth = config.auth.as_ref()
+        .filter(|_| config.backend.mode == BackendMode::Archive)
+        .map(|a| Arc::new(a.clone()));
+    let access_ctrl = GatewayAccessControl::new(enforced_auth.clone());
     let presented = access_ctrl.presented_identity();
 
     let mut opts = ServerAssociationOptions::new()
@@ -143,11 +142,29 @@ pub async fn handle_connection(
     opts = opts.promiscuous(config.frontend.scp.accept_unknown_sop_classes);
 
     if let Some(tls) = tls_config {
-        let assoc = tokio::task::block_in_place(|| {
+        let mut assoc = tokio::task::block_in_place(|| {
             opts.tls_config(tls)
                 .establish_tls(socket)
                 .map_err(|e| anyhow!("TLS association negotiation failed: {}", e))
         })?;
+        // Identity binding: the certificate, verified by the handshake, has
+        // to name the AE title the token was issued for. Only known once the
+        // association request is in, so a mismatch aborts what was accepted.
+        let certificate_cn = assoc
+            .inner_stream()
+            .conn
+            .peer_certificates()
+            .and_then(|chain| chain.first())
+            .and_then(|leaf| dicom_gateway::pki::common_name(leaf));
+        if let Err(reason) = crate::auth::certificate_matches_token(
+            enforced_auth.as_deref(),
+            presented.subject().as_deref(),
+            certificate_cn.as_deref(),
+        ) {
+            warn!(peer = %peer, calling_ae = %assoc.peer_ae_title().trim(), reason = %reason, "Association aborted");
+            let _ = tokio::task::block_in_place(|| assoc.abort());
+            return Err(anyhow!("Association aborted: {reason}"));
+        }
         guard.set_details(association_details(&assoc, true, &presented));
         let token = presented.jwt();
         return run_association(assoc, peer, peer_ip, config, backend, guard, admission, token, &mut assoc_meter).await;
@@ -2285,5 +2302,51 @@ mod presented_identity_tests {
         assert_eq!(details.user_identity, Some("JWT"));
         drop(assoc);
         let _ = scu.join();
+    }
+
+    /// Try one association calling as `TEST-SCU` with a token issued to
+    /// `token_for`; whether the gateway accepted it.
+    fn associate(token_for: &str, bind_identity: bool) -> (bool, Option<String>) {
+        use crate::config::{AuthConfig, ClientAuthConfig};
+        let key = crate::auth::generate_secret_key();
+        let token = crate::auth::generate_token(&key, token_for, None).unwrap();
+        let auth = AuthConfig {
+            secret_key: key,
+            clients: vec![ClientAuthConfig {
+                ae_title: token_for.to_string(),
+                token_hash: crate::auth::hash_token(&token),
+                ..Default::default()
+            }],
+            bind_identity,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let scu = std::thread::spawn(move || {
+            if let Ok(assoc) = establish_association_echo(&super::tests::scu_cfg(port), Some(&token)) {
+                let _ = assoc.release();
+            }
+        });
+        let (socket, _) = listener.accept().unwrap();
+        let access = GatewayAccessControl::new(Some(std::sync::Arc::new(auth)));
+        let presented = access.presented_identity();
+        let accepted = ServerAssociationOptions::new()
+            .ae_access_control(access)
+            .with_abstract_syntax(VERIFICATION_SOP_CLASS)
+            .establish(socket)
+            .is_ok();
+        let _ = scu.join();
+        (accepted, presented.subject())
+    }
+
+    #[test]
+    fn a_token_opens_associations_only_for_its_own_ae_title() {
+        assert_eq!(associate("TEST-SCU", true), (true, Some("TEST-SCU".to_string())));
+        assert_eq!(associate("CT1", true), (false, None), "TEST-SCU calling with CT1's token");
+    }
+
+    #[test]
+    fn without_binding_any_registered_token_is_accepted() {
+        assert_eq!(associate("CT1", false), (true, Some("CT1".to_string())));
     }
 }

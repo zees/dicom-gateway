@@ -1,6 +1,8 @@
 # Plan 31 — Client onboarding: one page per connecting client
 
-> *Status: plan written 2026-09-29; all questions answered the same day. Nothing built.*
+> *Status: plan written 2026-09-29; all questions answered the same day. Built 2026-09-29: all phases (1–6, 2a, 5a). Verified live on scratch instances (verification items 1, 2, 3, 4, 6, 7, 8; item 5 and the expired token by unit test only; a browser import of `client.p12` not tried).*
+>
+> *Deviations: the PKI folder is `pki/<instance>/` next to the configuration, because several instances share one folder. The CRL path is an explicit `[frontend] tls_crl`. A certificate CN is compared with the token for every certificate, not only those from the gateway CA. The bundle is embedded in the response page as a `data:` link, because the save restarts the instance before a second request could fetch it. `[auth]` is switched on only with the operator's explicit consent on the form.*
 
 ## Motivation
 

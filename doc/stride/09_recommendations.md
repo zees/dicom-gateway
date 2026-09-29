@@ -6,7 +6,7 @@ This section consolidates the findings into a prioritised work list. Priorities 
 - **P2** — Closes a meaningful class of risk; deferrable but should be on the near-term roadmap.
 - **P3** — Hardening / hygiene. Worth doing, no urgent driver.
 
-Each item points at the section that motivates it. Item numbers are stable — the arc42 risk register refers to them — so items added in the September 2026 revision are numbered from 17 and placed under their priority. Status as of 2026-09-27.
+Each item points at the section that motivates it. Item numbers are stable — the arc42 risk register refers to them — so items added in the September 2026 revision are numbered from 17 and placed under their priority. Status as of 2026-09-29.
 
 ## Status at a Glance
 
@@ -33,6 +33,7 @@ Each item points at the section that motivates it. Item numbers are stable — t
 | 15 | Encryption-at-rest guidance | P3 | Open |
 | 16 | Optional mTLS on the frontends | P3 | **Implemented** |
 | 21 | systemd sandboxing directives | P3 | Open — new |
+| 22 | Gateway CA key out of the configuration folder | P3 | Open — new |
 
 ## P1 — Fix Soon
 
@@ -135,11 +136,17 @@ Add a short section to [INSTALL.md](../../INSTALL.md) recommending full-disk or 
 
 ### 16. Optional mTLS on the HTTP frontend — [§4](04_findings_dicomweb.md)
 
-> **Implemented** (plan 13) — as flat `[frontend]` keys rather than the suggested `[frontend.tls]` sub-table, matching the existing `tls_*` key convention: `frontend.tls_client_ca` plus per-listener modes `tls_client_auth_dimse` / `tls_client_auth_dicomweb` (`off`/`optional`/`required`), covering the DIMSE SCP as well as the HTTP listeners. Fails closed on misconfiguration. The admin UI can additionally require a client certificate (`[admin] require_client_cert`).
+> **Implemented** (plan 13) — as flat `[frontend]` keys rather than the suggested `[frontend.tls]` sub-table, matching the existing `tls_*` key convention: `frontend.tls_client_ca` plus per-listener modes `tls_client_auth_dimse` / `tls_client_auth_dicomweb` (`off`/`optional`/`required`), covering the DIMSE SCP as well as the HTTP listeners. Fails closed on misconfiguration. The admin UI can additionally require a client certificate (`[admin] require_client_cert`), verified against its own `[admin] tls_client_ca`.
+>
+> Plan 31 added a gateway CA per instance that issues client certificates from the admin UI's Clients page, CRL revocation (`[frontend] tls_crl`) and identity binding of certificate CN, calling AE title and token subject (`[auth] bind_identity`). See [§8](08_findings_management.md#admin-ui-the-clients-page-and-the-gateway-ca).
 
 ### 21. Add systemd sandboxing to the generated unit — [§7](07_findings_platform.md)
 
 The gateway's writable paths are known: the archive, the retrieve cache, `logs/`, and — when the admin UI may save — `config.toml` and the certificate directory. Add `NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=read-only` with `ReadWritePaths=` for those paths, and `PrivateTmp=yes` to the unit that `service install` writes. Limits `E1`, `E14` on Linux without changing the account.
+
+### 22. Keep the gateway CA key out of the configuration folder — [§8](08_findings_management.md)
+
+`pki/<instance>/ca.key` lets anyone who reads it mint client certificates the frontend trusts. Offer a `ca_key` path outside the folder that is backed up with the configuration, set an explicit owner-only ACL on Windows, and consider a passphrase or an external signer for installations that onboard rarely. Limits `S2`, `I5`.
 
 ## Summary
 
