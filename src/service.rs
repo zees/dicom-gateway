@@ -23,14 +23,20 @@ use anyhow::{anyhow, Result};
 use std::{
     ffi::OsString,
     path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use windows_service::{
     define_windows_service,
     service::{
-        ServiceAccess, ServiceControl, ServiceControlAccept, ServiceErrorControl, ServiceExitCode,
-        ServiceInfo, ServiceStartType, ServiceState, ServiceStatus as ScmStatus, ServiceType,
+        Service, ServiceAccess, ServiceAction, ServiceActionType, ServiceControl,
+        ServiceControlAccept, ServiceErrorControl, ServiceExitCode, ServiceFailureActions,
+        ServiceFailureResetPeriod, ServiceInfo, ServiceStartType, ServiceState,
+        ServiceStatus as ScmStatus, ServiceType,
     },
     service_control_handler::{self, ServiceControlHandlerResult},
     service_dispatcher,
@@ -41,6 +47,11 @@ use crate::service_ctl::{RunState, Scope, ServiceStatus};
 
 const SERVICE_DESCRIPTION: &str =
     "DICOM gateway — configurable DIMSE/DICOMWeb frontend and backend";
+
+/// Service-specific exit code for "the configuration changed, start me again".
+/// Distinct from `1` (a real failure) so the Event Log and the service log can
+/// tell the two apart; the SCM restarts on either through [`configure_recovery`].
+const RESTART_EXIT_CODE: u32 = 3;
 
 /// SCM service name for an instance.
 ///
@@ -94,8 +105,11 @@ fn run_service(_arguments: Vec<OsString>) -> Result<()> {
     let instance = crate::service_ctl::sanitize_instance(&crate::config::instance_name(&config_path));
 
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
-    let stop_tx = std::sync::Arc::new(stop_tx);
-    let stop_tx2 = std::sync::Arc::clone(&stop_tx);
+    let stop_tx = Arc::new(stop_tx);
+    let stop_tx2 = Arc::clone(&stop_tx);
+    // Set only by the config watcher. An SCM Stop/Shutdown goes through the
+    // control handler instead, so a normal stop still exits 0 and stays down.
+    let restart_requested = Arc::new(AtomicBool::new(false));
 
     let status_handle = service_control_handler::register(
         service_name(&instance),
@@ -169,6 +183,16 @@ fn run_service(_arguments: Vec<OsString>) -> Result<()> {
         .set_service_status(running(ServiceState::Running, ServiceControlAccept::STOP))
         .map_err(|e| anyhow!("Failed to set service status Running: {}", e))?;
 
+    // Best effort: also brings services installed before recovery existed up to
+    // date without a reinstall. Without it the service still runs; it just does
+    // not come back after a config change.
+    if let Err(e) = configure_own_recovery(&instance) {
+        warn!(
+            error = %format!("{e:#}"),
+            "Cannot set the service's recovery actions; a config change will stop it without a restart"
+        );
+    }
+
     let gateway_for_shutdown = std::sync::Arc::clone(&gateway);
 
     let observe_endpoint = config
@@ -183,8 +207,12 @@ fn run_service(_arguments: Vec<OsString>) -> Result<()> {
     let admin_opts = crate::admin::prepare(&config, &config_path);
     let archive_browser_opts = crate::archive_browser::prepare(&config);
 
+    let watched_config = config_path.clone();
+    let restart_for_watcher = Arc::clone(&restart_requested);
+
     let rt = tokio::runtime::Runtime::new()?;
     let result = rt.block_on(async move {
+        crate::spawn_config_watcher(watched_config, stop_tx, restart_for_watcher);
         if let Some(endpoint) = observe_endpoint {
             crate::observe::spawn(
                 endpoint,
@@ -213,6 +241,12 @@ fn run_service(_arguments: Vec<OsString>) -> Result<()> {
     }
 
     let exit_code = match result {
+        // A clean stop the SCM should undo: the failure actions (with the
+        // non-crash flag) start the service again with the new config.
+        Ok(()) if restart_requested.load(Ordering::SeqCst) => {
+            info!("Configuration changed — stopping so the SCM restarts the service");
+            ServiceExitCode::ServiceSpecific(RESTART_EXIT_CODE)
+        }
         Ok(()) => ServiceExitCode::Win32(0),
         Err(ref e) => {
             error!(error = %e, "Service exited with error");
@@ -296,13 +330,15 @@ pub fn install(instance: &str, config_path: &Path, manual: bool) -> Result<Insta
     // file being overwritten.  Failing here instead would leave the operator to
     // uninstall by hand — and uninstalling a *running* service is exactly what
     // strands a name "marked for deletion" until the next reboot.
-    let (service, outcome) = match manager.create_service(&info, ServiceAccess::CHANGE_CONFIG) {
+    // START as well: the SCM requires it on the handle that sets a restart action.
+    let access = ServiceAccess::CHANGE_CONFIG | ServiceAccess::START;
+    let (service, outcome) = match manager.create_service(&info, access) {
         Ok(service) => (service, Installed::Created),
         Err(windows_service::Error::Winapi(e))
             if e.raw_os_error() == Some(ERROR_SERVICE_EXISTS) =>
         {
             let service = manager
-                .open_service(&name, ServiceAccess::CHANGE_CONFIG)
+                .open_service(&name, access)
                 .map_err(|e| {
                     anyhow!("Service '{}' exists but cannot be opened to update it: {}", name, e)
                 })?;
@@ -318,7 +354,48 @@ pub fn install(instance: &str, config_path: &Path, manual: bool) -> Result<Insta
         .set_description(SERVICE_DESCRIPTION)
         .map_err(|e| anyhow!("Failed to set service description: {}", e))?;
 
+    configure_recovery(&service)
+        .map_err(|e| anyhow!("Failed to set recovery actions for '{}': {:#}", name, e))?;
+
     Ok(outcome)
+}
+
+/// Let the SCM bring the service back after it stops with an error — the
+/// counterpart of the systemd unit's `Restart=on-failure`. Also how a
+/// configuration change restarts the service: `run_service` stops with
+/// `RESTART_EXIT_CODE` and the SCM starts it again.
+///
+/// The handle needs `CHANGE_CONFIG | START`.
+fn configure_recovery(service: &Service) -> Result<()> {
+    let restart = |secs| ServiceAction {
+        action_type: ServiceActionType::Restart,
+        delay: Duration::from_secs(secs),
+    };
+    service
+        .update_failure_actions(ServiceFailureActions {
+            reset_period: ServiceFailureResetPeriod::After(Duration::from_secs(86_400)),
+            reboot_msg: None,
+            command: None,
+            // The last action repeats for every further failure.
+            actions: Some(vec![restart(5), restart(10), restart(30)]),
+        })
+        .map_err(|e| anyhow!("Failed to set failure actions: {}", e))?;
+    // Without this the SCM acts only on crashes and ignores a clean stop that
+    // reports an exit code — which is exactly how a config change stops.
+    service
+        .set_failure_actions_on_non_crash_failures(true)
+        .map_err(|e| anyhow!("Failed to enable failure actions for non-crash stops: {}", e))?;
+    Ok(())
+}
+
+/// [`configure_recovery`] applied by the running service to itself.
+fn configure_own_recovery(instance: &str) -> Result<()> {
+    let manager = manager(ServiceManagerAccess::CONNECT)?;
+    let name = service_name(instance);
+    let service = manager
+        .open_service(&name, ServiceAccess::CHANGE_CONFIG | ServiceAccess::START)
+        .map_err(|e| anyhow!("Cannot open service '{}': {}", name, e))?;
+    configure_recovery(&service)
 }
 
 pub fn uninstall(instance: &str) -> Result<()> {

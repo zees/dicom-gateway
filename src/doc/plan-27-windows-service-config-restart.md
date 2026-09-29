@@ -1,8 +1,8 @@
 # Plan 27 — Restart the Windows service after a config save
 
-> *Status: planned 2026-09-26, nothing built. Every step touches
-> `#[cfg(windows)]` code that cannot be compiled on the Linux development
-> machine, so the whole plan is carried out and checked on Windows.*
+> *Status: steps 1–5 implemented 2026-09-28 and `cargo check` passes on
+> Windows. The Verification checks below have not been run yet. Step 6 is not
+> built; it is needed only if check 1 fails.*
 
 ## Problem
 

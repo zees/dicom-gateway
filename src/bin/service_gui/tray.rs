@@ -220,7 +220,7 @@ mod imp {
                             .into(),
                             StandardItem {
                                 label: "Open web UI".into(),
-                                enabled: has_web && inst.reachable,
+                                enabled: has_web && (inst.reachable || inst.running),
                                 activate: Box::new(move |t: &mut Self| {
                                     let _ = t.tx.send(TrayCommand::OpenWebUi(web.clone()));
                                 }),
@@ -384,7 +384,9 @@ mod imp {
             );
             let web = TIMenuItem::new(
                 "Open web UI",
-                inst.web_url.is_some() && inst.reachable,
+                // Not gated on the observe endpoint alone: it admits only the
+                // config's owner, and the browser UI does not depend on it.
+                inst.web_url.is_some() && (inst.reachable || inst.running),
                 None,
             );
             routes.insert(

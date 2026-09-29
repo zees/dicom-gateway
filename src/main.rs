@@ -514,7 +514,7 @@ pub async fn run_frontend(
 
 // ── Config file watcher ───────────────────────────────────────────────────────
 
-fn spawn_config_watcher(
+pub(crate) fn spawn_config_watcher(
     path: PathBuf,
     stop_tx: Arc<tokio::sync::watch::Sender<bool>>,
     restart_requested: Arc<AtomicBool>,

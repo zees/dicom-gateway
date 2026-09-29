@@ -1,13 +1,35 @@
-# dicom-gateway
+# DICOM Gateway
+
+![](doc/img/DICOM_Gateway.png)
+
+A DICOM gateway written in Rust, bridging DIMSE and DICOMWeb transports, including TLS handling.
+Designed to run as a Windows Service or a Linux systemd service.
 
 [![CI](https://git.christofschadt.de/IHE-RO-Tooling/dicom-gateway/badges/workflows/ci.yaml/badge.svg)](https://git.christofschadt.de/IHE-RO-Tooling/dicom-gateway/actions?workflow=ci.yaml)
 
 [![Release Build](https://git.christofschadt.de/IHE-RO-Tooling/dicom-gateway/badges/workflows/release.yaml/badge.svg)](https://git.christofschadt.de/IHE-RO-Tooling/dicom-gateway/actions?workflow=release.yaml)
 
-A configurable DICOM gateway written in Rust, bridging DIMSE and DICOMWeb transports, including TLS handling.
-Designed to run as a Windows Service or a Linux systemd service.
-
 ![DICOM Gateway TUI](doc/manual/images/gateway_tui.png)
+
+## Use Cases
+
+### Securing a DIMSE endpoint
+
+Having a legacy DICOM DIMSE application that needs a secure DICOM DIMSE backend?
+
+Create a DIMSE-DIMSE gateway with a DIMSE TLS backend and communicate securely with another DIMSE TLS endpoind.
+
+### Communicating with a DICOMWeb server
+
+Having a legacy DICOM DIMSE appliccation that needs to communicate with a DICOMWeb server?
+
+Create a DIMSE-DICOMWeb gateway that connects your legacy application to a DICOMWeb server. Optionally, including TLS (but maybe better to use a reverse proxy).
+
+### Communicating with DICOMWeb server using json only
+
+Having a DICOMWeb application that only supports application/dicom-multipart and not json for the exchange of the DICOM messages using WADO-RS?
+
+Create a DICOMWeb-DICOMWeb backend that re-encodes your DICOM messages.
 
 ## Features
 
@@ -16,7 +38,8 @@ Designed to run as a Windows Service or a Linux systemd service.
 | Frontend | Protocol | TLS |
 |---|---|---|
 | DIMSE SCP | C-FIND, C-GET, C-MOVE, C-STORE, C-ECHO | DICOM-TLS (PS3.15) |
-| DICOMWeb HTTP | QIDO-RS, WADO-RS, STOW-RS | HTTPS |
+| DICOMWeb HTTP (application/dicom) | QIDO-RS, WADO-RS, STOW-RS, SEND-RS | HTTPS |
+| DICOMWeb HTTP (application/dicom+json) | QIDO-RS, WADO-RS, STOW-RS, SEND-RS | HTTPS |
 
 #### Additional Frontend
 
@@ -30,7 +53,8 @@ The FHIR R4 frontend is only available with the Local Archive backend. It mounts
 
 | Backend | Protocol | TLS |
 |---|---|---|
-| DICOMWeb | QIDO-RS, WADO-RS, STOW-RS | HTTPS via URL scheme |
+| DICOMWeb http (application/dicom) | QIDO-RS, WADO-RS, STOW-RS, SEND-RS | HTTPS via URL scheme |
+| DICOMWeb http (application/dicom+json) | QIDO-RS, WADO-RS, STOW-RS, SEND-RS | HTTPS via URL scheme |
 | DIMSE SCU | C-FIND, C-GET, C-STORE | DICOM-TLS (PS3.15) |
 
 #### Additional Backend
