@@ -29,6 +29,7 @@ mod config_page;
 mod config_routes;
 mod form;
 mod http_request_routes;
+mod log_file_routes;
 pub mod passwd;
 mod server;
 mod assoc_routes;
@@ -89,6 +90,8 @@ pub fn prepare(config: &Config, config_path: &Path) -> Option<AdminOptions> {
         config_path: config_path.to_path_buf(),
         allow_config_write: config.admin.allow_config_write,
         browse_roots: browse_roots(config, config_path),
+        log_dir: config.log.dir.clone(),
+        log_file: config.log.file,
         archive_browser: config.archive_browser().and_then(|a| a.browser_socket_addr().ok()),
     })
 }

@@ -99,6 +99,12 @@ pub struct AdminOptions {
     pub allow_config_write: bool,
     /// Directories the path picker may list. Everything else is refused.
     pub browse_roots: Vec<PathBuf>,
+    /// Where this instance's log files are, for the Log tab's file viewer.
+    /// Set even when `log_file` is off: files an earlier run wrote are still
+    /// worth reading.
+    pub log_dir: Option<PathBuf>,
+    /// Whether this process writes log files, from `[log] file`.
+    pub log_file: bool,
     /// Where the archive browser listens, when it is served — for the
     /// Overview's link to it.
     pub archive_browser: Option<SocketAddr>,
@@ -327,6 +333,9 @@ pub(super) fn build_router(state: AdminState) -> Router {
         .route("/api/perf/recording", post(api_perf_recording))
         .route("/api/sop-classes", get(super::sop_class_routes::api_sop_classes))
         .route("/api/sop-classes/forget", post(super::sop_class_routes::api_forget))
+        .route("/api/log-files", get(super::log_file_routes::api_log_files))
+        .route("/api/log-files/{name}", get(super::log_file_routes::api_log_file_page))
+        .route("/api/log-files/{name}/download", get(super::log_file_routes::api_log_file_download))
         .layer(middleware::from_fn_with_state(state.clone(), require_session))
         .layer(middleware::from_fn(security_headers))
         .layer(TraceLayer::new_for_http())

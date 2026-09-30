@@ -365,6 +365,32 @@
       </span>
     </h2>
     <div class="log" id="log"></div>
+
+    <h3 class="perf-heading">
+      Log files <span class="count" id="logfile-count">0</span>
+      <span class="controls">
+        <select id="logfile-select" aria-label="log file"></select>
+        <label for="logfile-level">level</label>
+        <select id="logfile-level">
+          <option value="trace" selected>trace</option>
+          <option value="debug">debug</option>
+          <option value="info">info</option>
+          <option value="warn">warn</option>
+          <option value="error">error</option>
+        </select>
+        <input type="search" id="logfile-q" placeholder="filter text" aria-label="filter text">
+        <a class="link" id="logfile-download" download hidden>Download</a>
+      </span>
+    </h3>
+    <p class="perf-note" id="logfile-note"></p>
+    <div class="logfile-nav" id="logfile-nav" hidden>
+      <button type="button" id="logfile-first" title="Beginning of the file">⇤ Start</button>
+      <button type="button" id="logfile-older">↑ Older</button>
+      <span class="logfile-status" id="logfile-status"></span>
+      <button type="button" id="logfile-newer">↓ Newer</button>
+      <button type="button" id="logfile-last" title="End of the file">End ⇥</button>
+    </div>
+    <div class="log log-file" id="logfile" hidden></div>
   </section>
 
   <!-- ── TLS ──────────────────────────────────────────────────────────── -->

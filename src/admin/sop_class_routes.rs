@@ -207,6 +207,15 @@ pub(super) mod tests {
 
     /// Serve the admin router on loopback; returns its address.
     pub(in crate::admin) async fn serve(gateway: Arc<GatewayState>, accounts: Vec<Account>) -> SocketAddr {
+        serve_with_log_dir(gateway, accounts, None).await
+    }
+
+    /// [`serve`], with the Log tab's file viewer reading `log_dir`.
+    pub(in crate::admin) async fn serve_with_log_dir(
+        gateway: Arc<GatewayState>,
+        accounts: Vec<Account>,
+        log_dir: Option<std::path::PathBuf>,
+    ) -> SocketAddr {
         let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
         let state = AdminState {
             gateway,
@@ -223,6 +232,8 @@ pub(super) mod tests {
                 config_path: "config.toml".into(),
                 allow_config_write: false,
                 browse_roots: Vec::new(),
+                log_file: log_dir.is_some(),
+                log_dir,
                 archive_browser: None,
             }),
             started_unix: 0,
