@@ -33,6 +33,7 @@
 mod delete;
 mod dump;
 mod send;
+mod sizes;
 
 use std::{net::SocketAddr, sync::Arc};
 
@@ -256,6 +257,7 @@ fn router(state: BrowserState) -> Router {
         .route("/dicomweb/studies/{study}/series", get(search_series))
         .route("/dicomweb/studies/{study}/series/{series}/instances", get(search_instances))
         .route("/api/instances/{sop}/dump", get(dump::get_dump))
+        .route("/api/sizes", post(sizes::post_sizes))
         .route("/api/delete", post(delete::post_delete))
         .route("/api/send", post(send::post_send))
         .route("/api/send/{id}", get(send::get_send))

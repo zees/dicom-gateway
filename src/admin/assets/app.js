@@ -429,7 +429,9 @@ function applySnapshot(snap) {
   state.logSeq = snap.log_seq;
   state.xferSeq = snap.xfer_seq;
 
-  renderAssocs(snap.scp_assocs, snap.closed_scp_assocs || []);
+  assocLive.open = snap.scp_assocs;
+  assocLive.closed = snap.closed_scp_assocs || [];
+  if (panelShown('Associations')) renderAssocs();
   setCounter(counters.http, snap.http_active, 'req');
   setCounter(counters.scu, snap.scu_active, 'ops');
   setCounter(counters.dwBackend, snap.dw_backend_active, 'ops');
@@ -444,34 +446,113 @@ function setCounter(node, value, unit) {
 
 // ── Associations ────────────────────────────────────────────────────────────
 
-function renderAssocs(open, closed) {
-  const table = document.getElementById('assoc-table');
-  document.getElementById('assoc-count').textContent =
-    closed.length ? `${open.length} open · ${closed.length} closed` : open.length;
+//
+// Two sources, joined by association id: the live feed's inbound associations
+// (open, and closed within 5 minutes, with the operation they carried), and
+// the performance recorder's closed ones in both directions (with setup,
+// counts and outcome, the last 500 kept). The recorder's rows come from
+// /api/perf, polled while this tab is open as while the Performance tab is.
 
-  if (!open.length && !closed.length) {
-    emptyRow(table, 5, 'no associations in the last 5 minutes');
+// The live feed lists closed associations for this long.
+const RECENT_ASSOC_MS = 5 * 60 * 1000;
+
+const assocLive = { open: [], closed: [] };
+
+function panelShown(name) {
+  const panel = document.querySelector(`[data-panel="${name}"]`);
+  return Boolean(panel) && !panel.hidden;
+}
+
+/** The gateway's wall clock now, as far as the last performance report tells. */
+function gatewayNow() {
+  return Date.now() + perf.clockOffset;
+}
+
+/** Open ones first, newest first; then closed ones, most recently closed first. */
+function assocRows() {
+  const now = gatewayNow();
+  const openIds = new Set(assocLive.open.map((a) => a.id));
+  const recorded = new Set(perf.assocs.map((r) => r.assoc_id));
+  const live = new Map(assocLive.closed.map((c) => [c.id, c]));
+
+  const open = assocLive.open.map((a) => ({
+    id: a.id, open: true, direction: 'in', purpose: '',
+    peer_aet: a.peer_aet, peer_addr: a.peer_addr, op: a.op,
+    start: now - a.age_ms, end: null, total_us: a.age_ms * 1000, record: null,
+  }));
+  const closed = perf.assocs
+    .filter((r) => !openIds.has(r.assoc_id))
+    .map((r) => ({
+      id: r.assoc_id, open: false, direction: r.direction, purpose: r.purpose,
+      peer_aet: r.peer_aet, peer_addr: r.peer_addr, op: live.has(r.assoc_id) ? live.get(r.assoc_id).op : null,
+      start: r.unix_ms, end: r.unix_ms + r.total_us / 1000, total_us: r.total_us, record: r,
+    }));
+  // Closed since the last report, or from before a reset of the measurements.
+  for (const c of assocLive.closed) {
+    if (recorded.has(c.id)) continue;
+    const end = now - c.closed_ago_ms;
+    closed.push({
+      id: c.id, open: false, direction: 'in', purpose: '',
+      peer_aet: c.peer_aet, peer_addr: c.peer_addr, op: c.op,
+      start: end - c.duration_ms, end, total_us: c.duration_ms * 1000, record: null,
+    });
+  }
+  open.sort((a, b) => b.start - a.start);
+  closed.sort((a, b) => b.end - a.end);
+  return open.concat(closed);
+}
+
+function renderAssocs() {
+  const table = document.getElementById('assoc-table');
+  const direction = document.getElementById('assoc-direction').value;
+  const recent = document.getElementById('assoc-window').value === 'recent';
+  const now = gatewayNow();
+  const rows = assocRows().filter((a) => (direction === 'all' || a.direction === direction)
+    && (a.open || !recent || now - a.end <= RECENT_ASSOC_MS));
+
+  const openCount = rows.filter((a) => a.open).length;
+  const closedCount = rows.length - openCount;
+  document.getElementById('assoc-count').textContent =
+    closedCount ? `${openCount} open · ${closedCount} closed` : openCount;
+  document.getElementById('assoc-note').textContent = recent
+    ? 'Closed associations are listed for 5 minutes; "all held" shows the last '
+      + `${MAX_PERF_ASSOCS} the gateway keeps.`
+    : `The last ${MAX_PERF_ASSOCS} closed associations the gateway keeps; a reset on the Performance tab clears them.`;
+
+  if (!rows.length) {
+    emptyRow(table, 11, recent ? 'no associations in the last 5 minutes' : 'no associations held');
     return;
   }
 
   const body = table.tBodies[0];
   clear(body);
-  for (const a of open) {
-    body.appendChild(assocRow(a, a.age_ms, 'open', null));
-  }
-  for (const a of closed) {
-    body.appendChild(assocRow(a, a.duration_ms, `closed ${formatAgo(a.closed_ago_ms)} ago`, 'closed'));
-  }
+  for (const a of rows) body.appendChild(assocRow(a, now));
 }
 
-function assocRow(a, durationMs, stateText, className) {
-  const tr = el('tr', className);
+function assocRow(a, now) {
+  const r = a.record;
+  const tr = el('tr', a.open ? null : 'closed');
   tr.dataset.id = a.id;
-  tr.appendChild(el('td', null, orDash(a.peer_aet)));
-  tr.appendChild(el('td', null, a.peer_addr));
-  tr.appendChild(el('td', null, opLabel(a.op)));
-  tr.appendChild(el('td', 'num', `${(durationMs / 1000).toFixed(1)}s`));
-  tr.appendChild(el('td', null, stateText));
+  let state;
+  if (a.open) {
+    state = el('td', null, 'open');
+  } else {
+    const ago = `${formatAgo(Math.max(0, now - a.end))} ago`;
+    state = r ? el('td', `outcome ${r.outcome}`, `${outcomeLabel(r.outcome)} · ${ago}`) : el('td', null, `closed ${ago}`);
+  }
+  tr.append(
+    el('td', 'col-time', fmtStamp(a.start)),
+    directionCell(a.direction, a.purpose),
+    el('td', null, orDash(a.peer_aet)),
+    el('td', null, a.peer_addr),
+    el('td', null, a.op ? opLabel(a.op) : '—'),
+    numCell(fmtUs(a.total_us)),
+    numCell(r ? fmtUs(r.setup_us) : '—'),
+    numCell(r ? r.ops : '—'),
+    numCell(r ? r.instances || '—' : '—'),
+    numCell(r ? fmtBytes(r.bytes) : '—'),
+    state,
+  );
   return tr;
 }
 
@@ -488,40 +569,77 @@ const CONTEXT_RESULTS = {
   transfer_syntaxes_not_supported: 'no transfer syntax supported',
 };
 
-/** Fetched on demand: the negotiation is too large to ride every snapshot. */
+/**
+ * The negotiation, fetched on demand — it is too large to ride every
+ * snapshot, and kept only for inbound associations listed by the live feed —
+ * together with the timing the performance recorder filed at the close.
+ */
 async function showAssocDetail(id) {
-  let a;
-  try {
-    const res = await api(`/api/assocs/${encodeURIComponent(id)}`);
-    if (!res) return;
-    if (!res.ok) {
-      showDetailMessage('Association', 'This association is no longer listed.');
-      return;
+  const record = perf.assocs.find((r) => r.assoc_id === id) || null;
+  let a = null;
+  if (!record || record.direction === 'in') {
+    try {
+      const res = await api(`/api/assocs/${encodeURIComponent(id)}`);
+      if (!res) return;
+      if (res.ok) a = await res.json();
+    } catch (_) {
+      if (!record) {
+        showDetailMessage('Association', 'Could not load the association.');
+        return;
+      }
     }
-    a = await res.json();
-  } catch (_) {
-    showDetailMessage('Association', 'Could not load the association.');
+  }
+  if (!a && !record) {
+    showDetailMessage('Association', 'This association is no longer listed.');
     return;
   }
 
-  const fields = resetDetailModal(`Association · ${a.peer_aet || a.peer_addr}`, true);
-  const n = a.negotiation;
+  const outbound = record && record.direction === 'out';
+  const peerAet = a ? a.peer_aet : record.peer_aet;
+  const peerAddr = a ? a.peer_addr : record.peer_addr;
+  const fields = resetDetailModal(`Association · ${peerAet || peerAddr}`, true);
+  const n = a && a.negotiation;
+
+  let stateText;
+  if (a && a.open) stateText = 'open';
+  else if (record) stateText = `${outcomeLabel(record.outcome)} · closed ${formatAgo(Math.max(0, gatewayNow() - record.unix_ms - record.total_us / 1000))} ago`;
+  else stateText = `closed ${formatAgo(a.closed_ago_ms)} ago`;
+  const purpose = outbound && ASSOC_PURPOSE[record.purpose];
+
   const rows = [
-    ['State', a.open ? 'open' : `closed ${formatAgo(a.closed_ago_ms)} ago`],
-    ['Calling AE', orDash(a.peer_aet)],
-    ['Called AE', n ? orDash(n.called_aet) : '—'],
-    ['Address', a.peer_addr],
-    [a.open ? 'Open for' : 'Duration', `${(a.duration_ms / 1000).toFixed(1)}s`],
-    ['Operations', a.ops ? `${a.ops} · ${a.open ? 'current' : 'last'}: ${opLabel(a.op)}` : '0'],
+    ['State', stateText],
+    ['Direction', outbound ? `↑ out${purpose ? ` · ${purpose[1]}` : ''}` : '↓ in · opened by the peer'],
+    [outbound ? 'Called AE' : 'Calling AE', orDash(peerAet)],
   ];
+  if (!outbound) rows.push(['Called AE', n ? orDash(n.called_aet) : '—']);
+  rows.push(['Address', peerAddr]);
+  if (record) {
+    rows.push(
+      ['Started', fmtStamp(record.unix_ms)],
+      ['Duration', fmtUs(record.total_us)],
+      ['Setup', record.setup_us === null ? 'never established' : fmtUs(record.setup_us)],
+    );
+  } else {
+    rows.push([a.open ? 'Open for' : 'Duration', fmtUs(a.duration_ms * 1000)]);
+  }
+  if (a) {
+    rows.push(['Operations', a.ops ? `${a.ops} · ${a.open ? 'current' : 'last'}: ${opLabel(a.op)}` : '0']);
+  } else {
+    rows.push([outbound ? 'C-STOREs or operations' : 'Operations', String(record.ops)]);
+  }
+  if (record) {
+    rows.push(['Instances', record.instances || '—'], ['Size', fmtBytes(record.bytes)]);
+  }
   if (n) {
     rows.push(
       ['TLS', n.tls ? 'yes' : 'no'],
       ['Max PDU', `peer ${fmtPdu(n.requestor_max_pdu)} · gateway ${fmtPdu(n.acceptor_max_pdu)}`],
     );
     if (n.user_identity) rows.push(['User identity', n.user_identity]);
-  } else {
+  } else if (a) {
     rows.push(['Negotiation', 'never completed']);
+  } else if (!outbound) {
+    rows.push(['Negotiation', 'no longer held: kept for 5 minutes after the association closes']);
   }
   for (const [label, value] of rows) {
     fields.appendChild(el('dt', null, label));
@@ -1264,9 +1382,11 @@ async function deleteSubscription(id) {
 
 const PERF_POLL_MS = 2000;
 const MAX_PERF_ASSOCS = 500;
-// Rows drawn into the tables; the chart plots everything held.
+// Rows drawn into the table; the chart plots everything held.
 const PERF_OP_ROWS = 200;
-const PERF_ASSOC_ROWS = 100;
+// The operations table, until "show all": the newest that did not complete and
+// the most unusually slow completed ones, this many of each.
+const PERF_OUTLIERS = 10;
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
 // Clients on one chart get a colour of their own from these many slots: the
@@ -1365,6 +1485,46 @@ function saveClientSelection() {
   }
 }
 
+// The operation summary's phase columns, and which collapsible sections are open.
+const PERF_PHASES_KEY = 'dicom-gateway.perf-summary-phases';
+const PERF_SECTIONS_KEY = 'dicom-gateway.perf-open-sections';
+
+function loadStoredJson(key, fallback) {
+  try {
+    const value = JSON.parse(localStorage.getItem(key));
+    return value === null ? fallback : value;
+  } catch (_) {
+    return fallback;
+  }
+}
+
+function storeJson(key, value) {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch (_) {
+    // Storage blocked: the choice simply does not survive a reload.
+  }
+}
+
+function setSummaryPhases(on) {
+  document.getElementById('perf-summary-phases').checked = on;
+  document.getElementById('perf-summary').classList.toggle('show-phases', on);
+}
+
+/** Restores the open sections, and remembers them as they are toggled. */
+function initPerfSections() {
+  const stored = loadStoredJson(PERF_SECTIONS_KEY, []);
+  const open = new Set(Array.isArray(stored) ? stored : []);
+  for (const section of document.querySelectorAll('details.perf-section')) {
+    section.open = open.has(section.dataset.section);
+    section.addEventListener('toggle', () => {
+      if (section.open) open.add(section.dataset.section);
+      else open.delete(section.dataset.section);
+      storeJson(PERF_SECTIONS_KEY, [...open]);
+    });
+  }
+}
+
 function loadChartMode() {
   try {
     return localStorage.getItem(PERF_CHART_MODE_KEY) === 'clients' ? 'clients' : 'combined';
@@ -1404,6 +1564,11 @@ const perf = {
   active: null,
   // The operation whose backend requests the detail dialog is fetching.
   detailSeq: null,
+  // The operations table lists every held operation, not only the outliers.
+  showAllOps: false,
+  // The gateway's wall clock minus this browser's, at the last report: the
+  // live feed's ages and the recorder's timestamps meet on the gateway's.
+  clockOffset: 0,
 };
 
 function protocolLabel(id) {
@@ -1450,12 +1615,6 @@ function clientLabel(id) {
 function clientClass(id) {
   const slot = perf.clientSlots.get(id);
   return slot === undefined ? 'client-other' : `client-${slot}`;
-}
-
-// Associations peers opened carry their AE title; this is the client an
-// AE title is filed under.
-function assocClient(assoc) {
-  return `ae:${assoc.peer_aet.trim() || '(unknown)'}`;
 }
 
 /** Microseconds, in whichever unit keeps the number short. */
@@ -1663,8 +1822,15 @@ async function fetchPerf() {
   perf.opSeq = report.op_seq;
   perf.assocSeq = report.assoc_seq;
   perf.report = report;
+  perf.clockOffset = report.now_unix_ms - Date.now();
   perf.clientById = new Map(report.clients.map((c) => [c.id, c]));
-  renderPerf();
+  renderPerfViews();
+}
+
+/** Both tabs poll /api/perf: render whichever of them is showing. */
+function renderPerfViews() {
+  if (panelShown('Performance')) renderPerf();
+  if (panelShown('Associations')) renderAssocs();
 }
 
 /**
@@ -1696,9 +1862,14 @@ function renderPerf() {
   const selected = new Set(perf.selected);
   const clientShown = (op) => !selected.size || selected.has(op.client);
 
-  document.getElementById('perf-since').textContent = windowKey === 'recent'
-    ? `Summaries cover the last ${Math.round(report.window_secs / 60)} minutes.`
-    : `Summaries cover everything since ${new Date(report.since_unix_ms).toLocaleString()}.`;
+  // One status line: the summaries' window, then the retrieve cache.
+  const status = document.getElementById('perf-since');
+  const cache = retrieveCacheStatus(report.retrieve_cache);
+  status.textContent = (windowKey === 'recent'
+    ? `Summaries cover the last ${Math.round(report.window_secs / 60)} minutes`
+    : `Summaries cover everything since ${new Date(report.since_unix_ms).toLocaleString()}`)
+    + (cache ? ` · ${cache.text}` : '') + '.';
+  status.title = cache ? cache.title : '';
 
   renderOpFilterMenu(report.kinds);
   renderClients(report, windowKey, shown);
@@ -1709,16 +1880,10 @@ function renderPerf() {
   renderAssocSummary(report.assoc_summary[windowKey], report.out_assoc_summary[windowKey], shown('dimse'));
   document.getElementById('perf-assoc-note').hidden = !selected.size;
   renderRequestSummary(report.request_summary || [], windowKey);
-  renderRetrieveCache(report.retrieve_cache);
 
   const ops = perf.ops.filter((op) => kindShown(op) && clientShown(op));
   renderPerfCharts(ops);
   renderPerfOps(ops);
-  // With clients selected, only the associations they opened.
-  const assocs = selected.size
-    ? perf.assocs.filter((a) => a.direction === 'in' && selected.has(assocClient(a)))
-    : perf.assocs;
-  renderPerfAssocs(shown('dimse') ? assocs : null);
 }
 
 // ── Performance: clients ────────────────────────────────────────────────────
@@ -1766,7 +1931,7 @@ function renderClients(report, windowKey, shown) {
     .filter((c) => selected.has(c.id) || c.protocols.some(shown))
     .sort(compareClients);
   if (!clients.length) {
-    emptyRow(table, 11, report.clients.length ? 'no clients used this protocol' : 'no clients seen yet');
+    emptyRow(table, 10, report.clients.length ? 'no clients used this protocol' : 'no clients seen yet');
     return;
   }
 
@@ -1795,6 +1960,8 @@ function renderClients(report, windowKey, shown) {
     const addrs = el('td', null, c.addrs.length ? c.addrs.join(', ') : '—');
     if (c.addrs.length) addrs.title = 'Addresses its associations came from, most recent last';
     const failed = st.failed + st.aborted;
+    const ops = numCell(count || '—');
+    ops.title = `${c.held} recent operation${c.held === 1 ? '' : 's'} held for the chart and the tables`;
 
     tr.append(
       pick,
@@ -1802,12 +1969,11 @@ function renderClients(report, windowKey, shown) {
       roleCell,
       el('td', null, c.protocols.map(protocolLabel).join(', ')),
       addrs,
-      numCell(count || '—'),
+      ops,
       el('td', failed ? 'num outcome failure' : 'num', failed || '—'),
       numCell(fmtUs(st.p50_us)),
       numCell(fmtUs(st.p95_us)),
       numCell(`${fmtDuration((report.now_unix_ms - c.last_unix_ms) / 1000)} ago`),
-      numCell(c.held),
     );
     body.appendChild(tr);
   }
@@ -2004,6 +2170,11 @@ function renderPerfSummary(rows, windowKey) {
     return;
   }
 
+  // Hidden until "phases" is ticked; the header cells carry the same class.
+  const phase = (td) => {
+    td.classList.add('col-phase');
+    return td;
+  };
   const body = table.tBodies[0];
   clear(body);
   for (const s of live) {
@@ -2018,20 +2189,20 @@ function renderPerfSummary(rows, windowKey) {
       numCell(st.aborted || '—'),
       numCell(fmtUs(st.p50_us)),
       numCell(fmtUs(st.p95_us)),
-      numCell(fmtUs(st.p99_us)),
+      phase(numCell(fmtUs(st.p99_us))),
       numCell(fmtUs(st.max_us)),
-      numCell(st.mean_receive_us ? fmtUs(st.mean_receive_us) : '—'),
-      backendCell(st.mean_backend_us, st.mean_db_us === null ? null : {
+      phase(numCell(st.mean_receive_us ? fmtUs(st.mean_receive_us) : '—')),
+      phase(backendCell(st.mean_backend_us, st.mean_db_us === null ? null : {
         db_us: st.mean_db_us,
         file_us: st.mean_file_us,
         queue_us: st.mean_queue_us,
         resume_us: st.mean_resume_us,
-      }, st.dicomweb, st.dimse),
-      numCell(fmtUs(st.mean_gateway_us)),
-      numCell(fmtUs(st.mean_delivery_us)),
-      numCell(fmtUs(st.mean_first_us)),
+      }, st.dicomweb, st.dimse)),
+      phase(numCell(fmtUs(st.mean_gateway_us))),
+      phase(numCell(fmtUs(st.mean_delivery_us))),
+      phase(numCell(fmtUs(st.mean_first_us))),
       numCell(fmtRate(st.instances, st.busy_us, 1)),
-      numCell(fmtRate(st.bytes, st.busy_us, 1e6)),
+      phase(numCell(fmtRate(st.bytes, st.busy_us, 1e6))),
     );
     body.appendChild(tr);
   }
@@ -2044,12 +2215,20 @@ function renderPerfSummary(rows, windowKey) {
  */
 function renderAssocSummary(inbound, outbound, dimseShown) {
   const table = document.getElementById('perf-assoc-summary');
+  const hint = document.getElementById('perf-assoc-hint');
+  hint.textContent = '';
+  hint.classList.remove('failure');
   if (!dimseShown) {
     emptyRow(table, 12, 'associations are DIMSE only');
     return;
   }
   const count = (s) => s.released + s.idle_timeout + s.aborted + s.failed;
   const rows = [['in', inbound], ['out', outbound]].filter(([, stats]) => count(stats) > 0);
+  // What the closed section would show at a glance.
+  const failed = inbound.failed + outbound.failed;
+  hint.textContent = rows.map(([direction, stats]) => `${count(stats)} ${direction}`)
+    .concat(failed ? [`${failed} failed`] : []).join(' · ');
+  hint.classList.toggle('failure', failed > 0);
   if (!rows.length) {
     emptyRow(table, 12, 'no associations in this window');
     return;
@@ -2078,27 +2257,36 @@ function renderAssocSummary(inbound, outbound, dimseShown) {
 }
 
 /**
+ * The backend's WADO-RS retrieve cache (DIMSE, or binary DICOMweb), for the
+ * status line: its hit rate up front, the rest on hover. Null without one.
+ */
+function retrieveCacheStatus(cache) {
+  if (!cache) return null;
+  const asked = cache.hits + cache.misses;
+  const text = asked
+    ? `retrieve cache ${Math.round((100 * cache.hits) / asked)}% hits`
+    : 'retrieve cache unused';
+  const title = `Retrieve cache: ${cache.instances} instance${cache.instances === 1 ? '' : 's'}, `
+    + `${fmtBytes(cache.bytes)} of ${fmtBytes(cache.max_bytes)}; `
+    + `${cache.hits} hit${cache.hits === 1 ? '' : 's'}, ${cache.misses} miss${cache.misses === 1 ? '' : 'es'}`
+    + ' since start.';
+  return { text, title };
+}
+
+/**
  * The DICOMweb backend's requests by kind. Shown once any were recorded; the
  * protocol and operation filters do not apply — it is the backend's view.
  */
-/** The backend's WADO-RS retrieve cache (DIMSE, or binary DICOMweb), when it has one. */
-function renderRetrieveCache(cache) {
-  const line = document.getElementById('perf-cache');
-  line.hidden = !cache;
-  if (!cache) return;
-  const asked = cache.hits + cache.misses;
-  line.textContent = `Retrieve cache: ${cache.instances} instance${cache.instances === 1 ? '' : 's'}, `
-    + `${fmtBytes(cache.bytes)} of ${fmtBytes(cache.max_bytes)}; `
-    + `${cache.hits} hit${cache.hits === 1 ? '' : 's'}, ${cache.misses} miss${cache.misses === 1 ? '' : 'es'}`
-    + (asked ? ` (${Math.round((100 * cache.hits) / asked)}% served from the cache)` : '')
-    + ' since start.';
-}
-
 function renderRequestSummary(summary, windowKey) {
   document.getElementById('perf-requests').hidden = !summary.length;
   if (!summary.length) return;
   const table = document.getElementById('perf-request-summary');
   const rows = summary.filter((s) => s[windowKey].count > 0);
+  const total = rows.reduce((n, s) => n + s[windowKey].count, 0);
+  const failed = rows.reduce((n, s) => n + s[windowKey].failed, 0);
+  const hint = document.getElementById('perf-request-hint');
+  hint.textContent = total ? `${total} request${total === 1 ? '' : 's'}${failed ? ` · ${failed} failed` : ''}` : '';
+  hint.classList.toggle('failure', failed > 0);
   if (!rows.length) {
     emptyRow(table, 12, windowKey === 'recent' ? 'no requests in the last 5 minutes' : 'no requests measured yet');
     return;
@@ -2149,19 +2337,122 @@ function directionCell(direction, purpose) {
   return td;
 }
 
+// ── Performance: unusually slow operations ──────────────────────────────────
+//
+// Absolute time says little: a 50 MB dose takes longer than a 500 kB image
+// however well both go. An operation is judged against comparable ones
+// instead — same kind, same backend, a payload of about the same size — by
+// how many times their median it took. Payload sizes are grouped in half
+// decades (1–3 MB, 3–10 MB, …); operations without one (C-FIND, QIDO-RS,
+// C-ECHO) form one group per kind and backend. Groups come from every held
+// operation, whichever clients are selected, so a slow client stands out.
+
+/** Operations a group needs before any of them is judged. */
+const OUTLIER_MIN_PEERS = 5;
+/** How many times the group's median an operation must take to be listed. */
+const OUTLIER_RATIO = 2;
+
+function sizeBucket(bytes) {
+  return bytes > 0 ? Math.floor(2 * Math.log10(bytes)) : null;
+}
+
+/** `1.0 MB–3.2 MB`, or null for the group without a payload. */
+function bucketRange(bucket) {
+  if (bucket === null) return null;
+  return `${fmtBytes(10 ** (bucket / 2))}–${fmtBytes(10 ** ((bucket + 1) / 2))}`;
+}
+
+function peerKey(op) {
+  return `${op.kind}|${op.via}|${sizeBucket(op.bytes)}`;
+}
+
+/** Per group: the sorted total times of its completed operations. */
+function peerGroups(ops) {
+  const groups = new Map();
+  for (const op of ops) {
+    if (!isCompleted(op) || op.total_us === null || op.total_us === undefined) continue;
+    const key = peerKey(op);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(op.total_us);
+  }
+  for (const times of groups.values()) times.sort((a, b) => a - b);
+  return groups;
+}
+
+/** How op compares with its group: `{ ratio, median, peers }`, or null when it cannot be judged. */
+function slowdown(op, groups) {
+  const times = groups.get(peerKey(op));
+  if (!times || times.length < OUTLIER_MIN_PEERS || !op.total_us) return null;
+  const mid = times.length >> 1;
+  const median = times.length % 2 ? times[mid] : (times[mid - 1] + times[mid]) / 2;
+  return median > 0 ? { ratio: op.total_us / median, median, peers: times.length } : null;
+}
+
+function slowdownCell(op, s) {
+  if (!s) {
+    const td = numCell('—');
+    if (isCompleted(op)) td.title = `Fewer than ${OUTLIER_MIN_PEERS} comparable operations to judge it by`;
+    return td;
+  }
+  const td = el('td', s.ratio >= OUTLIER_RATIO ? 'num outcome warning' : 'num', `${s.ratio.toFixed(1)}×`);
+  const range = bucketRange(sizeBucket(op.bytes));
+  td.title = `Median of ${s.peers} completed ${op.label} operations via ${op.via}`
+    + `${range ? ` of ${range}` : ' without a payload'}: ${fmtUs(Math.round(s.median))}`;
+  return td;
+}
+
+/**
+ * The newest operations that did not complete, newest first, then the
+ * completed ones that took longest compared with their group, most unusual
+ * first.
+ */
+function outlierOps(ops, groups) {
+  const failed = ops.filter((op) => !isCompleted(op)).slice(-PERF_OUTLIERS).reverse();
+  const slow = ops.filter(isCompleted)
+    .map((op) => [op, slowdown(op, groups)])
+    .filter(([, s]) => s && s.ratio >= OUTLIER_RATIO)
+    .sort(([, a], [, b]) => b.ratio - a.ratio)
+    .slice(0, PERF_OUTLIERS)
+    .map(([op]) => op);
+  return failed.concat(slow);
+}
+
 function renderPerfOps(ops) {
   const table = document.getElementById('perf-ops');
-  document.getElementById('perf-op-count').textContent = ops.length;
+  const all = perf.showAllOps;
+  // Groups from every held operation, not only the selected clients' ones.
+  const groups = peerGroups(perf.ops);
+  const failedHeld = ops.filter((op) => !isCompleted(op)).length;
+  const rows = all ? ops.slice(-PERF_OP_ROWS).reverse() : outlierOps(ops, groups);
+
+  document.getElementById('perf-ops-title').textContent = all ? 'Recent operations' : 'Unusually slow and failed operations';
+  document.getElementById('perf-op-count').textContent = all || rows.length === ops.length
+    ? ops.length
+    : `${rows.length} of ${ops.length}`;
+  const toggle = document.getElementById('perf-ops-all');
+  toggle.textContent = all ? 'show unusual only' : `show all ${ops.length}`;
+  toggle.hidden = !all && rows.length === ops.length;
+  document.getElementById('perf-ops-note').textContent = all
+    ? `Newest first${ops.length > PERF_OP_ROWS ? `, the latest ${PERF_OP_ROWS} of them` : ''}; `
+      + 'the chart plots every one. Select a row, or a dot on the chart, for its breakdown.'
+    : `The newest ${PERF_OUTLIERS} operations that failed or were aborted`
+      + `${failedHeld > PERF_OUTLIERS ? ` (of ${failedHeld})` : ''}, then up to ${PERF_OUTLIERS} that took at `
+      + `least ${OUTLIER_RATIO}× the median of comparable ones: same kind, same backend, a payload of about the `
+      + `same size, at least ${OUTLIER_MIN_PEERS} of them. Select a row, or a dot on the chart, for its breakdown.`;
+
   if (!ops.length) {
-    emptyRow(table, 12, perf.selected.length ? 'no operations from the selected clients' : 'no operations measured yet');
+    document.getElementById('perf-ops-note').textContent = '';
+    emptyRow(table, 13, perf.selected.length ? 'no operations from the selected clients' : 'no operations measured yet');
+    return;
+  }
+  if (!rows.length) {
+    emptyRow(table, 13, `none failed, and none took ${OUTLIER_RATIO}× as long as comparable ones`);
     return;
   }
 
   const body = table.tBodies[0];
   clear(body);
-  const oldest = Math.max(0, ops.length - PERF_OP_ROWS);
-  for (let i = ops.length - 1; i >= oldest; i -= 1) {
-    const op = ops[i];
+  for (const op of rows) {
     const tr = el('tr');
     tr.dataset.seq = op.seq;
 
@@ -2173,6 +2464,7 @@ function renderPerfOps(ops) {
       el('td', null, op.label),
       peer,
       numCell(fmtUs(op.total_us)),
+      slowdownCell(op, isCompleted(op) ? slowdown(op, groups) : null),
       numCell(op.receive_us ? fmtUs(op.receive_us) : '—'),
       backendCell(op.backend_us, op.archive, op.dicomweb, op.dimse),
       numCell(fmtUs(op.gateway_us)),
@@ -2181,40 +2473,6 @@ function renderPerfOps(ops) {
       numCell(op.instances || '—'),
       numCell(fmtBytes(op.bytes)),
       outcomeCell(op.outcome),
-    );
-    body.appendChild(tr);
-  }
-}
-
-function renderPerfAssocs(assocs) {
-  const table = document.getElementById('perf-assocs');
-  document.getElementById('perf-assoc-count').textContent = assocs ? assocs.length : 0;
-  if (!assocs) {
-    emptyRow(table, 10, 'associations are DIMSE only');
-    return;
-  }
-  if (!assocs.length) {
-    emptyRow(table, 10, 'no associations measured yet');
-    return;
-  }
-
-  const body = table.tBodies[0];
-  clear(body);
-  const oldest = Math.max(0, assocs.length - PERF_ASSOC_ROWS);
-  for (let i = assocs.length - 1; i >= oldest; i -= 1) {
-    const a = assocs[i];
-    const tr = el('tr');
-    tr.append(
-      el('td', 'col-time', fmtStamp(a.unix_ms)),
-      directionCell(a.direction, a.purpose),
-      el('td', null, orDash(a.peer_aet)),
-      el('td', null, a.peer_addr),
-      numCell(fmtUs(a.total_us)),
-      numCell(fmtUs(a.setup_us)),
-      numCell(a.ops),
-      numCell(a.instances || '—'),
-      numCell(fmtBytes(a.bytes)),
-      outcomeCell(a.outcome),
     );
     body.appendChild(tr);
   }
@@ -3096,7 +3354,9 @@ function selectTab(name) {
   }
   // A diagram measured while its tab was hidden has no size to work from.
   if (name === 'Overview') drawTopology();
-  setPerfPolling(name === 'Performance');
+  // The Associations tab lists the recorder's closed associations too.
+  setPerfPolling(name === 'Performance' || name === 'Associations');
+  if (name === 'Associations') renderAssocs();
   setSopClassesPolling(name === 'SOP Classes');
   setHttpRequestsPolling(name === 'Associations');
   // Once per visit, not polled: sizes change, but paging reads live anyway.
@@ -3326,6 +3586,18 @@ function init() {
     renderPerf();
   });
 
+  const phases = document.getElementById('perf-summary-phases');
+  setSummaryPhases(loadStoredJson(PERF_PHASES_KEY, false) === true);
+  phases.addEventListener('change', () => {
+    setSummaryPhases(phases.checked);
+    storeJson(PERF_PHASES_KEY, phases.checked);
+  });
+  document.getElementById('perf-ops-all').addEventListener('click', () => {
+    perf.showAllOps = !perf.showAllOps;
+    renderPerf();
+  });
+  initPerfSections();
+
   const clientTable = document.getElementById('perf-clients');
   clientTable.addEventListener('change', (ev) => {
     const box = ev.target.closest('input[data-client]');
@@ -3340,8 +3612,11 @@ function init() {
   document.getElementById('perf-clients-clear').addEventListener('click', clearClientSelection);
   document.getElementById('assoc-table').addEventListener('click', (ev) => {
     const row = ev.target.closest('tr[data-id]');
-    if (row) showAssocDetail(row.dataset.id);
+    if (row) showAssocDetail(Number(row.dataset.id));
   });
+  document.getElementById('assoc-direction').addEventListener('change', renderAssocs);
+  document.getElementById('assoc-window').addEventListener('change', renderAssocs);
+  document.getElementById('perf-assoc-link').addEventListener('click', () => selectTab('Associations'));
   document.getElementById('http-table').addEventListener('click', (ev) => {
     const row = ev.target.closest('tr[data-id]');
     if (row) showHttpRequestDetail(row.dataset.id);
@@ -3352,7 +3627,7 @@ function init() {
   });
   // The chart is laid out to its container's width.
   window.addEventListener('resize', () => {
-    if (perf.timer) renderPerf();
+    if (perf.timer && panelShown('Performance')) renderPerf();
   });
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden && perf.timer) loadPerf();

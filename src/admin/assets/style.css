@@ -269,6 +269,9 @@ button:hover { border-color: var(--accent); }
 
 #assoc-table tbody tr[data-id] { cursor: pointer; }
 #assoc-table tr.closed td { color: var(--muted); }
+/* A closed association that ended badly keeps its outcome's colour. */
+#assoc-table tr.closed td.outcome:is(.refused, .negotiation_failed) { color: var(--error); }
+#assoc-table tr.closed td.outcome:is(.aborted, .peer_aborted) { color: var(--warn); }
 
 #http-requests h2 { margin-top: 24px; }
 #http-table { table-layout: fixed; }
@@ -645,6 +648,13 @@ body.centered {
   font-size: 12px;
 }
 .link:hover { text-decoration: underline; }
+/* A link that switches tabs rather than leaving the page. */
+button.link {
+  font: inherit;
+  padding: 0;
+  border: 0;
+  background: none;
+}
 
 .note {
   margin: -4px 0 12px;
@@ -1253,6 +1263,34 @@ button.primary {
   padding-top: 6px;
   border-top: 1px solid var(--border);
 }
+
+/* The operation summary's phase columns, shown only with "phases" ticked. */
+#perf-summary:not(.show-phases) .col-phase { display: none; }
+
+.perf-heading label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+}
+
+/* Sections that are closed by default: the heading is the toggle. */
+.perf-section > summary { list-style: none; cursor: pointer; }
+.perf-section > summary::-webkit-details-marker { display: none; }
+.perf-section > summary .perf-heading::before {
+  content: "▸";
+  color: var(--muted);
+  width: 10px;
+}
+.perf-section[open] > summary .perf-heading::before { content: "▾"; }
+.perf-section > summary:hover .perf-heading { color: var(--accent); }
+
+.perf-section-hint {
+  font-weight: 400;
+  font-size: 12px;
+  color: var(--muted);
+}
+.perf-section-hint.failure { color: var(--error); }
 
 .perf-ops tbody tr { cursor: pointer; }
 .perf-ops tbody tr:hover:not(.empty) { background: var(--bg); }

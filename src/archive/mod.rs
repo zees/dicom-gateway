@@ -27,6 +27,7 @@
 //! * [`cfind`] — C-FIND querying and filter translation;
 //! * [`response`] — building C-FIND response datasets;
 //! * [`retrieve`] — C-GET/C-MOVE file lookup;
+//! * [`sizes`] — bytes on disk per study, series or instance;
 //! * [`metadata`] — extracting indexed attributes from a dataset;
 //! * [`part10`] — Part-10 (de)serialization of on-disk files;
 //! * [`subscriptions`] — FHIR subscription persistence;
@@ -49,6 +50,7 @@ mod response;
 mod retrieve;
 mod rows;
 mod schema;
+mod sizes;
 mod subscriptions;
 
 use pool::{open_db_connection, ConnectionPool};
