@@ -14,6 +14,8 @@ The security risks here summarise the STRIDE analysis in [`doc/stride/`](../../d
 | **Archive browser exposed beyond loopback.** No login, no TLS, can send data anywhere | Low (needs a config change) | High | Loopback default plus DNS-rebinding guard; accepted as a test feature (ADR-14). STRIDE P2 item 19 proposes refusing a non-loopback address without a waiver |
 | **Edge hardening incomplete.** No request-size limit on HTTP frontends, no rate limiting, IP-keyed limits only | Medium | Medium | Plan 18 written, not built; concurrency caps exist (ADR-12) |
 | **No audit trail.** No ATNA-style record of who stored, moved or deleted what | Medium | Medium | STRIDE P2 item 8; **open** |
+| **Gateway CA key on disk.** `pki/<instance>/ca.key` lets whoever reads it mint client certificates the frontend trusts | Low (needs file access as the service account or an admin session) | High | Written 0600 on unix; admin mTLS never trusts the gateway CA (ADR-21). Protect and back up the folder; Windows ACLs are inherited |
+| **Client bundle intercepted.** The bundle holds a private key and a bearer token | Low | High | Issued only over an HTTPS or loopback admin listener; embedded in one `no-store` page, never written or logged (ADR-21) |
 | **Windows code paths lightly tested.** SCM, named-pipe ACLs, tray elevation and the config restart are built but seldom exercised | Medium | High | Verify on Windows before relying on it; config restart is plan 27 |
 | **Windows service runs as LocalSystem** | Medium | High | STRIDE P1 item 3 (document / use a low-privilege account); **open** |
 | **`dicom-rs` API changes** between minor versions (0.9 → 0.10 already required changes) | Medium | Medium | Pin `0.10`; workarounds are documented at their call sites |
@@ -41,6 +43,7 @@ The security risks here summarise the STRIDE analysis in [`doc/stride/`](../../d
 | ~~Config reloading~~ | ~~Config changes required a manual service restart~~ | — | **Resolved** on Linux: the file watcher restarts the process (ADR-10); Windows see above |
 | ~~Log files unbounded~~ | ~~A new file per start, never pruned~~ | — | **Resolved**: size rotation plus `retain_days` / `max_files` |
 | ~~No frontend mTLS~~ | ~~Only Bearer tokens identified HTTP clients~~ | — | **Resolved**: ADR-07 |
+| ~~No certificate revocation, tokens not bound to a caller~~ | ~~A removed client's certificate stayed valid; any token worked from any AE title~~ | — | **Resolved**: CRL and `bind_identity` (ADR-21) |
 | ~~No conformance statement~~ | ~~Supported SOP classes and transfer syntaxes undocumented~~ | — | **Resolved**: [`doc/dcs/`](../../doc/dcs/02_toc.md) |
 | ~~Archive not streaming~~ | ~~Retrieve buffered all instances~~ | — | **Resolved**: channel-based retrieve with a readahead budget |
 | ~~C-STORE delivery drains before connecting~~ | ~~Push buffered a whole study to learn its SOP classes~~ | — | **Resolved**: `list_sop_classes` + streaming delivery (ADR-06) |

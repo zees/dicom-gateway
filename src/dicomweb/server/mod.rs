@@ -443,7 +443,9 @@ pub async fn run(
         // otherwise hold back for the client's delayed ACK — ~40 ms after the
         // gateway considers the response sent.
         axum_server::bind(addr)
-            .acceptor(RustlsAcceptor::new(tls).acceptor(NoDelayAcceptor))
+            .acceptor(frontend_tls::PeerCertificateAcceptor::new(
+                RustlsAcceptor::new(tls).acceptor(NoDelayAcceptor),
+            ))
             .handle(handle)
             .serve(router.into_make_service_with_connect_info::<SocketAddr>())
             .await

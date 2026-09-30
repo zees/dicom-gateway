@@ -22,7 +22,9 @@ use axum::{
     response::{IntoResponse, Response},
 };
 
-use crate::{app_state::AppState, auth};
+use tracing::warn;
+
+use crate::{app_state::AppState, auth, frontend_tls::PeerCertificate};
 
 /// Bearer token, inserted into request extensions by [`require_auth`].
 ///
@@ -61,8 +63,19 @@ pub async fn require_auth(
         return StatusCode::UNAUTHORIZED.into_response();
     };
 
-    if auth::validate_token(auth_cfg, &token).is_err() {
+    let Ok(subject) = auth::validate_token(auth_cfg, &token) else {
         return StatusCode::UNAUTHORIZED.into_response();
+    };
+
+    // Identity binding (plan 31): a client certificate has to name the AE
+    // title the token was issued for.
+    let certificate_cn = request
+        .extensions()
+        .get::<PeerCertificate>()
+        .and_then(|peer| peer.common_name.clone());
+    if let Err(reason) = auth::certificate_matches_token(Some(auth_cfg), Some(&subject), certificate_cn.as_deref()) {
+        warn!(path = %request.uri().path(), reason = %reason, "DICOMweb request refused");
+        return StatusCode::FORBIDDEN.into_response();
     }
 
     request.extensions_mut().insert(Some(AuthToken(token)));

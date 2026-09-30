@@ -27,6 +27,7 @@ The DICOM Gateway supports encrypted transport for all network interfaces using 
 User Identity Negotiation (PS3.7 Annex D.3.3.7) is supported on both inbound and outbound DIMSE associations. Inbound handling depends on the configured backend:
 
 - **Local archive backend with `[auth]` present:** the gateway requires `IdentityType = 5 (JWT)` in the User Identity sub-item and validates it against the registered client list; associations presenting no User Identity item, an unsupported identity type, or an unrecognized token are rejected with A-ASSOCIATE-RJ (Service User, No Reason Given).
+- **Identity binding** (`[auth] bind_identity`, default on): the Calling AE Title must equal the AE title the token was issued for. Otherwise the association is rejected with A-ASSOCIATE-RJ (Service User, Calling AE Title Not Recognized). When DICOM-TLS carries a client certificate, its subject CN must equal that AE title as well; otherwise the accepted association is aborted (A-ABORT). A token that carries an expiry (`exp`) is also verified against the signing key and refused once expired.
 - **Local archive backend without `[auth]`:** inbound User Identity sub-items are silently ignored and all associations are accepted.
 - **Gateway mode (DICOMWeb or DIMSE SCU backend):** the gateway performs no validation. Associations are accepted whether or not a User Identity sub-item is present, and a presented JWT is relayed to the backend (see 8.5.1). The `[auth]` section is not consulted in this mode.
 

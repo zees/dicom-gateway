@@ -426,26 +426,18 @@ fn render_field(
     );
 }
 
-/// The JWT clients: editable rows, plus the buttons that add, remove and issue
-/// a token for one.
+/// The JWT clients, read-only: they are created, re-issued and removed on the
+/// Clients page, which keeps the token, the certificate, the move destination
+/// and the allowed caller of one client together.
 ///
-/// Each button submits the whole form with an `action`, so the server works
-/// from the values on screen rather than from the file — a client added next to
-/// an unsaved AE title change keeps both. None of these actions writes
-/// anything; only Save does.
-fn render_clients(body: &mut String, draft: &ConfigDraft, read_only: bool) {
-    let disabled = if read_only { " disabled" } else { "" };
-
+/// No inputs and no list marker, so a save from this page leaves the list in
+/// the file exactly as it is.
+fn render_clients(body: &mut String, draft: &ConfigDraft, _read_only: bool) {
     body.push_str(
         r#"<div class="clients"><h3>Clients</h3>
-        <p class="note">Each client presents a bearer token. Only its hash is
-        stored, so a token is shown once when it is issued and cannot be
-        recovered afterwards — issue a new one instead.</p>"#,
-    );
-    let _ = write!(
-        body,
-        r#"<input type="hidden" name="{}" value="1">"#,
-        form::list_marker(form::CLIENT_PREFIX)
+        <p class="note">Clients are managed on the <a href="/clients">Clients page</a>:
+        it issues the token, the certificate and the move destination of one
+        client together, and revokes them together.</p>"#,
     );
 
     if draft.auth.clients.is_empty() {
@@ -453,42 +445,32 @@ fn render_clients(body: &mut String, draft: &ConfigDraft, read_only: bool) {
     } else {
         body.push_str(
             r#"<table class="grid clients-table"><thead><tr>
-            <th>AE title</th><th>Description</th><th>Token</th><th></th>
+            <th>AE title</th><th>Description</th><th>Token</th><th>Certificate</th>
             </tr></thead><tbody>"#,
         );
-        for (row, client) in draft.auth.clients.iter().enumerate() {
-            let fingerprint = if client.token_hash.trim().is_empty() {
+        for client in &draft.auth.clients {
+            let token = if client.token_hash.trim().is_empty() {
                 "no token".to_string()
             } else {
-                format!(
-                    "sha256:{}…",
-                    &client.token_hash[..8.min(client.token_hash.len())]
-                )
+                format!("sha256:{}…", &client.token_hash[..8.min(client.token_hash.len())])
+            };
+            let cert = if client.cert_serial.trim().is_empty() {
+                "none".to_string()
+            } else {
+                format!("serial {}", client.cert_serial.trim())
             };
             let _ = write!(
                 body,
-                r#"<tr>
-                <td><input type="text" name="{prefix}.{row}.ae_title" value="{aet}"{disabled}></td>
-                <td><input type="text" name="{prefix}.{row}.description" value="{desc}"{disabled}></td>
-                <td class="fingerprint">{fingerprint}
-                    <input type="hidden" name="{prefix}.{row}.token_hash" value="{hash}"></td>
-                <td class="row-actions">
-                    <button type="submit" name="action" value="generate-token:{row}"{disabled}>Issue token</button>
-                    <button type="submit" name="action" value="remove-client:{row}"{disabled}>Remove</button>
-                </td></tr>"#,
-                prefix = super::form::CLIENT_PREFIX,
+                r#"<tr><td>{aet}</td><td>{desc}</td><td class="fingerprint">{token}</td><td class="fingerprint">{cert}</td></tr>"#,
                 aet = escape(&client.ae_title),
                 desc = escape(&client.description),
-                hash = escape(&client.token_hash),
+                token = escape(&token),
+                cert = escape(&cert),
             );
         }
         body.push_str("</tbody></table>");
     }
-
-    let _ = write!(
-        body,
-        r#"<button type="submit" name="action" value="add-client" class="add"{disabled}>Add client</button></div>"#
-    );
+    body.push_str("</div>");
 }
 
 /// The named C-MOVE destinations: one card per entry, plus add and remove.
@@ -548,7 +530,7 @@ fn render_move_destinations(body: &mut String, draft: &ConfigDraft, read_only: b
                 escape(dest.ae_title.trim())
             }
         );
-        let fields: [(&str, &str, &str, bool, &str); 8] = [
+        let fields: [(&str, &str, &str, bool, &str); 9] = [
             ("ae_title", "AE title", &dest.ae_title, false, ""),
             ("host", "Host", &dest.host, false, ""),
             ("port", "Port", &dest.port, false, ""),
@@ -559,6 +541,8 @@ fn render_move_destinations(body: &mut String, draft: &ConfigDraft, read_only: b
             ("tls_client_key", "TLS client key", &dest.tls_client_key, true, ""),
             ("max_associations", "C-MOVE associations", &dest.max_associations, false,
                 "blank uses the DIMSE frontend's C-MOVE associations"),
+            ("send_rs_url", "STOW-RS URL", &dest.send_rs_url, false,
+                "optional: deliver over DICOMweb instead of, or as well as, C-STORE"),
         ];
         for (field, label, value, is_path, hint) in fields {
             let name = format!("{prefix}.{row}.{field}");
@@ -837,8 +821,25 @@ mod tests {
     fn empty_lists_still_carry_their_marker() {
         let html = page(&ConfigDraft::new(), None);
         assert!(html.contains(r#"name="move_dest.listed""#));
-        assert!(html.contains(r#"name="auth.client.listed""#));
         assert!(html.contains(r#"name="archive.caller.listed""#));
+    }
+
+    /// Clients are read-only here: no inputs a save could write back.
+    #[test]
+    fn the_clients_table_is_read_only_and_links_to_the_clients_page() {
+        let mut draft = ConfigDraft::new();
+        draft.auth.enabled = true;
+        draft.auth.clients.push(dicom_gateway::config_edit::draft::ClientAuthEdit {
+            ae_title: "CT<1>".into(),
+            token_hash: "ab".repeat(32),
+            cert_serial: "0a0b".into(),
+            ..Default::default()
+        });
+        let html = page(&draft, None);
+        assert!(!html.contains("auth.client."), "no client inputs or marker");
+        assert!(html.contains(r#"href="/clients""#));
+        assert!(html.contains("CT&lt;1&gt;"));
+        assert!(html.contains("serial 0a0b"));
     }
 
     /// The sub-tabs and the panel they switch live in one card, so the group

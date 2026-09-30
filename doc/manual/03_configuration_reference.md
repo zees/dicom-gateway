@@ -29,6 +29,7 @@ Must appear before the first `[table]` header.
 | `tls_dimse_enabled` | bool | auto | Explicitly enable/disable TLS on the DIMSE frontend (default: enabled when cert+key are set) |
 | `tls_dicomweb_enabled` | bool | auto | Explicitly enable/disable TLS on the DICOMWeb frontend (default: enabled when cert+key are set) |
 | `tls_client_ca` | path | — | PEM CA bundle for verifying inbound client certificates (mTLS); shared by both frontends. Required when a `tls_client_auth_*` mode is not `"off"` |
+| `tls_crl` | path | — | PEM certificate revocation list(s) checked for inbound client certificates. Set by the Clients page to the gateway CA's CRL |
 | `tls_client_auth_dimse` | string | `"off"` | Client-certificate authentication on the DIMSE frontend: `"off"`, `"optional"`, or `"required"` |
 | `tls_client_auth_dicomweb` | string | `"off"` | Client-certificate authentication on the DICOMWeb frontend: `"off"`, `"optional"`, or `"required"` |
 
@@ -292,7 +293,8 @@ Each instance can serve its own live dashboard over HTTP. Several gateways in on
 | `tls_cert` | string | — | Certificate for the admin listener. Setting **both** this and `tls_key` is what makes the listener HTTPS; with neither, it serves plain HTTP. A relative path resolves against the config file's directory |
 | `tls_key` | string | — | Private key matching `tls_cert` |
 | `tls_version_mode` | string | `"tls_1_3"` | As `frontend.tls_version_mode` |
-| `require_client_cert` | bool | `false` | Demand a client certificate, verified against `frontend.tls_client_ca` |
+| `require_client_cert` | bool | `false` | Demand a client certificate, verified against `tls_client_ca` |
+| `tls_client_ca` | path | — | CA bundle operator certificates are verified against. Unset, `frontend.tls_client_ca` is used — but never when that is the gateway CA or the bundle holding it; the admin UI then does not start and says why |
 | `session_ttl_minutes` | integer | `60` | How long a login stays valid |
 | `allow_config_write` | bool | `true` | Permit the UI to write the configuration file. `false` serves the form read-only |
 | `allow_restart` | bool | `true` | Permit the UI to ask the service to restart itself |
@@ -391,10 +393,20 @@ The admin listener is always separate from the DICOMWeb frontend — its own por
 
 ---
 
+## `[pki]` — Gateway CA
+
+The certificate authority the Clients page issues client certificates with. Every key is optional; the defaults are a folder per instance next to the configuration. See [Onboarding clients](09_clients.md#the-gateway-ca).
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `ca_cert` | path | `pki/<instance>/ca.pem` | CA certificate |
+| `ca_key` | path | `pki/<instance>/ca.key` | CA private key, written readable by its owner only and never overwritten |
+| `crl` | path | `pki/<instance>/crl.pem` | The CRL the CA signs when a client is revoked |
+
 ## Editing the configuration
 
 There are three ways to change `config.toml`:
 
 - **A text editor.** The tray's **Edit** button opens an instance's `.toml` in the desktop's default editor. This is the only way to edit `[admin]`, `[observe]` and accounts, and the way to repair a configuration that no longer starts.
-- **The browser admin UI** of a running instance, under **Configuration**. See [Editing the configuration](06_operations.md#editing-the-configuration). JWT tokens are issued there (plaintext shown once, hash stored).
+- **The browser admin UI** of a running instance, under **Configuration**. See [Editing the configuration](06_operations.md#editing-the-configuration). Clients — tokens, certificates, move destinations — are managed on its **Clients** page. See [Onboarding clients](09_clients.md).
 - **The tray's Certificate menu**, which creates self-signed certificates for the frontend and admin listeners and points the configuration at them. See [Certificates from the tray](06_operations.md#certificates-from-the-tray).

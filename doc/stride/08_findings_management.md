@@ -2,7 +2,7 @@
 
 Three listeners sit beside the DICOM data path. None of them existed when this analysis was first written:
 
-- The **admin UI** (`src/admin/`) — a browser UI for live transfers, performance, SOP classes and FHIR subscriptions, plus a configuration editor that can issue tokens, trust certificates and restart the service.
+- The **admin UI** (`src/admin/`) — a browser UI for live transfers, performance, SOP classes and FHIR subscriptions, plus a configuration editor that can trust certificates and restart the service, and a Clients page that runs the instance's CA and issues client tokens and certificates.
 - The **observe endpoint** (`src/observe/`) — a Unix socket or Windows named pipe that streams the gateway's state to the tray application and to `dicom-gateway attach`.
 - The **archive browser** (`src/archive_browser/`) — a test feature: a study tree over the local archive that can dump, delete and send data.
 
@@ -13,9 +13,9 @@ Each runs on its own address, apart from the DICOMweb router. That separation is
 | STRIDE | Dictionary refs | Manifestation in the gateway |
 |---|---|---|
 | Spoofing | `S2`, `S4`, `S15`, `S17` | Admin UI: argon2id password login with a per-address lockout, optional client certificate. Without accounts it has no login and relies on a loopback binding. On a loopback admin UI without TLS, nothing checks the `Host` header, so a DNS-rebinding page can reach it. Archive browser: no login at all, loopback by default, with a `Host` check. Observe: OS account only. |
-| Tampering | `T2`, `T7`, `T12`, `T16` | Admin UI can rewrite `config.toml` (switch off `[auth]`, repoint backends, add clients) and write a backend's certificate as a trusted CA. Archive browser can delete from the archive when `allow_delete` is on. |
-| Repudiation | `R4`, `R7` | Logins, failed logins, lockouts, configuration saves, token issue/removal and certificate trust are logged with the user name. Archive-browser actions have no user to record. |
-| Information Disclosure | `I1`, `I4`, `I5`, `I11` | The admin UI and observe endpoint show AE titles, peer addresses, UIDs, request routes and timings. The archive browser shows full study trees and can dump objects — full PHI. It can also send them to any address typed into the page. |
+| Tampering | `T2`, `T7`, `T12`, `T16` | Admin UI can rewrite `config.toml` (switch off `[auth]`, repoint backends, add clients), write a backend's certificate as a trusted CA, and issue client certificates from the gateway CA the frontend trusts. Archive browser can delete from the archive when `allow_delete` is on. |
+| Repudiation | `R4`, `R7` | Logins, failed logins, lockouts, configuration saves, certificate trust, and every client issue, revocation and removal (with AE title and serial) are logged with the user name. Archive-browser actions have no user to record. |
+| Information Disclosure | `I1`, `I4`, `I5`, `I11` | The admin UI and observe endpoint show AE titles, peer addresses, UIDs, request routes and timings. A client bundle carries a private key and a bearer token. The gateway CA key sits beside the configuration. The archive browser shows full study trees and can dump objects — full PHI. It can also send them to any address typed into the page. |
 | Denial of Service | `D1`, `D3` | The admin UI can restart the service. A misconfiguration in `[admin]` refuses only the admin listener. |
 | Elevation of Privilege | `E10`, `E11`, `E16` | A session on the admin UI is effectively operator access to the gateway. The archive browser's send turns anyone who can reach it into a SEND-RS caller without a token. |
 
@@ -27,7 +27,7 @@ Each runs on its own address, apart from the DICOMweb router. That separation is
 
 - **TLS is required**, from the admin listener's own `tls_cert` / `tls_key`. It never borrows the frontend certificate, so rotating one does not affect the other. `allow_network_without_tls` waives this for closed test networks.
 - **At least one account is required** (`[[admin.users]]` with a `password_hash`). `allow_network_without_login` waives this.
-- **A client certificate can be demanded** on top of the login (`require_client_cert`, verified against `[frontend] tls_client_ca`).
+- **A client certificate can be demanded** on top of the login (`require_client_cert`, verified against `[admin] tls_client_ca`). It never falls back to the gateway CA or the bundle holding it, so a certificate issued to a modality does not open the admin UI; the listener refuses to start rather than trust them.
 
 Both waivers are logged as warnings at startup, and so is a loopback UI without accounts. Those rules make the dangerous configurations explicit rather than accidental, which is the right shape.
 
@@ -55,12 +55,23 @@ The archive browser closes exactly this hole: while it is bound to loopback, it 
 A logged-in operator can:
 
 - Edit every section of `config.toml` except `[admin]` and `[observe]`, and save it (`allow_config_write`, default on). On Linux the file watcher restarts the gateway on save.
-- Issue and remove client tokens. The UI mints `secret_key` when it first needs one.
+- Onboard, re-issue, revoke and remove clients on the Clients page: tokens, certificates from the gateway CA, move destinations and allowed callers. The UI mints `secret_key` and creates the CA when it first needs them. See the next section.
 - Restart the service (`allow_restart`, default on).
 - Run connection tests against backends, and, when a TLS handshake fails for want of a CA, write the backend's certificate chain as a trusted CA file. The operator must confirm the certificate's SHA-256 fingerprint as shown. This is trust-on-first-use: it is as good as the network path at that moment and as careful as the operator is in comparing the fingerprint (`S2`, `T16`).
 - Delete FHIR subscriptions, reset performance data, and forget learned SOP classes.
 
 In effect a session is operator access. The two `allow_*` switches are the way to make the UI read-only where that is enough. The connection test makes the gateway open connections to addresses entered in the form. That is an SSRF primitive, but only for someone who can already rewrite the configuration.
+
+### Admin UI: the Clients page and the gateway CA
+
+The Clients page (plan 31, arc42 ADR-21) makes the admin UI a certificate authority for the frontend:
+
+- **The CA key** is `pki/<instance>/ca.key` beside the configuration, written `0600` on unix and never overwritten. On Windows it inherits the folder's ACL. Whoever can read it — the service account, a backup, anyone with the configuration folder — can mint client certificates the frontend accepts (`S2`, `I5`). It is exactly as exposed as `[auth] secret_key` already was, which mints tokens. An HSM or out-of-band key is not supported (see [§9](09_recommendations.md), item 22).
+- **The bundle** holds the client's private key and bearer token. It is issued only when the admin UI speaks HTTPS or listens on loopback; otherwise the issuing buttons are disabled. It is embedded in the one response page (`Cache-Control: no-store`), never written to disk and never logged. The PKCS#12 password is shown on the same page, so the page as a whole is the secret: anyone who sees it, or a proxy that records it, has the client's identity (`I5`).
+- **Transaction:** the draft is checked and saved before the bundle is sent. A failed save undoes the PKI files it wrote, so no key or token exists that the configuration does not refer to.
+- **Revocation** is a CRL loaded at startup, so a revoked certificate stops working at the restart that every save causes. There is no OCSP; clients never fetch the CRL.
+- **Identity binding** (`[auth] bind_identity`, default on) ties a token to its AE title and to the certificate issued with it. A certificate or token lifted from one client cannot be used under another client's name (`S2`, `S8`).
+- **A CSR** is signed with its public key only; its subject and extensions are ignored, so a client cannot ask for a CA certificate, a server certificate or another AE title (`E10`).
 
 ### Observe endpoint
 

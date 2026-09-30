@@ -302,11 +302,13 @@ pub(super) fn build_router(state: AdminState) -> Router {
         .route("/login", get(login_page).post(login_submit))
         .route("/logout", post(logout))
         .route("/config", get(super::config_routes::get_config).post(super::config_routes::post_config))
+        .route("/clients", get(super::clients_routes::get_clients).post(super::clients_routes::post_clients))
         .route("/api/probe/{kind}", post(super::config_routes::post_probe))
         .route("/api/probe/{kind}/trust", post(super::config_routes::post_trust))
         .route("/api/paths", get(super::config_routes::get_paths))
         .route("/assets/app.js", get(app_js))
         .route("/assets/config.js", get(config_js))
+        .route("/assets/clients.js", get(clients_js))
         .route("/assets/style.css", get(style_css))
         .route("/health", get(health))
         .route("/api/hello", get(api_hello))
@@ -399,7 +401,7 @@ async fn require_session(
     // An HTML form cannot set a header, so a form post carries its token in a
     // hidden field and the handler checks it; see `config_routes::csrf_ok`.
     // Everything else is posted by fetch and checks here.
-    let form_post = path == "/config";
+    let form_post = path == "/config" || path == "/clients";
 
     // The login form itself is exempt too: it is posted by a browser that has
     // no session and therefore no token to send.
@@ -610,6 +612,13 @@ async fn config_js() -> impl IntoResponse {
     (
         [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
         include_str!("assets/config.js"),
+    )
+}
+
+async fn clients_js() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        include_str!("assets/clients.js"),
     )
 }
 

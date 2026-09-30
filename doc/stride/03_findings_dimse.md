@@ -8,7 +8,7 @@ This section is shared between inbound (SCP) and outbound (SCU) because the thre
 
 | STRIDE | Dictionary refs | Manifestation in the gateway |
 |---|---|---|
-| Spoofing | `S2`, `S4`, `S8`, `S18` | Without TLS, the called/calling AE title is the only identity assertion on the wire. The JWT (PS3.7 User Identity, IdentityType=5) is checked only in archive mode with `[auth]`; in relay mode it is forwarded to the upstream PACS unchecked. DICOM-TLS with `tls_client_auth_dimse = "required"` binds the peer to a certificate from `tls_client_ca`. |
+| Spoofing | `S2`, `S4`, `S8`, `S18` | Without TLS, the called/calling AE title is the only identity assertion on the wire. The JWT (PS3.7 User Identity, IdentityType=5) is checked only in archive mode with `[auth]`; in relay mode it is forwarded to the upstream PACS unchecked. DICOM-TLS with `tls_client_auth_dimse = "required"` binds the peer to a certificate from `tls_client_ca`. With `[auth] bind_identity` (default on), an archive token opens associations only for the calling AE title it was issued for, and a presented certificate must name that AE title too. |
 | Tampering | `T3`, `T4`, `T9`, `T17`, `T18` | Without DICOM-TLS, C-STORE / C-MOVE payloads — including RT Plan beam parameters — can be modified in transit. The upstream `dicom-ul` upper layer is the only PDU parser in the path; integrity of the parsed PDU stream depends on it. |
 | Repudiation | `R3`, `R7` | Operations are logged (SOP UIDs, AE titles, status codes) and shown in the admin UI's association and performance views, but no signed transfer record is produced and Storage Commitment is not implemented in the gateway. A peer that denies sending or receiving a study cannot be cryptographically refuted. |
 | Information Disclosure | `I2`, `I4`, `I9` | Plaintext DIMSE on any network the gateway shares with an attacker exposes patient identifiers, study metadata, and pixel data to anyone with traffic visibility. The retrieve cache keeps C-GET results on disk for a short time; it is keyed on the requesting token. |
@@ -27,6 +27,8 @@ Two stronger postures are available, both opt-in:
 - **JWT per association.** The PS3.7 User Identity sub-item (`IdentityType=5`). Only the archive backend validates it against `[auth.clients]`.
 
 Operators should enable DICOM-TLS for any link that crosses a network they do not fully control, and combine it with client certificates or `[auth]` wherever calling AE titles are not centrally curated.
+
+With `[auth]` in archive mode, identity binding (plan 31, `bind_identity`, on by default) ties the three identities together: the token's subject, the calling AE title and the client certificate's CN must all be the same AE title. A leaked token is then usable only under its own AE title, and a certificate issued to one modality cannot carry another's token (`S2`, `S8`). A mismatch in the calling AE title is refused with A-ASSOCIATE-RJ; a mismatch in the certificate is only known after the association request, so the accepted association is aborted at once. Without `[auth]` there is no token to bind to, and the AE title remains a claim.
 
 ### In relay mode the gateway validates nothing
 

@@ -24,6 +24,7 @@ The detailed reasoning for most decisions lives in the plan documents (`src/doc/
 | [18](#adr-18-tray-owns-the-fleet-view-privileged-work-stays-in-the-cli) | Tray owns the fleet view; privileged work stays in the CLI | Accepted |
 | [19](#adr-19-no-desktop-config-editor) | No desktop config editor | Accepted |
 | [20](#adr-20-dicomweb--dicomweb-for-encoding-translation) | DICOMweb → DICOMweb for encoding translation | Accepted |
+| [21](#adr-21-a-gateway-ca-per-instance-kept-apart-from-the-admin-ui) | A gateway CA per instance, kept apart from the admin UI | Accepted |
 
 ---
 
@@ -95,7 +96,7 @@ The detailed reasoning for most decisions lives in the plan documents (`src/doc/
 
 **Decision:** One shared `tls_client_ca` plus per-listener `tls_client_auth_dimse` / `tls_client_auth_dicomweb` (`off` / `optional` / `required`), built into the `rustls` `ServerConfig` by `src/frontend_tls.rs`. The flat keys match the existing `tls_*` convention. Any mode other than `off` without a CA, a certificate or enabled TLS is refused at startup.
 
-**Consequences:** DIMSE and HTTP get identical semantics, and a misconfiguration can never silently degrade to "no client auth". Revocation checking is not implemented.
+**Consequences:** DIMSE and HTTP get identical semantics, and a misconfiguration can never silently degrade to "no client auth". Revocation checking was not implemented; ADR-21 adds CRLs and a CA of the gateway's own.
 
 ---
 
@@ -113,6 +114,7 @@ The detailed reasoning for most decisions lives in the plan documents (`src/doc/
 - In gateway mode, access is decided by the backend. To keep anonymous clients from reaching it at all, restrict them with mTLS or network controls.
 - Anything cached across requests must be keyed per token (the retrieve cache is).
 - An absent `[auth]` on the archive means no authentication (STRIDE P1 item 2, open).
+- Amended by ADR-21: an archive token is bound to the AE title it was issued for (`bind_identity`), and a token issued with a certificate expires with it.
 
 ---
 
@@ -268,3 +270,25 @@ The detailed reasoning for most decisions lives in the plan documents (`src/doc/
 - The retrieve cache serves two backends. Its `retrieve_cache*` keys are shared by `[dimse_client]` and `[dicomweb]`.
 - `/bulkdata-relay` faces the internet wherever the frontend does. `base_url` fixes its host, and the backend authorises each request.
 - No transcoding: a Part-10 file made from JSON has the syntax its bulk parts imply (plan 24).
+
+---
+
+## ADR-21: A gateway CA per instance, kept apart from the admin UI
+
+**Context:** Connecting one more client meant editing up to five places that had to agree on one AE title: the token, the move destination, the allowed caller, the client CA the operator had to bring, and the server certificate copied to the client by hand. The gateway could not issue a client certificate, could not revoke one, and accepted any registered token from any calling AE title. The admin UI verified operator certificates against the same `[frontend] tls_client_ca`. Plan 31.
+
+**Decision:**
+- **One CA per instance**, ECDSA P-256, ten years, in `pki/<instance>/` beside the configuration (`[pki]` overrides the paths). It is created on first use and never overwritten. Per instance rather than per folder, because several instances share a deployment folder and a client of one must not be trusted by the others.
+- **The Clients page** (`src/admin/clients_*.rs` over `config_edit::onboard`) issues a client's certificate (CN = AE title, client-auth only; key generated, or the client's CSR signed with its subject and extensions ignored) and token together. It writes the move destination, allowed caller and CORS origin through the configuration draft, and hands everything out as one ZIP embedded in the response page. The draft is checked and saved before the page is sent; a failed save undoes the PKI files it wrote. The download is refused over plain HTTP off loopback.
+- **Frontend trust:** `tls_client_ca` becomes the gateway CA, or a bundle of the operator's CA and the gateway CA. **Revocation** is a CRL signed by the CA (`[frontend] tls_crl`), loaded into the `WebPkiClientVerifier` with end-entity checking and unknown status allowed, so an operator CA without a CRL keeps working. It takes effect with the restart that follows the save.
+- **Admin trust is separate:** `[admin] tls_client_ca`, falling back to the frontend CA only when that is neither the gateway CA nor the bundle. When onboarding moves the frontend off the operator's CA, it pins the admin UI to it.
+- **Tokens:** an onboarded token carries `exp` = the certificate's `notAfter` and is then also verified against `[auth] secret_key`. Tokens without `exp` are checked by hash as before.
+- **Identity binding** (`[auth] bind_identity`, default on): the DIMSE calling AE title must equal the token's subject (A-ASSOCIATE-RJ otherwise), and a presented client certificate's CN must too (association abort, or HTTP 403). The DICOMweb listener gets the CN through an acceptor wrapper that adds it to every request of the connection.
+- The gateway CA can also issue the frontend's server certificate — from the Clients page, or from the tray on a stopped instance.
+
+**Consequences:**
+- The CA key is a file beside the configuration, readable by the service account. Whoever reads it can mint client certificates. Back up and protect `pki/<instance>/`.
+- Binding changes behaviour on upgrade: a client calling with an AE title other than its token's is refused. `bind_identity = false` restores the old behaviour.
+- In proxy mode the gateway still does not check tokens (ADR-08). The page warns; a token it issues there means something only if the backend trusts the gateway's key.
+- Revocation needs a restart, which every save causes anyway. There is no OCSP and no CRL distribution point.
+- `rcgen` now uses `aws-lc-rs` (for RSA key generation), which `rustls` already built; `p12-keystore`, `zip` and `tokio-rustls` are new direct dependencies.

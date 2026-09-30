@@ -25,7 +25,7 @@ use std::collections::HashMap;
 
 use crate::config::{DicomWebService, DimseService, PERF_OPERATIONS};
 use dicom_gateway::config_edit::draft::{
-    AllowedCallerEdit, ClientAuthEdit, ConfigDraft, MoveDestEdit, RetrieveCacheEdit, ServiceSwitches, AUTH_MODES, BACKEND_ENCODINGS, BACKEND_MODES, FHIR_MODES,
+    AllowedCallerEdit, ConfigDraft, MoveDestEdit, RetrieveCacheEdit, ServiceSwitches, AUTH_MODES, BACKEND_ENCODINGS, BACKEND_MODES, FHIR_MODES,
     FRONTEND_CLIENT_AUTH_MODES, FRONTEND_ENCODINGS, FRONTEND_MODES, FRONTEND_TLS_VERSION_MODE_LABELS, LOG_LEVELS,
     RETRIEVE_METHODS,
 };
@@ -541,6 +541,8 @@ pub fn sections(d: &ConfigDraft) -> Vec<Section> {
                 select("auth.mode", "Mode", AUTH_MODES, d.auth.mode, "").when(AUTH_ON),
                 secret("auth.secret_key", "Signing key", &d.auth.secret_key,
                     "32 bytes of hex; generated on save when blank").when(AUTH_ON),
+                boolean("auth.bind_identity", "Bind tokens to their client", d.auth.bind_identity,
+                    "a DIMSE caller's AE title, and a client certificate's common name, must equal the AE title the token was issued for").when(AUTH_ON),
             ],
             subsection: None,
         },
@@ -560,6 +562,8 @@ pub fn sections(d: &ConfigDraft) -> Vec<Section> {
                 boolean("frontend.tls_dicomweb_enabled", "TLS for DICOMWeb", d.frontend.tls_dicomweb_enabled, ""),
                 path("frontend.tls_client_ca", "Client CA bundle", &d.frontend.tls_client_ca,
                     "required when either client-certificate mode is not \"off\""),
+                path("frontend.tls_crl", "Revocation list (CRL)", &d.frontend.tls_crl,
+                    "written by the Clients page; a client certificate listed here is refused"),
                 select("frontend.tls_client_auth_dimse", "Client certs (DIMSE)",
                     FRONTEND_CLIENT_AUTH_MODES, d.frontend.tls_client_auth_dimse, ""),
                 select("frontend.tls_client_auth_dicomweb", "Client certs (DICOMWeb)",
@@ -787,6 +791,7 @@ pub fn apply(d: &mut ConfigDraft, form: &HashMap<String, String>) {
     text_field!("frontend.tls_cert" => frontend.tls_cert);
     text_field!("frontend.tls_key" => frontend.tls_key);
     text_field!("frontend.tls_client_ca" => frontend.tls_client_ca);
+    text_field!("frontend.tls_crl" => frontend.tls_crl);
     index_field!("frontend.tls_version_mode", FRONTEND_TLS_VERSION_MODE_LABELS => frontend.tls_version_mode);
     index_field!("frontend.tls_client_auth_dimse", FRONTEND_CLIENT_AUTH_MODES => frontend.tls_client_auth_dimse);
     index_field!("frontend.tls_client_auth_dicomweb", FRONTEND_CLIENT_AUTH_MODES => frontend.tls_client_auth_dicomweb);
@@ -861,6 +866,11 @@ pub fn apply(d: &mut ConfigDraft, form: &HashMap<String, String>) {
     text_field!("auth.secret_key" => auth.secret_key);
     index_field!("auth.mode", AUTH_MODES => auth.mode);
     d.auth.enabled = b("auth.enabled");
+    // Only on the form while authentication is on; a form without it (auth
+    // off) must not flip the stored value.
+    if form.contains_key("auth.enabled") {
+        d.auth.bind_identity = b("auth.bind_identity");
+    }
 
     index_field!("log.level", LOG_LEVELS => log.level);
     d.log.file = b("log.file");
@@ -877,13 +887,9 @@ pub fn apply(d: &mut ConfigDraft, form: &HashMap<String, String>) {
     apply_services(&mut d.dw_backend.services, &DICOMWEB_BACKEND_SERVICE_FIELDS,
         &DicomWebService::BACKEND, DicomWebService::id, form);
 
-    apply_clients(d, form);
     apply_move_destinations(d, form);
     apply_allowed_callers(d, form);
 }
-
-/// Prefix of the repeating JWT client fields: `auth.client.<row>.<field>`.
-pub const CLIENT_PREFIX: &str = "auth.client";
 
 /// Prefix of the repeating C-MOVE destination fields: `move_dest.<row>.<field>`.
 pub const MOVE_DEST_PREFIX: &str = "move_dest";
@@ -928,18 +934,6 @@ fn submitted_rows<const N: usize>(
     Some(rows)
 }
 
-/// Rebuild the JWT client list from the submitted rows.
-fn apply_clients(d: &mut ConfigDraft, form: &HashMap<String, String>) {
-    let Some(rows) = submitted_rows(form, CLIENT_PREFIX, ["ae_title", "description", "token_hash"])
-    else {
-        return;
-    };
-    d.auth.clients = rows
-        .into_iter()
-        .map(|[ae_title, description, token_hash]| ClientAuthEdit { ae_title, description, token_hash })
-        .collect();
-}
-
 /// Rebuild the C-MOVE destination list from the submitted rows.
 fn apply_move_destinations(d: &mut ConfigDraft, form: &HashMap<String, String>) {
     let Some(rows) = submitted_rows(
@@ -954,6 +948,7 @@ fn apply_move_destinations(d: &mut ConfigDraft, form: &HashMap<String, String>) 
             "tls_client_cert",
             "tls_client_key",
             "max_associations",
+            "send_rs_url",
         ],
     ) else {
         return;
@@ -961,7 +956,7 @@ fn apply_move_destinations(d: &mut ConfigDraft, form: &HashMap<String, String>) 
     d.move_destinations = rows
         .into_iter()
         .map(
-            |[ae_title, host, port, tls_server_name, tls_ca_cert, tls_client_cert, tls_client_key, max_associations]| {
+            |[ae_title, host, port, tls_server_name, tls_ca_cert, tls_client_cert, tls_client_key, max_associations, send_rs_url]| {
                 MoveDestEdit {
                     ae_title,
                     host,
@@ -971,6 +966,7 @@ fn apply_move_destinations(d: &mut ConfigDraft, form: &HashMap<String, String>) 
                     tls_client_cert,
                     tls_client_key,
                     max_associations,
+                    send_rs_url,
                 }
             },
         )
@@ -1418,88 +1414,25 @@ mod relevance_tests {
 #[cfg(test)]
 mod client_tests {
     use super::*;
+    use dicom_gateway::config_edit::draft::ClientAuthEdit;
 
-    fn row(i: usize, field: &str) -> String {
-        format!("{CLIENT_PREFIX}.{i}.{field}")
-    }
-
-    fn form_with(clients: &[(&str, &str, &str)]) -> HashMap<String, String> {
+    /// Clients are managed on the Clients page. Rows posted to the
+    /// configuration form — by a page from before that — must not replace the
+    /// list, whose certificate fields this form does not carry.
+    #[test]
+    fn client_rows_posted_to_the_config_form_are_ignored() {
+        let mut d = ConfigDraft::new();
+        d.auth.clients.push(ClientAuthEdit {
+            ae_title: "KEEP".into(),
+            cert_serial: "0a".into(),
+            ..Default::default()
+        });
         let mut form = HashMap::new();
-        for (i, (aet, desc, hash)) in clients.iter().enumerate() {
-            form.insert(row(i, "ae_title"), aet.to_string());
-            form.insert(row(i, "description"), desc.to_string());
-            form.insert(row(i, "token_hash"), hash.to_string());
-        }
-        form
-    }
-
-    #[test]
-    fn client_rows_round_trip() {
-        let mut d = ConfigDraft::new();
-        apply(
-            &mut d,
-            &form_with(&[("MODALITY1", "CT scanner", "aa"), ("VIEWER", "", "bb")]),
-        );
-
-        assert_eq!(d.auth.clients.len(), 2);
-        assert_eq!(d.auth.clients[0].ae_title, "MODALITY1");
-        assert_eq!(d.auth.clients[0].description, "CT scanner");
-        assert_eq!(d.auth.clients[0].token_hash, "aa");
-        assert_eq!(d.auth.clients[1].ae_title, "VIEWER");
-        assert_eq!(d.auth.clients[1].token_hash, "bb");
-    }
-
-    /// Removing a row means it stops being submitted, so the list shrinks.
-    #[test]
-    fn a_row_that_is_not_submitted_is_gone() {
-        let mut d = ConfigDraft::new();
-        apply(&mut d, &form_with(&[("A", "", ""), ("B", "", "")]));
-        assert_eq!(d.auth.clients.len(), 2);
-
-        apply(&mut d, &form_with(&[("B", "", "")]));
+        form.insert("auth.client.listed".to_string(), "1".to_string());
+        form.insert("auth.client.0.ae_title".to_string(), "OTHER".to_string());
+        apply(&mut d, &form);
         assert_eq!(d.auth.clients.len(), 1);
-        assert_eq!(d.auth.clients[0].ae_title, "B");
-    }
-
-    /// A post that carries no client rows at all — a probe, say — must not be
-    /// read as an instruction to delete every client.
-    #[test]
-    fn a_form_without_client_rows_leaves_the_list_alone() {
-        let mut d = ConfigDraft::new();
-        apply(&mut d, &form_with(&[("KEEP", "", "hash")]));
-
-        let mut probe_form = HashMap::new();
-        probe_form.insert("dimse_client.host".to_string(), "pacs".to_string());
-        apply(&mut d, &probe_form);
-
-        assert_eq!(d.auth.clients.len(), 1, "the probe post must not clear the list");
-        assert_eq!(d.auth.clients[0].ae_title, "KEEP");
-    }
-
-    #[test]
-    fn rows_stop_at_the_first_gap() {
-        let mut d = ConfigDraft::new();
-        let mut form = form_with(&[("A", "", ""), ("B", "", "")]);
-        // Row 5 with nothing between it and row 1 is not a third client.
-        form.insert(row(5, "ae_title"), "STRAY".to_string());
-        apply(&mut d, &form);
-
-        assert_eq!(d.auth.clients.len(), 2);
-        assert!(d.auth.clients.iter().all(|c| c.ae_title != "STRAY"));
-    }
-
-    /// Removing the last client leaves no rows to post, only the marker — and
-    /// that has to save as an empty list, not bring the client back.
-    #[test]
-    fn the_marker_alone_empties_the_list() {
-        let mut d = ConfigDraft::new();
-        apply(&mut d, &form_with(&[("GONE", "", "hash")]));
-
-        let mut form = HashMap::new();
-        form.insert(list_marker(CLIENT_PREFIX), "1".to_string());
-        apply(&mut d, &form);
-
-        assert!(d.auth.clients.is_empty());
+        assert_eq!(d.auth.clients[0].cert_serial, "0a");
     }
 }
 

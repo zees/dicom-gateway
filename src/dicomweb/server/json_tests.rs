@@ -986,3 +986,65 @@ async fn both_switch_sets_apply() {
     assert_eq!(qido.status(), 405, "switched off at the frontend: only STOW is left on the path");
     assert_eq!(client().get(format!("{}{SERIES}", r.base)).send().await.unwrap().status(), 200);
 }
+
+/// Identity binding on the DICOMweb frontend (plan 31): with a token for CT1,
+/// a client certificate naming anyone else is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_certificate_must_name_the_tokens_subject() {
+    use axum::{extract::Request, middleware, routing::get, Router};
+    use crate::config::{AuthConfig, ClientAuthConfig};
+    use crate::frontend_tls::PeerCertificate;
+
+    let key = crate::auth::generate_secret_key();
+    let token = crate::auth::generate_token(&key, "CT1", None).unwrap();
+    let auth = |bind_identity| AuthConfig {
+        secret_key: key.clone(),
+        clients: vec![ClientAuthConfig {
+            ae_title: "CT1".into(),
+            token_hash: crate::auth::hash_token(&token),
+            ..Default::default()
+        }],
+        bind_identity,
+    };
+
+    // What the TLS acceptor attaches, taken from a header here.
+    async fn as_if_tls(mut request: Request, next: middleware::Next) -> axum::response::Response {
+        let cn = request.headers().get("x-test-cn").and_then(|v| v.to_str().ok()).map(str::to_string);
+        request.extensions_mut().insert(PeerCertificate { common_name: cn });
+        next.run(request).await
+    }
+
+    async fn serve_with(auth: AuthConfig) -> SocketAddr {
+        let state = Arc::new(AppState::new(
+            dicomweb_backend("http://127.0.0.1:9", crate::config::BackendEncoding::Binary),
+            gateway(),
+            Some(auth),
+            3600,
+        ));
+        let app = Router::new()
+            .route("/x", get(|| async { "ok" }))
+            .layer(middleware::from_fn_with_state(state, super::auth::require_auth))
+            .layer(middleware::from_fn(as_if_tls));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        addr
+    }
+
+    let client = reqwest::Client::new();
+    let status = |addr: SocketAddr, cn: Option<&'static str>| {
+        let mut req = client.get(format!("http://{addr}/x")).bearer_auth(&token);
+        if let Some(cn) = cn {
+            req = req.header("x-test-cn", cn);
+        }
+        async move { req.send().await.unwrap().status().as_u16() }
+    };
+
+    let bound = serve_with(auth(true)).await;
+    assert_eq!(status(bound, Some("CT1")).await, 200);
+    assert_eq!(status(bound, None).await, 200, "no certificate, nothing to compare");
+    assert_eq!(status(bound, Some("CT9")).await, 403);
+
+    let unbound = serve_with(auth(false)).await;
+    assert_eq!(status(unbound, Some("CT9")).await, 200);
+}

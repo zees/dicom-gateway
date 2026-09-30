@@ -29,6 +29,8 @@ The IANA well-known port for DICOM-TLS is **2762**. Plain DICOM uses **11112**.
 
 ### Client-certificate authentication (mTLS)
 
+The admin UI's Clients page runs a CA of its own and sets `tls_client_ca` and `tls_crl` when it issues the first client certificate. See [Onboarding clients](09_clients.md). The keys below are what it writes, and what you set by hand for a CA of your own.
+
 Inbound connections can be authenticated by client certificate, per listener:
 
 ```toml
@@ -42,7 +44,9 @@ tls_client_auth_dicomweb = "required"
 
 * `required` rejects the TLS handshake unless the client presents a certificate that verifies against `tls_client_ca`.
 * `optional` requests and verifies a certificate when one is presented, but still accepts connections without one — useful while migrating a mixed client population. An *invalid* certificate is always rejected.
-* Verification is transport-level: a rejected certificate terminates the connection before any DICOM association or HTTP request is processed. The certificate identity is not matched against `allowed_callers` or `[auth]` clients.
+* Verification is transport-level: a rejected certificate terminates the connection before any DICOM association or HTTP request is processed.
+* With `[auth] bind_identity` on (the default), a certificate presented together with a token must name the token's AE title as its CN. See [Identity binding](09_clients.md#identity-binding). The certificate is not matched against `allowed_callers`.
+* `tls_crl` names a PEM file of certificate revocation lists. A client certificate listed in it is refused at the handshake. A CRL only speaks for its own issuer: certificates from a CA without a CRL there are not refused for want of one.
 * The configuration fails closed: setting a `tls_client_auth_*` mode without `tls_client_ca`, without `tls_cert`/`tls_key`, or with that listener's TLS disabled is a startup error.
 
 ---

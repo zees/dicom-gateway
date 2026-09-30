@@ -295,6 +295,10 @@ pub struct FrontendConfig {
     /// `tls_cert`/`tls_key`. Required when either `tls_client_auth_*` mode
     /// is not `off`.
     pub tls_client_ca: Option<PathBuf>,
+    /// PEM certificate revocation list(s) checked for inbound client
+    /// certificates. Written by client onboarding when the gateway CA is
+    /// created; a revoked client is refused at the handshake.
+    pub tls_crl: Option<PathBuf>,
     /// Client-certificate authentication mode for the DIMSE frontend.
     #[serde(default)]
     pub tls_client_auth_dimse: FrontendClientAuthMode,
@@ -515,6 +519,10 @@ pub struct Config {
     #[serde(default)]
     pub performance: PerformanceConfig,
     pub auth: Option<AuthConfig>,
+    /// The gateway's own certificate authority, which issues client
+    /// certificates on the admin UI's Clients page.
+    #[serde(default)]
+    pub pki: PkiConfig,
     /// FHIR R4 integration — local server or push to external server.
     /// Only active when `backend.mode = "archive"`.
     pub fhir: Option<FhirConfig>,
@@ -1020,13 +1028,28 @@ pub fn aet_implied_port(aet: &str) -> Option<u16> {
 
 // ── Authentication ────────────────────────────────────────────────────────────
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct ClientAuthConfig {
     pub ae_title: String,
     #[serde(default)]
     pub description: String,
     /// hex(SHA-256(jwt_string)) — the plaintext token is never stored.
+    /// Empty for a client that has no token (one adopted on the Clients page).
+    #[serde(default)]
     pub token_hash: String,
+    /// Serial (hex) of the certificate the gateway CA issued to this client.
+    /// What revoking the client adds to the CRL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_serial: Option<String>,
+    /// SHA-256 of that certificate, hex.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_fingerprint: Option<String>,
+    /// When that certificate expires, RFC 3339.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_not_after: Option<String>,
+    /// When the client was onboarded, RFC 3339.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -1035,6 +1058,26 @@ pub struct AuthConfig {
     pub secret_key: String,
     #[serde(default)]
     pub clients: Vec<ClientAuthConfig>,
+    /// Tie a token to the identity it was issued for: a DIMSE caller's AE
+    /// title, and the common name of any client certificate, must equal the
+    /// token's subject. On by default; `false` restores the behaviour before
+    /// plan 31, where any registered token was accepted from any caller.
+    #[serde(default = "default_true")]
+    pub bind_identity: bool,
+}
+
+/// Where the gateway keeps its own certificate authority.
+///
+/// Every key is optional: the default is a folder per instance next to the
+/// configuration, `pki/<instance>/`, see [`crate::pki::PkiPaths`].
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct PkiConfig {
+    /// CA certificate, PEM.
+    pub ca_cert: Option<PathBuf>,
+    /// CA private key, PEM. Written 0600 and never overwritten.
+    pub ca_key: Option<PathBuf>,
+    /// The CRL the CA signs when a client is revoked.
+    pub crl: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1212,9 +1255,16 @@ pub struct AdminConfig {
     #[serde(default)]
     pub tls_version_mode: FrontendTlsVersionMode,
     /// Demand a client certificate on top of the session login, verified
-    /// against `[frontend] tls_client_ca`.
+    /// against `tls_client_ca`.
     #[serde(default)]
     pub require_client_cert: bool,
+    /// CA bundle the admin UI verifies operator certificates against.
+    ///
+    /// Separate from `[frontend] tls_client_ca`, which also trusts the gateway
+    /// CA once clients are onboarded: a certificate issued to a modality must
+    /// not open the admin UI. Unset, the frontend's CA is used — but never when
+    /// that is the gateway CA or the bundle that contains it.
+    pub tls_client_ca: Option<PathBuf>,
     /// How long a login stays valid.
     #[serde(default = "default_session_ttl_minutes")]
     pub session_ttl_minutes: u64,
@@ -1248,6 +1298,7 @@ impl Default for AdminConfig {
             tls_key: None,
             tls_version_mode: FrontendTlsVersionMode::default(),
             require_client_cert: false,
+            tls_client_ca: None,
             session_ttl_minutes: default_session_ttl_minutes(),
             allow_config_write: true,
             allow_restart: true,
@@ -1513,6 +1564,9 @@ pub fn resolve_paths(config: &mut Config, config_path: &Path) {
     if let Some(key) = config.admin.tls_key.clone() {
         config.admin.tls_key = Some(resolve_against(&base, &key));
     }
+    if let Some(ca) = config.admin.tls_client_ca.clone() {
+        config.admin.tls_client_ca = Some(resolve_against(&base, &ca));
+    }
 
     // And every other certificate and key, for the same reason and to the same
     // rule: a path in the file is relative to the file. Left to the working
@@ -1527,6 +1581,10 @@ pub fn resolve_paths(config: &mut Config, config_path: &Path) {
     anchor(&mut config.frontend.tls_cert);
     anchor(&mut config.frontend.tls_key);
     anchor(&mut config.frontend.tls_client_ca);
+    anchor(&mut config.frontend.tls_crl);
+    anchor(&mut config.pki.ca_cert);
+    anchor(&mut config.pki.ca_key);
+    anchor(&mut config.pki.crl);
     if let Some(dicomweb) = config.dicomweb.as_mut() {
         anchor(&mut dicomweb.tls_ca_cert);
         anchor(&mut dicomweb.tls_client_cert);
@@ -1586,6 +1644,7 @@ fn is_valid_uid(uid: &str) -> bool {
 enum Pem {
     Certificates,
     PrivateKey,
+    Crls,
 }
 
 /// Read a certificate or key the way the startup loader will.
@@ -1619,6 +1678,17 @@ fn check_pem(path: &Path, kind: Pem, key: &str) -> Result<()> {
             Ok(None) => Err(anyhow!("{key}: no private key in {}", path.display())),
             Ok(Some(_)) => Ok(()),
         },
+        Pem::Crls => {
+            let crls: std::result::Result<Vec<_>, _> =
+                rustls_pemfile::crls(&mut pem.as_slice()).collect();
+            match crls {
+                Err(e) => Err(anyhow!("{key}: {} is not valid CRL PEM: {e}", path.display())),
+                Ok(crls) if crls.is_empty() => {
+                    Err(anyhow!("{key}: {} holds no CRL", path.display()))
+                }
+                Ok(_) => Ok(()),
+            }
+        }
     }
 }
 
@@ -1936,6 +2006,11 @@ pub fn validate(config: &Config) -> Result<()> {
         && let Some(ca) = &config.frontend.tls_client_ca
     {
         check_pem(ca, Pem::Certificates, "[frontend] tls_client_ca")?;
+    }
+    if client_auth_active
+        && let Some(crl) = &config.frontend.tls_crl
+    {
+        check_pem(crl, Pem::Crls, "[frontend] tls_crl")?;
     }
 
     // The DICOMweb backend builds its HTTP client — and reads these — while
