@@ -23,7 +23,7 @@
 
 use std::{
     cmp::Reverse,
-    collections::{BinaryHeap, HashMap, VecDeque},
+    collections::{BTreeMap, BinaryHeap, HashMap, VecDeque},
     future::Future,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -36,15 +36,21 @@ use bytes::Bytes;
 use dicom_gateway::snapshot::{
     AssocRecordDto, AssocStatsDto, AssocSummaryDto, ArchivePhasesDto, BackendRequestDto,
     DicomWebMeansDto, DicomWebPhasesDto, DimseMeansDto, DimsePhasesDto, OpRecordDto,
-    OpRequestsDto, OpStatsDto, OpSummaryDto, PerfKindDto, PerfReportDto, RequestStatsDto,
-    RequestSummaryDto, SopClassCountDto,
+    OpRequestsDto, OpStatsDto, OpSummaryDto, PerfClientDto, PerfKindDto, PerfReportDto,
+    RequestStatsDto, RequestSummaryDto, SopClassCountDto,
 };
 use futures_util::{Stream, StreamExt};
 
 use crate::backend::InstanceId;
 
-/// Recent operations kept for the table and the chart.
-const MAX_OPS: usize = 1000;
+/// Recent operations kept per client for the table and the chart, so a busy
+/// client cannot push a quiet one's operations out.
+const MAX_CLIENT_OPS: usize = 200;
+/// Clients held at once; a new one beyond it pushes out the one that has
+/// gone longest without an operation.
+const MAX_CLIENTS: usize = 32;
+/// Addresses remembered per AE title.
+const MAX_CLIENT_ADDRS: usize = 8;
 /// Recent associations kept for their table.
 const MAX_ASSOCS: usize = 500;
 /// Length of the "recent" aggregate window, in one-minute slots.
@@ -1702,6 +1708,8 @@ pub struct OpDone {
 #[derive(Clone, Debug)]
 struct OpRecord {
     seq: u64,
+    /// [`ClientId::id`] of the client it belongs to.
+    client: String,
     kind: OpKind,
     via: &'static str,
     peer: String,
@@ -1839,6 +1847,7 @@ impl OpRecord {
     fn to_dto(&self) -> OpRecordDto {
         OpRecordDto {
             seq: self.seq,
+            client: self.client.clone(),
             kind: self.kind.id().to_string(),
             label: self.kind.label().to_string(),
             protocol: self.kind.protocol().to_string(),
@@ -2038,7 +2047,7 @@ impl AssocMeter {
         self.ops = self.ops.saturating_add(1);
         self.instances += meter.instance_count();
         self.bytes += meter.byte_count();
-        self.perf.record_op(
+        self.perf.record_op_from(
             meter,
             OpDone {
                 kind,
@@ -2048,6 +2057,7 @@ impl AssocMeter {
                 peer: self.peer_aet.clone(),
                 assoc_id: Some(self.id),
             },
+            Some(&self.peer_addr),
         );
     }
 }
@@ -2114,9 +2124,12 @@ const SUB_BUCKETS: f64 = 8.0;
 const BUCKETS: usize = 320;
 
 /// Log-spaced latency histogram in microseconds, allocated on first use.
+///
+/// Counts are `u64` like `n`: a bucket that stopped counting while `n` went
+/// on would leave the quantiles pointing past it, at the maximum.
 #[derive(Clone, Default)]
 struct Histogram {
-    counts: Vec<u32>,
+    counts: Vec<u64>,
     n: u64,
 }
 
@@ -2163,7 +2176,7 @@ impl Histogram {
         let rank = ((q * self.n as f64).ceil() as u64).clamp(1, self.n);
         let mut seen = 0u64;
         for (i, count) in self.counts.iter().enumerate() {
-            seen += u64::from(*count);
+            seen += *count;
             if seen >= rank {
                 return Some(Self::upper(i).min(max_us));
             }
@@ -2542,11 +2555,154 @@ impl<T: Default + Merge> Windowed<T> {
     }
 }
 
+// ── Clients ───────────────────────────────────────────────────────────────────
+
+/// Who an operation is filed under.
+struct ClientId {
+    /// `ae:…`, `ip:…` or `dest:…`, so the roles never collide.
+    id: String,
+    label: String,
+    role: &'static str,
+    /// An address the AE title was seen at.
+    addr: Option<String>,
+}
+
+impl ClientId {
+    /// A DIMSE requester by its calling AE title — associations from several
+    /// hosts may share one, whose addresses are remembered; an HTTP requester
+    /// by its IP address, as the port changes with every connection; a
+    /// SEND-RS transaction by its destination, as the gateway is the sender.
+    fn of(kind: OpKind, peer: &str, addr: Option<&str>) -> Self {
+        let (role, label) = if kind == OpKind::SendRs {
+            ("destination", destination_host(peer))
+        } else if kind.protocol() == "dimse" {
+            ("ae", peer.trim().to_string())
+        } else {
+            ("ip", ip_of(peer))
+        };
+        let label = if label.is_empty() { "(unknown)".to_string() } else { label };
+        let prefix = if role == "destination" { "dest" } else { role };
+        Self {
+            id: format!("{prefix}:{label}"),
+            label,
+            role,
+            addr: (role == "ae").then_some(addr).flatten().map(ip_of),
+        }
+    }
+}
+
+/// The IP address of an `ip:port`, a v4-mapped one as v4; anything else as
+/// given.
+fn ip_of(addr: &str) -> String {
+    addr.parse::<std::net::SocketAddr>()
+        .map(|a| a.ip().to_canonical().to_string())
+        .unwrap_or_else(|_| addr.trim().to_string())
+}
+
+/// `host[:port]` of a URL, leaving out its scheme, credentials and path.
+fn destination_host(url: &str) -> String {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    authority.rsplit_once('@').map_or(authority, |(_, host)| host).to_string()
+}
+
+/// The frontends in the order the tab lists them.
+fn protocol_rank(protocol: &str) -> usize {
+    ["dimse", "dicomweb", "fhir"].iter().position(|p| *p == protocol).unwrap_or(usize::MAX)
+}
+
+/// One client's recent operations and aggregates.
+struct Client {
+    label: String,
+    role: &'static str,
+    protocols: Vec<&'static str>,
+    addrs: VecDeque<String>,
+    last_seen: SystemTime,
+    /// Sequence number of its latest operation: the client with the lowest
+    /// is forgotten first.
+    last_seq: u64,
+    /// Oldest first, so sorted by `seq`.
+    ops: VecDeque<OpRecord>,
+    kinds: HashMap<OpKind, KindEntry>,
+}
+
+impl Client {
+    fn new(who: &ClientId) -> Self {
+        Self {
+            label: who.label.clone(),
+            role: who.role,
+            protocols: Vec::new(),
+            addrs: VecDeque::new(),
+            last_seen: SystemTime::now(),
+            last_seq: 0,
+            ops: VecDeque::new(),
+            kinds: HashMap::new(),
+        }
+    }
+
+    fn saw(&mut self, record: &OpRecord, addr: Option<String>) {
+        let protocol = record.kind.protocol();
+        if !self.protocols.contains(&protocol) {
+            self.protocols.push(protocol);
+            self.protocols.sort_by_key(|p| protocol_rank(p));
+        }
+        if let Some(addr) = addr {
+            self.addrs.retain(|a| *a != addr);
+            if self.addrs.len() >= MAX_CLIENT_ADDRS {
+                self.addrs.pop_front();
+            }
+            self.addrs.push_back(addr);
+        }
+        self.last_seen = SystemTime::now();
+        self.last_seq = record.seq;
+    }
+
+    fn op(&self, seq: u64) -> Option<&OpRecord> {
+        let i = self.ops.binary_search_by_key(&seq, |r| r.seq).ok()?;
+        self.ops.get(i)
+    }
+
+    fn op_mut(&mut self, seq: u64) -> Option<&mut OpRecord> {
+        let i = self.ops.binary_search_by_key(&seq, |r| r.seq).ok()?;
+        self.ops.get_mut(i)
+    }
+
+    fn to_dto(&self, id: &str, minute: u64) -> PerfClientDto {
+        let (mut recent, mut total) = (OpStats::default(), OpStats::default());
+        for entry in self.kinds.values() {
+            recent.merge(&entry.stats.recent(minute));
+            total.merge(&entry.stats.total);
+        }
+        PerfClientDto {
+            id: id.to_string(),
+            label: self.label.clone(),
+            role: self.role.to_string(),
+            protocols: self.protocols.iter().map(|p| p.to_string()).collect(),
+            addrs: self.addrs.iter().cloned().collect(),
+            last_unix_ms: unix_ms(self.last_seen),
+            held: self.ops.len() as u64,
+            recent: recent.to_dto(),
+            total: total.to_dto(),
+        }
+    }
+}
+
 // ── Recorder ──────────────────────────────────────────────────────────────────
 
 struct KindEntry {
     via: &'static str,
     stats: Windowed<OpStats>,
+}
+
+impl KindEntry {
+    fn record(entries: &mut HashMap<OpKind, KindEntry>, minute: u64, record: &OpRecord) {
+        let entry = entries.entry(record.kind).or_insert_with(|| KindEntry {
+            via: record.via,
+            stats: Windowed::default(),
+        });
+        entry.via = record.via;
+        entry.stats.record(minute, |s| s.add(record));
+    }
 }
 
 struct Inner {
@@ -2556,7 +2712,9 @@ struct Inner {
     since: SystemTime,
     next_op_seq: u64,
     next_assoc_seq: u64,
-    ops: VecDeque<OpRecord>,
+    /// By [`ClientId::id`]; each keeps its own recent operations.
+    clients: HashMap<String, Client>,
+    clients_dropped: u64,
     assocs: VecDeque<AssocRecord>,
     kinds: HashMap<OpKind, KindEntry>,
     assoc_stats: Windowed<AssocStats>,
@@ -2564,8 +2722,12 @@ struct Inner {
     /// how its peers use it.
     out_assoc_stats: Windowed<AssocStats>,
     request_stats: HashMap<RequestKind, Windowed<RequestStats>>,
-    /// Request rows held by the records in `ops` — see [`MAX_HELD_ROWS`].
+    /// Request rows held by the clients' operations — see [`MAX_HELD_ROWS`].
     held_rows: usize,
+    /// Operations filed with request rows, oldest first, as `(seq, client)`:
+    /// the order [`Self::evict_rows`] takes them in. An entry whose operation
+    /// has left since is skipped, and pruned by [`Self::prune_with_rows`].
+    with_rows: VecDeque<(u64, String)>,
 }
 
 impl Inner {
@@ -2575,27 +2737,58 @@ impl Inner {
             since: SystemTime::now(),
             next_op_seq: 1,
             next_assoc_seq: 1,
-            ops: VecDeque::with_capacity(MAX_OPS),
+            clients: HashMap::new(),
+            clients_dropped: 0,
             assocs: VecDeque::new(),
             kinds: HashMap::new(),
             assoc_stats: Windowed::default(),
             out_assoc_stats: Windowed::default(),
             request_stats: HashMap::new(),
             held_rows: 0,
+            with_rows: VecDeque::new(),
+        }
+    }
+
+    /// Forget the clients that have gone longest without an operation until
+    /// there is room for one more.
+    fn make_room_for_client(&mut self) {
+        while self.clients.len() >= MAX_CLIENTS {
+            let Some(idle) = self.clients.iter().min_by_key(|(_, c)| c.last_seq).map(|(id, _)| id.clone())
+            else {
+                break;
+            };
+            if let Some(client) = self.clients.remove(&idle) {
+                self.held_rows -= client.ops.iter().map(held).sum::<usize>();
+                self.clients_dropped += 1;
+            }
         }
     }
 
     /// Take rows from the oldest operations until at most `MAX_HELD_ROWS`
     /// are held. Their phases and counters stay.
     fn evict_rows(&mut self) {
-        let mut ops = self.ops.iter_mut();
         while self.held_rows > MAX_HELD_ROWS {
-            let Some(op) = ops.next() else { break };
-            if let Some(rows) = op.requests.take() {
-                self.held_rows -= rows.rows.len();
+            let Some((seq, client)) = self.with_rows.pop_front() else { break };
+            let freed = self.clients.get_mut(&client).and_then(|c| c.op_mut(seq)).and_then(|op| {
+                let rows = op.requests.take()?;
                 op.rows_evicted = true;
-            }
+                Some(rows.rows.len())
+            });
+            self.held_rows -= freed.unwrap_or(0);
         }
+    }
+
+    /// Drop the entries of `with_rows` whose operation has left, once they
+    /// could outnumber the operations held — otherwise, with the row budget
+    /// never reached, they would pile up for as long as the gateway runs.
+    fn prune_with_rows(&mut self) {
+        if self.with_rows.len() <= 2 * MAX_CLIENTS * MAX_CLIENT_OPS {
+            return;
+        }
+        let clients = &self.clients;
+        self.with_rows.retain(|(seq, client)| {
+            clients.get(client).and_then(|c| c.op(*seq)).is_some_and(|op| op.requests.is_some())
+        });
     }
 }
 
@@ -2603,7 +2796,34 @@ fn held(record: &OpRecord) -> usize {
     record.requests.as_ref().map_or(0, |r| r.rows.len())
 }
 
-/// In-memory store of finished measurements. One short lock per finished
+/// Per operation kind, merged over `entries`, in the summary table's order.
+fn summarise<'a>(
+    entries: impl Iterator<Item = &'a HashMap<OpKind, KindEntry>>,
+    minute: u64,
+) -> Vec<OpSummaryDto> {
+    let mut merged: BTreeMap<OpKind, (&'static str, OpStats, OpStats)> = BTreeMap::new();
+    for kinds in entries {
+        for (kind, entry) in kinds {
+            let (_, recent, total) =
+                merged.entry(*kind).or_insert_with(|| (entry.via, OpStats::default(), OpStats::default()));
+            recent.merge(&entry.stats.recent(minute));
+            total.merge(&entry.stats.total);
+        }
+    }
+    merged
+        .into_iter()
+        .map(|(kind, (via, recent, total))| OpSummaryDto {
+            kind: kind.id().to_string(),
+            label: kind.label().to_string(),
+            protocol: kind.protocol().to_string(),
+            via: via.to_string(),
+            recent: recent.to_dto(),
+            total: total.to_dto(),
+        })
+        .collect()
+}
+
+// In-memory store of finished measurements. One short lock per finished
 /// operation or association; nothing on the path of work still in flight.
 pub struct PerfRecorder {
     epoch: Instant,
@@ -2675,9 +2895,16 @@ impl PerfRecorder {
 
     /// Close `meter` now and file it.
     pub fn record_op(&self, meter: &OpMeter, done: OpDone) {
+        self.record_op_from(meter, done, None);
+    }
+
+    /// [`Self::record_op`] for an operation on an association from `addr`,
+    /// remembered for its AE title.
+    fn record_op_from(&self, meter: &OpMeter, done: OpDone, addr: Option<&str>) {
         if !self.is_recorded(done.kind) {
             return;
         }
+        let who = ClientId::of(done.kind, &done.peer, addr);
         let m = &meter.0;
         let first_us = m.first_us.load(Ordering::Relaxed);
         let log = std::mem::take(&mut *m.request_log.lock().unwrap_or_else(PoisonError::into_inner));
@@ -2688,6 +2915,7 @@ impl PerfRecorder {
         });
         let record = OpRecord {
             seq: 0,
+            client: String::new(),
             kind: done.kind,
             via: done.via,
             peer: done.peer,
@@ -2720,22 +2948,18 @@ impl PerfRecorder {
             requests,
             rows_evicted: false,
         };
-        self.push_op(record, &log.samples);
+        self.push_op(record, &log.samples, who);
     }
 
-    fn push_op(&self, mut record: OpRecord, samples: &[RequestSample]) {
+    fn push_op(&self, mut record: OpRecord, samples: &[RequestSample], who: ClientId) {
         let minute = self.minute();
-        let mut inner = self.lock();
+        let mut guard = self.lock();
+        let inner = &mut *guard;
         record.seq = inner.next_op_seq;
         inner.next_op_seq += 1;
+        record.client = who.id.clone();
 
-        let entry = inner.kinds.entry(record.kind).or_insert_with(|| KindEntry {
-            via: record.via,
-            stats: Windowed::default(),
-        });
-        entry.via = record.via;
-        entry.stats.record(minute, |s| s.add(&record));
-
+        KindEntry::record(&mut inner.kinds, minute, &record);
         for sample in samples {
             inner
                 .request_stats
@@ -2744,13 +2968,24 @@ impl PerfRecorder {
                 .record(minute, |s| s.add(sample));
         }
 
-        if inner.ops.len() >= MAX_OPS
-            && let Some(old) = inner.ops.pop_front()
+        if !inner.clients.contains_key(&who.id) {
+            inner.make_room_for_client();
+        }
+        let client = inner.clients.entry(who.id.clone()).or_insert_with(|| Client::new(&who));
+        client.saw(&record, who.addr);
+        KindEntry::record(&mut client.kinds, minute, &record);
+        if client.ops.len() >= MAX_CLIENT_OPS
+            && let Some(old) = client.ops.pop_front()
         {
             inner.held_rows -= held(&old);
         }
-        inner.held_rows += held(&record);
-        inner.ops.push_back(record);
+        let rows = held(&record);
+        if rows > 0 {
+            inner.held_rows += rows;
+            inner.with_rows.push_back((record.seq, who.id));
+        }
+        client.ops.push_back(record);
+        inner.prune_with_rows();
         inner.evict_rows();
     }
 
@@ -2761,7 +2996,7 @@ impl PerfRecorder {
         if generation != inner.generation {
             return None;
         }
-        let op = inner.ops.iter().find(|r| r.seq == seq)?;
+        let op = inner.clients.values().find_map(|c| c.op(seq))?;
         Some(OpRequestsDto {
             requests: op
                 .dicomweb
@@ -2801,11 +3036,24 @@ impl PerfRecorder {
         *inner = Inner::new(generation);
     }
 
-    /// Records newer than the cursors plus the current aggregates.
+    /// [`Self::report_for`] every client.
+    pub fn report(&self, since_op_seq: u64, since_assoc_seq: u64, generation: u64) -> PerfReportDto {
+        self.report_for(since_op_seq, since_assoc_seq, generation, &[])
+    }
+
+    /// Records newer than the cursors plus the current aggregates, the
+    /// operation summary merged over `clients` — or of every client, when
+    /// `clients` is empty. Ids of clients not held count for nothing.
     ///
     /// Cursors from another generation are ignored: the client is holding rows
     /// from before a reset and gets the whole current set instead.
-    pub fn report(&self, since_op_seq: u64, since_assoc_seq: u64, generation: u64) -> PerfReportDto {
+    pub fn report_for(
+        &self,
+        since_op_seq: u64,
+        since_assoc_seq: u64,
+        generation: u64,
+        clients: &[String],
+    ) -> PerfReportDto {
         let minute = self.minute();
         let inner = self.lock();
         let (since_op_seq, since_assoc_seq) = if generation == inner.generation {
@@ -2814,8 +3062,18 @@ impl PerfRecorder {
             (0, 0)
         };
 
-        let mut kinds: Vec<(&OpKind, &KindEntry)> = inner.kinds.iter().collect();
-        kinds.sort_by_key(|(kind, _)| **kind);
+        let mut ops: Vec<&OpRecord> = inner
+            .clients
+            .values()
+            .flat_map(|c| c.ops.iter().filter(|r| r.seq > since_op_seq))
+            .collect();
+        ops.sort_unstable_by_key(|r| r.seq);
+
+        let op_summary = if clients.is_empty() {
+            summarise(std::iter::once(&inner.kinds), minute)
+        } else {
+            summarise(clients.iter().filter_map(|id| inner.clients.get(id)).map(|c| &c.kinds), minute)
+        };
 
         PerfReportDto {
             generation: inner.generation,
@@ -2824,24 +3082,17 @@ impl PerfRecorder {
             window_secs: WINDOW_MINUTES * 60,
             op_seq: inner.next_op_seq - 1,
             assoc_seq: inner.next_assoc_seq - 1,
-            ops: inner.ops.iter().filter(|r| r.seq > since_op_seq).map(OpRecord::to_dto).collect(),
+            ops: ops.into_iter().map(OpRecord::to_dto).collect(),
             assocs: inner
                 .assocs
                 .iter()
                 .filter(|r| r.seq > since_assoc_seq)
                 .map(AssocRecord::to_dto)
                 .collect(),
-            op_summary: kinds
-                .into_iter()
-                .map(|(kind, entry)| OpSummaryDto {
-                    kind: kind.id().to_string(),
-                    label: kind.label().to_string(),
-                    protocol: kind.protocol().to_string(),
-                    via: entry.via.to_string(),
-                    recent: entry.stats.recent(minute).to_dto(),
-                    total: entry.stats.total.to_dto(),
-                })
-                .collect(),
+            op_summary,
+            clients: inner.clients.iter().map(|(id, c)| c.to_dto(id, minute)).collect(),
+            ops_per_client: MAX_CLIENT_OPS as u64,
+            clients_dropped: inner.clients_dropped,
             assoc_summary: AssocSummaryDto {
                 recent: inner.assoc_stats.recent(minute).to_dto(),
                 total: inner.assoc_stats.total.to_dto(),
@@ -3140,13 +3391,137 @@ mod tests {
     #[test]
     fn ring_keeps_the_newest_operations() {
         let perf = PerfRecorder::new();
-        for _ in 0..(MAX_OPS + 5) {
+        for _ in 0..(MAX_CLIENT_OPS + 5) {
             perf.record_op(&OpMeter::start(), done(OpKind::CEcho, Outcome::Success));
         }
         let report = perf.report(0, 0, 0);
-        assert_eq!(report.ops.len(), MAX_OPS);
+        assert_eq!(report.ops.len(), MAX_CLIENT_OPS);
         assert_eq!(report.ops[0].seq, 6);
-        assert_eq!(report.op_summary[0].total.ok, (MAX_OPS + 5) as u64, "aggregates are not capped");
+        assert_eq!(report.op_summary[0].total.ok, (MAX_CLIENT_OPS + 5) as u64, "aggregates are not capped");
+        assert_eq!(report.clients[0].held, MAX_CLIENT_OPS as u64);
+    }
+
+    fn done_by(kind: OpKind, peer: &str) -> OpDone {
+        OpDone { peer: peer.into(), ..done(kind, Outcome::Success) }
+    }
+
+    /// Every client keeps its own recent operations, so a busy one cannot
+    /// push a quiet one's out.
+    #[test]
+    fn a_busy_client_leaves_a_quiet_ones_operations_alone() {
+        let perf = PerfRecorder::new();
+        perf.record_op(&OpMeter::start(), done_by(OpKind::QidoStudies, "10.0.0.9:51000"));
+        for _ in 0..(3 * MAX_CLIENT_OPS) {
+            perf.record_op(&OpMeter::start(), done_by(OpKind::CStore, "MODALITY"));
+        }
+        let report = perf.report(0, 0, 0);
+        assert_eq!(report.ops.len(), MAX_CLIENT_OPS + 1);
+        assert_eq!((report.ops[0].seq, report.ops[0].client.as_str()), (1, "ip:10.0.0.9"));
+        assert!(report.ops.windows(2).all(|w| w[0].seq < w[1].seq), "oldest first across clients");
+        assert_eq!(perf.report(1, 0, 0).ops.len(), MAX_CLIENT_OPS, "cursors still apply");
+    }
+
+    #[test]
+    fn clients_are_told_apart_by_ae_title_address_or_destination() {
+        let perf = Arc::new(PerfRecorder::new());
+        for (id, addr) in [(1, "10.0.0.1:4000"), (2, "10.0.0.2:4001"), (3, "10.0.0.1:4002")] {
+            let mut assoc = AssocMeter::start(Arc::clone(&perf), id, addr.into(), "archive");
+            assoc.established("VIEWER");
+            assoc.record(&OpMeter::start(), OpKind::CFind, 0x0000);
+        }
+        perf.record_op(&OpMeter::start(), done_by(OpKind::WadoStudy, "10.0.0.5:50001"));
+        perf.record_op(&OpMeter::start(), done_by(OpKind::Fhir, "10.0.0.5:50002"));
+        perf.record_op(&OpMeter::start(), done_by(OpKind::QidoSeries, "[::ffff:10.0.0.6]:50003"));
+        perf.record_op(
+            &OpMeter::start(),
+            done_by(OpKind::SendRs, "https://user:secret@pacs.example:8443/dicomweb?x=1"),
+        );
+
+        let report = perf.report(0, 0, 0);
+        let client = |id: &str| report.clients.iter().find(|c| c.id == id).unwrap_or_else(|| panic!("{id}"));
+        let viewer = client("ae:VIEWER");
+        assert_eq!((viewer.role.as_str(), viewer.held), ("ae", 3));
+        assert_eq!(viewer.addrs, ["10.0.0.2", "10.0.0.1"], "most recent last, each once");
+        let web = client("ip:10.0.0.5");
+        assert_eq!(web.protocols, ["dicomweb", "fhir"]);
+        assert_eq!((web.held, web.total.ok), (2, 2));
+        client("ip:10.0.0.6");
+        let dest = client("dest:pacs.example:8443");
+        assert_eq!((dest.role.as_str(), dest.label.as_str()), ("destination", "pacs.example:8443"));
+        assert_eq!(report.clients.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn the_least_recently_active_client_is_forgotten_first() {
+        let perf = PerfRecorder::new();
+        let meter = OpMeter::start();
+        request(&meter, RequestKind::Wado, ok).await;
+        perf.record_op(&meter, done_by(OpKind::WadoStudy, "10.0.0.1:1"));
+        for i in 2..=MAX_CLIENTS {
+            perf.record_op(&OpMeter::start(), done_by(OpKind::QidoStudies, &format!("10.0.0.{i}:1")));
+        }
+        // The first client comes back, so the second is now the idlest.
+        perf.record_op(&OpMeter::start(), done_by(OpKind::QidoStudies, "10.0.0.1:1"));
+        assert_eq!(perf.lock().held_rows, 1);
+        perf.record_op(&OpMeter::start(), done_by(OpKind::QidoStudies, "10.0.1.1:1"));
+
+        let report = perf.report(0, 0, 0);
+        assert_eq!((report.clients.len(), report.clients_dropped), (MAX_CLIENTS, 1));
+        assert!(report.clients.iter().all(|c| c.id != "ip:10.0.0.2"));
+        assert!(report.clients.iter().any(|c| c.id == "ip:10.0.0.1"));
+        assert_eq!(report.op_summary.iter().map(|s| s.total.ok).sum::<u64>(), MAX_CLIENTS as u64 + 2, "kept");
+
+        perf.record_op(&OpMeter::start(), done_by(OpKind::QidoStudies, "10.0.1.2:1"));
+        perf.record_op(&OpMeter::start(), done_by(OpKind::QidoStudies, "10.0.1.3:1"));
+        perf.record_op(&OpMeter::start(), done_by(OpKind::QidoStudies, "10.0.1.4:1"));
+        assert!(perf.report(0, 0, 0).clients.iter().any(|c| c.id == "ip:10.0.0.1"));
+        for i in 5..=MAX_CLIENTS {
+            perf.record_op(&OpMeter::start(), done_by(OpKind::QidoStudies, &format!("10.0.1.{i}:1")));
+        }
+        assert_eq!(perf.lock().held_rows, 0, "a forgotten client's rows are released");
+    }
+
+    #[test]
+    fn the_summary_follows_the_clients_asked_for() {
+        let perf = PerfRecorder::new();
+        perf.record_op(&OpMeter::start(), done_by(OpKind::CFind, "A"));
+        perf.record_op(&OpMeter::start(), done_by(OpKind::CFind, "B"));
+        perf.record_op(&OpMeter::start(), done_by(OpKind::CGet, "B"));
+        perf.record_op(&OpMeter::start(), done_by(OpKind::QidoStudies, "10.0.0.1:1"));
+
+        let summary = |ids: &[&str]| {
+            let ids: Vec<String> = ids.iter().map(|s| s.to_string()).collect();
+            perf.report_for(0, 0, 0, &ids)
+                .op_summary
+                .into_iter()
+                .map(|s| (s.kind, s.total.ok, s.recent.ok))
+                .collect::<Vec<_>>()
+        };
+        let find = |n| ("c_find".to_string(), n, n);
+        let get = ("c_get".to_string(), 1, 1);
+        assert_eq!(summary(&["ae:A"]), [find(1)]);
+        assert_eq!(summary(&["ae:A", "ae:B"]), [find(2), get.clone()]);
+        assert_eq!(summary(&["ae:B", "nobody"]), [find(1), get]);
+        assert_eq!(summary(&[]).len(), 3, "no clients named: all of them");
+        assert!(summary(&["nobody"]).is_empty());
+
+        let a = perf.report(0, 0, 0).clients.into_iter().find(|c| c.id == "ae:B").unwrap();
+        assert_eq!((a.total.ok, a.recent.ok), (2, 2), "over all its operation kinds");
+    }
+
+    /// The list of operations holding rows is pruned as they leave, so it
+    /// stays bounded when the row budget is never reached.
+    #[tokio::test]
+    async fn operations_with_rows_are_not_tracked_after_they_leave() {
+        let perf = PerfRecorder::new();
+        for _ in 0..(2 * MAX_CLIENTS * MAX_CLIENT_OPS + 10) {
+            let meter = OpMeter::start();
+            request(&meter, RequestKind::Qido, ok).await;
+            perf.record_op(&meter, done_by(OpKind::QidoStudies, "10.0.0.1:1"));
+        }
+        let inner = perf.lock();
+        assert_eq!(inner.held_rows, MAX_CLIENT_OPS);
+        assert!(inner.with_rows.len() <= 2 * MAX_CLIENTS * MAX_CLIENT_OPS, "{}", inner.with_rows.len());
     }
 
     /// The gateway's own C-STORE associations count their C-STOREs, file no
@@ -3526,12 +3901,14 @@ mod tests {
     async fn the_row_budget_evicts_the_oldest_operations_first() {
         let perf = PerfRecorder::new();
         let ops_per_budget = MAX_HELD_ROWS / MAX_ROWS_PER_OP;
-        for _ in 0..ops_per_budget + 2 {
+        // Spread over clients, so their rings hold every one of them.
+        let peer = |i: usize| format!("SCU{}", i / MAX_CLIENT_OPS);
+        for i in 0..ops_per_budget + 2 {
             let meter = OpMeter::start();
             for _ in 0..MAX_ROWS_PER_OP {
                 request(&meter, RequestKind::Wado, ok).await;
             }
-            perf.record_op(&meter, done(OpKind::CGet, Outcome::Success));
+            perf.record_op(&meter, done_by(OpKind::CGet, &peer(i)));
         }
         let report = perf.report(0, 0, 0);
         let evicted: Vec<bool> = report.ops.iter().map(|op| op.rows_evicted).collect();
@@ -3544,9 +3921,11 @@ mod tests {
         assert_eq!(first.requests, MAX_ROWS_PER_OP as u64);
         assert_eq!(perf.lock().held_rows, MAX_HELD_ROWS);
 
-        // Operations leaving the ring release their rows.
-        for _ in 0..MAX_OPS {
-            perf.record_op(&OpMeter::start(), done(OpKind::CEcho, Outcome::Success));
+        // Operations leaving the rings release their rows.
+        for i in (0..ops_per_budget + 2).step_by(MAX_CLIENT_OPS) {
+            for _ in 0..MAX_CLIENT_OPS {
+                perf.record_op(&OpMeter::start(), done_by(OpKind::CEcho, &peer(i)));
+            }
         }
         assert_eq!(perf.lock().held_rows, 0);
 

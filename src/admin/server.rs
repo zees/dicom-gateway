@@ -802,7 +802,7 @@ pub(super) fn sop_class_name(uid: &str) -> String {
 
 // ── Performance ───────────────────────────────────────────────────────────────
 
-#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 struct PerfCursors {
     #[serde(default)]
     since_op_seq: u64,
@@ -810,6 +810,10 @@ struct PerfCursors {
     since_assoc_seq: u64,
     #[serde(default)]
     generation: u64,
+    /// Client ids to summarise the operations of, separated by `\` — the one
+    /// character neither an AE title nor an address or host name contains.
+    #[serde(default)]
+    clients: String,
 }
 
 /// Timings for the Performance tab: records newer than the cursors, plus the
@@ -821,10 +825,13 @@ async fn api_perf(
     State(state): State<AdminState>,
     Query(cursors): Query<PerfCursors>,
 ) -> Json<PerfReportDto> {
-    Json(state.gateway.perf.report(
+    let clients: Vec<String> =
+        cursors.clients.split('\\').filter(|id| !id.is_empty()).map(str::to_string).collect();
+    Json(state.gateway.perf.report_for(
         cursors.since_op_seq,
         cursors.since_assoc_seq,
         cursors.generation,
+        &clients,
     ))
 }
 
@@ -1035,5 +1042,28 @@ mod tests {
         assert_eq!(status, 204);
         let (status, _) = request(addr, "GET", "/api/perf/ops/1/requests?generation=0", None, "").await;
         assert_eq!(status, 404, "gone after a reset");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_operation_summary_follows_the_clients_named() {
+        let gateway = gateway();
+        for peer in ["A", "B", "B"] {
+            gateway.perf.record_op(&OpMeter::start(), OpDone {
+                kind: OpKind::CFind, outcome: Outcome::Success, status: Some(0), via: "archive", peer: peer.into(), assoc_id: None,
+            });
+        }
+        let addr = serve(gateway, Vec::new()).await;
+        let ok_count = |body: &str| -> serde_json::Value {
+            let report: serde_json::Value = serde_json::from_str(body).unwrap();
+            report["op_summary"][0]["total"]["ok"].clone()
+        };
+
+        let (status, body) = request(addr, "GET", "/api/perf", None, "").await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(ok_count(&body), 3);
+        let (_, body) = request(addr, "GET", "/api/perf?clients=ae%3AB", None, "").await;
+        assert_eq!(ok_count(&body), 2);
+        let (_, body) = request(addr, "GET", "/api/perf?clients=ae%3AA%5Cae%3AB", None, "").await;
+        assert_eq!(ok_count(&body), 3, "ids separated by a backslash");
     }
 }

@@ -151,6 +151,34 @@
     <p class="perf-note" id="perf-since">loading…</p>
     <p class="perf-note" id="perf-cache" hidden></p>
 
+    <h3 class="perf-heading">
+      Clients <span class="count" id="perf-client-count">0</span>
+      <span class="controls">
+        <button type="button" id="perf-clients-clear" hidden>clear selection</button>
+      </span>
+    </h3>
+    <div class="table-scroll">
+    <table class="grid perf-table perf-clients" id="perf-clients">
+      <thead>
+        <tr>
+          <th class="col-pick" title="Narrow the operation summary, the chart and the tables to the selected clients"></th>
+          <th>Client</th>
+          <th title="A DIMSE requester by its calling AE title, an HTTP requester by its IP address, or a SEND-RS destination">Type</th>
+          <th>Protocols</th>
+          <th title="For an AE title: the addresses its associations came from">Seen at</th>
+          <th class="num" title="Operations in the summaries' window, all kinds">Ops</th>
+          <th class="num" title="Failed or aborted">Failed</th>
+          <th class="num" title="Over all its operation kinds">p50</th>
+          <th class="num" title="Over all its operation kinds">p95</th>
+          <th class="num">Last seen</th>
+          <th class="num" title="Recent operations held for the chart and the tables">Held</th>
+        </tr>
+      </thead>
+      <tbody><tr class="empty"><td colspan="11">no clients seen yet</td></tr></tbody>
+    </table>
+    </div>
+    <p class="perf-note" id="perf-client-note"></p>
+
     <h3 class="perf-heading">Operations</h3>
     <div class="table-scroll">
     <table class="grid perf-table" id="perf-summary">
@@ -204,6 +232,8 @@
       <tbody><tr class="empty"><td colspan="12">no associations measured yet</td></tr></tbody>
     </table>
     </div>
+    <p class="perf-note" id="perf-assoc-note" hidden>These cover every client; the recent
+      associations below are those of the selected clients.</p>
 
     <div id="perf-requests" hidden>
     <h3 class="perf-heading">Backend requests</h3>
@@ -235,11 +265,24 @@
       an association slot and its handshake.</p>
     </div>
 
-    <h3 class="perf-heading">Latency over time</h3>
+    <h3 class="perf-heading">
+      Latency over time
+      <span class="controls">
+        <label for="perf-chart-mode">show</label>
+        <select id="perf-chart-mode">
+          <option value="combined" selected>one chart</option>
+          <option value="clients">one chart per client</option>
+        </select>
+      </span>
+    </h3>
     <div class="perf-legend" id="perf-legend"></div>
     <div class="perf-chart" id="perf-chart">
       <svg id="perf-svg" role="img" aria-label="Total latency of recent operations over time, logarithmic scale"></svg>
-      <div class="perf-tooltip" id="perf-tooltip" hidden></div>
+      <div class="perf-tooltip" hidden></div>
+    </div>
+    <div class="perf-chart" id="perf-multiples" hidden>
+      <div class="perf-multiples" id="perf-multiples-grid"></div>
+      <div class="perf-tooltip" hidden></div>
     </div>
 
     <h3 class="perf-heading">Recent operations <span class="count" id="perf-op-count">0</span></h3>

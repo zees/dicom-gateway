@@ -1263,12 +1263,29 @@ async function deleteSubscription(id) {
 // nothing, and a page left on another tab costs the gateway nothing extra.
 
 const PERF_POLL_MS = 2000;
-const MAX_PERF_OPS = 1000;
 const MAX_PERF_ASSOCS = 500;
 // Rows drawn into the tables; the chart plots everything held.
 const PERF_OP_ROWS = 200;
 const PERF_ASSOC_ROWS = 100;
 const SVG_NS = 'http://www.w3.org/2000/svg';
+
+// Clients on one chart get a colour of their own from these many slots: the
+// categorical colours that stay apart pairwise in a scatter plot, also under
+// colour-vision deficiency. Further selected clients share a neutral one.
+const CLIENT_SLOTS = 3;
+// A plot with more dots than half its width in pixels turns into a band per
+// interval, with only the slow and the failed operations as dots.
+const DENSE_DOTS_PER_PX = 0.5;
+// Width of one interval of the band, and the operations it needs for one.
+const BAND_PX = 14;
+const BAND_MIN_OPS = 5;
+const PANEL_MIN_WIDTH = 320;
+
+const CLIENT_ROLES = {
+  ae: ['AE title', 'A DIMSE requester, by its calling AE title'],
+  ip: ['address', 'An HTTP requester, by its IP address'],
+  destination: ['SEND-RS', 'A SEND-RS destination the gateway sent to'],
+};
 
 // Fixed order: a protocol keeps its colour whatever the filter shows.
 const PROTOCOLS = [
@@ -1312,8 +1329,65 @@ function saveHiddenKinds() {
   }
 }
 
+// Clients the viewer has selected, in the order selected, with the colour
+// slot each was given — kept with the client, so selecting or dropping
+// another never repaints it.
+const PERF_CLIENTS_KEY = 'dicom-gateway.perf-clients';
+const PERF_CHART_MODE_KEY = 'dicom-gateway.perf-chart-mode';
+
+function loadClientSelection() {
+  const selection = { selected: [], slots: new Map() };
+  try {
+    const stored = JSON.parse(localStorage.getItem(PERF_CLIENTS_KEY) || '{}');
+    if (!Array.isArray(stored.selected)) return selection;
+    selection.selected = stored.selected.filter((id) => typeof id === 'string');
+    for (const id of selection.selected) {
+      const slot = stored.slots ? stored.slots[id] : undefined;
+      if (Number.isInteger(slot) && slot >= 0 && slot < CLIENT_SLOTS
+        && ![...selection.slots.values()].includes(slot)) {
+        selection.slots.set(id, slot);
+      }
+    }
+  } catch (_) {
+    // Nothing stored, or storage blocked: nothing selected.
+  }
+  return selection;
+}
+
+function saveClientSelection() {
+  try {
+    localStorage.setItem(PERF_CLIENTS_KEY, JSON.stringify({
+      selected: perf.selected,
+      slots: Object.fromEntries(perf.clientSlots),
+    }));
+  } catch (_) {
+    // Storage blocked: the selection simply does not survive a reload.
+  }
+}
+
+function loadChartMode() {
+  try {
+    return localStorage.getItem(PERF_CHART_MODE_KEY) === 'clients' ? 'clients' : 'combined';
+  } catch (_) {
+    return 'combined';
+  }
+}
+
+const storedClients = loadClientSelection();
+
 const perf = {
   hiddenKinds: loadHiddenKinds(),
+  // Client ids; none selected means every client.
+  selected: storedClients.selected,
+  clientSlots: storedClients.slots,
+  // The latest report's clients, by id.
+  clientById: new Map(),
+  // `combined`: one chart; `clients`: one small chart per client.
+  chartMode: loadChartMode(),
+  // Another fetch was asked for while one was running.
+  again: false,
+  // Per plotted <svg>: its dots, for hover and click.
+  chartPoints: new Map(),
   // Kinds the filter menu was last built from, so it is rebuilt only when a
   // new kind appears and never under the pointer of someone using it.
   menuSignature: null,
@@ -1327,7 +1401,6 @@ const perf = {
   report: null,
   timer: null,
   loading: false,
-  points: [],
   active: null,
   // The operation whose backend requests the detail dialog is fetching.
   detailSeq: null,
@@ -1344,6 +1417,45 @@ function outcomeLabel(outcome) {
 
 function isCompleted(op) {
   return op.outcome === 'success' || op.outcome === 'warning';
+}
+
+function sameDay(a, b) {
+  return a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+}
+
+/** `09-30`: month and day. */
+function fmtDay(unixMs) {
+  const d = new Date(unixMs);
+  return `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+/** `14:05:09.123`, with the day in front when it is not today. */
+function fmtStamp(unixMs) {
+  return sameDay(new Date(unixMs), new Date()) ? fmtTime(unixMs) : `${fmtDay(unixMs)} ${fmtTime(unixMs)}`;
+}
+
+/** A time-axis label: `14:05:09`, or `09-29 14:05` on an axis that spans days. */
+function fmtAxisTime(ms, domain) {
+  return sameDay(new Date(domain.start), new Date(domain.end))
+    ? fmtTime(ms).slice(0, 8)
+    : `${fmtDay(ms)} ${fmtTime(ms).slice(0, 5)}`;
+}
+
+function clientLabel(id) {
+  const client = perf.clientById.get(id);
+  return client ? client.label : id.slice(id.indexOf(':') + 1);
+}
+
+/** The colour class of a client on the one chart. */
+function clientClass(id) {
+  const slot = perf.clientSlots.get(id);
+  return slot === undefined ? 'client-other' : `client-${slot}`;
+}
+
+// Associations peers opened carry their AE title; this is the client an
+// AE title is filed under.
+function assocClient(assoc) {
+  return `ae:${assoc.peer_aet.trim() || '(unknown)'}`;
 }
 
 /** Microseconds, in whichever unit keeps the number short. */
@@ -1488,11 +1600,22 @@ function setPerfPolling(on) {
   perf.timer = setInterval(loadPerf, PERF_POLL_MS);
 }
 
-async function loadPerf() {
-  if (perf.loading || document.hidden) return;
+/**
+ * Fetch what is new. `again`: when a fetch is already running, fetch once
+ * more after it — its answer was asked for before the change that calls.
+ */
+async function loadPerf(again = false) {
+  if (document.hidden) return;
+  if (perf.loading) {
+    perf.again = perf.again || again;
+    return;
+  }
   perf.loading = true;
   try {
-    await fetchPerf();
+    do {
+      perf.again = false;
+      await fetchPerf();
+    } while (perf.again);
   } finally {
     perf.loading = false;
   }
@@ -1504,6 +1627,8 @@ async function fetchPerf() {
     since_assoc_seq: perf.assocSeq,
     generation: perf.report ? perf.report.generation : 0,
   });
+  // The operation summary is merged over these on the gateway.
+  if (perf.selected.length) params.set('clients', perf.selected.join('\\'));
 
   let report;
   try {
@@ -1531,14 +1656,33 @@ async function fetchPerf() {
   }
 
   for (const op of report.ops) perf.ops.push(op);
-  if (perf.ops.length > MAX_PERF_OPS) perf.ops.splice(0, perf.ops.length - MAX_PERF_OPS);
+  keepHeldOps(report);
   for (const assoc of report.assocs) perf.assocs.push(assoc);
   if (perf.assocs.length > MAX_PERF_ASSOCS) perf.assocs.splice(0, perf.assocs.length - MAX_PERF_ASSOCS);
 
   perf.opSeq = report.op_seq;
   perf.assocSeq = report.assoc_seq;
   perf.report = report;
+  perf.clientById = new Map(report.clients.map((c) => [c.id, c]));
   renderPerf();
+}
+
+/**
+ * Hold what the gateway holds: each client's newest operations, and nothing
+ * of a client it has forgotten.
+ */
+function keepHeldOps(report) {
+  const held = new Set(report.clients.map((c) => c.id));
+  const kept = [];
+  const counts = new Map();
+  for (let i = perf.ops.length - 1; i >= 0; i -= 1) {
+    const op = perf.ops[i];
+    const n = counts.get(op.client) || 0;
+    if (!held.has(op.client) || n >= report.ops_per_client) continue;
+    counts.set(op.client, n + 1);
+    kept.push(op);
+  }
+  perf.ops = kept.reverse();
 }
 
 function renderPerf() {
@@ -1549,23 +1693,179 @@ function renderPerf() {
   const protocol = document.getElementById('perf-protocol').value;
   const shown = (id) => protocol === 'all' || id === protocol;
   const kindShown = (item) => shown(item.protocol) && !perf.hiddenKinds.has(item.kind);
+  const selected = new Set(perf.selected);
+  const clientShown = (op) => !selected.size || selected.has(op.client);
 
   document.getElementById('perf-since').textContent = windowKey === 'recent'
     ? `Summaries cover the last ${Math.round(report.window_secs / 60)} minutes.`
     : `Summaries cover everything since ${new Date(report.since_unix_ms).toLocaleString()}.`;
 
   renderOpFilterMenu(report.kinds);
+  renderClients(report, windowKey, shown);
+  // Merged over the selected clients by the gateway.
   renderPerfSummary(report.op_summary.filter(kindShown), windowKey);
   // Associations are not filtered by operation: hiding C-ECHO does not make
   // the associations that carried one any shorter.
   renderAssocSummary(report.assoc_summary[windowKey], report.out_assoc_summary[windowKey], shown('dimse'));
+  document.getElementById('perf-assoc-note').hidden = !selected.size;
   renderRequestSummary(report.request_summary || [], windowKey);
   renderRetrieveCache(report.retrieve_cache);
 
-  const ops = perf.ops.filter(kindShown);
-  renderPerfChart(ops);
+  const ops = perf.ops.filter((op) => kindShown(op) && clientShown(op));
+  renderPerfCharts(ops);
   renderPerfOps(ops);
-  renderPerfAssocs(shown('dimse') ? perf.assocs : null);
+  // With clients selected, only the associations they opened.
+  const assocs = selected.size
+    ? perf.assocs.filter((a) => a.direction === 'in' && selected.has(assocClient(a)))
+    : perf.assocs;
+  renderPerfAssocs(shown('dimse') ? assocs : null);
+}
+
+// ── Performance: clients ────────────────────────────────────────────────────
+//
+// Who sent the operations: a DIMSE requester by its calling AE title, an HTTP
+// requester by its IP address, a SEND-RS transaction by its destination. The
+// gateway keeps each client's recent operations apart, so a busy one cannot
+// push a quiet one's out. Selecting clients narrows the operation summary,
+// the chart and the tables to them.
+
+const CLIENT_ROLE_ORDER = ['ae', 'ip', 'destination'];
+
+function compareClients(a, b) {
+  return CLIENT_ROLE_ORDER.indexOf(a.role) - CLIENT_ROLE_ORDER.indexOf(b.role)
+    || a.label.localeCompare(b.label, undefined, { numeric: true });
+}
+
+function opCount(stats) {
+  return stats.ok + stats.warnings + stats.failed + stats.aborted;
+}
+
+function renderClients(report, windowKey, shown) {
+  const table = document.getElementById('perf-clients');
+  const selected = new Set(perf.selected);
+  document.getElementById('perf-client-count').textContent = report.clients.length;
+  document.getElementById('perf-clients-clear').hidden = !selected.size;
+
+  const notes = [];
+  if (selected.size) {
+    const missing = perf.selected.filter((id) => !perf.clientById.has(id)).length;
+    notes.push(`${selected.size} selected: the operation summary, the chart and the tables below cover only `
+      + `${selected.size === 1 ? 'this client' : 'these clients'}.`);
+    if (missing) notes.push(`${missing} of them sent nothing since the measurements started.`);
+  } else {
+    notes.push('None selected: everything below covers every client. Tick clients to narrow it down.');
+  }
+  notes.push(`Each client keeps its last ${report.ops_per_client} operations.`);
+  if (report.clients_dropped) {
+    notes.push(`${report.clients_dropped} idle ${report.clients_dropped === 1 ? 'client was' : 'clients were'} `
+      + 'forgotten to make room for new ones.');
+  }
+  document.getElementById('perf-client-note').textContent = notes.join(' ');
+
+  const clients = report.clients
+    .filter((c) => selected.has(c.id) || c.protocols.some(shown))
+    .sort(compareClients);
+  if (!clients.length) {
+    emptyRow(table, 11, report.clients.length ? 'no clients used this protocol' : 'no clients seen yet');
+    return;
+  }
+
+  // The swatch matches the chart only while it colours by client.
+  const swatches = perf.chartMode === 'combined' && selected.size > 1;
+  const body = table.tBodies[0];
+  clear(body);
+  for (const c of clients) {
+    const st = c[windowKey];
+    const count = opCount(st);
+    const tr = el('tr', selected.has(c.id) ? 'selected' : null);
+    tr.dataset.client = c.id;
+
+    const pick = el('td', 'col-pick');
+    const box = el('input');
+    box.type = 'checkbox';
+    box.checked = selected.has(c.id);
+    box.dataset.client = c.id;
+    box.title = `Show only the selected clients' operations`;
+    pick.appendChild(box);
+    if (swatches && box.checked) pick.appendChild(el('span', `legend-dot ${clientClass(c.id)}`));
+
+    const [role, roleTitle] = CLIENT_ROLES[c.role] || [c.role, ''];
+    const roleCell = el('td', null, role);
+    roleCell.title = roleTitle;
+    const addrs = el('td', null, c.addrs.length ? c.addrs.join(', ') : '—');
+    if (c.addrs.length) addrs.title = 'Addresses its associations came from, most recent last';
+    const failed = st.failed + st.aborted;
+
+    tr.append(
+      pick,
+      el('td', null, c.label),
+      roleCell,
+      el('td', null, c.protocols.map(protocolLabel).join(', ')),
+      addrs,
+      numCell(count || '—'),
+      el('td', failed ? 'num outcome failure' : 'num', failed || '—'),
+      numCell(fmtUs(st.p50_us)),
+      numCell(fmtUs(st.p95_us)),
+      numCell(`${fmtDuration((report.now_unix_ms - c.last_unix_ms) / 1000)} ago`),
+      numCell(c.held),
+    );
+    body.appendChild(tr);
+  }
+}
+
+function setClientSelected(id, on) {
+  const i = perf.selected.indexOf(id);
+  if (on && i < 0) {
+    perf.selected.push(id);
+  } else if (!on && i >= 0) {
+    perf.selected.splice(i, 1);
+    perf.clientSlots.delete(id);
+  }
+  assignClientSlots();
+  clientSelectionChanged();
+}
+
+/** Only this client, on the one chart: from a small chart's title. */
+function selectOnlyClient(id) {
+  perf.selected = [id];
+  perf.clientSlots = new Map();
+  assignClientSlots();
+  setChartMode('combined');
+  clientSelectionChanged();
+}
+
+function clearClientSelection() {
+  perf.selected = [];
+  perf.clientSlots = new Map();
+  clientSelectionChanged();
+}
+
+/** Free colour slots go to the earliest selected clients without one. */
+function assignClientSlots() {
+  for (const id of perf.selected) {
+    if (perf.clientSlots.has(id)) continue;
+    const used = new Set(perf.clientSlots.values());
+    const free = [...Array(CLIENT_SLOTS).keys()].find((slot) => !used.has(slot));
+    if (free === undefined) break;
+    perf.clientSlots.set(id, free);
+  }
+}
+
+function clientSelectionChanged() {
+  saveClientSelection();
+  renderPerf();
+  // The operation summary is merged on the gateway: ask for it again.
+  loadPerf(true);
+}
+
+function setChartMode(mode) {
+  perf.chartMode = mode;
+  document.getElementById('perf-chart-mode').value = mode;
+  try {
+    localStorage.setItem(PERF_CHART_MODE_KEY, mode);
+  } catch (_) {
+    // Storage blocked: the mode simply does not survive a reload.
+  }
 }
 
 function recordTitle(kind) {
@@ -1698,6 +1998,7 @@ function renderPerfSummary(rows, windowKey) {
 
   if (!live.length) {
     let text = windowKey === 'recent' ? 'no operations in the last 5 minutes' : 'no operations measured yet';
+    if (perf.selected.length) text += ' from the selected clients';
     if (perf.hiddenKinds.size) text += ' among the operations shown';
     emptyRow(table, 17, text);
     return;
@@ -1852,7 +2153,7 @@ function renderPerfOps(ops) {
   const table = document.getElementById('perf-ops');
   document.getElementById('perf-op-count').textContent = ops.length;
   if (!ops.length) {
-    emptyRow(table, 12, 'no operations measured yet');
+    emptyRow(table, 12, perf.selected.length ? 'no operations from the selected clients' : 'no operations measured yet');
     return;
   }
 
@@ -1868,7 +2169,7 @@ function renderPerfOps(ops) {
     peer.title = op.peer;
 
     tr.append(
-      el('td', 'col-time', fmtTime(op.unix_ms)),
+      el('td', 'col-time', fmtStamp(op.unix_ms)),
       el('td', null, op.label),
       peer,
       numCell(fmtUs(op.total_us)),
@@ -1904,7 +2205,7 @@ function renderPerfAssocs(assocs) {
     const a = assocs[i];
     const tr = el('tr');
     tr.append(
-      el('td', 'col-time', fmtTime(a.unix_ms)),
+      el('td', 'col-time', fmtStamp(a.unix_ms)),
       directionCell(a.direction, a.purpose),
       el('td', null, orDash(a.peer_aet)),
       el('td', null, a.peer_addr),
@@ -1923,8 +2224,14 @@ function renderPerfAssocs(assocs) {
 //
 // One dot per operation: when it finished on x, its total latency on a log
 // scale on y — a C-ECHO and a study retrieve differ by five orders of
-// magnitude. Colour is the frontend protocol; an operation that did not
-// complete is drawn hollow, so the distinction never rests on colour alone.
+// magnitude. Colour is the frontend protocol, or the client when two or more
+// are selected; an operation that did not complete is drawn hollow, so the
+// distinction never rests on colour alone.
+//
+// Where dots would pile up, each interval shows a band instead — median line,
+// p50–p95 shading — and only the operations slower than their interval's p95
+// and the failed ones stay dots. Either as one chart, or one small chart per
+// client on shared axes.
 
 function svgEl(tag, attrs, className) {
   const node = document.createElementNS(SVG_NS, tag);
@@ -1939,56 +2246,92 @@ function legendItem(dotClass, text) {
   return item;
 }
 
-function renderPerfLegend(ops) {
-  const legend = document.getElementById('perf-legend');
-  clear(legend);
-  const present = PROTOCOLS.filter((p) => ops.some((op) => op.protocol === p.id));
-  // A single protocol is named by the filter; a key earns its place at two.
-  if (present.length > 1) {
-    for (const p of present) legend.appendChild(legendItem(`legend-dot ${p.id}`, p.label));
-  }
-  if (ops.some((op) => !isCompleted(op))) {
-    legend.appendChild(legendItem('legend-dot hollow', 'failed or aborted'));
-  }
+function opEnd(op) {
+  return op.unix_ms + op.total_us / 1000;
 }
 
-function renderPerfChart(ops) {
-  const container = document.getElementById('perf-chart');
-  const svg = document.getElementById('perf-svg');
-  hidePerfTooltip();
-  perf.points = [];
-  renderPerfLegend(ops);
+/** Time and latency ranges covering `ops`, shared by every plot drawn from them. */
+function chartDomain(ops) {
+  const now = perf.report.now_unix_ms;
+  let start = now - 60000; // at least a minute, so a single burst is not stretched edge to edge
+  let end = now;
+  let min = Infinity;
+  let max = 1;
+  for (const op of ops) {
+    const e = opEnd(op);
+    start = Math.min(start, e);
+    end = Math.max(end, e);
+    min = Math.min(min, Math.max(op.total_us, 1));
+    max = Math.max(max, op.total_us);
+  }
+  const lo = Math.floor(Math.log10(Number.isFinite(min) ? min : 1));
+  const hi = Math.max(lo + 1, Math.ceil(Math.log10(max)));
+  return { start, end, lo, hi };
+}
 
-  const width = container.clientWidth;
-  // A hidden tab measures as zero; the tab redraws on its next poll.
-  if (!width || !perf.report) return;
+/** The nearest rank `q` of sorted `values`. */
+function rank(values, q) {
+  return values[Math.min(values.length - 1, Math.max(0, Math.ceil(q * values.length) - 1))];
+}
 
-  const height = 260;
-  const m = { top: 12, right: 16, bottom: 28, left: 64 };
+/**
+ * Median and p95 of the completed operations per interval, and which
+ * operations stay dots: the failed ones, those slower than their interval's
+ * p95, and all of an interval too thin for a band.
+ */
+function latencyBands(ops, domain, plotW) {
+  const count = Math.max(8, Math.round(plotW / BAND_PX));
+  const span = domain.end - domain.start;
+  const bucketOf = (op) => Math.min(count - 1, Math.floor(((opEnd(op) - domain.start) / span) * count));
+  const totals = Array.from({ length: count }, () => []);
+  for (const op of ops) if (isCompleted(op)) totals[bucketOf(op)].push(op.total_us);
+
+  const bands = new Array(count).fill(null);
+  totals.forEach((values, i) => {
+    if (values.length < BAND_MIN_OPS) return;
+    values.sort((a, b) => a - b);
+    bands[i] = { p50: rank(values, 0.5), p95: rank(values, 0.95) };
+  });
+  const dot = ops.map((op) => {
+    const band = bands[bucketOf(op)];
+    return !isCompleted(op) || !band || op.total_us > band.p95;
+  });
+  return { count, bands, dot };
+}
+
+/** Each unbroken run of intervals as a step-shaped band with its median. */
+function drawBands(svg, { count, bands }, domain, x, y) {
+  const edge = (i) => x(domain.start + ((domain.end - domain.start) * i) / count);
+  let run = [];
+  const flush = () => {
+    if (!run.length) return;
+    const top = run.flatMap((i) => [[edge(i), y(bands[i].p95)], [edge(i + 1), y(bands[i].p95)]]);
+    const mid = run.flatMap((i) => [[edge(i), y(bands[i].p50)], [edge(i + 1), y(bands[i].p50)]]);
+    const shape = [...top, ...mid.slice().reverse()].map(([px, py]) => `${px},${py}`).join(' ');
+    svg.appendChild(svgEl('polygon', { points: shape }, 'chart-band'));
+    svg.appendChild(svgEl('polyline', { points: mid.map(([px, py]) => `${px},${py}`).join(' ') }, 'chart-median'));
+    run = [];
+  };
+  for (let i = 0; i < count; i += 1) {
+    if (bands[i]) run.push(i);
+    else flush();
+  }
+  flush();
+}
+
+/**
+ * Axes and dots of `ops` into `svg`, laid out `width` wide on `domain`.
+ * Returns the dots drawn, for hover and click, and whether it drew bands.
+ */
+function drawScatter(svg, ops, domain, { width, height, m, xTicks, colourOf, empty }) {
   svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
   svg.setAttribute('width', width);
   svg.setAttribute('height', height);
   svg.replaceChildren();
 
-  if (!ops.length) {
-    const note = svgEl('text', { x: width / 2, y: height / 2, 'text-anchor': 'middle' }, 'chart-empty');
-    note.textContent = 'no operations to plot';
-    svg.appendChild(note);
-    return;
-  }
-
-  const ends = ops.map((op) => op.unix_ms + op.total_us / 1000);
-  const now = perf.report.now_unix_ms;
-  // At least a minute wide, so a single burst is not stretched edge to edge.
-  const start = Math.min(now - 60000, ...ends);
-  const end = Math.max(now, ...ends);
-
-  const totals = ops.map((op) => Math.max(op.total_us, 1));
-  const lo = Math.floor(Math.log10(Math.min(...totals)));
-  const hi = Math.max(lo + 1, Math.ceil(Math.log10(Math.max(...totals))));
-
   const plotW = Math.max(1, width - m.left - m.right);
   const plotH = height - m.top - m.bottom;
+  const { start, end, lo, hi } = domain;
   const x = (ms) => m.left + ((ms - start) / (end - start)) * plotW;
   const y = (us) => m.top + plotH - ((Math.log10(Math.max(us, 1)) - lo) / (hi - lo)) * plotH;
 
@@ -2000,54 +2343,208 @@ function renderPerfChart(ops) {
     label.textContent = fmtDecade(10 ** decade);
     svg.appendChild(label);
   }
-
-  const TICKS = 4;
-  for (let i = 0; i <= TICKS; i += 1) {
-    const ms = start + ((end - start) * i) / TICKS;
-    const anchor = i === 0 ? 'start' : i === TICKS ? 'end' : 'middle';
+  for (let i = 0; i <= xTicks; i += 1) {
+    const ms = start + ((end - start) * i) / xTicks;
+    const anchor = i === 0 ? 'start' : i === xTicks ? 'end' : 'middle';
     const label = svgEl('text', { x: x(ms), y: height - 8, 'text-anchor': anchor }, 'chart-tick');
-    label.textContent = fmtTime(ms).slice(0, 8);
+    label.textContent = fmtAxisTime(ms, domain);
     svg.appendChild(label);
+  }
+
+  if (!ops.length) {
+    const note = svgEl('text', { x: m.left + plotW / 2, y: m.top + plotH / 2, 'text-anchor': 'middle' }, 'chart-empty');
+    note.textContent = empty;
+    svg.appendChild(note);
+    return { points: [], dense: false };
+  }
+
+  const dense = ops.length > plotW * DENSE_DOTS_PER_PX;
+  let drawn = null;
+  if (dense) {
+    const bands = latencyBands(ops, domain, plotW);
+    drawBands(svg, bands, domain, x, y);
+    drawn = bands.dot;
   }
 
   // Completed operations first, so a failure is never buried under them.
   const order = ops.map((_, i) => i)
+    .filter((i) => !drawn || drawn[i])
     .sort((a, b) => Number(!isCompleted(ops[a])) - Number(!isCompleted(ops[b])));
+  const points = [];
   for (const i of order) {
     const op = ops[i];
-    const cx = x(ends[i]);
+    const end = opEnd(op);
+    const cx = x(end);
     const cy = y(op.total_us);
     const dot = svgEl('circle', { cx, cy, r: 4 },
-      `chart-dot ${op.protocol}${isCompleted(op) ? '' : ' hollow'}`);
+      `chart-dot ${colourOf(op)}${isCompleted(op) ? '' : ' hollow'}`);
     svg.appendChild(dot);
-    perf.points.push({ cx, cy, op, dot, end: ends[i] });
+    points.push({ cx, cy, op, dot, end });
+  }
+  return { points, dense };
+}
+
+/**
+ * The key: protocols, or the selected clients when they are the colours;
+ * hollow for failures; the band when one is drawn.
+ */
+function renderPerfLegend(ops, byClient, dense) {
+  const legend = document.getElementById('perf-legend');
+  clear(legend);
+  if (byClient) {
+    for (const id of perf.selected) {
+      if (perf.clientSlots.has(id)) legend.appendChild(legendItem(`legend-dot ${clientClass(id)}`, clientLabel(id)));
+    }
+    const others = perf.selected.filter((id) => !perf.clientSlots.has(id)).length;
+    if (others) {
+      legend.appendChild(legendItem('legend-dot client-other',
+        `${others} more selected ${others === 1 ? 'client' : 'clients'}`));
+    }
+  } else {
+    const present = PROTOCOLS.filter((p) => ops.some((op) => op.protocol === p.id));
+    // A single protocol is named by the filter; a key earns its place at two.
+    if (present.length > 1) {
+      for (const p of present) legend.appendChild(legendItem(`legend-dot ${p.id}`, p.label));
+    }
+  }
+  if (ops.some((op) => !isCompleted(op))) {
+    legend.appendChild(legendItem('legend-dot hollow', 'failed or aborted'));
+  }
+  if (dense) {
+    legend.appendChild(legendItem('legend-band',
+      'median and p50–p95 per interval; slower operations and failures as dots'));
   }
 }
 
-/** The dot nearest the pointer, if it is within reach of one. */
+function renderPerfCharts(ops) {
+  hidePerfTooltip();
+  perf.chartPoints = new Map();
+  const multiples = perf.chartMode === 'clients';
+  document.getElementById('perf-chart').hidden = multiples;
+  document.getElementById('perf-multiples').hidden = !multiples;
+  if (multiples) renderPerfMultiples(ops);
+  else renderPerfChart(ops);
+}
+
+function renderPerfChart(ops) {
+  const container = document.getElementById('perf-chart');
+  const svg = document.getElementById('perf-svg');
+  const width = container.clientWidth;
+  // A hidden tab measures as zero; the tab redraws on its next poll.
+  if (!width || !perf.report) return;
+
+  // A colour per client once there are two to tell apart.
+  const byClient = perf.selected.length > 1;
+  const { points, dense } = drawScatter(svg, ops, chartDomain(ops), {
+    width,
+    height: 260,
+    m: { top: 12, right: 16, bottom: 28, left: 64 },
+    xTicks: 4,
+    colourOf: byClient ? (op) => clientClass(op.client) : (op) => op.protocol,
+    empty: 'no operations to plot',
+  });
+  perf.chartPoints.set(svg, points);
+  renderPerfLegend(ops, byClient, dense);
+}
+
+/**
+ * One small chart per client, on the same time and latency axes so they
+ * compare at a glance: the selected clients, or every client shown.
+ */
+function renderPerfMultiples(ops) {
+  const grid = document.getElementById('perf-multiples-grid');
+  const width = grid.clientWidth;
+  if (!width || !perf.report) return;
+
+  const byClient = new Map();
+  for (const op of ops) {
+    if (!byClient.has(op.client)) byClient.set(op.client, []);
+    byClient.get(op.client).push(op);
+  }
+  const protocol = document.getElementById('perf-protocol').value;
+  const recent = (id) => {
+    const client = perf.clientById.get(id);
+    return client ? opCount(client.recent) : 0;
+  };
+  const ids = perf.selected.length
+    ? perf.selected.filter((id) => perf.clientById.has(id))
+    : perf.report.clients
+      .filter((c) => protocol === 'all' || c.protocols.includes(protocol))
+      .sort((a, b) => recent(b.id) - recent(a.id) || b.last_unix_ms - a.last_unix_ms)
+      .map((c) => c.id);
+
+  clear(grid);
+  if (!ids.length) {
+    grid.appendChild(el('p', 'perf-note', 'no clients to plot'));
+    renderPerfLegend(ops, false, false);
+    return;
+  }
+
+  const gap = 12;
+  const columns = Math.max(1, Math.floor((width + gap) / (PANEL_MIN_WIDTH + gap)));
+  grid.style.gridTemplateColumns = `repeat(${columns}, minmax(0, 1fr))`;
+  // Less the panel's 1 px border on either side.
+  const panelWidth = Math.floor((width - gap * (columns - 1)) / columns) - 2;
+  const domain = chartDomain(ops);
+  let dense = false;
+  for (const id of ids) {
+    const client = perf.clientById.get(id);
+    const own = byClient.get(id) || [];
+    const panel = el('div', 'perf-panel');
+    const title = el('button', 'perf-panel-title');
+    title.type = 'button';
+    title.dataset.client = id;
+    title.title = 'Show only this client, on one chart';
+    title.appendChild(el('span', 'perf-panel-name', client.label));
+    const role = CLIENT_ROLES[client.role] ? CLIENT_ROLES[client.role][0] : client.role;
+    title.appendChild(el('span', 'perf-panel-meta',
+      `${role} · ${own.length} ${own.length === 1 ? 'operation' : 'operations'}`));
+    const svg = svgEl('svg', { role: 'img', 'aria-label': `Total latency of ${client.label}'s operations over time` });
+    panel.append(title, svg);
+    grid.appendChild(panel);
+
+    const drawnPanel = drawScatter(svg, own, domain, {
+      width: panelWidth,
+      height: 150,
+      m: { top: 8, right: 10, bottom: 24, left: 56 },
+      xTicks: 2,
+      colourOf: (op) => op.protocol,
+      empty: 'no operations shown',
+    });
+    perf.chartPoints.set(svg, drawnPanel.points);
+    dense = dense || drawnPanel.dense;
+  }
+  renderPerfLegend(ops, false, dense);
+}
+
+/** The plot under the pointer and its dot nearest to it, if within reach. */
 function nearestPoint(ev) {
-  const rect = document.getElementById('perf-svg').getBoundingClientRect();
+  const svg = ev.target.closest ? ev.target.closest('svg') : null;
+  const points = svg ? perf.chartPoints.get(svg) : null;
+  if (!points) return null;
+  const rect = svg.getBoundingClientRect();
   const px = ev.clientX - rect.left;
   const py = ev.clientY - rect.top;
   // Near is enough: nobody reliably lands on an 8 px dot.
   let best = null;
   let bestDistance = 24 * 24;
-  for (const point of perf.points) {
+  for (const point of points) {
     const d = (point.cx - px) ** 2 + (point.cy - py) ** 2;
     if (d <= bestDistance) {
       best = point;
       bestDistance = d;
     }
   }
-  return best;
+  return best && { ...best, svg };
 }
 
 function perfHover(ev) {
+  const box = ev.currentTarget;
   const point = nearestPoint(ev);
-  if (perf.active && perf.active !== point) perf.active.dot.classList.remove('active');
+  if (perf.active && (!point || perf.active.dot !== point.dot)) perf.active.dot.classList.remove('active');
   perf.active = point;
 
-  const tip = document.getElementById('perf-tooltip');
+  const tip = box.querySelector('.perf-tooltip');
   if (!point) {
     tip.hidden = true;
     return;
@@ -2063,24 +2560,27 @@ function perfHover(ev) {
   } else if (op.sop_classes.length > 1) {
     tip.appendChild(el('div', 'muted', `${op.sop_classes.length} SOP classes`));
   }
-  tip.appendChild(el('div', 'muted', `${orDash(op.peer)} · ${fmtTime(point.end)}`));
+  tip.appendChild(el('div', 'muted', `${orDash(op.peer)} · ${fmtStamp(point.end)}`));
   if (op.outcome !== 'success') {
     tip.appendChild(el('div', `outcome ${op.outcome}`, outcomeLabel(op.outcome)));
   }
   tip.hidden = false;
 
-  const box = document.getElementById('perf-chart');
-  const right = point.cx + 14;
-  const left = right + tip.offsetWidth > box.clientWidth ? point.cx - 14 - tip.offsetWidth : right;
+  // The dot's place in the box the tooltip is positioned in.
+  const boxRect = box.getBoundingClientRect();
+  const svgRect = point.svg.getBoundingClientRect();
+  const cx = point.cx + svgRect.left - boxRect.left;
+  const cy = point.cy + svgRect.top - boxRect.top;
+  const right = cx + 14;
+  const left = right + tip.offsetWidth > box.clientWidth ? cx - 14 - tip.offsetWidth : right;
   tip.style.left = `${Math.max(0, left)}px`;
-  tip.style.top = `${Math.max(0, point.cy - tip.offsetHeight / 2)}px`;
+  tip.style.top = `${Math.max(0, cy - tip.offsetHeight / 2)}px`;
 }
 
 function hidePerfTooltip() {
   if (perf.active) perf.active.dot.classList.remove('active');
   perf.active = null;
-  const tip = document.getElementById('perf-tooltip');
-  if (tip) tip.hidden = true;
+  for (const tip of document.querySelectorAll('.perf-tooltip')) tip.hidden = true;
 }
 
 function showPerfDetail(seq) {
@@ -2095,6 +2595,7 @@ function showPerfDetail(seq) {
     ['Protocol', protocolLabel(op.protocol)],
     ['Backend', op.via],
     [op.kind === 'send_rs' ? 'Destination' : 'Peer', orDash(op.peer)],
+    ['Client', clientLabel(op.client)],
     ['Association', op.assoc_id === null ? '—' : op.assoc_id],
     ['Outcome', status ? `${outcomeLabel(op.outcome)} (status ${status})` : outcomeLabel(op.outcome)],
   ];
@@ -2804,13 +3305,39 @@ function init() {
     if (opFilter.open && !opFilter.contains(ev.target)) opFilter.open = false;
   });
 
-  const chart = document.getElementById('perf-chart');
-  chart.addEventListener('pointermove', perfHover);
-  chart.addEventListener('pointerleave', hidePerfTooltip);
-  chart.addEventListener('click', (ev) => {
-    const point = nearestPoint(ev);
-    if (point) showPerfDetail(point.op.seq);
+  for (const id of ['perf-chart', 'perf-multiples']) {
+    const chart = document.getElementById(id);
+    chart.addEventListener('pointermove', perfHover);
+    chart.addEventListener('pointerleave', hidePerfTooltip);
+    chart.addEventListener('click', (ev) => {
+      const title = ev.target.closest('button[data-client]');
+      if (title) {
+        selectOnlyClient(title.dataset.client);
+        return;
+      }
+      const point = nearestPoint(ev);
+      if (point) showPerfDetail(point.op.seq);
+    });
+  }
+  const chartMode = document.getElementById('perf-chart-mode');
+  chartMode.value = perf.chartMode;
+  chartMode.addEventListener('change', () => {
+    setChartMode(chartMode.value);
+    renderPerf();
   });
+
+  const clientTable = document.getElementById('perf-clients');
+  clientTable.addEventListener('change', (ev) => {
+    const box = ev.target.closest('input[data-client]');
+    if (box) setClientSelected(box.dataset.client, box.checked);
+  });
+  // The whole row toggles, not only its box.
+  clientTable.addEventListener('click', (ev) => {
+    if (ev.target.closest('input')) return;
+    const row = ev.target.closest('tr[data-client]');
+    if (row) setClientSelected(row.dataset.client, !perf.selected.includes(row.dataset.client));
+  });
+  document.getElementById('perf-clients-clear').addEventListener('click', clearClientSelection);
   document.getElementById('assoc-table').addEventListener('click', (ev) => {
     const row = ev.target.closest('tr[data-id]');
     if (row) showAssocDetail(row.dataset.id);
