@@ -10,11 +10,14 @@
  * but WITHOUT ANY WARRANTY. See the GNU Affero General Public License
  * for more details (https://www.gnu.org/licenses/).
  */
-//! Self-signed certificates for an instance's listeners.
+//! Certificates for an instance's listeners: self-signed, or — for the
+//! frontend — issued by the instance's gateway CA (plan 31).
 //!
 //! Lives in the tray rather than the browser UI because it has to work while
 //! the instance is stopped: the admin listener's own certificate must exist
-//! before there is any browser UI to generate it from.
+//! before there is any browser UI to generate it from. The gateway CA is a
+//! file beside the configuration, so issuing from it needs no running
+//! instance either.
 
 use std::{
     net::IpAddr,
@@ -22,8 +25,8 @@ use std::{
 };
 
 use dicom_gateway::{
-    config_edit::{draft::ConfigDraft, extract_host_from_bind_addr, merge_csv_values},
-    pki::{self, CertDetails},
+    config_edit::{draft::ConfigDraft, extract_host_from_bind_addr, merge_csv_values, onboard},
+    pki::{self, CertDetails, GatewayCa, PkiPaths},
 };
 use eframe::egui;
 
@@ -63,6 +66,12 @@ pub struct CertDialog {
     use_dicomweb: bool,
     dimse_active: bool,
     dicomweb_active: bool,
+    /// Frontend only: sign with the gateway CA rather than self-sign. Clients
+    /// onboarded on the Clients page then trust `ca.pem` alone, and renewing
+    /// this certificate needs no new client material.
+    from_ca: bool,
+    /// Where the gateway CA lives, whether or not it exists yet.
+    pki: PkiPaths,
     /// Set once Generate found files already there, until the operator
     /// confirms replacing them.
     confirm_replace: bool,
@@ -77,6 +86,7 @@ pub enum Outcome {
 /// Open the dialog for one instance, prefilled from its configuration.
 pub fn open(instance: &str, config: &Path, target: CertTarget) -> Result<CertDialog, String> {
     let draft = ConfigDraft::read(config).map_err(|e| format!("{e:#}"))?;
+    let pki = PkiPaths::of(config, &dicom_gateway::config::parse_file(config).map_err(|e| format!("{e:#}"))?.pki);
 
     let dimse_active = draft.frontend.mode == 0 || draft.frontend.mode == 2;
     let dicomweb_active = draft.frontend.mode == 1 || draft.frontend.mode == 2;
@@ -136,14 +146,30 @@ pub fn open(instance: &str, config: &Path, target: CertTarget) -> Result<CertDia
         use_dicomweb: dicomweb_active && (draft.frontend.tls_dicomweb_enabled || !any_on),
         dimse_active,
         dicomweb_active,
+        // Once there is a gateway CA, issuing from it is the better default:
+        // onboarded clients already trust it.
+        from_ca: target == CertTarget::Frontend && pki.ca_cert.exists(),
+        pki,
         confirm_replace: false,
     })
 }
 
-/// The file names the pair is written to, beside the configuration.
-fn file_names(dialog: &CertDialog) -> (String, String) {
+/// The file names the pair is written to: beside the configuration when
+/// self-signed, in the instance's PKI folder when the gateway CA issues it —
+/// the same files the Clients page's "Issue server certificate" writes.
+/// Each as (path, what the configuration records).
+fn file_names(dialog: &CertDialog) -> ((PathBuf, String), (PathBuf, String)) {
+    if dialog.from_ca && dialog.target == CertTarget::Frontend {
+        let cert = dialog.pki.dir.join("server.pem");
+        let key = dialog.pki.dir.join("server.key");
+        let cert_rel = onboard::relative(&dialog.config, &cert);
+        let key_rel = onboard::relative(&dialog.config, &key);
+        return ((cert, cert_rel), (key, key_rel));
+    }
+    let dir = config_dir(&dialog.config);
     let stem = format!("{}-{}-selfsigned", dialog.instance, dialog.target.slug());
-    (format!("{stem}-cert.pem"), format!("{stem}-key.pem"))
+    let (cert, key) = (format!("{stem}-cert.pem"), format!("{stem}-key.pem"));
+    ((dir.join(&cert), cert), (dir.join(&key), key))
 }
 
 fn config_dir(config: &Path) -> PathBuf {
@@ -195,14 +221,29 @@ pub fn show(ctx: &egui::Context, dialog: &mut CertDialog) -> Option<Outcome> {
             ui.label("Use it for");
             ui.add_enabled(dialog.dimse_active, egui::Checkbox::new(&mut dialog.use_dimse, "DIMSE listener (DICOM-TLS)"));
             ui.add_enabled(dialog.dicomweb_active, egui::Checkbox::new(&mut dialog.use_dicomweb, "DICOMweb listener (HTTPS)"));
+            ui.add_space(6.0);
+            if ui
+                .checkbox(&mut dialog.from_ca, "Issue from the gateway CA")
+                .changed()
+            {
+                dialog.confirm_replace = false;
+            }
+            let hint = if dialog.pki.ca_cert.exists() {
+                "Clients onboarded in the admin UI trust ca.pem and need nothing new for this certificate."
+            } else {
+                "Creates the gateway CA first; it then also issues client certificates in the admin UI."
+            };
+            ui.label(egui::RichText::new(hint).weak());
         }
 
-        let (cert, key) = file_names(dialog);
+        let ((cert_path, cert), (key_path, key)) = file_names(dialog);
         ui.add_space(6.0);
-        ui.label(
-            egui::RichText::new(format!("Writes {cert} and {key} next to the configuration."))
-                .weak(),
-        );
+        let place = if dialog.from_ca && dialog.target == CertTarget::Frontend {
+            "into the instance's PKI folder"
+        } else {
+            "next to the configuration"
+        };
+        ui.label(egui::RichText::new(format!("Writes {cert} and {key} {place}.")).weak());
 
         ui.add_space(8.0);
         if dialog.confirm_replace {
@@ -214,8 +255,7 @@ pub fn show(ctx: &egui::Context, dialog: &mut CertDialog) -> Option<Outcome> {
         ui.horizontal(|ui| {
             let label = if dialog.confirm_replace { "Replace" } else { "Generate" };
             if ui.button(label).clicked() {
-                let dir = config_dir(&dialog.config);
-                let exists = dir.join(&cert).exists() || dir.join(&key).exists();
+                let exists = cert_path.exists() || key_path.exists();
                 if exists && !dialog.confirm_replace {
                     dialog.confirm_replace = true;
                 } else {
@@ -240,12 +280,18 @@ pub fn show(ctx: &egui::Context, dialog: &mut CertDialog) -> Option<Outcome> {
 /// reads them. If the save is refused, whatever was there before is put back,
 /// so a failed attempt leaves the folder as it found it.
 fn generate(dialog: &CertDialog) -> Result<String, String> {
-    let (cert_pem, key_pem) = pki::self_signed(&dialog.details)?;
+    let from_ca = dialog.from_ca && dialog.target == CertTarget::Frontend;
+    let (cert_pem, key_pem) = if from_ca {
+        let (ca, _) = GatewayCa::ensure(&dialog.pki, &dialog.instance)?;
+        ca.issue_server(&dialog.details)?
+    } else {
+        pki::self_signed(&dialog.details)?
+    };
 
-    let dir = config_dir(&dialog.config);
-    let (cert_name, key_name) = file_names(dialog);
-    let cert_path = dir.join(&cert_name);
-    let key_path = dir.join(&key_name);
+    let ((cert_path, cert_name), (key_path, key_name)) = file_names(dialog);
+    if let Some(dir) = cert_path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    }
     let previous = [
         (cert_path.clone(), std::fs::read(&cert_path).ok()),
         (key_path.clone(), std::fs::read(&key_path).ok()),
@@ -300,7 +346,8 @@ fn generate(dialog: &CertDialog) -> Result<String, String> {
     } else {
         ""
     };
-    Ok(format!("Created {cert_name} and {key_name}.{pickup}"))
+    let issuer = if from_ca { ", issued by the gateway CA" } else { "" };
+    Ok(format!("Created {cert_name} and {key_name}{issuer}.{pickup}"))
 }
 
 /// The key is the one secret here, so on unix it is readable by its owner only.
@@ -369,6 +416,24 @@ dir = "archive"
         assert!(text.contains("gw-frontend-selfsigned-cert.pem"), "{text}");
         let draft = ConfigDraft::read(&config).unwrap();
         assert!(draft.frontend.tls_dicomweb_enabled);
+    }
+
+    #[test]
+    fn a_frontend_certificate_can_be_issued_from_the_gateway_ca() {
+        let (dir, config) = folder_with_config();
+        let mut dialog = open("gw", &config, CertTarget::Frontend).unwrap();
+        assert!(!dialog.from_ca, "no CA yet, so self-signed by default");
+        dialog.from_ca = true;
+
+        let message = generate(&dialog).unwrap();
+        assert!(message.contains("issued by the gateway CA"), "{message}");
+        let ca = GatewayCa::load(&dialog.pki).unwrap().expect("created");
+        let chain = std::fs::read_to_string(dir.path().join("pki/gw/server.pem")).unwrap();
+        assert!(chain.ends_with(ca.cert_pem()), "the chain ends in the CA");
+        assert!(std::fs::read_to_string(&config).unwrap().contains("pki/gw/server.pem"));
+
+        // With a CA present, the next dialog offers it by default.
+        assert!(open("gw", &config, CertTarget::Frontend).unwrap().from_ca);
     }
 
     /// A refused save must not leave half the change behind.

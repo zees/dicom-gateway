@@ -87,7 +87,7 @@ An instance can only ever check its own ports, which is why this check lives in 
 
 ### Certificates from the tray
 
-The tray's per-instance **Certificate** menu creates a self-signed certificate and key. It works while the instance is stopped, which matters for the admin UI: its certificate has to exist before there is a web page to create it from.
+The tray's per-instance **Certificate** menu creates a self-signed certificate and key, or, for the frontend, one issued by the instance's gateway CA. It works while the instance is stopped, which matters for the admin UI: its certificate has to exist before there is a web page to create it from.
 
 | Entry | Writes | Sets |
 |---|---|---|
@@ -97,6 +97,8 @@ The tray's per-instance **Certificate** menu creates a self-signed certificate a
 The dialog is filled in from the configuration: the common name is the instance name, and the listener's bind address is added to `localhost`, `127.0.0.1` and `::1` as a subject alternative name unless it is a wildcard. The certificate is valid for ten years from today. The files go next to the `.toml` and are referenced relative to it. On Linux the key is readable by its owner only.
 
 The configuration is saved through the same code as the browser form, so comments survive, the old file is kept as `.toml.bak`, and a result the gateway would refuse to start with is not written. In that case the certificate files are removed again, or put back if the dialog replaced existing ones. The dialog asks before it overwrites existing files. On Linux a running instance restarts itself to pick the change up; on Windows, restart it from the tray.
+
+**Issue from the gateway CA** (frontend only) signs the certificate with the instance's gateway CA instead, and creates the CA if there is none yet. The pair is written to `pki/<instance>/server.pem` and `server.key`, the same files the Clients page's **Issue server certificate** writes. Clients onboarded on the Clients page trust `ca.pem`, so they need nothing new when this certificate is renewed. The option is ticked by default once the CA exists. See [Onboarding clients](09_clients.md#server-certificate-from-the-gateway-ca).
 
 **Admin UI…** is only offered when `[admin] enabled = true`.
 
@@ -298,5 +300,7 @@ A DIMSE client sees a backend failure as a failed C-FIND, C-GET or C-MOVE (statu
 2. Replace the binary.
 3. Verify configuration compatibility (check the release notes for any TOML key changes).
 4. Start the gateway service.
+
+**Upgrading to the Clients page (plan 31).** `[auth] bind_identity` is on by default. An existing client whose calling AE title differs from the AE title its token was issued for is refused after the upgrade, and so is a client whose certificate CN differs from that AE title. Set `bind_identity = false` under `[auth]` to keep the old behaviour, or issue the client a new bundle.
 
 No database migrations are required — the SQLite schema is created automatically on first start and extended non-destructively on upgrades.

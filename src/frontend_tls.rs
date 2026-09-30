@@ -84,6 +84,7 @@ pub fn for_listener(frontend: &FrontendConfig, listener: FrontendListener) -> Re
                 frontend.tls_protocol_versions(),
                 client_auth,
                 frontend.tls_client_ca.as_deref(),
+                frontend.tls_crl.as_deref(),
             )?;
             Ok(ServerTls::Enabled {
                 config: Arc::new(config),
@@ -97,12 +98,16 @@ pub fn for_listener(frontend: &FrontendConfig, listener: FrontendListener) -> Re
     }
 }
 
+/// `crl_path` names PEM CRLs checked against each client certificate. A CRL
+/// only speaks for its own issuer: a certificate from a CA with no CRL here —
+/// an operator's own CA next to the gateway CA — is not refused for want of one.
 pub fn build_server_tls(
     cert_path: &Path,
     key_path: &Path,
     protocol_versions: &'static [&'static rustls::SupportedProtocolVersion],
     client_auth: FrontendClientAuthMode,
     client_ca_path: Option<&Path>,
+    crl_path: Option<&Path>,
 ) -> Result<rustls::ServerConfig> {
     let cert_pem = std::fs::read(cert_path)
         .with_context(|| format!("Cannot read TLS certificate {}", cert_path.display()))?;
@@ -126,7 +131,13 @@ pub fn build_server_tls(
                 )
             })?;
             let roots = load_client_ca(ca_path)?;
-            let verifier_builder = WebPkiClientVerifier::builder(Arc::new(roots));
+            let mut verifier_builder = WebPkiClientVerifier::builder(Arc::new(roots));
+            if let Some(crl_path) = crl_path {
+                verifier_builder = verifier_builder
+                    .with_crls(load_crls(crl_path)?)
+                    .only_check_end_entity_revocation()
+                    .allow_unknown_revocation_status();
+            }
             let verifier_builder = if mode == FrontendClientAuthMode::Optional {
                 verifier_builder.allow_unauthenticated()
             } else {
@@ -144,6 +155,65 @@ pub fn build_server_tls(
     builder
         .with_single_cert(certs, key)
         .context("Invalid TLS certificate or key")
+}
+
+/// The client certificate of a TLS connection, attached to each of its
+/// requests so the token check can compare the two (plan 31).
+#[derive(Clone, Debug, Default)]
+pub struct PeerCertificate {
+    /// Subject CN of the verified leaf; `None` without a client certificate.
+    pub common_name: Option<String>,
+}
+
+/// Subject CN of the client certificate the handshake verified.
+pub fn peer_common_name(conn: &rustls::ServerConnection) -> Option<String> {
+    conn.peer_certificates()
+        .and_then(|chain| chain.first())
+        .and_then(|leaf| dicom_gateway::pki::common_name(leaf))
+}
+
+/// Wraps the TLS acceptor of an axum-server listener so every request of a
+/// connection carries its [`PeerCertificate`] as an extension.
+#[derive(Clone)]
+pub struct PeerCertificateAcceptor<A> {
+    inner: A,
+}
+
+impl<A> PeerCertificateAcceptor<A> {
+    pub fn new(inner: A) -> Self {
+        Self { inner }
+    }
+}
+
+impl<A, I, S, T> axum_server::accept::Accept<I, S> for PeerCertificateAcceptor<A>
+where
+    A: axum_server::accept::Accept<I, S, Stream = tokio_rustls::server::TlsStream<T>>,
+    A::Future: Send + 'static,
+    A::Service: Send + 'static,
+    T: Send + 'static,
+{
+    type Stream = tokio_rustls::server::TlsStream<T>;
+    type Service = tower_http::add_extension::AddExtension<A::Service, PeerCertificate>;
+    type Future = std::pin::Pin<
+        Box<dyn std::future::Future<Output = std::io::Result<(Self::Stream, Self::Service)>> + Send>,
+    >;
+
+    fn accept(&self, stream: I, service: S) -> Self::Future {
+        let accepting = self.inner.accept(stream, service);
+        Box::pin(async move {
+            let (stream, service) = accepting.await?;
+            let peer = PeerCertificate { common_name: peer_common_name(stream.get_ref().1) };
+            Ok((stream, tower_http::add_extension::AddExtension::new(service, peer)))
+        })
+    }
+}
+
+fn load_crls(path: &Path) -> Result<Vec<rustls::pki_types::CertificateRevocationListDer<'static>>> {
+    let pem = std::fs::read(path)
+        .with_context(|| format!("Cannot read certificate revocation list {}", path.display()))?;
+    rustls_pemfile::crls(&mut BufReader::new(pem.as_slice()))
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .with_context(|| format!("Invalid CRL PEM in {}", path.display()))
 }
 
 fn load_client_ca(path: &Path) -> Result<RootCertStore> {
@@ -256,6 +326,7 @@ mod tests {
                 &TLS13_ONLY,
                 client_auth,
                 Some(&self.client_ca),
+                None,
             )
             .unwrap()
         }
@@ -428,6 +499,54 @@ mod tests {
         handshake(server, client).unwrap();
     }
 
+    // ── Revocation ────────────────────────────────────────────────────────────
+
+    /// A certificate the gateway CA revoked fails the handshake; one it did
+    /// not, and one from another CA in the same bundle, still pass.
+    #[test]
+    fn a_revoked_client_certificate_is_refused_at_the_handshake() {
+        use dicom_gateway::pki::{ClientCertRequest, GatewayCa, KeyType};
+
+        let pki = Pki::new();
+        let dir = pki.server_cert.parent().unwrap();
+        let ca = GatewayCa::create("test").unwrap();
+        let req = |aet: &str| ClientCertRequest { ae_title: aet.into(), validity_days: 1, ..Default::default() };
+        let revoked = ca.issue_client(&req("CT1"), KeyType::EcdsaP256).unwrap();
+        let kept = ca.issue_client(&req("CT2"), KeyType::EcdsaP256).unwrap();
+
+        let bundle = dir.join("bundle.pem");
+        let operator_ca = std::fs::read_to_string(&pki.client_ca).unwrap();
+        std::fs::write(&bundle, format!("{operator_ca}{}", ca.cert_pem())).unwrap();
+        let crl = dir.join("crl.pem");
+        std::fs::write(&crl, ca.crl(None, &[&revoked.serial]).unwrap()).unwrap();
+
+        let write_pair = |name: &str, issued: &dicom_gateway::pki::IssuedCert| {
+            let cert = dir.join(format!("{name}.pem"));
+            let key = dir.join(format!("{name}.key"));
+            std::fs::write(&cert, &issued.cert_pem).unwrap();
+            std::fs::write(&key, issued.key_pem.as_deref().unwrap()).unwrap();
+            (cert, key)
+        };
+        let server = || {
+            build_server_tls(
+                &pki.server_cert,
+                &pki.server_key,
+                &TLS13_ONLY,
+                FrontendClientAuthMode::Required,
+                Some(&bundle),
+                Some(&crl),
+            )
+            .unwrap()
+        };
+
+        let (cert, key) = write_pair("revoked", &revoked);
+        assert!(handshake(server(), client_config(Some((&cert, &key)))).is_err());
+        let (cert, key) = write_pair("kept", &kept);
+        handshake(server(), client_config(Some((&cert, &key)))).unwrap();
+        handshake(server(), client_config(Some((&pki.client_cert, &pki.client_key))))
+            .expect("the operator CA's client has no CRL and is still accepted");
+    }
+
     // ── Builder errors ────────────────────────────────────────────────────────
 
     #[test]
@@ -438,6 +557,7 @@ mod tests {
             &pki.server_key,
             &TLS13_ONLY,
             FrontendClientAuthMode::Required,
+            None,
             None,
         )
         .unwrap_err();
@@ -453,6 +573,7 @@ mod tests {
             &TLS13_ONLY,
             FrontendClientAuthMode::Required,
             Some(Path::new("/nonexistent/ca.pem")),
+            None,
         )
         .is_err());
     }
@@ -468,6 +589,7 @@ mod tests {
             &TLS13_ONLY,
             FrontendClientAuthMode::Required,
             Some(&empty),
+            None,
         )
         .unwrap_err();
         assert!(err.to_string().contains("No certificates"), "{err}");

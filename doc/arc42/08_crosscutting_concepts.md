@@ -10,7 +10,8 @@ All network paths support TLS independently via `rustls`:
 | Frontend client auth (mTLS) | Shared `tls_client_ca` plus per-listener `tls_client_auth_dimse` / `tls_client_auth_dicomweb` = `off` / `optional` / `required`. It is enforced at the handshake by one `ServerConfig` builder (`src/frontend_tls.rs`) and **fails closed**: a mode other than `off` without a CA, cert or enabled TLS is refused at startup |
 | DICOMweb / DIMSE backends | Per backend: CA, SNI (`tls_server_name`), client cert/key (`src/backend/tls.rs`) |
 | FHIR remote push | CA, client cert/key, OAuth |
-| Admin UI | Its own `[admin] tls_cert` / `tls_key`; it never borrows the frontend certificate |
+| Admin UI | Its own `[admin] tls_cert` / `tls_key`; it never borrows the frontend certificate. Operator certificates are verified against `[admin] tls_client_ca`, never against the gateway CA (ADR-21) |
+| Gateway CA | One per instance in `pki/<instance>/` (`src/pki.rs`): issues client certificates on the Clients page, can issue the frontend server certificate, signs the CRL in `[frontend] tls_crl` (ADR-21) |
 
 The tray generates self-signed certificates for the frontend and admin listeners (`src/pki.rs`) for closed networks; it works while the instance is stopped. The admin UI's connection test fetches a backend's certificate when the handshake fails without a CA, and on the operator's say-so writes it as a trusted CA file (`src/probe/cert.rs`). See the [manual — TLS](../../doc/manual/05_tls.md).
 

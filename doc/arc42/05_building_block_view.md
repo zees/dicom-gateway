@@ -66,7 +66,7 @@ graph TD
 | **DICOMweb HTTP** | axum router: QIDO-RS, WADO-RS (instances, `/metadata`, bulk data, frames; binary and/or DICOM JSON per `[frontend.dicomweb] encoding`), STOW-RS (multipart and JSON), SEND-RS, `/capabilities`, `/health`, CORS, and the archive-only non-standard DELETE and `/changes` |
 | **FHIR R4** | `metadata`, Patient and ImagingStudy read/search, Subscription CRUD (rest-hook) over the archive; mounted on the DICOMweb listener; archive backend only |
 | **Admission control** | `PeerLimiter` caps concurrent associations / requests per source IP; `FairPool` shares backend connection pools between operations; excess load is shed with A-ASSOCIATE-RJ or `503 Retry-After` |
-| **Auth** | JWT validation against `[auth]` for the archive; capture and relay of client tokens (Bearer, PS3.7 User Identity) for gateway backends; `auth_token` fallback |
+| **Auth** | JWT validation against `[auth]` for the archive (hash, and signature and expiry for tokens that carry `exp`); identity binding of calling AE title and client-certificate CN to the token's subject; capture and relay of client tokens (Bearer, PS3.7 User Identity) for gateway backends; `auth_token` fallback |
 | **Push pipeline** | find → retrieve → deliver (STOW-RS or C-STORE) for C-MOVE, SEND-RS and archive-browser sends, with progress counters |
 | **BackendTrait / Backend** | The single contract to the backends (see Level 2) |
 | **DICOMweb backend** | Async QIDO/WADO/STOW clients, streaming multipart parser, parallel instance-level WADO above a threshold, retry on 503/429, per-phase timing; binary or JSON encoding; `/metadata` pass-through (JSON) or retrieve cache (binary behind a JSON frontend) |
@@ -167,7 +167,7 @@ graph LR
 
 ### Configuration (`src/config.rs`, `src/config_edit/`)
 
-`Config` is the typed model, and `validate` refuses impossible combinations at startup (see [§3](03_context_and_scope.md#supported-frontend--backend-combinations)). `config_edit` holds everything an editor needs on *unparsed* text (drafts, normalisation, warnings, `toml_edit` round-trip), shared by the admin UI form and the tray's certificate dialog so they save the same way.
+`Config` is the typed model, and `validate` refuses impossible combinations at startup (see [§3](03_context_and_scope.md#supported-frontend--backend-combinations)). `config_edit` holds everything an editor needs on *unparsed* text (drafts, normalisation, warnings, `toml_edit` round-trip), shared by the admin UI form and the tray's certificate dialog so they save the same way. `config_edit::onboard` is the Clients page's transaction: it changes a draft and returns the client bundle and the PKI files to write, without HTTP, so it is tested on its own. `src/pki.rs` is the gateway CA (issuing, CSR signing, CRL, PKCS#12).
 
 ### Service control (`src/service_ctl/`, `src/service.rs`)
 

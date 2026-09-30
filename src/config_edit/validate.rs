@@ -419,6 +419,7 @@ mod tests {
             accounts: 0,
             allow_network_without_login: false,
             allow_network_without_tls: false,
+            ..Default::default()
         }
     }
 

@@ -25,6 +25,8 @@
 //! [`GatewayState`]: crate::tui::GatewayState
 
 pub mod auth;
+mod clients_page;
+mod clients_routes;
 mod config_page;
 mod config_routes;
 mod form;
@@ -66,7 +68,7 @@ pub fn prepare(config: &Config, config_path: &Path) -> Option<AdminOptions> {
         }
     };
 
-    let tls = match tls_config(config) {
+    let tls = match tls_config(config, config_path) {
         Ok(tls) => tls,
         Err(e) => {
             error!(error = %e, "Admin UI not started — TLS material unusable");
@@ -134,7 +136,7 @@ fn browse_roots(config: &Config, config_path: &Path) -> Vec<std::path::PathBuf> 
 /// silently produced an HTTPS listener, leaving the operator to guess the
 /// scheme — and a browser sent to the wrong one is answered with a TLS alert
 /// that renders as line noise.
-fn tls_config(config: &Config) -> Result<Option<Arc<rustls::ServerConfig>>> {
+fn tls_config(config: &Config, config_path: &Path) -> Result<Option<Arc<rustls::ServerConfig>>> {
     let admin = &config.admin;
 
     let Some((cert, key)) = admin.tls_material() else {
@@ -153,13 +155,89 @@ fn tls_config(config: &Config) -> Result<Option<Arc<rustls::ServerConfig>>> {
         FrontendClientAuthMode::Off
     };
 
+    let client_ca = if admin.require_client_cert {
+        Some(admin_client_ca(config, config_path)?)
+    } else {
+        None
+    };
+
     let server_config = crate::frontend_tls::build_server_tls(
         cert,
         key,
         admin.tls_version_mode.protocol_versions(),
         client_auth,
-        config.frontend.tls_client_ca.as_deref(),
+        client_ca.as_deref(),
+        None,
     )?;
 
     Ok(Some(Arc::new(server_config)))
+}
+
+/// The CA bundle operator certificates are verified against.
+///
+/// `[admin] tls_client_ca`, else the frontend's — unless that is the gateway
+/// CA or the bundle holding it. Those also trust every onboarded client, and a
+/// certificate issued to a modality must not open this UI.
+fn admin_client_ca(config: &Config, config_path: &Path) -> Result<std::path::PathBuf> {
+    if let Some(ca) = &config.admin.tls_client_ca {
+        return Ok(ca.clone());
+    }
+    let pki = dicom_gateway::pki::PkiPaths::of(config_path, &to_lib_pki(&config.pki));
+    match &config.frontend.tls_client_ca {
+        Some(ca) if pki.holds_gateway_ca(ca) => Err(anyhow!(
+            "[admin] require_client_cert: [frontend] tls_client_ca {} trusts the gateway CA, \
+             which issues client certificates; set [admin] tls_client_ca to the CA of the \
+             operators' certificates",
+            ca.display()
+        )),
+        Some(ca) => Ok(ca.clone()),
+        None => Err(anyhow!(
+            "[admin] require_client_cert needs a CA to verify against: set admin.tls_client_ca"
+        )),
+    }
+}
+
+/// The binary's own copy of `[pki]`, as the library's type.
+fn to_lib_pki(pki: &crate::config::PkiConfig) -> dicom_gateway::config::PkiConfig {
+    dicom_gateway::config::PkiConfig {
+        ca_cert: pki.ca_cert.clone(),
+        ca_key: pki.ca_key.clone(),
+        crl: pki.crl.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(text: &str, dir: &Path) -> (Config, std::path::PathBuf) {
+        let path = dir.join("gw.toml");
+        std::fs::write(&path, text).unwrap();
+        (crate::config::parse_file(&path).unwrap(), path)
+    }
+
+    /// Once the frontend trusts the gateway CA, the admin UI must not fall
+    /// back to it: a modality's certificate would open the admin UI.
+    #[test]
+    fn the_admin_ui_never_verifies_operators_against_the_gateway_ca() {
+        let dir = tempfile::tempdir().unwrap();
+        for frontend_ca in ["pki/gw/ca.pem", "pki/gw/client-ca-bundle.pem"] {
+            let (cfg, path) = config(
+                &format!("[frontend]\ntls_client_ca = \"{frontend_ca}\"\n[admin]\nrequire_client_cert = true\n"),
+                dir.path(),
+            );
+            let err = admin_client_ca(&cfg, &path).unwrap_err().to_string();
+            assert!(err.contains("trusts the gateway CA"), "{err}");
+        }
+
+        let (cfg, path) = config(
+            "[frontend]\ntls_client_ca = \"pki/gw/ca.pem\"\n[admin]\nrequire_client_cert = true\ntls_client_ca = \"ops.pem\"\n",
+            dir.path(),
+        );
+        assert_eq!(admin_client_ca(&cfg, &path).unwrap(), dir.path().join("ops.pem"));
+
+        // An operator's own frontend CA is still the fallback, as before.
+        let (cfg, path) = config("[frontend]\ntls_client_ca = \"ops.pem\"\n", dir.path());
+        assert_eq!(admin_client_ca(&cfg, &path).unwrap(), dir.path().join("ops.pem"));
+    }
 }
