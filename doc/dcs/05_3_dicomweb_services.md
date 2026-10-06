@@ -134,6 +134,8 @@ The gateway accepts `POST {path}/studies` requests.
 
 Each part must be a complete DICOM Part 10 file (with File Meta Information). SOPClassUID, SOPInstanceUID, StudyInstanceUID, and SeriesInstanceUID are extracted from each file before forwarding to the backend.
 
+With the Local Archive backend, an instance whose SOP Instance UID is already stored is listed in the response's Referenced SOP Sequence as stored, but discarded: the archive keeps the first copy (see 5.2.5.2).
+
 **JSON request:** `Content-Type: multipart/related; type="application/dicom+json"; boundary=<boundary>`
 
 JSON parts (`application/dicom+json`) each hold an array of datasets, or one dataset; the other parts are bulk data, named by `Content-Location` and matched to the datasets' `BulkDataURI`s (absolute, or relative to the request URL). An instance is converted to Part 10 as soon as all its bulk data has arrived, and stored like any other: Explicit VR Little Endian, or the transfer syntax of its compressed pixel data, encapsulated with an empty Basic Offset Table and one fragment per frame; Specific Character Set `ISO_IR 192`. An instance without SOP Class or SOP Instance UID, with bulk data missing, or whose native pixel data does not match Rows × Columns × … fails alone, with Failure Reason `C000`. Bulk data waiting for its dataset is limited to 1 GiB per request. Any other part type is answered **415**.

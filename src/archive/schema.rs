@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS instances (
     study_id                TEXT,
     patient_name            TEXT,
     patient_id              TEXT,
+    issuer_of_patient_id    TEXT,
     patient_birth_date      TEXT,
     patient_sex             TEXT,
     patient_age             TEXT,
@@ -92,6 +93,36 @@ CREATE TABLE IF NOT EXISTS changes (
 CREATE INDEX IF NOT EXISTS idx_changes_patient ON changes(patient_id, seq);
 ";
 
+/// The patient operation journal (plan 32): one row per operation, one per
+/// instance it covers. The files hold the per-instance history; this groups it.
+pub(super) const CREATE_PATIENT_OPS_SQL: &str = "
+CREATE TABLE IF NOT EXISTS patient_ops (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    op_key       TEXT    NOT NULL UNIQUE,
+    kind         TEXT    NOT NULL,
+    undoes       INTEGER REFERENCES patient_ops(id),
+    undone_by    INTEGER REFERENCES patient_ops(id),
+    state        TEXT    NOT NULL,
+    new_values   TEXT    NOT NULL,
+    summary      TEXT    NOT NULL,
+    requested_by TEXT    NOT NULL,
+    created_at   INTEGER NOT NULL,
+    finished_at  INTEGER,
+    total        INTEGER NOT NULL DEFAULT 0,
+    changed      INTEGER NOT NULL DEFAULT 0,
+    unchanged    INTEGER NOT NULL DEFAULT 0,
+    failed       INTEGER NOT NULL DEFAULT 0,
+    errors       TEXT    NOT NULL DEFAULT '[]'
+);
+CREATE TABLE IF NOT EXISTS patient_op_instances (
+    op_id            INTEGER NOT NULL REFERENCES patient_ops(id),
+    sop_instance_uid TEXT    NOT NULL,
+    state            TEXT    NOT NULL,
+    PRIMARY KEY (op_id, sop_instance_uid)
+);
+CREATE INDEX IF NOT EXISTS idx_patient_op_instances_sop ON patient_op_instances(sop_instance_uid);
+";
+
 /// Run for existing databases to add new columns. Each statement is executed
 /// individually; errors (e.g. "duplicate column name") are silently ignored.
 pub(super) const MIGRATE_ADD_COLUMNS: &[&str] = &[
@@ -117,4 +148,5 @@ pub(super) const MIGRATE_ADD_COLUMNS: &[&str] = &[
     "ALTER TABLE instances ADD COLUMN rt_plan_geometry TEXT",
     "ALTER TABLE instances ADD COLUMN plan_intent TEXT",
     "ALTER TABLE instances ADD COLUMN treatment_site TEXT",
+    "ALTER TABLE instances ADD COLUMN issuer_of_patient_id TEXT",
 ];

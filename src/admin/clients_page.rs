@@ -171,6 +171,7 @@ fn topbar(body: &mut String, ctx: &ClientsContext) {
   </div>
   <div class="status">
     <a href="/" class="link">← Dashboard</a>
+    <a href="/patients" class="link">Patients</a>
     <a href="/config" class="link">Configuration →</a>{signout}
     <details class="help-menu"><summary title="What the settings mean" aria-label="Help">☰</summary>
     <aside class="help-panel">{help}</aside></details>

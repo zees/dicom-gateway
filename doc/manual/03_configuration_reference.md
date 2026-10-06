@@ -212,6 +212,7 @@ Required when `backend.mode = "archive"`.
 | `accept_any_aet` | bool | `true` | Accept requests from any calling AE title |
 | `allowed_callers` | array | `[]` | Allowlist of allowed callers (see `[[archive.allowed_callers]]`) |
 | `allow_delete` | bool | `true` | Enable the non-standard DICOMWeb `DELETE` extension (delete studies/series/instances over HTTP) |
+| `allow_patient_edit` | bool | `false` | Let the admin UI's [Patients page](10_patients.md) correct, merge and move patients. Off, the page only lists them |
 | `changes` | bool | `true` | Enable the non-standard `{mount}/changes` feed — a change log a client polls with a cursor instead of re-running QIDO |
 | `changes_retain` | integer | `100000` | Change-log entries to keep; older ones are pruned. `0` is unbounded. A client offline longer than this window is told to do a full refresh |
 

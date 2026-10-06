@@ -13,7 +13,8 @@ A configurable DICOM gateway written in Rust that bridges DIMSE and DICOMWeb tra
 7. [Performance Tab](07_performance_tab.md) — every column of the browser UI's performance tables explained
 8. [SOP Classes Tab](08_sop_classes_tab.md) — learned classes, recoveries, and classes peers could not use
 9. [Onboarding Clients](09_clients.md) — one page issuing a client's token, certificate and move destination as one bundle
-10. [Use Cases](use_cases/index.md) — six annotated deployment scenarios with full configs
+10. [Patients](10_patients.md) — correcting, merging and moving patients in the local archive, with undo
+11. [Use Cases](use_cases/index.md) — six annotated deployment scenarios with full configs
 
 ---
 

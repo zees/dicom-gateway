@@ -87,6 +87,8 @@ pub struct InstanceMetadata {
     pub series_instance_uid: String,
     pub patient_name: Option<String>,
     pub patient_id: Option<String>,
+    /// Issuer of Patient ID `(0010,0021)`: the system that assigned the ID.
+    pub issuer_of_patient_id: Option<String>,
     pub patient_birth_date: Option<String>,
     pub patient_sex: Option<String>,
     pub patient_age: Option<String>,

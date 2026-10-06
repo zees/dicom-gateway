@@ -38,7 +38,7 @@ pub(super) fn sanitize_uid(uid: &str) -> String {
 /// group), parse the header and return `(transfer_syntax_uid, dataset_offset)`.
 /// Returns `None` for a legacy bare dataset (no preamble/`DICM`), so files
 /// written before the Part-10 switch are handled transparently.
-fn parse_part10_header(bytes: &[u8]) -> Option<(String, usize)> {
+pub(super) fn parse_part10_header(bytes: &[u8]) -> Option<(String, usize)> {
     if bytes.len() < 132 || &bytes[128..132] != b"DICM" {
         return None;
     }

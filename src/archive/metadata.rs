@@ -17,6 +17,7 @@ use anyhow::{anyhow, Result};
 use dicom_core::Tag;
 use dicom_object::InMemDicomObject;
 
+use super::modify::TAG_ISSUER_OF_PATIENT_ID;
 use super::rows::InstanceMetadata;
 use crate::dimse::scp::mapping::{
     TAG_ACCESSION_NUMBER, TAG_COLUMNS, TAG_CONTENT_DATE, TAG_CONTENT_TIME,
@@ -43,6 +44,7 @@ pub(crate) const ARCHIVE_INDEXED_TAGS: &[Tag] = &[
     TAG_SERIES_INSTANCE_UID,
     TAG_PATIENT_NAME,
     TAG_PATIENT_ID,
+    TAG_ISSUER_OF_PATIENT_ID,
     TAG_PATIENT_BIRTH_DATE,
     TAG_PATIENT_SEX,
     TAG_PATIENT_AGE,
@@ -91,6 +93,7 @@ pub fn extract_instance_metadata(obj: &InMemDicomObject) -> Result<InstanceMetad
         series_instance_uid:     required_str(obj, TAG_SERIES_INSTANCE_UID, "SeriesInstanceUID")?,
         patient_name:            optional_str(obj, TAG_PATIENT_NAME),
         patient_id:              optional_str(obj, TAG_PATIENT_ID),
+        issuer_of_patient_id:    optional_str(obj, TAG_ISSUER_OF_PATIENT_ID),
         patient_birth_date:      optional_str(obj, TAG_PATIENT_BIRTH_DATE),
         patient_sex:             optional_str(obj, TAG_PATIENT_SEX),
         patient_age:             optional_str(obj, TAG_PATIENT_AGE),

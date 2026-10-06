@@ -292,3 +292,24 @@ The detailed reasoning for most decisions lives in the plan documents (`src/doc/
 - In proxy mode the gateway still does not check tokens (ADR-08). The page warns; a token it issues there means something only if the backend trusts the gateway's key.
 - Revocation needs a restart, which every save causes anyway. There is no OCSP and no CRL distribution point.
 - `rcgen` now uses `aws-lc-rs` (for RSA key generation), which `rustls` already built; `p12-keystore`, `zip` and `tokio-rustls` are new direct dependencies.
+
+---
+
+## ADR-22: Patient corrections rewrite the files; the archive keeps the first copy
+
+**Context:** Patient data in the archive was whatever the senders sent. A study from an emergency registration, a misspelled name or a study filed under the wrong patient could only be fixed by deleting it and sending it again from outside. The index can be rebuilt from the files at any time (`reconcile.rs`), and every retrieve path reads the file, so a correction stored only in the database would be lost on a rebuild and would not reach any client retrieving the instance. Plan 32.
+
+**Decision:**
+- **The files are rewritten.** A correction, merge or move sets patient attributes (name, ID, issuer, birth date, sex) on every instance of the chosen studies. `modify.rs` splices the file: untouched elements and everything after `(0400,0561)` — pixel data included — are copied byte for byte, so nothing is re-encoded. Each rewrite appends an item to the **Original Attributes Sequence** with the previous values, the time (identical for all instances of one operation, and used as its key), Modifying System `DICOM Gateway <name>`, and reason `CORRECT`. SOP Instance, Series and Study UIDs stay the same.
+- On a merge or move that changes the Patient ID, the old ID goes into **Other Patient IDs Sequence** `(0010,1002)` (default on).
+- **Undo is a change too.** It restores the values from the operation's own trace item and appends another item. It is refused while a later operation on the same instances is still in effect.
+- **The journal** (`patient_ops`, `patient_op_instances`) groups the instances of an operation for the history, undo and crash recovery. It is not needed to keep the data right: the files are.
+- **The archive keeps the first copy** of an instance. A C-STORE or STOW-RS of a SOP Instance UID already stored is answered as stored and dropped. Files are written to a temporary name and linked into place without replacing, which also closes the race between two copies arriving at once. The backends' store result tells `New` from `AlreadyStored`, so a dropped copy produces no change-feed entry and no FHIR notification.
+- **The Patients page is in the admin UI**, behind its login, and changes nothing unless `[archive] allow_patient_edit` is on (default off).
+
+**Consequences:**
+- A client retrieving after a correction gets the corrected file, by every protocol, with the trace in it. Copies retrieved before are not updated; the `/changes` feed gets a `PatientUpdated` entry for the old and the new Patient ID, and FHIR subscribers are notified.
+- A sender can no longer replace an instance by sending it again; it has to be deleted first.
+- A rebuilt database keeps the corrections but not the journal, so history and undo start empty. The file trace would allow rebuilding it; that is not implemented.
+- A non-ASCII value in a file without Specific Character Set adds `ISO_IR 192`; undo keeps it. Files in Big Endian or Deflated transfer syntaxes cannot be rewritten and fail alone.
+

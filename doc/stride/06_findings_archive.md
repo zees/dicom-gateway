@@ -15,7 +15,7 @@ The archive browser, which reads, deletes and sends from the archive through its
 | STRIDE | Dictionary refs | Manifestation in the gateway |
 |---|---|---|
 | Spoofing | `S1`, `S14` | The SQLite file's identity is its filesystem path. A process able to write to the archive directory can replace it, or drop `.dcm` files into the tree, which the startup reconcile then indexes as if the gateway had stored them. There is no signing and no hash-on-open. |
-| Tampering | `T1`, `T2`, `T11` | SQL queries use bind parameters throughout. DICOM UIDs are passed through `sanitize_uid` before being joined into filesystem paths, which closes path traversal at the source. Files are written with `File::create` (truncating), so a colliding SOP UID overwrites silently. With `allow_delete`, a token holder can remove data. |
+| Tampering | `T1`, `T2`, `T11` | SQL queries use bind parameters throughout. DICOM UIDs are passed through `sanitize_uid` before being joined into filesystem paths, which closes path traversal at the source. The archive keeps the first copy of an instance: a colliding SOP UID is answered as stored and dropped, so a sender cannot overwrite stored data (plan 32). With `allow_delete`, a token holder can remove data. |
 | Repudiation | `R5` | `INSERT OR REPLACE` is used on the instance table; a re-stored object overwrites the previous one with no copy of it kept. The change log records *that* an instance was stored or deleted, but not by whom, and it is pruned by retention. |
 | Information Disclosure | `I1`, `I2`, `I3`, `I21` | Both the SQLite file and every `.dcm` file are PHI at rest. File mode is inherited from the process umask; there is no explicit `chmod` in the create path. A backup taken without encryption is, in effect, a clear copy of every patient stored. |
 | Denial of Service | `D2`, `D9`, `D10` | SQLite scales poorly under heavy concurrent write load (documented). The gateway has no built-in backup and no encryption-at-rest. Ransomware (`D9`) and accidental loss (`D10`) are operator concerns — and with `allow_delete` on, so is deliberate loss through the API. |
@@ -58,3 +58,8 @@ As noted in [§5](05_findings_fhir.md), the `fhir_subscriptions` table stores su
 ---
 
 [← Findings — FHIR](05_findings_fhir.md) | Next: [Findings — Platform →](07_findings_platform.md)
+
+### Patient editing (plan 32)
+
+With `[archive] allow_patient_edit = true`, the admin UI's Patients page rewrites patient identity in stored files: name, ID, issuer, birth date and sex of every instance of the chosen studies. This is tampering by design, so it sits behind the admin login and CSRF token and is off by default. Every change records the previous values, the time and the modifying system in the file's Original Attributes Sequence, and the operator's account in the `patient_ops` journal, so a change is attributable and reversible (`T1`, `R5`). The journal lives in the database only; a rebuilt index keeps the trace in the files but not who made the change. Without admin accounts (loopback-only admin UI), the journal records no user. The open DNS-rebinding finding on the admin UI ([§8](08_findings_management.md)) now also covers this page; fix it before switching patient editing on for an instance reachable from outside.
+

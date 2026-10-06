@@ -207,6 +207,15 @@ pub(super) mod tests {
 
     /// Serve the admin router on loopback; returns its address.
     pub(in crate::admin) async fn serve(gateway: Arc<GatewayState>, accounts: Vec<Account>) -> SocketAddr {
+        serve_with(gateway, accounts, false).await
+    }
+
+    /// [`serve`], choosing `[archive] allow_patient_edit`.
+    pub(in crate::admin) async fn serve_with(
+        gateway: Arc<GatewayState>,
+        accounts: Vec<Account>,
+        allow_patient_edit: bool,
+    ) -> SocketAddr {
         let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
         let state = AdminState {
             gateway,
@@ -223,6 +232,7 @@ pub(super) mod tests {
                 config_path: "config.toml".into(),
                 allow_config_write: false,
                 browse_roots: Vec::new(),
+                allow_patient_edit,
             }),
             started_unix: 0,
             stop_rx,

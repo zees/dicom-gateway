@@ -29,7 +29,7 @@ use crate::{
     perf::BackendPhases,
 };
 
-use super::{FindQuery, InstanceData, InstanceId, InstanceUids, ScopeInventory};
+use super::{FindQuery, InstanceData, InstanceId, InstanceUids, ScopeInventory, Stored};
 use crate::dicomweb::json::{BulkUris, TagPath};
 use crate::dicomweb::part10_read::{self, BulkValue, InstanceMeta};
 use crate::error::GatewayError;
@@ -320,7 +320,7 @@ pub(super) async fn delete(store: &Arc<ArchiveStore>, id: &InstanceId) -> Result
 pub(super) async fn store_batch(
     store: &Arc<ArchiveStore>,
     instances: &[InstanceData],
-) -> Vec<Result<()>> {
+) -> Vec<Result<Stored>> {
     use crate::archive::{extract_instance_metadata, PendingRow, ARCHIVE_INDEXED_TAGS};
     use crate::dimse::scp::mapping::TAG_TREATMENT_SITE;
     use crate::dimse::scp::pdu::read_sparse_dataset;
@@ -334,9 +334,10 @@ pub(super) async fn store_batch(
 
     let phases = BackendPhases::archive();
     let timing = phases.clone();
-    let joined = phases.spawn_blocking(move || -> Vec<Result<()>> {
-        // Phase 1: metadata + file writes, one outcome per instance.
-        let prepared: Vec<Result<PendingRow>> = items
+    let joined = phases.spawn_blocking(move || -> Vec<Result<Stored>> {
+        // Phase 1: metadata + file writes, one outcome per instance. `None`
+        // is an instance already stored: dropped, and no row to write.
+        let prepared: Vec<Result<Option<PendingRow>>> = items
             .iter()
             .map(|instance| {
                 let bytes = instance.payload.bytes()?;
@@ -348,24 +349,28 @@ pub(super) async fn store_batch(
                 )
                 .map_err(|e| anyhow!("Failed to decode dataset: {e}"))?;
                 let meta = extract_instance_metadata(&obj)?;
-                let file_path = timing.file(|| {
+                let written = timing.file(|| {
                     store.write_instance_file(&bytes, &instance.transfer_syntax, &meta)
                 })?;
-                Ok(PendingRow {
+                Ok(written.map(|file_path| PendingRow {
                     file_path,
                     transfer_syntax: instance.transfer_syntax.clone(),
                     meta,
-                })
+                }))
             })
             .collect();
 
-        // Phase 2: all successful rows in one transaction.
-        let rows = prepared.iter().filter_map(|r| r.as_ref().ok());
+        // Phase 2: all new rows in one transaction.
+        let rows = prepared.iter().filter_map(|r| r.as_ref().ok().and_then(Option::as_ref));
+        let stored = |row: Option<PendingRow>| if row.is_some() { Stored::New } else { Stored::AlreadyStored };
         match timing.db(|| store.insert_rows_batch(rows)) {
-            Ok(()) => prepared.into_iter().map(|r| r.map(|_| ())).collect(),
+            Ok(()) => prepared.into_iter().map(|r| r.map(stored)).collect(),
             Err(e) => prepared
                 .into_iter()
-                .map(|r| r.and_then(|_| Err(anyhow!("archive index insert failed: {e}"))))
+                .map(|r| r.and_then(|row| match row {
+                    Some(_) => Err(anyhow!("archive index insert failed: {e}")),
+                    None => Ok(Stored::AlreadyStored),
+                }))
                 .collect(),
         }
     })
@@ -381,7 +386,7 @@ pub(super) async fn store_batch(
 pub(super) async fn store(
     store: &Arc<ArchiveStore>,
     instance: &InstanceData,
-) -> Result<()> {
+) -> Result<Stored> {
     use crate::archive::{extract_instance_metadata, ARCHIVE_INDEXED_TAGS};
     use crate::dimse::scp::mapping::TAG_TREATMENT_SITE;
     use crate::dimse::scp::pdu::read_sparse_dataset;
@@ -392,7 +397,7 @@ pub(super) async fn store(
     let phases = BackendPhases::archive();
     let timing = phases.clone();
     phases
-        .spawn_blocking(move || -> Result<()> {
+        .spawn_blocking(move || -> Result<Stored> {
             let bytes = payload.bytes()?;
             // Sparse read: only the indexed attributes are materialized; the
             // scan stops before PixelData, so indexing costs the header region
@@ -401,12 +406,13 @@ pub(super) async fn store(
                 .map_err(|e| anyhow!("Failed to decode dataset: {e}"))?;
             let meta = extract_instance_metadata(&obj)?;
             // The two halves of `ArchiveStore::store_instance`, timed apart.
-            let file_path = timing.file(|| store.write_instance_file(&bytes, &ts, &meta))?;
+            let Some(file_path) = timing.file(|| store.write_instance_file(&bytes, &ts, &meta))? else {
+                return Ok(Stored::AlreadyStored);
+            };
             timing.db(|| store.insert_row(&file_path, &ts, &meta))?;
             info!(sop_instance = %meta.sop_instance_uid, study = %meta.study_instance_uid,
                   "Instance stored in archive");
-            Ok(())
+            Ok(Stored::New)
         })
-        .await??;
-    Ok(())
+        .await?
 }

@@ -111,6 +111,17 @@ pub struct RetrieveOptions {
 /// `transfer_syntax`: in memory, or — for a large instance from the archive —
 /// still in its file, read as it is sent. Cloning an instance or handing its
 /// payload to another task never copies the data.
+/// What a successful store did. The local archive keeps the first copy of an
+/// instance (plan 32): a second copy with the same SOP Instance UID is
+/// answered as stored but dropped, and the frontends announce only
+/// [`Stored::New`] to the change feed and FHIR subscriptions. The proxy
+/// backends always report `New`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stored {
+    New,
+    AlreadyStored,
+}
+
 #[derive(Clone)]
 pub struct InstanceData {
     pub sop_class_uid: String,
@@ -234,7 +245,7 @@ pub trait BackendTrait: Send + Sync {
         token: Option<&str>,
         options: &RetrieveOptions,
     ) -> Result<mpsc::Receiver<Result<InstanceData>>>;
-    async fn store(&self, instance: &InstanceData, token: Option<&str>) -> Result<()>;
+    async fn store(&self, instance: &InstanceData, token: Option<&str>) -> Result<Stored>;
     /// Distinct SOP Class UIDs and the instance count within a retrieve
     /// scope, answered from cheap metadata (e.g. one QIDO-RS query) without
     /// fetching any instance. `Ok(None)` means the backend has no cheap
@@ -245,7 +256,7 @@ pub trait BackendTrait: Send + Sync {
     /// outcome per instance, in order. The DIMSE backend delivers the whole
     /// batch over a **single** association (instead of one per instance);
     /// the other backends store sequentially.
-    async fn store_batch(&self, instances: &[InstanceData], token: Option<&str>) -> Vec<Result<()>>;
+    async fn store_batch(&self, instances: &[InstanceData], token: Option<&str>) -> Vec<Result<Stored>>;
     /// Store instances as they arrive, sending one outcome per instance into
     /// `outcomes` in the order they were received.
     ///
@@ -261,7 +272,7 @@ pub trait BackendTrait: Send + Sync {
     async fn store_stream(
         &self,
         instances: mpsc::Receiver<InstanceData>,
-        outcomes: mpsc::Sender<Result<()>>,
+        outcomes: mpsc::Sender<Result<Stored>>,
         token: Option<&str>,
     );
     /// Delete every instance in scope (non-standard DICOMWeb extension).
@@ -520,22 +531,22 @@ impl BackendTrait for Backend {
         }
     }
 
-    async fn store(&self, instance: &InstanceData, token: Option<&str>) -> Result<()> {
+    async fn store(&self, instance: &InstanceData, token: Option<&str>) -> Result<Stored> {
         let token = self.effective_token(token);
         match self {
             Backend::DicomWeb { config, stow, .. } => {
                 dicomweb_allows(config, DicomWebService::Stow)?;
-                dicomweb::store(config, stow, instance, token).await
+                dicomweb::store(config, stow, instance, token).await.map(|()| Stored::New)
             }
             Backend::Dimse { config, pool, assocs, .. } => {
                 dimse_allows(config, DimseService::CStore)?;
-                dimse::store(config, pool, assocs, instance, token).await
+                dimse::store(config, pool, assocs, instance, token).await.map(|()| Stored::New)
             }
             Backend::LocalArchive(store) => archive::store(store, instance).await,
             #[cfg(test)]
             Backend::Test { store_calls, .. } => {
                 store_calls.lock().unwrap().push(instance.clone());
-                Ok(())
+                Ok(Stored::New)
             }
         }
     }
@@ -557,13 +568,14 @@ impl BackendTrait for Backend {
         }
     }
 
-    async fn store_batch(&self, instances: &[InstanceData], token: Option<&str>) -> Vec<Result<()>> {
+    async fn store_batch(&self, instances: &[InstanceData], token: Option<&str>) -> Vec<Result<Stored>> {
         let token = self.effective_token(token);
         match self {
             Backend::Dimse { config, .. } if !config.service_enabled(DimseService::CStore) =>
-                instances.iter().map(|_| dimse_allows(config, DimseService::CStore)).collect(),
+                instances.iter().map(|_| dimse_allows(config, DimseService::CStore).map(|()| Stored::New)).collect(),
             Backend::Dimse { config, pool, assocs, .. } =>
-                dimse::store_batch(config, pool, assocs, instances, token).await,
+                dimse::store_batch(config, pool, assocs, instances, token).await
+                    .into_iter().map(|o| o.map(|()| Stored::New)).collect(),
             Backend::LocalArchive(store) => archive::store_batch(store, instances).await,
             // Sequential per-instance stores; the DICOMweb client reuses its
             // pooled HTTP connection between them.
@@ -580,7 +592,7 @@ impl BackendTrait for Backend {
     async fn store_stream(
         &self,
         mut instances: mpsc::Receiver<InstanceData>,
-        outcomes: mpsc::Sender<Result<()>>,
+        outcomes: mpsc::Sender<Result<Stored>>,
         token: Option<&str>,
     ) {
         let token = self.effective_token(token);

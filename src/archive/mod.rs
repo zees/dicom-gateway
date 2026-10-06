@@ -30,11 +30,14 @@
 //! * [`metadata`] — extracting indexed attributes from a dataset;
 //! * [`part10`] — Part-10 (de)serialization of on-disk files;
 //! * [`subscriptions`] — FHIR subscription persistence;
-//! * [`changes`] — the monotonic change log behind the `/changes` feed.
+//! * [`changes`] — the monotonic change log behind the `/changes` feed;
+//! * [`modify`] — rewriting top-level attributes of a stored file in place;
+//! * [`patients`] — patient listing and correct/merge/move/undo (plan 32).
 
 use anyhow::{Context, Result};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64};
+use std::sync::Mutex;
 use tracing::{debug, info, warn};
 
 mod cfind;
@@ -42,7 +45,9 @@ mod changes;
 mod delete;
 mod ingest;
 mod metadata;
+mod modify;
 mod part10;
+mod patients;
 mod pool;
 mod reconcile;
 mod response;
@@ -52,7 +57,10 @@ mod schema;
 mod subscriptions;
 
 use pool::{open_db_connection, ConnectionPool};
-use schema::{CREATE_CHANGES_SQL, CREATE_SCHEMA_SQL, CREATE_SUBSCRIPTIONS_SQL, MIGRATE_ADD_COLUMNS};
+use schema::{
+    CREATE_CHANGES_SQL, CREATE_PATIENT_OPS_SQL, CREATE_SCHEMA_SQL, CREATE_SUBSCRIPTIONS_SQL,
+    MIGRATE_ADD_COLUMNS,
+};
 
 // Public API surface, re-exported so callers use `crate::archive::*`.
 pub use cfind::{cfind_to_archive_filters, requested_tags};
@@ -63,6 +71,7 @@ pub use part10::open_instance_payload;
 #[cfg(test)]
 pub use part10::{read_instance_bytes, STREAM_FROM_FILE_MIN};
 pub use delete::DeleteScope;
+pub use patients::{PatientOpBusy, PatientOpJob, PatientOpKind, PatientOpRequest, PatientValues};
 pub use retrieve::ScopeColumn;
 pub use ingest::PendingRow;
 pub use response::{
@@ -94,6 +103,10 @@ pub struct ArchiveStore {
     /// Cached lowest retained `seq`, so a `/changes` poll can answer
     /// `truncated` without querying `MIN(seq)` every time.
     changes_oldest: AtomicI64,
+    /// A patient operation is running (one at a time).
+    patient_op_busy: AtomicBool,
+    /// Live progress of the running patient operation.
+    patient_progress: Mutex<Option<patients::Progress>>,
 }
 
 impl ArchiveStore {
@@ -113,6 +126,14 @@ impl ArchiveStore {
             .context("Failed to create subscriptions schema")?;
         conn.execute_batch(CREATE_CHANGES_SQL)
             .context("Failed to create changes schema")?;
+        conn.execute_batch(CREATE_PATIENT_OPS_SQL)
+            .context("Failed to create patient operations schema")?;
+
+        // A new database has no older rows to fill the issuer in for.
+        let empty: bool = conn.query_row("SELECT NOT EXISTS (SELECT 1 FROM instances)", [], |r| r.get(0))?;
+        if empty {
+            conn.execute_batch(&format!("PRAGMA user_version = {}", reconcile::SCHEMA_VERSION_ISSUER))?;
+        }
 
         info!(db = %db_path.display(), "Archive database opened");
         let store = Self {
@@ -120,8 +141,13 @@ impl ArchiveStore {
             dir,
             changes_enabled: AtomicBool::new(false),
             changes_oldest: AtomicI64::new(0),
+            patient_op_busy: AtomicBool::new(false),
+            patient_progress: Mutex::new(None),
         };
         store.refresh_changes_oldest();
+        if let Err(e) = store.recover_patient_ops() {
+            warn!(error = %format!("{e:#}"), "Could not recover an interrupted patient operation");
+        }
         Ok(store)
     }
 

@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Patients — {{name}} — DICOM Gateway</title>
+<meta name="application-name" content="{{name}}">
+<link rel="stylesheet" href="/assets/style.css">
+<link rel="icon" href="data:,">
+</head>
+<body>
+<header class="topbar">
+  <div class="identity">
+    <h1>Patients</h1>
+    <span class="meta">{{identity}}</span>
+  </div>
+  <div class="status">
+    <a href="/" class="link">← Dashboard</a>
+    <a href="/clients" class="link">Clients</a>
+    <a href="/config" class="link">Configuration →</a>
+    <button type="button" id="logout" data-user="{{user}}" hidden></button>
+  </div>
+</header>
+<input type="hidden" id="csrf" value="{{csrf}}">
+
+<noscript><p class="notice">The Patients page needs JavaScript.</p></noscript>
+
+<main>
+  <p class="banner" id="notice" hidden></p>
+  <p class="banner" id="read-only" hidden>Patient editing is switched off. Turn on
+    <em>Allow patient editing</em> in the archive settings of the
+    <a href="/config">configuration</a> (<code>[archive] allow_patient_edit</code>) to correct, merge and move patients.</p>
+
+  <section class="panel">
+    <h2>Patients <span class="count" id="patient-count"></span>
+      <span class="controls">
+        <input type="search" id="search" placeholder="Search ID or name" aria-label="Search patients">
+        <button type="button" id="merge" class="edit-only" disabled>Merge selected…</button>
+      </span>
+    </h2>
+    <p class="note">Grouped by Patient ID. <span class="mark-inconsistent">⚠</span> marks a patient whose studies
+      disagree on name, issuer, birth date or sex — listed first. Click a patient to see their studies.</p>
+    <div class="table-scroll">
+      <table class="grid patients" id="patients">
+        <thead><tr>
+          <th class="edit-only"></th><th></th><th>Patient ID</th><th>Name</th><th>Issuer</th>
+          <th>Birth date</th><th>Sex</th><th class="num">Studies</th><th class="num">Instances</th>
+          <th class="edit-only"></th>
+        </tr></thead>
+        <tbody><tr class="empty"><td colspan="10">Loading…</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="panel">
+    <h2>History <span class="count" id="history-count"></span></h2>
+    <p class="note">Every change is recorded in the files themselves (Original Attributes Sequence), so it
+      survives a rebuilt database. An undo is a change of its own; a change can be undone once nothing
+      later changed the same instances.</p>
+    <div class="table-scroll">
+      <table class="grid" id="history">
+        <thead><tr>
+          <th>When</th><th>Change</th><th>From</th><th>To</th><th class="num">Studies</th>
+          <th class="num">Changed</th><th>State</th><th>By</th><th></th>
+        </tr></thead>
+        <tbody><tr class="empty"><td colspan="9">Loading…</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+</main>
+
+<div class="modal" id="dialog" hidden>
+  <div class="modal-box wide">
+    <h3 id="dialog-title"></h3>
+    <p class="note" id="dialog-intro"></p>
+    <div class="fields-grid" id="dialog-target">
+      <div class="field"><label for="f-id">Patient ID</label><input id="f-id" maxlength="64"></div>
+      <div class="field"><label for="f-name">Patient's Name</label><input id="f-name" maxlength="320">
+        <span class="hint">Family^Given^Middle^Prefix^Suffix</span></div>
+      <div class="field"><label for="f-issuer">Issuer of Patient ID</label><input id="f-issuer" maxlength="64">
+        <span class="hint">the system that assigned the ID; empty removes it</span></div>
+      <div class="field"><label for="f-birth">Birth date</label><input id="f-birth" maxlength="8" placeholder="YYYYMMDD"></div>
+      <div class="field"><label for="f-sex">Sex</label>
+        <select id="f-sex"><option value="">(empty)</option><option>M</option><option>F</option><option>O</option></select></div>
+      <div class="field"><label><input type="checkbox" id="f-other" checked> Keep the old Patient ID in Other Patient IDs</label>
+        <span class="hint">(0010,1002), so the instances can still be found by it</span></div>
+    </div>
+    <div id="dialog-survivor" hidden>
+      <p class="note">Which patient's details do the merged studies take? You can still edit them below.</p>
+      <div id="survivor-choices"></div>
+    </div>
+    <div id="dialog-preview"></div>
+    <p class="banner error" id="dialog-error" hidden></p>
+    <div class="save-bar">
+      <button type="button" id="dialog-cancel">Cancel</button>
+      <button type="button" class="primary" id="dialog-apply">Apply</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal" id="progress" hidden>
+  <div class="modal-box restart-box">
+    <h3 id="progress-title">Changing patients</h3>
+    <p class="note" id="progress-state">Starting…</p>
+    <div class="restart-bar"></div>
+  </div>
+</div>
+
+<script src="/assets/patients.js"></script>
+</body>
+</html>
