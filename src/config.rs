@@ -739,6 +739,10 @@ pub struct ArchiveConfig {
     /// instance removal). Only honoured by the local archive backend.
     #[serde(default = "default_true")]
     pub allow_delete: bool,
+    /// Allow correcting, merging and moving patients on the admin UI's
+    /// Patients page (plan 32). Off, the page only lists them.
+    #[serde(default)]
+    pub allow_patient_edit: bool,
     /// Enable the non-standard `{mount}/changes` feed — a monotonic change log
     /// a client polls with a cursor instead of re-running QIDO. Only honoured
     /// by the local archive backend.

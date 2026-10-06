@@ -45,7 +45,7 @@ The **DICOM-GATEWAY-SCP** accepts C-STORE-RQ for all Storage SOP classes listed 
 
 - **DICOMWeb backend:** forwarded via STOW-RS `POST {base_url}/studies`.
 - **DIMSE SCU backend:** forwarded via C-STORE-RQ to the configured PACS.
-- **Local Archive:** stored to `{archive.dir}/{StudyUID}/{SeriesUID}/{SOPUID}.dcm` and indexed in SQLite.
+- **Local Archive:** stored to `{archive.dir}/{StudyUID}/{SeriesUID}/{SOPUID}.dcm` and indexed in SQLite. The archive keeps the **first** copy of an instance: a C-STORE-RQ whose SOP Instance UID is already stored is answered with status `0000` (Success), but the received dataset is discarded and the stored file is not changed. To replace an instance, delete it first. A correction made on the admin UI's Patients page is therefore never undone by a sender resending its original data.
 
 The C-STORE-RSP is sent before transfer recording bookkeeping completes (the peer is not blocked waiting for side-effects).
 

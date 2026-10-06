@@ -52,7 +52,7 @@ use crate::perf::{
 };
 
 use super::learned::{LearnedClasses, RecoveryRecord};
-use super::{FindQuery, InstanceData, InstanceId, RetrieveOptions};
+use super::{FindQuery, InstanceData, InstanceId, RetrieveOptions, Stored};
 
 impl From<CGetResult> for InstanceData {
     fn from(r: CGetResult) -> Self {
@@ -530,7 +530,7 @@ pub(super) async fn store_stream(
     pool: &Arc<FairPool>,
     assocs: &OutboundAssocs,
     instances: mpsc::Receiver<InstanceData>,
-    outcomes: mpsc::Sender<Result<()>>,
+    outcomes: mpsc::Sender<Result<Stored>>,
     token: Option<&str>,
 ) {
     let phases = BackendPhases::dimse();
@@ -563,7 +563,7 @@ pub(super) async fn store_stream(
             let _driving = req.driver().enter();
             let answer = |outcome: Result<()>| {
                 handoffs.handoff();
-                outcomes.blocking_send(outcome).is_ok()
+                outcomes.blocking_send(outcome.map(|()| Stored::New)).is_ok()
             };
             let out = if cfg.use_tls_enabled() {
                 deliver_stream(

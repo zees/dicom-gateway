@@ -35,7 +35,8 @@ fn minimal_meta(sop_uid: &str, sop_class: &str, study_uid: &str, series_uid: &st
         sop_class_uid:         sop_class.into(),
         study_instance_uid:    study_uid.into(),
         series_instance_uid:   series_uid.into(),
-        patient_name: None, patient_id: None, patient_birth_date: None, patient_sex: None,
+        patient_name: None, patient_id: None, issuer_of_patient_id: None,
+        patient_birth_date: None, patient_sex: None,
         patient_age: None,
         study_date: None, study_time: None, accession_number: None,
         study_description: None, study_id: None, series_number: None,
@@ -117,17 +118,40 @@ fn store_writes_file_and_db_row() {
 }
 
 #[test]
-fn store_upserts_on_duplicate_sop_uid() {
+fn store_keeps_the_first_copy_of_a_duplicate_sop_uid() {
+    let (store, _dir) = open_temp();
+    let meta = minimal_meta("sop.1", "1.2.3", "study.1", "series.1");
+    assert_eq!(store.store_instance(b"v1", "1.2.840.10008.1.2.1", &meta).unwrap(), crate::backend::Stored::New);
+    let mut second = minimal_meta("sop.1", "1.2.3", "study.1", "series.1");
+    second.patient_name = Some("OTHER^NAME".into());
+    assert_eq!(
+        store.store_instance(b"v2", "1.2.840.10008.1.2.1", &second).unwrap(),
+        crate::backend::Stored::AlreadyStored,
+    );
+
+    let instances = store.get_instance("sop.1").unwrap();
+    assert_eq!(instances.len(), 1, "a duplicate must not create a second row");
+    let bytes = std::fs::read(&instances[0].file_path).unwrap();
+    assert!(bytes.ends_with(b"v1"), "the first file must be kept");
+    let studies = store.find_studies(&no_filters()).unwrap();
+    assert_eq!(studies[0].patient_name.as_deref(), meta.patient_name.as_deref(), "the first row must be kept");
+    let leftovers: Vec<_> = std::fs::read_dir(instances[0].file_path.parent().unwrap())
+        .unwrap()
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "tmp"))
+        .collect();
+    assert!(leftovers.is_empty(), "no temp file may be left behind");
+}
+
+#[test]
+fn a_stale_row_without_its_file_does_not_block_a_store() {
     let (store, _dir) = open_temp();
     let meta = minimal_meta("sop.1", "1.2.3", "study.1", "series.1");
     store.store_instance(b"v1", "1.2.840.10008.1.2.1", &meta).unwrap();
-    store.store_instance(b"v2", "1.2.840.10008.1.2.1", &meta).unwrap();
-
-    let studies = store.find_studies(&no_filters()).unwrap();
-    assert_eq!(studies.len(), 1, "upsert must not create duplicate study row");
-
-    let instances = store.get_instance("sop.1").unwrap();
-    assert_eq!(instances.len(), 1, "upsert must not create duplicate instance row");
+    let path = store.get_instance("sop.1").unwrap()[0].file_path.clone();
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(store.store_instance(b"v2", "1.2.840.10008.1.2.1", &meta).unwrap(), crate::backend::Stored::New);
+    assert!(std::fs::read(&path).unwrap().ends_with(b"v2"));
 }
 
 #[test]

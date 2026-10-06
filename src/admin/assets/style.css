@@ -1489,3 +1489,16 @@ form.inline { display: inline; }
   text-decoration: none;
 }
 .help-link:hover { border-color: var(--accent); color: var(--accent); }
+
+/* ── Patients page (plan 32) ─────────────────────────────────────────────── */
+.patients .patient-row { cursor: pointer; }
+.patients .patient-row:hover { background: var(--bg); }
+.mark-inconsistent { color: var(--warn); font-weight: 600; }
+.patients .studies-row > td { background: var(--bg); padding: 8px 12px 12px 40px; }
+.patients .studies-row button { margin-top: 8px; }
+.grid .mono, .grid .uid { font-family: var(--mono); font-size: 12px; }
+.grid .uid { color: var(--muted); overflow-wrap: anywhere; }
+#dialog-preview .grid td.changes { color: var(--warn); }
+#dialog-preview .grid tr.target td { font-weight: 600; border-top: 2px solid var(--border); }
+#survivor-choices { display: flex; flex-direction: column; gap: 4px; margin-bottom: 8px; }
+h2 .controls input[type="search"] { font: inherit; padding: 3px 8px; }

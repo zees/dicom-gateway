@@ -181,6 +181,7 @@ pub struct ArchiveEdit {
     pub accept_any_aet: bool,
     pub allowed_callers: Vec<AllowedCallerEdit>,
     pub allow_delete: bool,
+    pub allow_patient_edit: bool,
     pub changes: bool,
     /// Entry count; empty or unparseable falls back to the default on save.
     pub changes_retain: String,
@@ -687,6 +688,7 @@ impl ConfigDraft {
             self.archive.dir = arc.dir.display().to_string();
             self.archive.accept_any_aet = arc.accept_any_aet;
             self.archive.allow_delete = arc.allow_delete;
+            self.archive.allow_patient_edit = arc.allow_patient_edit;
             self.archive.changes = arc.changes;
             self.archive.changes_retain = arc.changes_retain.to_string();
             self.archive.browser = arc.browser;
@@ -952,6 +954,7 @@ impl ConfigDraft {
                 set_value(t, "dir", self.archive.dir.trim());
                 set_value(t, "accept_any_aet", self.archive.accept_any_aet);
                 set_value(t, "allow_delete", self.archive.allow_delete);
+                set_value(t, "allow_patient_edit", self.archive.allow_patient_edit);
                 set_value(t, "changes", self.archive.changes);
                 t["changes_retain"] =
                     value(self.archive.changes_retain.trim().parse::<i64>().unwrap_or(100_000));

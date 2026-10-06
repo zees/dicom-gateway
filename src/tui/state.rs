@@ -235,6 +235,11 @@ pub struct SubscriptionEvent {
     pub study_uid:  String,
     pub series_uid: String,
     pub sop_uid:    String,
+    /// The patient data of the study was changed on the Patients page (plan
+    /// 32); series and SOP UID are empty. FHIR subscribers are notified; the
+    /// change recorder skips it, because the change wrote its own
+    /// `PatientUpdated` entries.
+    pub patient_update: bool,
 }
 
 // ── Central observable state ──────────────────────────────────────────────────

@@ -684,6 +684,8 @@ pub fn sections(d: &ConfigDraft) -> Vec<Section> {
                 boolean("archive.accept_any_aet", "Accept any AE title", d.archive.accept_any_aet,
                     "off admits only the allowed callers below"),
                 boolean("archive.allow_delete", "Allow delete", d.archive.allow_delete, ""),
+                boolean("archive.allow_patient_edit", "Allow patient editing", d.archive.allow_patient_edit,
+                    "correct, merge and move patients on the Patients page"),
                 boolean("archive.changes", "Change feed", d.archive.changes, ""),
                 number("archive.changes_retain", "Change entries kept", &d.archive.changes_retain,
                     "0 keeps them all"),
@@ -804,6 +806,7 @@ pub fn apply(d: &mut ConfigDraft, form: &HashMap<String, String>) {
     text_field!("archive.changes_retain" => archive.changes_retain);
     d.archive.accept_any_aet = b("archive.accept_any_aet");
     d.archive.allow_delete = b("archive.allow_delete");
+    d.archive.allow_patient_edit = b("archive.allow_patient_edit");
     d.archive.changes = b("archive.changes");
     d.archive.browser = b("archive.browser");
     text_field!("archive.browser_bind_addr" => archive.browser_bind_addr);

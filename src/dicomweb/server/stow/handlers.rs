@@ -29,7 +29,7 @@ use std::sync::{Mutex, PoisonError};
 use tokio::sync::mpsc;
 
 use crate::{
-    backend::{BackendTrait, InstanceData, ReadAheadBudget, STREAM_BATCH},
+    backend::{BackendTrait, InstanceData, ReadAheadBudget, Stored, STREAM_BATCH},
     dicomweb::part10::parse_part,
     dicomweb::server::{
         auth::AuthToken,
@@ -432,7 +432,7 @@ pub async fn store_instances(
     // Parsing, storing and collecting the outcomes all run at once: the first
     // C-STORE leaves the gateway while the client is still uploading.
     let (instances_tx, instances_rx) = mpsc::channel::<InstanceData>(1);
-    let (outcomes_tx, mut outcomes_rx) = mpsc::channel::<anyhow::Result<()>>(STREAM_BATCH);
+    let (outcomes_tx, mut outcomes_rx) = mpsc::channel::<anyhow::Result<Stored>>(STREAM_BATCH);
     let budget = ReadAheadBudget::new();
     let metas: Mutex<Vec<StowMeta>> = Mutex::new(Vec::new());
     let rejected: Mutex<Vec<Rejected>> = Mutex::new(Vec::new());
@@ -488,15 +488,22 @@ pub async fn store_instances(
 
     for (meta, outcome) in metas.into_iter().zip(outcomes) {
         match outcome {
-            Ok(()) => {
-                info!(sop_instance = %meta.sop_instance_uid, "STOW-RS: stored instance");
+            Ok(stored) => {
                 meter.instance(&meta.sop_class_uid, &meta.sop_instance_uid);
                 meter.bytes(meta.bytes);
-                state.gateway.emit_subscription_event(SubscriptionEvent {
-                    study_uid: meta.study_instance_uid.clone(),
-                    series_uid: meta.series_instance_uid.clone(),
-                    sop_uid: meta.sop_instance_uid.clone(),
-                });
+                // A dropped duplicate is answered as stored, but changed
+                // nothing: no change-feed entry, no subscription notification.
+                if stored == Stored::New {
+                    info!(sop_instance = %meta.sop_instance_uid, "STOW-RS: stored instance");
+                    state.gateway.emit_subscription_event(SubscriptionEvent {
+                        study_uid: meta.study_instance_uid.clone(),
+                        series_uid: meta.series_instance_uid.clone(),
+                        sop_uid: meta.sop_instance_uid.clone(),
+                        patient_update: false,
+                    });
+                } else {
+                    info!(sop_instance = %meta.sop_instance_uid, "STOW-RS: instance already stored; copy dropped");
+                }
                 state.gateway.push_incoming(TransferEntry {
                     seq: 0, // numbered on push
                     sop_instance_uid: meta.sop_instance_uid.clone(),

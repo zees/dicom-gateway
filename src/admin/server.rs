@@ -99,6 +99,8 @@ pub struct AdminOptions {
     pub allow_config_write: bool,
     /// Directories the path picker may list. Everything else is refused.
     pub browse_roots: Vec<PathBuf>,
+    /// `[archive] allow_patient_edit`: the Patients page may change patients.
+    pub allow_patient_edit: bool,
 }
 
 impl AdminOptions {
@@ -303,6 +305,15 @@ pub(super) fn build_router(state: AdminState) -> Router {
         .route("/logout", post(logout))
         .route("/config", get(super::config_routes::get_config).post(super::config_routes::post_config))
         .route("/clients", get(super::clients_routes::get_clients).post(super::clients_routes::post_clients))
+        .route("/patients", get(super::patients_routes::get_patients_page))
+        .route("/assets/patients.js", get(super::patients_routes::patients_js))
+        .route("/api/patients", get(super::patients_routes::api_patients))
+        .route("/api/patients/studies", get(super::patients_routes::api_studies))
+        .route("/api/patients/preview", post(super::patients_routes::api_preview))
+        .route("/api/patients/ops", get(super::patients_routes::api_history).post(super::patients_routes::api_start))
+        .route("/api/patients/ops/{id}", get(super::patients_routes::api_op))
+        .route("/api/patients/ops/{id}/undo", post(super::patients_routes::api_undo))
+        .route("/api/patients/ops/{id}/resume", post(super::patients_routes::api_resume))
         .route("/api/probe/{kind}", post(super::config_routes::post_probe))
         .route("/api/probe/{kind}/trust", post(super::config_routes::post_trust))
         .route("/api/paths", get(super::config_routes::get_paths))
@@ -593,7 +604,7 @@ async fn index(State(state): State<AdminState>, req: Request) -> Html<String> {
 /// The account name comes from the configuration file rather than from the
 /// network, but it still reaches the page as markup, and the rest of this UI
 /// holds the line that nothing is interpolated unescaped.
-fn attr_escape(value: &str) -> String {
+pub(super) fn attr_escape(value: &str) -> String {
     value
         .replace('&', "&amp;")
         .replace('<', "&lt;")

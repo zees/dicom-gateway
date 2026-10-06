@@ -461,6 +461,7 @@ dir = "archive"
                 config_path: config.to_path_buf(),
                 allow_config_write: true,
                 browse_roots: Vec::new(),
+                allow_patient_edit: false,
             }),
             started_unix: 0,
             stop_rx,

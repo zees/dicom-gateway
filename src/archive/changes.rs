@@ -427,6 +427,7 @@ pub fn start_change_recorder_task(
 fn flush_batch(store: &ArchiveStore, batch: Vec<Pending>, retain: u64) {
     let entries: Vec<NewChange> = batch
         .into_iter()
+        .filter(|item| !matches!(item, Pending::Stored(event) if event.patient_update))
         .map(|item| match item {
             Pending::Lagged => NewChange { change_type: CHANGE_LAGGED, ..Default::default() },
             Pending::Stored(event) => {

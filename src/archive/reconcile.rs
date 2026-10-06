@@ -77,14 +77,47 @@ impl ArchiveStore {
 
         info!(added = stats.added, pruned = stats.pruned, errors = stats.errors,
               dir = %self.dir.display(), "Archive reconcile complete");
+        if let Err(e) = self.backfill_issuer() {
+            warn!(error = %format!("{e:#}"), "Could not fill in Issuer of Patient ID for older rows");
+        }
         Ok(stats)
+    }
+
+    /// Once per database: read Issuer of Patient ID for rows indexed before
+    /// the column existed (plan 32). Rows added since carry it already.
+    fn backfill_issuer(&self) -> Result<()> {
+        let version: i64 = self.db.get()?.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version >= SCHEMA_VERSION_ISSUER {
+            return Ok(());
+        }
+        let rows: Vec<(String, String, String)> = {
+            let conn = self.db.get()?;
+            let mut stmt = conn.prepare(
+                "SELECT sop_instance_uid, file_path, transfer_syntax FROM instances WHERE issuer_of_patient_id IS NULL",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        let mut filled = 0usize;
+        for (sop, path, ts) in rows {
+            let Some(issuer) = read_issuer(Path::new(&path), &ts) else { continue };
+            let conn = self.db.get()?;
+            conn.execute(
+                "UPDATE instances SET issuer_of_patient_id = ?2 WHERE sop_instance_uid = ?1",
+                rusqlite::params![sop, issuer],
+            )?;
+            filled += 1;
+        }
+        self.db.get()?.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION_ISSUER}"))?;
+        info!(filled, "Issuer of Patient ID filled in for older rows");
+        Ok(())
     }
 
     /// Read a stored `.dcm` file, determine its transfer syntax, extract its
     /// metadata, and insert a DB row pointing at the existing path (no rewrite).
     /// Handles both current Part-10 files (TS read from the File Meta group) and
     /// legacy bare-dataset files (TS inferred).
-    fn index_existing_file(&self, path: &Path) -> Result<()> {
+    pub(super) fn index_existing_file(&self, path: &Path) -> Result<()> {
         let bytes = std::fs::read(path)
             .with_context(|| format!("Cannot read archive file: {}", path.display()))?;
         let (obj, ts) = decode_stored_dataset(&bytes)?;
@@ -95,9 +128,49 @@ impl ArchiveStore {
     }
 }
 
+/// `PRAGMA user_version` from which every row carries its issuer.
+pub(super) const SCHEMA_VERSION_ISSUER: i64 = 1;
+
+/// Issuer of Patient ID of a stored file, from its first bytes.
+fn read_issuer(path: &Path, fallback_ts: &str) -> Option<String> {
+    use std::io::Read;
+    use super::modify::TAG_ISSUER_OF_PATIENT_ID;
+    let mut head = Vec::new();
+    std::fs::File::open(path).ok()?.take(64 << 10).read_to_end(&mut head).ok()?;
+    let (ts, offset) = super::part10::parse_part10_header(&head).unwrap_or((fallback_ts.to_string(), 0));
+    let obj = crate::dimse::scp::pdu::read_sparse_dataset(
+        &head[offset..],
+        ts.trim_end_matches('\0'),
+        &[TAG_ISSUER_OF_PATIENT_ID],
+        TAG_ISSUER_OF_PATIENT_ID,
+    )
+    .ok()?;
+    let value = obj.element(TAG_ISSUER_OF_PATIENT_ID).ok()?.value().to_str().ok()?.trim().to_string();
+    (!value.is_empty()).then_some(value)
+}
+
+/// A temp file is left over when an ingest or a patient change crashed
+/// between writing it and moving it into place. The reconcile runs while the
+/// frontends already accept data, so only files untouched for this long are
+/// treated as leftovers — never one being written right now.
+const TMP_LEFTOVER_AGE: std::time::Duration = std::time::Duration::from_secs(3600);
+
+fn is_stale_tmp(path: &Path) -> bool {
+    let is_tmp = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.ends_with(&format!(".dcm{}", super::ingest::TMP_SUFFIX)));
+    is_tmp
+        && std::fs::metadata(path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > TMP_LEFTOVER_AGE)
+}
+
 /// Recursively collect every `*.dcm` file under `root` (skipping the SQLite
-/// database files). Errors reading a directory are logged and skipped rather
-/// than aborting the whole walk.
+/// database files), removing leftover temp files on the way. Errors reading a
+/// directory are logged and skipped rather than aborting the whole walk.
 fn walk_dcm_files(root: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut stack = vec![root.to_path_buf()];
@@ -115,6 +188,11 @@ fn walk_dcm_files(root: &Path) -> Vec<PathBuf> {
                 stack.push(path);
             } else if path.extension().and_then(|e| e.to_str()) == Some("dcm") {
                 out.push(path);
+            } else if is_stale_tmp(&path) {
+                match std::fs::remove_file(&path) {
+                    Ok(()) => debug!(path = %path.display(), "Removed leftover temp file"),
+                    Err(e) => warn!(path = %path.display(), error = %e, "Cannot remove leftover temp file"),
+                }
             }
         }
     }

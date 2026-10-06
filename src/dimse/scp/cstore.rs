@@ -16,7 +16,7 @@ use anyhow::{anyhow, Result};
 use bytes::Bytes;
 use tracing::info;
 
-use crate::backend::{Backend, BackendTrait, InstanceData};
+use crate::backend::{Backend, BackendTrait, InstanceData, Stored};
 use crate::dimse::DimseCommand;
 
 pub(super) async fn handle_cstore(
@@ -25,15 +25,19 @@ pub(super) async fn handle_cstore(
     ts_uid: &str,
     backend: &Backend,
     token: Option<&str>,
-) -> Result<(String, String)> {
+) -> Result<Stored> {
     let instance = InstanceData {
         sop_class_uid: cmd.affected_sop_class.clone(),
         sop_instance_uid: cmd.affected_sop_instance.clone(),
         transfer_syntax: ts_uid.to_string(),
         payload: data_bytes.into(),
     };
-    backend.store(&instance, token).await
+    let stored = backend.store(&instance, token).await
         .map_err(|e| anyhow!("C-STORE backend error: {e}"))?;
-    info!(msg_id = cmd.message_id, sop = %cmd.affected_sop_instance, "C-STORE stored via backend");
-    Ok((String::new(), String::new()))
+    match stored {
+        Stored::New => info!(msg_id = cmd.message_id, sop = %cmd.affected_sop_instance, "C-STORE stored via backend"),
+        Stored::AlreadyStored => info!(msg_id = cmd.message_id, sop = %cmd.affected_sop_instance,
+                                       "C-STORE: instance already stored; copy dropped"),
+    }
+    Ok(stored)
 }

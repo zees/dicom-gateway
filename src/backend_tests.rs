@@ -696,7 +696,7 @@ async fn dimse_backend_store_stream_sends_as_instances_arrive() {
     };
 
     let (instances_tx, instances_rx) = tokio::sync::mpsc::channel::<InstanceData>(1);
-    let (outcomes_tx, mut outcomes_rx) = tokio::sync::mpsc::channel::<anyhow::Result<()>>(1);
+    let (outcomes_tx, mut outcomes_rx) = tokio::sync::mpsc::channel::<anyhow::Result<crate::backend::Stored>>(1);
 
     let feed = async {
         // The third is offered only once the first two are answered: a backend

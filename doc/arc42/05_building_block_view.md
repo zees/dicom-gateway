@@ -144,6 +144,8 @@ Supporting modules in `src/backend/` are `learned.rs` (per-PACS learned SOP clas
 | `cfind.rs`, `response.rs`, `metadata.rs` | Query matching, response datasets, WADO metadata |
 | `retrieve.rs` | Resolves a scope to stored rows (file path + transfer syntax) that are streamed back from disk |
 | `delete.rs` | Non-standard delete (`[archive] allow_delete`) |
+| `modify.rs` | Rewrites top-level attributes of a stored file in place: a byte splice that keeps every other element and the pixel data verbatim, and records the previous values in the Original Attributes Sequence |
+| `patients.rs` | Patient listing, and correct / merge / move / undo over `modify.rs`, with the `patient_ops` journal (`[archive] allow_patient_edit`) |
 | `changes.rs` | Monotonic `changes` table behind `/changes` (retention via `changes_retain`) |
 | `subscriptions.rs` | Persistent FHIR subscriptions |
 | `reconcile.rs` | Two-way sync of index and files at startup, in the background |
