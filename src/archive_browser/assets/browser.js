@@ -93,6 +93,16 @@
     return `${n} ${n === 1 ? one : many}`;
   }
 
+  /** A byte count as a file manager shows it: decimal units, three digits. */
+  function bytes(n) {
+    if (n < 1000) return `${n} B`;
+    const units = ['kB', 'MB', 'GB', 'TB'];
+    let v = n;
+    let i = -1;
+    do { v /= 1000; i += 1; } while (v >= 1000 && i < units.length - 1);
+    return `${v.toFixed(v < 10 ? 1 : 0)} ${units[i]}`;
+  }
+
   // ── DOM ───────────────────────────────────────────────────────────────────
 
   /** Build an element. Children are nodes or strings; strings become text. */
@@ -294,6 +304,7 @@
 
     const patients = groupPatients([...studies.values()]);
     for (const patient of patients) tree.append(renderNode(patient));
+    loadSizes(patients.flatMap((p) => p.children));
 
     const truncated = results.some((r) => r.truncated);
     const summary = `${plural(studies.size, 'study', 'studies')} · ${plural(patients.length, 'patient')}`;
@@ -370,6 +381,7 @@
               })
             : null,
           el('span', { class: 'cell count', text: plural(node.children.length, 'study', 'studies') }),
+          sizeCell(node),
         ];
       }
       case 'study': {
@@ -382,6 +394,7 @@
           el('span', { class: 'cell muted', text: values(d, TAG.ModalitiesInStudy).join(', ') }),
           el('span', { class: 'cell grow', text: first(d, TAG.StudyDescription) || '(no description)' }),
           count ? el('span', { class: 'cell count', text: count }) : null,
+          sizeCell(node),
         ];
       }
       case 'series': {
@@ -391,6 +404,7 @@
           el('span', { class: 'cell muted', text: first(d, TAG.Modality) }),
           el('span', { class: 'cell grow', text: first(d, TAG.SeriesDescription) || '(no description)' }),
           instances ? el('span', { class: 'cell count', text: `${instances} inst` }) : null,
+          sizeCell(node),
         ];
       }
       default: {
@@ -402,9 +416,71 @@
           el('span', { class: 'cell mono', text: `#${first(d, TAG.InstanceNumber) || '?'}` }),
           name,
           el('span', { class: 'cell grow mono muted', text: first(d, TAG.SOPInstanceUID) }),
+          sizeCell(node),
         ];
       }
     }
+  }
+
+  // ── Sizes on disk ─────────────────────────────────────────────────────────
+
+  const UID_TAG = { study: TAG.StudyInstanceUID, series: TAG.SeriesInstanceUID, instance: TAG.SOPInstanceUID };
+
+  /** Bytes on disk, or undefined while unknown. A patient is its studies. */
+  function sizeOf(node) {
+    if (node.kind !== 'patient') return node.size;
+    let total = 0;
+    for (const child of node.children) {
+      if (child.size === undefined) return undefined;
+      total += child.size;
+    }
+    return total;
+  }
+
+  function sizeCell(node) {
+    const size = sizeOf(node);
+    return el('span', {
+      class: 'cell size',
+      title: size === undefined ? null : `${size.toLocaleString()} bytes on disk`,
+      text: size === undefined ? '' : bytes(size),
+    });
+  }
+
+  function refreshSize(node) {
+    const cell = node.li && node.li.querySelector(':scope > .row > .size');
+    if (cell) cell.replaceWith(sizeCell(node));
+  }
+
+  /**
+   * Ask the gateway for the bytes on disk of these nodes, all of one level,
+   * and show them. Best-effort: a failure leaves the sizes blank.
+   */
+  async function loadSizes(nodes) {
+    if (nodes.length === 0) return;
+    const gen = generation;
+    const kind = nodes[0].kind;
+    let sizes;
+    try {
+      const res = await fetch('/api/sizes', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({ level: kind, uids: nodes.map((n) => first(n.data, UID_TAG[kind])) }),
+      });
+      if (!res.ok) return;
+      sizes = (await res.json()).sizes || {};
+    } catch {
+      return;
+    }
+    if (gen !== generation) return;
+    const parents = new Set();
+    for (const node of nodes) {
+      const size = sizes[first(node.data, UID_TAG[kind])];
+      if (size === undefined) continue;
+      node.size = size;
+      refreshSize(node);
+      if (node.parent && node.parent.kind === 'patient') parents.add(node.parent);
+    }
+    for (const patient of parents) refreshSize(patient);
   }
 
   function renderNode(node) {
@@ -547,6 +623,7 @@
     node.state = 'loaded';
     node.expanded = true;
     updateNode(node);
+    loadSizes(children);
     if (selected && isWithin(selected, node)) renderDetail();
   }
 
@@ -1081,7 +1158,9 @@
         'NumberOfSeriesRelatedInstances']) {
         delete n.data[TAG[kw]];
       }
+      delete n.size;
       refreshRow(n);
+      if (n.kind !== 'patient') loadSizes([n]);
     }
     focusNode(parent);
   }

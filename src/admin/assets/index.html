@@ -9,6 +9,7 @@
 <link rel="icon" href="data:,">
 <meta name="csrf-token" content="{{csrf}}">
 <meta name="admin-user" content="{{user}}">
+<meta name="archive-browser" content="{{archive_browser}}">
 </head>
 <body>
 
@@ -92,14 +93,39 @@
 
   <!-- ── Associations ─────────────────────────────────────────────────── -->
   <section class="panel" role="tabpanel" data-panel="Associations" hidden>
-    <h2>Associations <span class="count" id="assoc-count">0</span></h2>
-    <p class="note">Inbound DIMSE associations. Closed ones stay listed for 5 minutes.</p>
-    <table class="grid" id="assoc-table">
+    <h2>
+      Associations <span class="count" id="assoc-count">0</span>
+      <span class="controls">
+        <label for="assoc-direction">direction</label>
+        <select id="assoc-direction">
+          <option value="all" selected>both</option>
+          <option value="in">↓ in</option>
+          <option value="out">↑ out</option>
+        </select>
+        <label for="assoc-window">closed</label>
+        <select id="assoc-window">
+          <option value="recent" selected>last 5 minutes</option>
+          <option value="held">all held</option>
+        </select>
+      </span>
+    </h2>
+    <p class="note">DIMSE associations: ↓ opened by a peer, ↑ opened by the gateway to its PACS or to a
+      move or SEND-RS destination. Select one for its negotiation and timing.</p>
+    <div class="table-scroll">
+    <table class="grid perf-table" id="assoc-table">
       <thead>
-        <tr><th>Peer AE</th><th>Address</th><th>Operation</th><th class="num">Duration</th><th>State</th></tr>
+        <tr>
+          <th>Started</th><th>Dir</th><th>Peer AE</th><th>Address</th><th>Operation</th>
+          <th class="num">Duration</th>
+          <th class="num" title="Until A-ASSOCIATE-AC: from TCP accept (in), from the first connect attempt (out)">Setup</th>
+          <th class="num" title="Operations carried (in), C-STOREs or backend operations (out)">Ops</th>
+          <th class="num">Inst</th><th class="num">Size</th><th>State</th>
+        </tr>
       </thead>
-      <tbody><tr class="empty"><td colspan="5">no associations in the last 5 minutes</td></tr></tbody>
+      <tbody><tr class="empty"><td colspan="11">no associations in the last 5 minutes</td></tr></tbody>
     </table>
+    </div>
+    <p class="perf-note" id="assoc-note"></p>
 
     <div id="http-requests" hidden>
       <h2>HTTP requests <span class="count" id="http-count">0</span></h2>
@@ -150,9 +176,62 @@
       </span>
     </h2>
     <p class="perf-note" id="perf-since">loading…</p>
-    <p class="perf-note" id="perf-cache" hidden></p>
 
-    <h3 class="perf-heading">Operations</h3>
+    <h3 class="perf-heading">
+      Clients <span class="count" id="perf-client-count">0</span>
+      <span class="controls">
+        <button type="button" id="perf-clients-clear" hidden>clear selection</button>
+      </span>
+    </h3>
+    <div class="table-scroll">
+    <table class="grid perf-table perf-clients" id="perf-clients">
+      <thead>
+        <tr>
+          <th class="col-pick" title="Narrow the operation summary, the chart and the tables to the selected clients"></th>
+          <th>Client</th>
+          <th title="A DIMSE requester by its calling AE title, an HTTP requester by its IP address, or a SEND-RS destination">Type</th>
+          <th>Protocols</th>
+          <th title="For an AE title: the addresses its associations came from">Seen at</th>
+          <th class="num" title="Operations in the summaries' window, all kinds; hover a count for how many the chart holds">Ops</th>
+          <th class="num" title="Failed or aborted">Failed</th>
+          <th class="num" title="Over all its operation kinds">p50</th>
+          <th class="num" title="Over all its operation kinds">p95</th>
+          <th class="num">Last seen</th>
+        </tr>
+      </thead>
+      <tbody><tr class="empty"><td colspan="10">no clients seen yet</td></tr></tbody>
+    </table>
+    </div>
+    <p class="perf-note" id="perf-client-note"></p>
+
+    <h3 class="perf-heading">
+      Latency over time
+      <span class="controls">
+        <label for="perf-chart-mode">show</label>
+        <select id="perf-chart-mode">
+          <option value="combined" selected>one chart</option>
+          <option value="clients">one chart per client</option>
+        </select>
+      </span>
+    </h3>
+    <div class="perf-legend" id="perf-legend"></div>
+    <div class="perf-chart" id="perf-chart">
+      <svg id="perf-svg" role="img" aria-label="Total latency of recent operations over time, logarithmic scale"></svg>
+      <div class="perf-tooltip" hidden></div>
+    </div>
+    <div class="perf-chart" id="perf-multiples" hidden>
+      <div class="perf-multiples" id="perf-multiples-grid"></div>
+      <div class="perf-tooltip" hidden></div>
+    </div>
+
+    <h3 class="perf-heading">
+      Operations
+      <span class="controls">
+        <label title="Show p99, MB/s and where the time went: receive, backend, gateway, delivery, first result">
+          <input type="checkbox" id="perf-summary-phases"> phases
+        </label>
+      </span>
+    </h3>
     <div class="table-scroll">
     <table class="grid perf-table" id="perf-summary">
       <thead>
@@ -165,15 +244,15 @@
           <th class="num" title="The requester went away before the response was complete">Aborted</th>
           <th class="num" title="Half of the completed operations finished within this">p50</th>
           <th class="num">p95</th>
-          <th class="num">p99</th>
+          <th class="num col-phase">p99</th>
           <th class="num">Max</th>
-          <th class="num" title="Mean time receiving the request payload">Receive</th>
-          <th class="num" title="Mean time waiting on the backend">Backend</th>
-          <th class="num" title="Mean time in the gateway itself: decoding, transcoding, encoding, scheduling">Gateway</th>
-          <th class="num" title="Mean time writing the response to the requester or destination">Delivery</th>
-          <th class="num" title="Mean time to the first result">First</th>
+          <th class="num col-phase" title="Mean time receiving the request payload">Receive</th>
+          <th class="num col-phase" title="Mean time waiting on the backend">Backend</th>
+          <th class="num col-phase" title="Mean time in the gateway itself: decoding, transcoding, encoding, scheduling">Gateway</th>
+          <th class="num col-phase" title="Mean time writing the response to the requester or destination">Delivery</th>
+          <th class="num col-phase" title="Mean time to the first result">First</th>
           <th class="num" title="Instances per second of operation time">Inst/s</th>
-          <th class="num" title="Megabytes per second of operation time">MB/s</th>
+          <th class="num col-phase" title="Megabytes per second of operation time">MB/s</th>
         </tr>
       </thead>
       <tbody><tr class="empty"><td colspan="17">no operations measured yet</td></tr></tbody>
@@ -183,7 +262,33 @@
       Each operation runs from its request arriving to the last response byte
       leaving; percentiles are accurate to about 9&nbsp;%.</p>
 
-    <h3 class="perf-heading">DIMSE associations</h3>
+    <h3 class="perf-heading">
+      <span id="perf-ops-title">Unusually slow and failed operations</span>
+      <span class="count" id="perf-op-count">0</span>
+      <span class="controls">
+        <button type="button" id="perf-ops-all">show all</button>
+      </span>
+    </h3>
+    <div class="table-scroll">
+    <table class="grid perf-table perf-ops" id="perf-ops">
+      <thead>
+        <tr>
+          <th>Time</th><th>Operation</th><th>Peer</th>
+          <th class="num">Total</th>
+          <th class="num" title="Total time over the median of comparable completed operations: same kind, same backend, a payload of about the same size">vs typical</th>
+          <th class="num">Receive</th><th class="num">Backend</th>
+          <th class="num">Gateway</th><th class="num">Delivery</th><th class="num">First</th>
+          <th class="num">Inst</th><th class="num">Size</th><th>Outcome</th>
+        </tr>
+      </thead>
+      <tbody><tr class="empty"><td colspan="13">no operations measured yet</td></tr></tbody>
+    </table>
+    </div>
+    <p class="perf-note" id="perf-ops-note"></p>
+
+    <details class="perf-section" data-section="assoc-summary">
+    <summary><h3 class="perf-heading">DIMSE associations
+      <span class="perf-section-hint" id="perf-assoc-hint"></span></h3></summary>
     <div class="table-scroll">
     <table class="grid perf-table" id="perf-assoc-summary">
       <thead>
@@ -205,9 +310,14 @@
       <tbody><tr class="empty"><td colspan="12">no associations measured yet</td></tr></tbody>
     </table>
     </div>
+    <p class="perf-note"><span id="perf-assoc-note" hidden>These cover every client, whichever are
+      selected. </span>Each association is listed in the
+      <button type="button" class="link" id="perf-assoc-link">Associations tab</button>.</p>
+    </details>
 
-    <div id="perf-requests" hidden>
-    <h3 class="perf-heading">Backend requests</h3>
+    <details class="perf-section" data-section="requests" id="perf-requests" hidden>
+    <summary><h3 class="perf-heading">Backend requests
+      <span class="perf-section-hint" id="perf-request-hint"></span></h3></summary>
     <div class="table-scroll">
     <table class="grid perf-table" id="perf-request-summary">
       <thead>
@@ -234,43 +344,7 @@
       repeat, or one DIMSE operation on one association. Durations leave out a
       parallel download's wait for a connection, and a DIMSE operation's wait for
       an association slot and its handshake.</p>
-    </div>
-
-    <h3 class="perf-heading">Latency over time</h3>
-    <div class="perf-legend" id="perf-legend"></div>
-    <div class="perf-chart" id="perf-chart">
-      <svg id="perf-svg" role="img" aria-label="Total latency of recent operations over time, logarithmic scale"></svg>
-      <div class="perf-tooltip" id="perf-tooltip" hidden></div>
-    </div>
-
-    <h3 class="perf-heading">Recent operations <span class="count" id="perf-op-count">0</span></h3>
-    <div class="table-scroll">
-    <table class="grid perf-table perf-ops" id="perf-ops">
-      <thead>
-        <tr>
-          <th>Time</th><th>Operation</th><th>Peer</th>
-          <th class="num">Total</th><th class="num">Receive</th><th class="num">Backend</th>
-          <th class="num">Gateway</th><th class="num">Delivery</th><th class="num">First</th>
-          <th class="num">Inst</th><th class="num">Size</th><th>Outcome</th>
-        </tr>
-      </thead>
-      <tbody><tr class="empty"><td colspan="12">no operations measured yet</td></tr></tbody>
-    </table>
-    </div>
-
-    <h3 class="perf-heading">Recent associations <span class="count" id="perf-assoc-count">0</span></h3>
-    <div class="table-scroll">
-    <table class="grid perf-table" id="perf-assocs">
-      <thead>
-        <tr>
-          <th>Time</th><th>Dir</th><th>Peer AE</th><th>Address</th>
-          <th class="num">Duration</th><th class="num">Setup</th><th class="num">Ops</th>
-          <th class="num">Inst</th><th class="num">Size</th><th>Outcome</th>
-        </tr>
-      </thead>
-      <tbody><tr class="empty"><td colspan="10">no associations measured yet</td></tr></tbody>
-    </table>
-    </div>
+    </details>
   </section>
 
   <!-- ── SOP Classes ──────────────────────────────────────────────────── -->
@@ -366,6 +440,32 @@
       </span>
     </h2>
     <div class="log" id="log"></div>
+
+    <h3 class="perf-heading">
+      Log files <span class="count" id="logfile-count">0</span>
+      <span class="controls">
+        <select id="logfile-select" aria-label="log file"></select>
+        <label for="logfile-level">level</label>
+        <select id="logfile-level">
+          <option value="trace" selected>trace</option>
+          <option value="debug">debug</option>
+          <option value="info">info</option>
+          <option value="warn">warn</option>
+          <option value="error">error</option>
+        </select>
+        <input type="search" id="logfile-q" placeholder="filter text" aria-label="filter text">
+        <a class="link" id="logfile-download" download hidden>Download</a>
+      </span>
+    </h3>
+    <p class="perf-note" id="logfile-note"></p>
+    <div class="logfile-nav" id="logfile-nav" hidden>
+      <button type="button" id="logfile-first" title="Beginning of the file">⇤ Start</button>
+      <button type="button" id="logfile-older">↑ Older</button>
+      <span class="logfile-status" id="logfile-status"></span>
+      <button type="button" id="logfile-newer">↓ Newer</button>
+      <button type="button" id="logfile-last" title="End of the file">End ⇥</button>
+    </div>
+    <div class="log log-file" id="logfile" hidden></div>
   </section>
 
   <!-- ── TLS ──────────────────────────────────────────────────────────── -->

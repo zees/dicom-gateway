@@ -1315,3 +1315,54 @@ fn a_rolled_back_delete_leaves_no_change_entry() {
     assert_eq!(store.get_instance("sop.1").unwrap().len(), 1, "the row must come back");
     assert!(all_seqs(&store).is_empty(), "no change entry may survive the rollback");
 }
+
+// ── file_sizes ────────────────────────────────────────────────────────────
+
+fn on_disk(store: &ArchiveStore, sop: &str) -> u64 {
+    std::fs::metadata(&store.get_instance(sop).unwrap()[0].file_path).unwrap().len()
+}
+
+#[test]
+fn file_sizes_sum_the_files_of_each_scope() {
+    let (store, _dir) = open_temp();
+    for (sop, series, len) in [("sop.1", "series.1", 100), ("sop.2", "series.1", 300), ("sop.3", "series.2", 50)] {
+        let meta = minimal_meta(sop, "1.2.840.10008.5.1.4.1.1.2", "study.1", series);
+        store.store_instance(&vec![0u8; len], "1.2.840.10008.1.2.1", &meta).unwrap();
+    }
+    let (s1, s2, s3) = (on_disk(&store, "sop.1"), on_disk(&store, "sop.2"), on_disk(&store, "sop.3"));
+    assert_eq!(s2 - s1, 200, "each file is its header plus the dataset bytes");
+
+    let uids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let studies = store.file_sizes(ScopeColumn::Study, &uids(&["study.1", "study.gone"])).unwrap();
+    assert_eq!(studies.get("study.1"), Some(&(s1 + s2 + s3)));
+    assert_eq!(studies.get("study.gone"), None);
+    let series = store.file_sizes(ScopeColumn::Series, &uids(&["series.1", "series.2"])).unwrap();
+    assert_eq!((series["series.1"], series["series.2"]), (s1 + s2, s3));
+    let instances = store.file_sizes(ScopeColumn::Instance, &uids(&["sop.3"])).unwrap();
+    assert_eq!(instances["sop.3"], s3);
+}
+
+#[test]
+fn a_row_without_a_size_gets_one_from_its_file() {
+    let (store, _dir) = open_temp();
+    let meta = minimal_meta("sop.1", "1.2.840.10008.5.1.4.1.1.2", "study.1", "series.1");
+    store.store_instance(&[0u8; 64], "1.2.840.10008.1.2.1", &meta).unwrap();
+    let size = on_disk(&store, "sop.1");
+    let forget = || store.db.get().unwrap().execute("UPDATE instances SET file_size = NULL", []).unwrap();
+    let recorded = || {
+        store.db.get().unwrap()
+            .query_row("SELECT file_size FROM instances", [], |r| r.get::<_, Option<i64>>(0))
+            .unwrap()
+    };
+
+    // By a size query …
+    forget();
+    let sizes = store.file_sizes(ScopeColumn::Study, &["study.1".to_string()]).unwrap();
+    assert_eq!(sizes["study.1"], size);
+    assert_eq!(recorded(), Some(size as i64));
+
+    // … and by the startup reconcile.
+    forget();
+    store.reconcile_with_filesystem().unwrap();
+    assert_eq!(recorded(), Some(size as i64));
+}
