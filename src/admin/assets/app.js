@@ -226,6 +226,25 @@ function box(key, role, title, active, tags, lines) {
 
 const counters = {};
 
+/**
+ * The archive browser's URL, or null when it is not served.
+ *
+ * It listens on a port of its own, plain HTTP. A wildcard bind address is not
+ * somewhere to point a browser, so the host this page was loaded from stands in.
+ */
+function archiveBrowserUrl() {
+  const meta = document.querySelector('meta[name="archive-browser"]');
+  const addr = meta && meta.content;
+  if (!addr) return null;
+  const split = addr.lastIndexOf(':');
+  let host = addr.slice(0, split);
+  const port = addr.slice(split + 1);
+  if (host === '0.0.0.0' || host === '[::]') {
+    host = location.hostname;
+  }
+  return `http://${host}:${port}/`;
+}
+
 function renderConfig() {
   const cfg = state.hello.cfg;
 
@@ -263,6 +282,16 @@ function renderConfig() {
     cfg.auth_enabled ? [{ kind: 'jwt', text: 'JWT' }] : [],
     [orDash(cfg.archive)]);
   counters.archive = archive.counter;
+  const browserUrl = archiveBrowserUrl();
+  if (cfg.archive && browserUrl) {
+    const line = el('div', 'card-line');
+    const link = el('a', 'link', 'Archive browser →');
+    link.href = browserUrl;
+    link.target = '_blank';
+    link.rel = 'noopener';
+    line.appendChild(link);
+    archive.node.insertBefore(line, archive.counter);
+  }
   backend.appendChild(archive.node);
 
   const dwc = box('dicomweb-backend', 'backend', 'DICOMWeb client', Boolean(cfg.dicomweb_backend),
@@ -400,7 +429,9 @@ function applySnapshot(snap) {
   state.logSeq = snap.log_seq;
   state.xferSeq = snap.xfer_seq;
 
-  renderAssocs(snap.scp_assocs, snap.closed_scp_assocs || []);
+  assocLive.open = snap.scp_assocs;
+  assocLive.closed = snap.closed_scp_assocs || [];
+  if (panelShown('Associations')) renderAssocs();
   setCounter(counters.http, snap.http_active, 'req');
   setCounter(counters.scu, snap.scu_active, 'ops');
   setCounter(counters.dwBackend, snap.dw_backend_active, 'ops');
@@ -415,34 +446,113 @@ function setCounter(node, value, unit) {
 
 // ── Associations ────────────────────────────────────────────────────────────
 
-function renderAssocs(open, closed) {
-  const table = document.getElementById('assoc-table');
-  document.getElementById('assoc-count').textContent =
-    closed.length ? `${open.length} open · ${closed.length} closed` : open.length;
+//
+// Two sources, joined by association id: the live feed's inbound associations
+// (open, and closed within 5 minutes, with the operation they carried), and
+// the performance recorder's closed ones in both directions (with setup,
+// counts and outcome, the last 500 kept). The recorder's rows come from
+// /api/perf, polled while this tab is open as while the Performance tab is.
 
-  if (!open.length && !closed.length) {
-    emptyRow(table, 5, 'no associations in the last 5 minutes');
+// The live feed lists closed associations for this long.
+const RECENT_ASSOC_MS = 5 * 60 * 1000;
+
+const assocLive = { open: [], closed: [] };
+
+function panelShown(name) {
+  const panel = document.querySelector(`[data-panel="${name}"]`);
+  return Boolean(panel) && !panel.hidden;
+}
+
+/** The gateway's wall clock now, as far as the last performance report tells. */
+function gatewayNow() {
+  return Date.now() + perf.clockOffset;
+}
+
+/** Open ones first, newest first; then closed ones, most recently closed first. */
+function assocRows() {
+  const now = gatewayNow();
+  const openIds = new Set(assocLive.open.map((a) => a.id));
+  const recorded = new Set(perf.assocs.map((r) => r.assoc_id));
+  const live = new Map(assocLive.closed.map((c) => [c.id, c]));
+
+  const open = assocLive.open.map((a) => ({
+    id: a.id, open: true, direction: 'in', purpose: '',
+    peer_aet: a.peer_aet, peer_addr: a.peer_addr, op: a.op,
+    start: now - a.age_ms, end: null, total_us: a.age_ms * 1000, record: null,
+  }));
+  const closed = perf.assocs
+    .filter((r) => !openIds.has(r.assoc_id))
+    .map((r) => ({
+      id: r.assoc_id, open: false, direction: r.direction, purpose: r.purpose,
+      peer_aet: r.peer_aet, peer_addr: r.peer_addr, op: live.has(r.assoc_id) ? live.get(r.assoc_id).op : null,
+      start: r.unix_ms, end: r.unix_ms + r.total_us / 1000, total_us: r.total_us, record: r,
+    }));
+  // Closed since the last report, or from before a reset of the measurements.
+  for (const c of assocLive.closed) {
+    if (recorded.has(c.id)) continue;
+    const end = now - c.closed_ago_ms;
+    closed.push({
+      id: c.id, open: false, direction: 'in', purpose: '',
+      peer_aet: c.peer_aet, peer_addr: c.peer_addr, op: c.op,
+      start: end - c.duration_ms, end, total_us: c.duration_ms * 1000, record: null,
+    });
+  }
+  open.sort((a, b) => b.start - a.start);
+  closed.sort((a, b) => b.end - a.end);
+  return open.concat(closed);
+}
+
+function renderAssocs() {
+  const table = document.getElementById('assoc-table');
+  const direction = document.getElementById('assoc-direction').value;
+  const recent = document.getElementById('assoc-window').value === 'recent';
+  const now = gatewayNow();
+  const rows = assocRows().filter((a) => (direction === 'all' || a.direction === direction)
+    && (a.open || !recent || now - a.end <= RECENT_ASSOC_MS));
+
+  const openCount = rows.filter((a) => a.open).length;
+  const closedCount = rows.length - openCount;
+  document.getElementById('assoc-count').textContent =
+    closedCount ? `${openCount} open · ${closedCount} closed` : openCount;
+  document.getElementById('assoc-note').textContent = recent
+    ? 'Closed associations are listed for 5 minutes; "all held" shows the last '
+      + `${MAX_PERF_ASSOCS} the gateway keeps.`
+    : `The last ${MAX_PERF_ASSOCS} closed associations the gateway keeps; a reset on the Performance tab clears them.`;
+
+  if (!rows.length) {
+    emptyRow(table, 11, recent ? 'no associations in the last 5 minutes' : 'no associations held');
     return;
   }
 
   const body = table.tBodies[0];
   clear(body);
-  for (const a of open) {
-    body.appendChild(assocRow(a, a.age_ms, 'open', null));
-  }
-  for (const a of closed) {
-    body.appendChild(assocRow(a, a.duration_ms, `closed ${formatAgo(a.closed_ago_ms)} ago`, 'closed'));
-  }
+  for (const a of rows) body.appendChild(assocRow(a, now));
 }
 
-function assocRow(a, durationMs, stateText, className) {
-  const tr = el('tr', className);
+function assocRow(a, now) {
+  const r = a.record;
+  const tr = el('tr', a.open ? null : 'closed');
   tr.dataset.id = a.id;
-  tr.appendChild(el('td', null, orDash(a.peer_aet)));
-  tr.appendChild(el('td', null, a.peer_addr));
-  tr.appendChild(el('td', null, opLabel(a.op)));
-  tr.appendChild(el('td', 'num', `${(durationMs / 1000).toFixed(1)}s`));
-  tr.appendChild(el('td', null, stateText));
+  let state;
+  if (a.open) {
+    state = el('td', null, 'open');
+  } else {
+    const ago = `${formatAgo(Math.max(0, now - a.end))} ago`;
+    state = r ? el('td', `outcome ${r.outcome}`, `${outcomeLabel(r.outcome)} · ${ago}`) : el('td', null, `closed ${ago}`);
+  }
+  tr.append(
+    el('td', 'col-time', fmtStamp(a.start)),
+    directionCell(a.direction, a.purpose),
+    el('td', null, orDash(a.peer_aet)),
+    el('td', null, a.peer_addr),
+    el('td', null, a.op ? opLabel(a.op) : '—'),
+    numCell(fmtUs(a.total_us)),
+    numCell(r ? fmtUs(r.setup_us) : '—'),
+    numCell(r ? r.ops : '—'),
+    numCell(r ? r.instances || '—' : '—'),
+    numCell(r ? fmtBytes(r.bytes) : '—'),
+    state,
+  );
   return tr;
 }
 
@@ -459,40 +569,77 @@ const CONTEXT_RESULTS = {
   transfer_syntaxes_not_supported: 'no transfer syntax supported',
 };
 
-/** Fetched on demand: the negotiation is too large to ride every snapshot. */
+/**
+ * The negotiation, fetched on demand — it is too large to ride every
+ * snapshot, and kept only for inbound associations listed by the live feed —
+ * together with the timing the performance recorder filed at the close.
+ */
 async function showAssocDetail(id) {
-  let a;
-  try {
-    const res = await api(`/api/assocs/${encodeURIComponent(id)}`);
-    if (!res) return;
-    if (!res.ok) {
-      showDetailMessage('Association', 'This association is no longer listed.');
-      return;
+  const record = perf.assocs.find((r) => r.assoc_id === id) || null;
+  let a = null;
+  if (!record || record.direction === 'in') {
+    try {
+      const res = await api(`/api/assocs/${encodeURIComponent(id)}`);
+      if (!res) return;
+      if (res.ok) a = await res.json();
+    } catch (_) {
+      if (!record) {
+        showDetailMessage('Association', 'Could not load the association.');
+        return;
+      }
     }
-    a = await res.json();
-  } catch (_) {
-    showDetailMessage('Association', 'Could not load the association.');
+  }
+  if (!a && !record) {
+    showDetailMessage('Association', 'This association is no longer listed.');
     return;
   }
 
-  const fields = resetDetailModal(`Association · ${a.peer_aet || a.peer_addr}`, true);
-  const n = a.negotiation;
+  const outbound = record && record.direction === 'out';
+  const peerAet = a ? a.peer_aet : record.peer_aet;
+  const peerAddr = a ? a.peer_addr : record.peer_addr;
+  const fields = resetDetailModal(`Association · ${peerAet || peerAddr}`, true);
+  const n = a && a.negotiation;
+
+  let stateText;
+  if (a && a.open) stateText = 'open';
+  else if (record) stateText = `${outcomeLabel(record.outcome)} · closed ${formatAgo(Math.max(0, gatewayNow() - record.unix_ms - record.total_us / 1000))} ago`;
+  else stateText = `closed ${formatAgo(a.closed_ago_ms)} ago`;
+  const purpose = outbound && ASSOC_PURPOSE[record.purpose];
+
   const rows = [
-    ['State', a.open ? 'open' : `closed ${formatAgo(a.closed_ago_ms)} ago`],
-    ['Calling AE', orDash(a.peer_aet)],
-    ['Called AE', n ? orDash(n.called_aet) : '—'],
-    ['Address', a.peer_addr],
-    [a.open ? 'Open for' : 'Duration', `${(a.duration_ms / 1000).toFixed(1)}s`],
-    ['Operations', a.ops ? `${a.ops} · ${a.open ? 'current' : 'last'}: ${opLabel(a.op)}` : '0'],
+    ['State', stateText],
+    ['Direction', outbound ? `↑ out${purpose ? ` · ${purpose[1]}` : ''}` : '↓ in · opened by the peer'],
+    [outbound ? 'Called AE' : 'Calling AE', orDash(peerAet)],
   ];
+  if (!outbound) rows.push(['Called AE', n ? orDash(n.called_aet) : '—']);
+  rows.push(['Address', peerAddr]);
+  if (record) {
+    rows.push(
+      ['Started', fmtStamp(record.unix_ms)],
+      ['Duration', fmtUs(record.total_us)],
+      ['Setup', record.setup_us === null ? 'never established' : fmtUs(record.setup_us)],
+    );
+  } else {
+    rows.push([a.open ? 'Open for' : 'Duration', fmtUs(a.duration_ms * 1000)]);
+  }
+  if (a) {
+    rows.push(['Operations', a.ops ? `${a.ops} · ${a.open ? 'current' : 'last'}: ${opLabel(a.op)}` : '0']);
+  } else {
+    rows.push([outbound ? 'C-STOREs or operations' : 'Operations', String(record.ops)]);
+  }
+  if (record) {
+    rows.push(['Instances', record.instances || '—'], ['Size', fmtBytes(record.bytes)]);
+  }
   if (n) {
     rows.push(
       ['TLS', n.tls ? 'yes' : 'no'],
       ['Max PDU', `peer ${fmtPdu(n.requestor_max_pdu)} · gateway ${fmtPdu(n.acceptor_max_pdu)}`],
     );
     if (n.user_identity) rows.push(['User identity', n.user_identity]);
-  } else {
+  } else if (a) {
     rows.push(['Negotiation', 'never completed']);
+  } else if (!outbound) {
+    rows.push(['Negotiation', 'no longer held: kept for 5 minutes after the association closes']);
   }
   for (const [label, value] of rows) {
     fields.appendChild(el('dt', null, label));
@@ -957,6 +1104,213 @@ function rerenderLog() {
   pane.scrollTop = pane.scrollHeight;
 }
 
+// ── Log files ───────────────────────────────────────────────────────────────
+//
+// The files on disk, a page at a time. The server reads at most a bounded
+// slice per request and says which byte range it covered; the pane keeps a
+// window of at most MAX_FILE_RECORDS records and drops from the far end as it
+// pages, remembering the offset it dropped from so paging back re-reads it.
+
+const MAX_FILE_RECORDS = 3000;
+const FILE_PAGE = 500;
+
+const logFile = {
+  files: [],
+  name: null,
+  current: false,
+  // Byte range the pane covers, and the file's size when last read.
+  start: 0,
+  end: 0,
+  size: 0,
+  // Bumped per request, so a slow answer for a file no longer shown is dropped.
+  req: 0,
+};
+
+async function loadLogFiles() {
+  const note = document.getElementById('logfile-note');
+  let listing;
+  try {
+    const res = await api('/api/log-files');
+    if (!res) return;
+    if (!res.ok) {
+      note.textContent = `unavailable (${res.status})`;
+      return;
+    }
+    listing = await res.json();
+  } catch (_) {
+    note.textContent = 'unavailable';
+    return;
+  }
+
+  logFile.files = listing.files;
+  document.getElementById('logfile-count').textContent = listing.files.length;
+
+  if (!listing.files.length) {
+    note.textContent = listing.writing
+      ? `No log files yet in ${listing.dir}.`
+      : 'This instance does not write log files — set file = true under [log] in the configuration.';
+  } else {
+    note.textContent = listing.writing
+      ? `In ${listing.dir}. Pages are read from disk on demand; use Download for the whole file.`
+      : `In ${listing.dir}. This instance no longer writes log files; these are from earlier runs.`;
+  }
+
+  const select = document.getElementById('logfile-select');
+  clear(select);
+  for (const f of listing.files) {
+    const when = f.modified_unix_ms ? fmtDateTime(f.modified_unix_ms) : '';
+    const label = `${f.name} · ${fmtBytes(f.size)}${f.current ? ' · current' : ` · ${when}`}`;
+    const opt = el('option', null, label);
+    opt.value = f.name;
+    select.appendChild(opt);
+  }
+
+  const known = listing.files.some((f) => f.name === logFile.name);
+  if (known) {
+    select.value = logFile.name;
+  } else if (listing.files.length) {
+    openLogFile(listing.files[0].name);
+  } else {
+    showLogFile(false);
+  }
+}
+
+function showLogFile(visible) {
+  document.getElementById('logfile-nav').hidden = !visible;
+  document.getElementById('logfile').hidden = !visible;
+  document.getElementById('logfile-download').hidden = !visible;
+}
+
+async function fetchLogPage(params) {
+  const query = new URLSearchParams(params);
+  query.set('level', document.getElementById('logfile-level').value);
+  query.set('limit', String(FILE_PAGE));
+  const q = document.getElementById('logfile-q').value.trim();
+  if (q) query.set('q', q);
+
+  const req = ++logFile.req;
+  const status = document.getElementById('logfile-status');
+  status.textContent = 'loading…';
+  try {
+    const res = await api(`/api/log-files/${encodeURIComponent(logFile.name)}?${query}`);
+    if (!res || req !== logFile.req) return null;
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      status.textContent = body.error || `unavailable (${res.status})`;
+      return null;
+    }
+    const page = await res.json();
+    return req === logFile.req ? page : null;
+  } catch (_) {
+    if (req === logFile.req) status.textContent = 'unavailable';
+    return null;
+  }
+}
+
+function fileRecord(record) {
+  const node = el('div', `log-line ${record.level || ''}`);
+  node.dataset.offset = record.offset;
+  // `2026-09-30T10:00:00.123456+02:00  INFO ThreadId(03) target: message`:
+  // split so the level is coloured like the live log's, with the date kept —
+  // an old file spans days.
+  const m = record.level && /^(\S+)\s+(\S+)\s+([\s\S]*)$/.exec(record.text);
+  if (m) {
+    node.appendChild(el('span', 'ts', `${m[1].slice(0, 10)} ${m[1].slice(11, 23)}`));
+    node.appendChild(el('span', 'lvl', m[2]));
+    node.appendChild(el('span', 'msg', m[3]));
+  } else {
+    node.appendChild(el('span', 'msg', record.text));
+  }
+  return node;
+}
+
+function recordsFragment(records) {
+  const frag = document.createDocumentFragment();
+  for (const r of records) frag.appendChild(fileRecord(r));
+  return frag;
+}
+
+/** Open `name` (or re-open the current file) at its end, or at its start. */
+async function openLogFile(name, fromStart = false) {
+  if (name) logFile.name = name;
+  if (!logFile.name) return;
+  const info = logFile.files.find((f) => f.name === logFile.name);
+  logFile.current = Boolean(info && info.current);
+
+  showLogFile(true);
+  const download = document.getElementById('logfile-download');
+  download.href = `/api/log-files/${encodeURIComponent(logFile.name)}/download`;
+
+  const page = await fetchLogPage(fromStart ? { after: 0 } : {});
+  if (!page) return;
+
+  const pane = document.getElementById('logfile');
+  clear(pane);
+  pane.appendChild(recordsFragment(page.records));
+  Object.assign(logFile, { start: page.start, end: page.end, size: page.size });
+  pane.scrollTop = fromStart ? 0 : pane.scrollHeight;
+  renderLogFileStatus(page.records.length);
+}
+
+async function loadOlderLogRecords() {
+  if (logFile.start <= 0) return;
+  const page = await fetchLogPage({ before: logFile.start });
+  if (!page) return;
+
+  const pane = document.getElementById('logfile');
+  const height = pane.scrollHeight;
+  pane.insertBefore(recordsFragment(page.records), pane.firstChild);
+  // Keep what the reader was looking at in place.
+  pane.scrollTop += pane.scrollHeight - height;
+  logFile.start = page.start;
+  logFile.size = page.size;
+
+  let dropped = null;
+  while (pane.childElementCount > MAX_FILE_RECORDS) {
+    dropped = pane.lastChild;
+    pane.removeChild(dropped);
+  }
+  if (dropped) logFile.end = Number(dropped.dataset.offset);
+  renderLogFileStatus(page.records.length);
+}
+
+async function loadNewerLogRecords() {
+  const page = await fetchLogPage({ after: logFile.end });
+  if (!page) return;
+
+  const pane = document.getElementById('logfile');
+  pane.appendChild(recordsFragment(page.records));
+  logFile.end = page.end;
+  logFile.size = page.size;
+
+  let trimmed = false;
+  while (pane.childElementCount > MAX_FILE_RECORDS) {
+    const height = pane.scrollHeight;
+    pane.removeChild(pane.firstChild);
+    pane.scrollTop -= height - pane.scrollHeight;
+    trimmed = true;
+  }
+  if (trimmed) logFile.start = Number(pane.firstChild.dataset.offset);
+  renderLogFileStatus(page.records.length);
+}
+
+function renderLogFileStatus(lastPage) {
+  const pane = document.getElementById('logfile');
+  const shown = pane.childElementCount;
+  const bytes = (n) => (n ? fmtBytes(n) : '0 B');
+  let text = `${shown} records · ${bytes(logFile.start)}–${bytes(logFile.end)} of ${bytes(logFile.size)}`;
+  // A filter that matched nothing in the slice read: the page still moved.
+  if (!lastPage) text += ' · no matches in the last slice read, page on to keep searching';
+  document.getElementById('logfile-status').textContent = text;
+
+  const atStart = logFile.start <= 0;
+  // The current file keeps growing, so there may be something newer to read.
+  const atEnd = logFile.end >= logFile.size && !logFile.current;
+  document.getElementById('logfile-first').disabled = atStart;
+  document.getElementById('logfile-older').disabled = atStart;
+  document.getElementById('logfile-newer').disabled = atEnd;
+}
+
 // ── FHIR subscriptions ──────────────────────────────────────────────────────
 
 async function loadSubscriptions() {
@@ -1027,12 +1381,31 @@ async function deleteSubscription(id) {
 // nothing, and a page left on another tab costs the gateway nothing extra.
 
 const PERF_POLL_MS = 2000;
-const MAX_PERF_OPS = 1000;
 const MAX_PERF_ASSOCS = 500;
-// Rows drawn into the tables; the chart plots everything held.
+// Rows drawn into the table; the chart plots everything held.
 const PERF_OP_ROWS = 200;
-const PERF_ASSOC_ROWS = 100;
+// The operations table, until "show all": the newest that did not complete and
+// the most unusually slow completed ones, this many of each.
+const PERF_OUTLIERS = 10;
 const SVG_NS = 'http://www.w3.org/2000/svg';
+
+// Clients on one chart get a colour of their own from these many slots: the
+// categorical colours that stay apart pairwise in a scatter plot, also under
+// colour-vision deficiency. Further selected clients share a neutral one.
+const CLIENT_SLOTS = 3;
+// A plot with more dots than half its width in pixels turns into a band per
+// interval, with only the slow and the failed operations as dots.
+const DENSE_DOTS_PER_PX = 0.5;
+// Width of one interval of the band, and the operations it needs for one.
+const BAND_PX = 14;
+const BAND_MIN_OPS = 5;
+const PANEL_MIN_WIDTH = 320;
+
+const CLIENT_ROLES = {
+  ae: ['AE title', 'A DIMSE requester, by its calling AE title'],
+  ip: ['address', 'An HTTP requester, by its IP address'],
+  destination: ['SEND-RS', 'A SEND-RS destination the gateway sent to'],
+};
 
 // Fixed order: a protocol keeps its colour whatever the filter shows.
 const PROTOCOLS = [
@@ -1076,8 +1449,105 @@ function saveHiddenKinds() {
   }
 }
 
+// Clients the viewer has selected, in the order selected, with the colour
+// slot each was given — kept with the client, so selecting or dropping
+// another never repaints it.
+const PERF_CLIENTS_KEY = 'dicom-gateway.perf-clients';
+const PERF_CHART_MODE_KEY = 'dicom-gateway.perf-chart-mode';
+
+function loadClientSelection() {
+  const selection = { selected: [], slots: new Map() };
+  try {
+    const stored = JSON.parse(localStorage.getItem(PERF_CLIENTS_KEY) || '{}');
+    if (!Array.isArray(stored.selected)) return selection;
+    selection.selected = stored.selected.filter((id) => typeof id === 'string');
+    for (const id of selection.selected) {
+      const slot = stored.slots ? stored.slots[id] : undefined;
+      if (Number.isInteger(slot) && slot >= 0 && slot < CLIENT_SLOTS
+        && ![...selection.slots.values()].includes(slot)) {
+        selection.slots.set(id, slot);
+      }
+    }
+  } catch (_) {
+    // Nothing stored, or storage blocked: nothing selected.
+  }
+  return selection;
+}
+
+function saveClientSelection() {
+  try {
+    localStorage.setItem(PERF_CLIENTS_KEY, JSON.stringify({
+      selected: perf.selected,
+      slots: Object.fromEntries(perf.clientSlots),
+    }));
+  } catch (_) {
+    // Storage blocked: the selection simply does not survive a reload.
+  }
+}
+
+// The operation summary's phase columns, and which collapsible sections are open.
+const PERF_PHASES_KEY = 'dicom-gateway.perf-summary-phases';
+const PERF_SECTIONS_KEY = 'dicom-gateway.perf-open-sections';
+
+function loadStoredJson(key, fallback) {
+  try {
+    const value = JSON.parse(localStorage.getItem(key));
+    return value === null ? fallback : value;
+  } catch (_) {
+    return fallback;
+  }
+}
+
+function storeJson(key, value) {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch (_) {
+    // Storage blocked: the choice simply does not survive a reload.
+  }
+}
+
+function setSummaryPhases(on) {
+  document.getElementById('perf-summary-phases').checked = on;
+  document.getElementById('perf-summary').classList.toggle('show-phases', on);
+}
+
+/** Restores the open sections, and remembers them as they are toggled. */
+function initPerfSections() {
+  const stored = loadStoredJson(PERF_SECTIONS_KEY, []);
+  const open = new Set(Array.isArray(stored) ? stored : []);
+  for (const section of document.querySelectorAll('details.perf-section')) {
+    section.open = open.has(section.dataset.section);
+    section.addEventListener('toggle', () => {
+      if (section.open) open.add(section.dataset.section);
+      else open.delete(section.dataset.section);
+      storeJson(PERF_SECTIONS_KEY, [...open]);
+    });
+  }
+}
+
+function loadChartMode() {
+  try {
+    return localStorage.getItem(PERF_CHART_MODE_KEY) === 'clients' ? 'clients' : 'combined';
+  } catch (_) {
+    return 'combined';
+  }
+}
+
+const storedClients = loadClientSelection();
+
 const perf = {
   hiddenKinds: loadHiddenKinds(),
+  // Client ids; none selected means every client.
+  selected: storedClients.selected,
+  clientSlots: storedClients.slots,
+  // The latest report's clients, by id.
+  clientById: new Map(),
+  // `combined`: one chart; `clients`: one small chart per client.
+  chartMode: loadChartMode(),
+  // Another fetch was asked for while one was running.
+  again: false,
+  // Per plotted <svg>: its dots, for hover and click.
+  chartPoints: new Map(),
   // Kinds the filter menu was last built from, so it is rebuilt only when a
   // new kind appears and never under the pointer of someone using it.
   menuSignature: null,
@@ -1091,10 +1561,14 @@ const perf = {
   report: null,
   timer: null,
   loading: false,
-  points: [],
   active: null,
   // The operation whose backend requests the detail dialog is fetching.
   detailSeq: null,
+  // The operations table lists every held operation, not only the outliers.
+  showAllOps: false,
+  // The gateway's wall clock minus this browser's, at the last report: the
+  // live feed's ages and the recorder's timestamps meet on the gateway's.
+  clockOffset: 0,
 };
 
 function protocolLabel(id) {
@@ -1108,6 +1582,39 @@ function outcomeLabel(outcome) {
 
 function isCompleted(op) {
   return op.outcome === 'success' || op.outcome === 'warning';
+}
+
+function sameDay(a, b) {
+  return a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+}
+
+/** `09-30`: month and day. */
+function fmtDay(unixMs) {
+  const d = new Date(unixMs);
+  return `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+/** `14:05:09.123`, with the day in front when it is not today. */
+function fmtStamp(unixMs) {
+  return sameDay(new Date(unixMs), new Date()) ? fmtTime(unixMs) : `${fmtDay(unixMs)} ${fmtTime(unixMs)}`;
+}
+
+/** A time-axis label: `14:05:09`, or `09-29 14:05` on an axis that spans days. */
+function fmtAxisTime(ms, domain) {
+  return sameDay(new Date(domain.start), new Date(domain.end))
+    ? fmtTime(ms).slice(0, 8)
+    : `${fmtDay(ms)} ${fmtTime(ms).slice(0, 5)}`;
+}
+
+function clientLabel(id) {
+  const client = perf.clientById.get(id);
+  return client ? client.label : id.slice(id.indexOf(':') + 1);
+}
+
+/** The colour class of a client on the one chart. */
+function clientClass(id) {
+  const slot = perf.clientSlots.get(id);
+  return slot === undefined ? 'client-other' : `client-${slot}`;
 }
 
 /** Microseconds, in whichever unit keeps the number short. */
@@ -1252,11 +1759,22 @@ function setPerfPolling(on) {
   perf.timer = setInterval(loadPerf, PERF_POLL_MS);
 }
 
-async function loadPerf() {
-  if (perf.loading || document.hidden) return;
+/**
+ * Fetch what is new. `again`: when a fetch is already running, fetch once
+ * more after it — its answer was asked for before the change that calls.
+ */
+async function loadPerf(again = false) {
+  if (document.hidden) return;
+  if (perf.loading) {
+    perf.again = perf.again || again;
+    return;
+  }
   perf.loading = true;
   try {
-    await fetchPerf();
+    do {
+      perf.again = false;
+      await fetchPerf();
+    } while (perf.again);
   } finally {
     perf.loading = false;
   }
@@ -1268,6 +1786,8 @@ async function fetchPerf() {
     since_assoc_seq: perf.assocSeq,
     generation: perf.report ? perf.report.generation : 0,
   });
+  // The operation summary is merged over these on the gateway.
+  if (perf.selected.length) params.set('clients', perf.selected.join('\\'));
 
   let report;
   try {
@@ -1295,14 +1815,40 @@ async function fetchPerf() {
   }
 
   for (const op of report.ops) perf.ops.push(op);
-  if (perf.ops.length > MAX_PERF_OPS) perf.ops.splice(0, perf.ops.length - MAX_PERF_OPS);
+  keepHeldOps(report);
   for (const assoc of report.assocs) perf.assocs.push(assoc);
   if (perf.assocs.length > MAX_PERF_ASSOCS) perf.assocs.splice(0, perf.assocs.length - MAX_PERF_ASSOCS);
 
   perf.opSeq = report.op_seq;
   perf.assocSeq = report.assoc_seq;
   perf.report = report;
-  renderPerf();
+  perf.clockOffset = report.now_unix_ms - Date.now();
+  perf.clientById = new Map(report.clients.map((c) => [c.id, c]));
+  renderPerfViews();
+}
+
+/** Both tabs poll /api/perf: render whichever of them is showing. */
+function renderPerfViews() {
+  if (panelShown('Performance')) renderPerf();
+  if (panelShown('Associations')) renderAssocs();
+}
+
+/**
+ * Hold what the gateway holds: each client's newest operations, and nothing
+ * of a client it has forgotten.
+ */
+function keepHeldOps(report) {
+  const held = new Set(report.clients.map((c) => c.id));
+  const kept = [];
+  const counts = new Map();
+  for (let i = perf.ops.length - 1; i >= 0; i -= 1) {
+    const op = perf.ops[i];
+    const n = counts.get(op.client) || 0;
+    if (!held.has(op.client) || n >= report.ops_per_client) continue;
+    counts.set(op.client, n + 1);
+    kept.push(op);
+  }
+  perf.ops = kept.reverse();
 }
 
 function renderPerf() {
@@ -1313,23 +1859,179 @@ function renderPerf() {
   const protocol = document.getElementById('perf-protocol').value;
   const shown = (id) => protocol === 'all' || id === protocol;
   const kindShown = (item) => shown(item.protocol) && !perf.hiddenKinds.has(item.kind);
+  const selected = new Set(perf.selected);
+  const clientShown = (op) => !selected.size || selected.has(op.client);
 
-  document.getElementById('perf-since').textContent = windowKey === 'recent'
-    ? `Summaries cover the last ${Math.round(report.window_secs / 60)} minutes.`
-    : `Summaries cover everything since ${new Date(report.since_unix_ms).toLocaleString()}.`;
+  // One status line: the summaries' window, then the retrieve cache.
+  const status = document.getElementById('perf-since');
+  const cache = retrieveCacheStatus(report.retrieve_cache);
+  status.textContent = (windowKey === 'recent'
+    ? `Summaries cover the last ${Math.round(report.window_secs / 60)} minutes`
+    : `Summaries cover everything since ${new Date(report.since_unix_ms).toLocaleString()}`)
+    + (cache ? ` · ${cache.text}` : '') + '.';
+  status.title = cache ? cache.title : '';
 
   renderOpFilterMenu(report.kinds);
+  renderClients(report, windowKey, shown);
+  // Merged over the selected clients by the gateway.
   renderPerfSummary(report.op_summary.filter(kindShown), windowKey);
   // Associations are not filtered by operation: hiding C-ECHO does not make
   // the associations that carried one any shorter.
   renderAssocSummary(report.assoc_summary[windowKey], report.out_assoc_summary[windowKey], shown('dimse'));
+  document.getElementById('perf-assoc-note').hidden = !selected.size;
   renderRequestSummary(report.request_summary || [], windowKey);
-  renderRetrieveCache(report.retrieve_cache);
 
-  const ops = perf.ops.filter(kindShown);
-  renderPerfChart(ops);
+  const ops = perf.ops.filter((op) => kindShown(op) && clientShown(op));
+  renderPerfCharts(ops);
   renderPerfOps(ops);
-  renderPerfAssocs(shown('dimse') ? perf.assocs : null);
+}
+
+// ── Performance: clients ────────────────────────────────────────────────────
+//
+// Who sent the operations: a DIMSE requester by its calling AE title, an HTTP
+// requester by its IP address, a SEND-RS transaction by its destination. The
+// gateway keeps each client's recent operations apart, so a busy one cannot
+// push a quiet one's out. Selecting clients narrows the operation summary,
+// the chart and the tables to them.
+
+const CLIENT_ROLE_ORDER = ['ae', 'ip', 'destination'];
+
+function compareClients(a, b) {
+  return CLIENT_ROLE_ORDER.indexOf(a.role) - CLIENT_ROLE_ORDER.indexOf(b.role)
+    || a.label.localeCompare(b.label, undefined, { numeric: true });
+}
+
+function opCount(stats) {
+  return stats.ok + stats.warnings + stats.failed + stats.aborted;
+}
+
+function renderClients(report, windowKey, shown) {
+  const table = document.getElementById('perf-clients');
+  const selected = new Set(perf.selected);
+  document.getElementById('perf-client-count').textContent = report.clients.length;
+  document.getElementById('perf-clients-clear').hidden = !selected.size;
+
+  const notes = [];
+  if (selected.size) {
+    const missing = perf.selected.filter((id) => !perf.clientById.has(id)).length;
+    notes.push(`${selected.size} selected: the operation summary, the chart and the tables below cover only `
+      + `${selected.size === 1 ? 'this client' : 'these clients'}.`);
+    if (missing) notes.push(`${missing} of them sent nothing since the measurements started.`);
+  } else {
+    notes.push('None selected: everything below covers every client. Tick clients to narrow it down.');
+  }
+  notes.push(`Each client keeps its last ${report.ops_per_client} operations.`);
+  if (report.clients_dropped) {
+    notes.push(`${report.clients_dropped} idle ${report.clients_dropped === 1 ? 'client was' : 'clients were'} `
+      + 'forgotten to make room for new ones.');
+  }
+  document.getElementById('perf-client-note').textContent = notes.join(' ');
+
+  const clients = report.clients
+    .filter((c) => selected.has(c.id) || c.protocols.some(shown))
+    .sort(compareClients);
+  if (!clients.length) {
+    emptyRow(table, 10, report.clients.length ? 'no clients used this protocol' : 'no clients seen yet');
+    return;
+  }
+
+  // The swatch matches the chart only while it colours by client.
+  const swatches = perf.chartMode === 'combined' && selected.size > 1;
+  const body = table.tBodies[0];
+  clear(body);
+  for (const c of clients) {
+    const st = c[windowKey];
+    const count = opCount(st);
+    const tr = el('tr', selected.has(c.id) ? 'selected' : null);
+    tr.dataset.client = c.id;
+
+    const pick = el('td', 'col-pick');
+    const box = el('input');
+    box.type = 'checkbox';
+    box.checked = selected.has(c.id);
+    box.dataset.client = c.id;
+    box.title = `Show only the selected clients' operations`;
+    pick.appendChild(box);
+    if (swatches && box.checked) pick.appendChild(el('span', `legend-dot ${clientClass(c.id)}`));
+
+    const [role, roleTitle] = CLIENT_ROLES[c.role] || [c.role, ''];
+    const roleCell = el('td', null, role);
+    roleCell.title = roleTitle;
+    const addrs = el('td', null, c.addrs.length ? c.addrs.join(', ') : '—');
+    if (c.addrs.length) addrs.title = 'Addresses its associations came from, most recent last';
+    const failed = st.failed + st.aborted;
+    const ops = numCell(count || '—');
+    ops.title = `${c.held} recent operation${c.held === 1 ? '' : 's'} held for the chart and the tables`;
+
+    tr.append(
+      pick,
+      el('td', null, c.label),
+      roleCell,
+      el('td', null, c.protocols.map(protocolLabel).join(', ')),
+      addrs,
+      ops,
+      el('td', failed ? 'num outcome failure' : 'num', failed || '—'),
+      numCell(fmtUs(st.p50_us)),
+      numCell(fmtUs(st.p95_us)),
+      numCell(`${fmtDuration((report.now_unix_ms - c.last_unix_ms) / 1000)} ago`),
+    );
+    body.appendChild(tr);
+  }
+}
+
+function setClientSelected(id, on) {
+  const i = perf.selected.indexOf(id);
+  if (on && i < 0) {
+    perf.selected.push(id);
+  } else if (!on && i >= 0) {
+    perf.selected.splice(i, 1);
+    perf.clientSlots.delete(id);
+  }
+  assignClientSlots();
+  clientSelectionChanged();
+}
+
+/** Only this client, on the one chart: from a small chart's title. */
+function selectOnlyClient(id) {
+  perf.selected = [id];
+  perf.clientSlots = new Map();
+  assignClientSlots();
+  setChartMode('combined');
+  clientSelectionChanged();
+}
+
+function clearClientSelection() {
+  perf.selected = [];
+  perf.clientSlots = new Map();
+  clientSelectionChanged();
+}
+
+/** Free colour slots go to the earliest selected clients without one. */
+function assignClientSlots() {
+  for (const id of perf.selected) {
+    if (perf.clientSlots.has(id)) continue;
+    const used = new Set(perf.clientSlots.values());
+    const free = [...Array(CLIENT_SLOTS).keys()].find((slot) => !used.has(slot));
+    if (free === undefined) break;
+    perf.clientSlots.set(id, free);
+  }
+}
+
+function clientSelectionChanged() {
+  saveClientSelection();
+  renderPerf();
+  // The operation summary is merged on the gateway: ask for it again.
+  loadPerf(true);
+}
+
+function setChartMode(mode) {
+  perf.chartMode = mode;
+  document.getElementById('perf-chart-mode').value = mode;
+  try {
+    localStorage.setItem(PERF_CHART_MODE_KEY, mode);
+  } catch (_) {
+    // Storage blocked: the mode simply does not survive a reload.
+  }
 }
 
 function recordTitle(kind) {
@@ -1462,11 +2164,17 @@ function renderPerfSummary(rows, windowKey) {
 
   if (!live.length) {
     let text = windowKey === 'recent' ? 'no operations in the last 5 minutes' : 'no operations measured yet';
+    if (perf.selected.length) text += ' from the selected clients';
     if (perf.hiddenKinds.size) text += ' among the operations shown';
     emptyRow(table, 17, text);
     return;
   }
 
+  // Hidden until "phases" is ticked; the header cells carry the same class.
+  const phase = (td) => {
+    td.classList.add('col-phase');
+    return td;
+  };
   const body = table.tBodies[0];
   clear(body);
   for (const s of live) {
@@ -1481,20 +2189,20 @@ function renderPerfSummary(rows, windowKey) {
       numCell(st.aborted || '—'),
       numCell(fmtUs(st.p50_us)),
       numCell(fmtUs(st.p95_us)),
-      numCell(fmtUs(st.p99_us)),
+      phase(numCell(fmtUs(st.p99_us))),
       numCell(fmtUs(st.max_us)),
-      numCell(st.mean_receive_us ? fmtUs(st.mean_receive_us) : '—'),
-      backendCell(st.mean_backend_us, st.mean_db_us === null ? null : {
+      phase(numCell(st.mean_receive_us ? fmtUs(st.mean_receive_us) : '—')),
+      phase(backendCell(st.mean_backend_us, st.mean_db_us === null ? null : {
         db_us: st.mean_db_us,
         file_us: st.mean_file_us,
         queue_us: st.mean_queue_us,
         resume_us: st.mean_resume_us,
-      }, st.dicomweb, st.dimse),
-      numCell(fmtUs(st.mean_gateway_us)),
-      numCell(fmtUs(st.mean_delivery_us)),
-      numCell(fmtUs(st.mean_first_us)),
+      }, st.dicomweb, st.dimse)),
+      phase(numCell(fmtUs(st.mean_gateway_us))),
+      phase(numCell(fmtUs(st.mean_delivery_us))),
+      phase(numCell(fmtUs(st.mean_first_us))),
       numCell(fmtRate(st.instances, st.busy_us, 1)),
-      numCell(fmtRate(st.bytes, st.busy_us, 1e6)),
+      phase(numCell(fmtRate(st.bytes, st.busy_us, 1e6))),
     );
     body.appendChild(tr);
   }
@@ -1507,12 +2215,20 @@ function renderPerfSummary(rows, windowKey) {
  */
 function renderAssocSummary(inbound, outbound, dimseShown) {
   const table = document.getElementById('perf-assoc-summary');
+  const hint = document.getElementById('perf-assoc-hint');
+  hint.textContent = '';
+  hint.classList.remove('failure');
   if (!dimseShown) {
     emptyRow(table, 12, 'associations are DIMSE only');
     return;
   }
   const count = (s) => s.released + s.idle_timeout + s.aborted + s.failed;
   const rows = [['in', inbound], ['out', outbound]].filter(([, stats]) => count(stats) > 0);
+  // What the closed section would show at a glance.
+  const failed = inbound.failed + outbound.failed;
+  hint.textContent = rows.map(([direction, stats]) => `${count(stats)} ${direction}`)
+    .concat(failed ? [`${failed} failed`] : []).join(' · ');
+  hint.classList.toggle('failure', failed > 0);
   if (!rows.length) {
     emptyRow(table, 12, 'no associations in this window');
     return;
@@ -1541,27 +2257,36 @@ function renderAssocSummary(inbound, outbound, dimseShown) {
 }
 
 /**
+ * The backend's WADO-RS retrieve cache (DIMSE, or binary DICOMweb), for the
+ * status line: its hit rate up front, the rest on hover. Null without one.
+ */
+function retrieveCacheStatus(cache) {
+  if (!cache) return null;
+  const asked = cache.hits + cache.misses;
+  const text = asked
+    ? `retrieve cache ${Math.round((100 * cache.hits) / asked)}% hits`
+    : 'retrieve cache unused';
+  const title = `Retrieve cache: ${cache.instances} instance${cache.instances === 1 ? '' : 's'}, `
+    + `${fmtBytes(cache.bytes)} of ${fmtBytes(cache.max_bytes)}; `
+    + `${cache.hits} hit${cache.hits === 1 ? '' : 's'}, ${cache.misses} miss${cache.misses === 1 ? '' : 'es'}`
+    + ' since start.';
+  return { text, title };
+}
+
+/**
  * The DICOMweb backend's requests by kind. Shown once any were recorded; the
  * protocol and operation filters do not apply — it is the backend's view.
  */
-/** The backend's WADO-RS retrieve cache (DIMSE, or binary DICOMweb), when it has one. */
-function renderRetrieveCache(cache) {
-  const line = document.getElementById('perf-cache');
-  line.hidden = !cache;
-  if (!cache) return;
-  const asked = cache.hits + cache.misses;
-  line.textContent = `Retrieve cache: ${cache.instances} instance${cache.instances === 1 ? '' : 's'}, `
-    + `${fmtBytes(cache.bytes)} of ${fmtBytes(cache.max_bytes)}; `
-    + `${cache.hits} hit${cache.hits === 1 ? '' : 's'}, ${cache.misses} miss${cache.misses === 1 ? '' : 'es'}`
-    + (asked ? ` (${Math.round((100 * cache.hits) / asked)}% served from the cache)` : '')
-    + ' since start.';
-}
-
 function renderRequestSummary(summary, windowKey) {
   document.getElementById('perf-requests').hidden = !summary.length;
   if (!summary.length) return;
   const table = document.getElementById('perf-request-summary');
   const rows = summary.filter((s) => s[windowKey].count > 0);
+  const total = rows.reduce((n, s) => n + s[windowKey].count, 0);
+  const failed = rows.reduce((n, s) => n + s[windowKey].failed, 0);
+  const hint = document.getElementById('perf-request-hint');
+  hint.textContent = total ? `${total} request${total === 1 ? '' : 's'}${failed ? ` · ${failed} failed` : ''}` : '';
+  hint.classList.toggle('failure', failed > 0);
   if (!rows.length) {
     emptyRow(table, 12, windowKey === 'recent' ? 'no requests in the last 5 minutes' : 'no requests measured yet');
     return;
@@ -1612,19 +2337,122 @@ function directionCell(direction, purpose) {
   return td;
 }
 
+// ── Performance: unusually slow operations ──────────────────────────────────
+//
+// Absolute time says little: a 50 MB dose takes longer than a 500 kB image
+// however well both go. An operation is judged against comparable ones
+// instead — same kind, same backend, a payload of about the same size — by
+// how many times their median it took. Payload sizes are grouped in half
+// decades (1–3 MB, 3–10 MB, …); operations without one (C-FIND, QIDO-RS,
+// C-ECHO) form one group per kind and backend. Groups come from every held
+// operation, whichever clients are selected, so a slow client stands out.
+
+/** Operations a group needs before any of them is judged. */
+const OUTLIER_MIN_PEERS = 5;
+/** How many times the group's median an operation must take to be listed. */
+const OUTLIER_RATIO = 2;
+
+function sizeBucket(bytes) {
+  return bytes > 0 ? Math.floor(2 * Math.log10(bytes)) : null;
+}
+
+/** `1.0 MB–3.2 MB`, or null for the group without a payload. */
+function bucketRange(bucket) {
+  if (bucket === null) return null;
+  return `${fmtBytes(10 ** (bucket / 2))}–${fmtBytes(10 ** ((bucket + 1) / 2))}`;
+}
+
+function peerKey(op) {
+  return `${op.kind}|${op.via}|${sizeBucket(op.bytes)}`;
+}
+
+/** Per group: the sorted total times of its completed operations. */
+function peerGroups(ops) {
+  const groups = new Map();
+  for (const op of ops) {
+    if (!isCompleted(op) || op.total_us === null || op.total_us === undefined) continue;
+    const key = peerKey(op);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(op.total_us);
+  }
+  for (const times of groups.values()) times.sort((a, b) => a - b);
+  return groups;
+}
+
+/** How op compares with its group: `{ ratio, median, peers }`, or null when it cannot be judged. */
+function slowdown(op, groups) {
+  const times = groups.get(peerKey(op));
+  if (!times || times.length < OUTLIER_MIN_PEERS || !op.total_us) return null;
+  const mid = times.length >> 1;
+  const median = times.length % 2 ? times[mid] : (times[mid - 1] + times[mid]) / 2;
+  return median > 0 ? { ratio: op.total_us / median, median, peers: times.length } : null;
+}
+
+function slowdownCell(op, s) {
+  if (!s) {
+    const td = numCell('—');
+    if (isCompleted(op)) td.title = `Fewer than ${OUTLIER_MIN_PEERS} comparable operations to judge it by`;
+    return td;
+  }
+  const td = el('td', s.ratio >= OUTLIER_RATIO ? 'num outcome warning' : 'num', `${s.ratio.toFixed(1)}×`);
+  const range = bucketRange(sizeBucket(op.bytes));
+  td.title = `Median of ${s.peers} completed ${op.label} operations via ${op.via}`
+    + `${range ? ` of ${range}` : ' without a payload'}: ${fmtUs(Math.round(s.median))}`;
+  return td;
+}
+
+/**
+ * The newest operations that did not complete, newest first, then the
+ * completed ones that took longest compared with their group, most unusual
+ * first.
+ */
+function outlierOps(ops, groups) {
+  const failed = ops.filter((op) => !isCompleted(op)).slice(-PERF_OUTLIERS).reverse();
+  const slow = ops.filter(isCompleted)
+    .map((op) => [op, slowdown(op, groups)])
+    .filter(([, s]) => s && s.ratio >= OUTLIER_RATIO)
+    .sort(([, a], [, b]) => b.ratio - a.ratio)
+    .slice(0, PERF_OUTLIERS)
+    .map(([op]) => op);
+  return failed.concat(slow);
+}
+
 function renderPerfOps(ops) {
   const table = document.getElementById('perf-ops');
-  document.getElementById('perf-op-count').textContent = ops.length;
+  const all = perf.showAllOps;
+  // Groups from every held operation, not only the selected clients' ones.
+  const groups = peerGroups(perf.ops);
+  const failedHeld = ops.filter((op) => !isCompleted(op)).length;
+  const rows = all ? ops.slice(-PERF_OP_ROWS).reverse() : outlierOps(ops, groups);
+
+  document.getElementById('perf-ops-title').textContent = all ? 'Recent operations' : 'Unusually slow and failed operations';
+  document.getElementById('perf-op-count').textContent = all || rows.length === ops.length
+    ? ops.length
+    : `${rows.length} of ${ops.length}`;
+  const toggle = document.getElementById('perf-ops-all');
+  toggle.textContent = all ? 'show unusual only' : `show all ${ops.length}`;
+  toggle.hidden = !all && rows.length === ops.length;
+  document.getElementById('perf-ops-note').textContent = all
+    ? `Newest first${ops.length > PERF_OP_ROWS ? `, the latest ${PERF_OP_ROWS} of them` : ''}; `
+      + 'the chart plots every one. Select a row, or a dot on the chart, for its breakdown.'
+    : `The newest ${PERF_OUTLIERS} operations that failed or were aborted`
+      + `${failedHeld > PERF_OUTLIERS ? ` (of ${failedHeld})` : ''}, then up to ${PERF_OUTLIERS} that took at `
+      + `least ${OUTLIER_RATIO}× the median of comparable ones: same kind, same backend, a payload of about the `
+      + `same size, at least ${OUTLIER_MIN_PEERS} of them. Select a row, or a dot on the chart, for its breakdown.`;
+
   if (!ops.length) {
-    emptyRow(table, 12, 'no operations measured yet');
+    document.getElementById('perf-ops-note').textContent = '';
+    emptyRow(table, 13, perf.selected.length ? 'no operations from the selected clients' : 'no operations measured yet');
+    return;
+  }
+  if (!rows.length) {
+    emptyRow(table, 13, `none failed, and none took ${OUTLIER_RATIO}× as long as comparable ones`);
     return;
   }
 
   const body = table.tBodies[0];
   clear(body);
-  const oldest = Math.max(0, ops.length - PERF_OP_ROWS);
-  for (let i = ops.length - 1; i >= oldest; i -= 1) {
-    const op = ops[i];
+  for (const op of rows) {
     const tr = el('tr');
     tr.dataset.seq = op.seq;
 
@@ -1632,10 +2460,11 @@ function renderPerfOps(ops) {
     peer.title = op.peer;
 
     tr.append(
-      el('td', 'col-time', fmtTime(op.unix_ms)),
+      el('td', 'col-time', fmtStamp(op.unix_ms)),
       el('td', null, op.label),
       peer,
       numCell(fmtUs(op.total_us)),
+      slowdownCell(op, isCompleted(op) ? slowdown(op, groups) : null),
       numCell(op.receive_us ? fmtUs(op.receive_us) : '—'),
       backendCell(op.backend_us, op.archive, op.dicomweb, op.dimse),
       numCell(fmtUs(op.gateway_us)),
@@ -1649,46 +2478,18 @@ function renderPerfOps(ops) {
   }
 }
 
-function renderPerfAssocs(assocs) {
-  const table = document.getElementById('perf-assocs');
-  document.getElementById('perf-assoc-count').textContent = assocs ? assocs.length : 0;
-  if (!assocs) {
-    emptyRow(table, 10, 'associations are DIMSE only');
-    return;
-  }
-  if (!assocs.length) {
-    emptyRow(table, 10, 'no associations measured yet');
-    return;
-  }
-
-  const body = table.tBodies[0];
-  clear(body);
-  const oldest = Math.max(0, assocs.length - PERF_ASSOC_ROWS);
-  for (let i = assocs.length - 1; i >= oldest; i -= 1) {
-    const a = assocs[i];
-    const tr = el('tr');
-    tr.append(
-      el('td', 'col-time', fmtTime(a.unix_ms)),
-      directionCell(a.direction, a.purpose),
-      el('td', null, orDash(a.peer_aet)),
-      el('td', null, a.peer_addr),
-      numCell(fmtUs(a.total_us)),
-      numCell(fmtUs(a.setup_us)),
-      numCell(a.ops),
-      numCell(a.instances || '—'),
-      numCell(fmtBytes(a.bytes)),
-      outcomeCell(a.outcome),
-    );
-    body.appendChild(tr);
-  }
-}
-
 // ── Performance chart ───────────────────────────────────────────────────────
 //
 // One dot per operation: when it finished on x, its total latency on a log
 // scale on y — a C-ECHO and a study retrieve differ by five orders of
-// magnitude. Colour is the frontend protocol; an operation that did not
-// complete is drawn hollow, so the distinction never rests on colour alone.
+// magnitude. Colour is the frontend protocol, or the client when two or more
+// are selected; an operation that did not complete is drawn hollow, so the
+// distinction never rests on colour alone.
+//
+// Where dots would pile up, each interval shows a band instead — median line,
+// p50–p95 shading — and only the operations slower than their interval's p95
+// and the failed ones stay dots. Either as one chart, or one small chart per
+// client on shared axes.
 
 function svgEl(tag, attrs, className) {
   const node = document.createElementNS(SVG_NS, tag);
@@ -1703,56 +2504,92 @@ function legendItem(dotClass, text) {
   return item;
 }
 
-function renderPerfLegend(ops) {
-  const legend = document.getElementById('perf-legend');
-  clear(legend);
-  const present = PROTOCOLS.filter((p) => ops.some((op) => op.protocol === p.id));
-  // A single protocol is named by the filter; a key earns its place at two.
-  if (present.length > 1) {
-    for (const p of present) legend.appendChild(legendItem(`legend-dot ${p.id}`, p.label));
-  }
-  if (ops.some((op) => !isCompleted(op))) {
-    legend.appendChild(legendItem('legend-dot hollow', 'failed or aborted'));
-  }
+function opEnd(op) {
+  return op.unix_ms + op.total_us / 1000;
 }
 
-function renderPerfChart(ops) {
-  const container = document.getElementById('perf-chart');
-  const svg = document.getElementById('perf-svg');
-  hidePerfTooltip();
-  perf.points = [];
-  renderPerfLegend(ops);
+/** Time and latency ranges covering `ops`, shared by every plot drawn from them. */
+function chartDomain(ops) {
+  const now = perf.report.now_unix_ms;
+  let start = now - 60000; // at least a minute, so a single burst is not stretched edge to edge
+  let end = now;
+  let min = Infinity;
+  let max = 1;
+  for (const op of ops) {
+    const e = opEnd(op);
+    start = Math.min(start, e);
+    end = Math.max(end, e);
+    min = Math.min(min, Math.max(op.total_us, 1));
+    max = Math.max(max, op.total_us);
+  }
+  const lo = Math.floor(Math.log10(Number.isFinite(min) ? min : 1));
+  const hi = Math.max(lo + 1, Math.ceil(Math.log10(max)));
+  return { start, end, lo, hi };
+}
 
-  const width = container.clientWidth;
-  // A hidden tab measures as zero; the tab redraws on its next poll.
-  if (!width || !perf.report) return;
+/** The nearest rank `q` of sorted `values`. */
+function rank(values, q) {
+  return values[Math.min(values.length - 1, Math.max(0, Math.ceil(q * values.length) - 1))];
+}
 
-  const height = 260;
-  const m = { top: 12, right: 16, bottom: 28, left: 64 };
+/**
+ * Median and p95 of the completed operations per interval, and which
+ * operations stay dots: the failed ones, those slower than their interval's
+ * p95, and all of an interval too thin for a band.
+ */
+function latencyBands(ops, domain, plotW) {
+  const count = Math.max(8, Math.round(plotW / BAND_PX));
+  const span = domain.end - domain.start;
+  const bucketOf = (op) => Math.min(count - 1, Math.floor(((opEnd(op) - domain.start) / span) * count));
+  const totals = Array.from({ length: count }, () => []);
+  for (const op of ops) if (isCompleted(op)) totals[bucketOf(op)].push(op.total_us);
+
+  const bands = new Array(count).fill(null);
+  totals.forEach((values, i) => {
+    if (values.length < BAND_MIN_OPS) return;
+    values.sort((a, b) => a - b);
+    bands[i] = { p50: rank(values, 0.5), p95: rank(values, 0.95) };
+  });
+  const dot = ops.map((op) => {
+    const band = bands[bucketOf(op)];
+    return !isCompleted(op) || !band || op.total_us > band.p95;
+  });
+  return { count, bands, dot };
+}
+
+/** Each unbroken run of intervals as a step-shaped band with its median. */
+function drawBands(svg, { count, bands }, domain, x, y) {
+  const edge = (i) => x(domain.start + ((domain.end - domain.start) * i) / count);
+  let run = [];
+  const flush = () => {
+    if (!run.length) return;
+    const top = run.flatMap((i) => [[edge(i), y(bands[i].p95)], [edge(i + 1), y(bands[i].p95)]]);
+    const mid = run.flatMap((i) => [[edge(i), y(bands[i].p50)], [edge(i + 1), y(bands[i].p50)]]);
+    const shape = [...top, ...mid.slice().reverse()].map(([px, py]) => `${px},${py}`).join(' ');
+    svg.appendChild(svgEl('polygon', { points: shape }, 'chart-band'));
+    svg.appendChild(svgEl('polyline', { points: mid.map(([px, py]) => `${px},${py}`).join(' ') }, 'chart-median'));
+    run = [];
+  };
+  for (let i = 0; i < count; i += 1) {
+    if (bands[i]) run.push(i);
+    else flush();
+  }
+  flush();
+}
+
+/**
+ * Axes and dots of `ops` into `svg`, laid out `width` wide on `domain`.
+ * Returns the dots drawn, for hover and click, and whether it drew bands.
+ */
+function drawScatter(svg, ops, domain, { width, height, m, xTicks, colourOf, empty }) {
   svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
   svg.setAttribute('width', width);
   svg.setAttribute('height', height);
   svg.replaceChildren();
 
-  if (!ops.length) {
-    const note = svgEl('text', { x: width / 2, y: height / 2, 'text-anchor': 'middle' }, 'chart-empty');
-    note.textContent = 'no operations to plot';
-    svg.appendChild(note);
-    return;
-  }
-
-  const ends = ops.map((op) => op.unix_ms + op.total_us / 1000);
-  const now = perf.report.now_unix_ms;
-  // At least a minute wide, so a single burst is not stretched edge to edge.
-  const start = Math.min(now - 60000, ...ends);
-  const end = Math.max(now, ...ends);
-
-  const totals = ops.map((op) => Math.max(op.total_us, 1));
-  const lo = Math.floor(Math.log10(Math.min(...totals)));
-  const hi = Math.max(lo + 1, Math.ceil(Math.log10(Math.max(...totals))));
-
   const plotW = Math.max(1, width - m.left - m.right);
   const plotH = height - m.top - m.bottom;
+  const { start, end, lo, hi } = domain;
   const x = (ms) => m.left + ((ms - start) / (end - start)) * plotW;
   const y = (us) => m.top + plotH - ((Math.log10(Math.max(us, 1)) - lo) / (hi - lo)) * plotH;
 
@@ -1764,54 +2601,208 @@ function renderPerfChart(ops) {
     label.textContent = fmtDecade(10 ** decade);
     svg.appendChild(label);
   }
-
-  const TICKS = 4;
-  for (let i = 0; i <= TICKS; i += 1) {
-    const ms = start + ((end - start) * i) / TICKS;
-    const anchor = i === 0 ? 'start' : i === TICKS ? 'end' : 'middle';
+  for (let i = 0; i <= xTicks; i += 1) {
+    const ms = start + ((end - start) * i) / xTicks;
+    const anchor = i === 0 ? 'start' : i === xTicks ? 'end' : 'middle';
     const label = svgEl('text', { x: x(ms), y: height - 8, 'text-anchor': anchor }, 'chart-tick');
-    label.textContent = fmtTime(ms).slice(0, 8);
+    label.textContent = fmtAxisTime(ms, domain);
     svg.appendChild(label);
+  }
+
+  if (!ops.length) {
+    const note = svgEl('text', { x: m.left + plotW / 2, y: m.top + plotH / 2, 'text-anchor': 'middle' }, 'chart-empty');
+    note.textContent = empty;
+    svg.appendChild(note);
+    return { points: [], dense: false };
+  }
+
+  const dense = ops.length > plotW * DENSE_DOTS_PER_PX;
+  let drawn = null;
+  if (dense) {
+    const bands = latencyBands(ops, domain, plotW);
+    drawBands(svg, bands, domain, x, y);
+    drawn = bands.dot;
   }
 
   // Completed operations first, so a failure is never buried under them.
   const order = ops.map((_, i) => i)
+    .filter((i) => !drawn || drawn[i])
     .sort((a, b) => Number(!isCompleted(ops[a])) - Number(!isCompleted(ops[b])));
+  const points = [];
   for (const i of order) {
     const op = ops[i];
-    const cx = x(ends[i]);
+    const end = opEnd(op);
+    const cx = x(end);
     const cy = y(op.total_us);
     const dot = svgEl('circle', { cx, cy, r: 4 },
-      `chart-dot ${op.protocol}${isCompleted(op) ? '' : ' hollow'}`);
+      `chart-dot ${colourOf(op)}${isCompleted(op) ? '' : ' hollow'}`);
     svg.appendChild(dot);
-    perf.points.push({ cx, cy, op, dot, end: ends[i] });
+    points.push({ cx, cy, op, dot, end });
+  }
+  return { points, dense };
+}
+
+/**
+ * The key: protocols, or the selected clients when they are the colours;
+ * hollow for failures; the band when one is drawn.
+ */
+function renderPerfLegend(ops, byClient, dense) {
+  const legend = document.getElementById('perf-legend');
+  clear(legend);
+  if (byClient) {
+    for (const id of perf.selected) {
+      if (perf.clientSlots.has(id)) legend.appendChild(legendItem(`legend-dot ${clientClass(id)}`, clientLabel(id)));
+    }
+    const others = perf.selected.filter((id) => !perf.clientSlots.has(id)).length;
+    if (others) {
+      legend.appendChild(legendItem('legend-dot client-other',
+        `${others} more selected ${others === 1 ? 'client' : 'clients'}`));
+    }
+  } else {
+    const present = PROTOCOLS.filter((p) => ops.some((op) => op.protocol === p.id));
+    // A single protocol is named by the filter; a key earns its place at two.
+    if (present.length > 1) {
+      for (const p of present) legend.appendChild(legendItem(`legend-dot ${p.id}`, p.label));
+    }
+  }
+  if (ops.some((op) => !isCompleted(op))) {
+    legend.appendChild(legendItem('legend-dot hollow', 'failed or aborted'));
+  }
+  if (dense) {
+    legend.appendChild(legendItem('legend-band',
+      'median and p50–p95 per interval; slower operations and failures as dots'));
   }
 }
 
-/** The dot nearest the pointer, if it is within reach of one. */
+function renderPerfCharts(ops) {
+  hidePerfTooltip();
+  perf.chartPoints = new Map();
+  const multiples = perf.chartMode === 'clients';
+  document.getElementById('perf-chart').hidden = multiples;
+  document.getElementById('perf-multiples').hidden = !multiples;
+  if (multiples) renderPerfMultiples(ops);
+  else renderPerfChart(ops);
+}
+
+function renderPerfChart(ops) {
+  const container = document.getElementById('perf-chart');
+  const svg = document.getElementById('perf-svg');
+  const width = container.clientWidth;
+  // A hidden tab measures as zero; the tab redraws on its next poll.
+  if (!width || !perf.report) return;
+
+  // A colour per client once there are two to tell apart.
+  const byClient = perf.selected.length > 1;
+  const { points, dense } = drawScatter(svg, ops, chartDomain(ops), {
+    width,
+    height: 260,
+    m: { top: 12, right: 16, bottom: 28, left: 64 },
+    xTicks: 4,
+    colourOf: byClient ? (op) => clientClass(op.client) : (op) => op.protocol,
+    empty: 'no operations to plot',
+  });
+  perf.chartPoints.set(svg, points);
+  renderPerfLegend(ops, byClient, dense);
+}
+
+/**
+ * One small chart per client, on the same time and latency axes so they
+ * compare at a glance: the selected clients, or every client shown.
+ */
+function renderPerfMultiples(ops) {
+  const grid = document.getElementById('perf-multiples-grid');
+  const width = grid.clientWidth;
+  if (!width || !perf.report) return;
+
+  const byClient = new Map();
+  for (const op of ops) {
+    if (!byClient.has(op.client)) byClient.set(op.client, []);
+    byClient.get(op.client).push(op);
+  }
+  const protocol = document.getElementById('perf-protocol').value;
+  const recent = (id) => {
+    const client = perf.clientById.get(id);
+    return client ? opCount(client.recent) : 0;
+  };
+  const ids = perf.selected.length
+    ? perf.selected.filter((id) => perf.clientById.has(id))
+    : perf.report.clients
+      .filter((c) => protocol === 'all' || c.protocols.includes(protocol))
+      .sort((a, b) => recent(b.id) - recent(a.id) || b.last_unix_ms - a.last_unix_ms)
+      .map((c) => c.id);
+
+  clear(grid);
+  if (!ids.length) {
+    grid.appendChild(el('p', 'perf-note', 'no clients to plot'));
+    renderPerfLegend(ops, false, false);
+    return;
+  }
+
+  const gap = 12;
+  const columns = Math.max(1, Math.floor((width + gap) / (PANEL_MIN_WIDTH + gap)));
+  grid.style.gridTemplateColumns = `repeat(${columns}, minmax(0, 1fr))`;
+  // Less the panel's 1 px border on either side.
+  const panelWidth = Math.floor((width - gap * (columns - 1)) / columns) - 2;
+  const domain = chartDomain(ops);
+  let dense = false;
+  for (const id of ids) {
+    const client = perf.clientById.get(id);
+    const own = byClient.get(id) || [];
+    const panel = el('div', 'perf-panel');
+    const title = el('button', 'perf-panel-title');
+    title.type = 'button';
+    title.dataset.client = id;
+    title.title = 'Show only this client, on one chart';
+    title.appendChild(el('span', 'perf-panel-name', client.label));
+    const role = CLIENT_ROLES[client.role] ? CLIENT_ROLES[client.role][0] : client.role;
+    title.appendChild(el('span', 'perf-panel-meta',
+      `${role} · ${own.length} ${own.length === 1 ? 'operation' : 'operations'}`));
+    const svg = svgEl('svg', { role: 'img', 'aria-label': `Total latency of ${client.label}'s operations over time` });
+    panel.append(title, svg);
+    grid.appendChild(panel);
+
+    const drawnPanel = drawScatter(svg, own, domain, {
+      width: panelWidth,
+      height: 150,
+      m: { top: 8, right: 10, bottom: 24, left: 56 },
+      xTicks: 2,
+      colourOf: (op) => op.protocol,
+      empty: 'no operations shown',
+    });
+    perf.chartPoints.set(svg, drawnPanel.points);
+    dense = dense || drawnPanel.dense;
+  }
+  renderPerfLegend(ops, false, dense);
+}
+
+/** The plot under the pointer and its dot nearest to it, if within reach. */
 function nearestPoint(ev) {
-  const rect = document.getElementById('perf-svg').getBoundingClientRect();
+  const svg = ev.target.closest ? ev.target.closest('svg') : null;
+  const points = svg ? perf.chartPoints.get(svg) : null;
+  if (!points) return null;
+  const rect = svg.getBoundingClientRect();
   const px = ev.clientX - rect.left;
   const py = ev.clientY - rect.top;
   // Near is enough: nobody reliably lands on an 8 px dot.
   let best = null;
   let bestDistance = 24 * 24;
-  for (const point of perf.points) {
+  for (const point of points) {
     const d = (point.cx - px) ** 2 + (point.cy - py) ** 2;
     if (d <= bestDistance) {
       best = point;
       bestDistance = d;
     }
   }
-  return best;
+  return best && { ...best, svg };
 }
 
 function perfHover(ev) {
+  const box = ev.currentTarget;
   const point = nearestPoint(ev);
-  if (perf.active && perf.active !== point) perf.active.dot.classList.remove('active');
+  if (perf.active && (!point || perf.active.dot !== point.dot)) perf.active.dot.classList.remove('active');
   perf.active = point;
 
-  const tip = document.getElementById('perf-tooltip');
+  const tip = box.querySelector('.perf-tooltip');
   if (!point) {
     tip.hidden = true;
     return;
@@ -1827,24 +2818,27 @@ function perfHover(ev) {
   } else if (op.sop_classes.length > 1) {
     tip.appendChild(el('div', 'muted', `${op.sop_classes.length} SOP classes`));
   }
-  tip.appendChild(el('div', 'muted', `${orDash(op.peer)} · ${fmtTime(point.end)}`));
+  tip.appendChild(el('div', 'muted', `${orDash(op.peer)} · ${fmtStamp(point.end)}`));
   if (op.outcome !== 'success') {
     tip.appendChild(el('div', `outcome ${op.outcome}`, outcomeLabel(op.outcome)));
   }
   tip.hidden = false;
 
-  const box = document.getElementById('perf-chart');
-  const right = point.cx + 14;
-  const left = right + tip.offsetWidth > box.clientWidth ? point.cx - 14 - tip.offsetWidth : right;
+  // The dot's place in the box the tooltip is positioned in.
+  const boxRect = box.getBoundingClientRect();
+  const svgRect = point.svg.getBoundingClientRect();
+  const cx = point.cx + svgRect.left - boxRect.left;
+  const cy = point.cy + svgRect.top - boxRect.top;
+  const right = cx + 14;
+  const left = right + tip.offsetWidth > box.clientWidth ? cx - 14 - tip.offsetWidth : right;
   tip.style.left = `${Math.max(0, left)}px`;
-  tip.style.top = `${Math.max(0, point.cy - tip.offsetHeight / 2)}px`;
+  tip.style.top = `${Math.max(0, cy - tip.offsetHeight / 2)}px`;
 }
 
 function hidePerfTooltip() {
   if (perf.active) perf.active.dot.classList.remove('active');
   perf.active = null;
-  const tip = document.getElementById('perf-tooltip');
-  if (tip) tip.hidden = true;
+  for (const tip of document.querySelectorAll('.perf-tooltip')) tip.hidden = true;
 }
 
 function showPerfDetail(seq) {
@@ -1859,6 +2853,7 @@ function showPerfDetail(seq) {
     ['Protocol', protocolLabel(op.protocol)],
     ['Backend', op.via],
     [op.kind === 'send_rs' ? 'Destination' : 'Peer', orDash(op.peer)],
+    ['Client', clientLabel(op.client)],
     ['Association', op.assoc_id === null ? '—' : op.assoc_id],
     ['Outcome', status ? `${outcomeLabel(op.outcome)} (status ${status})` : outcomeLabel(op.outcome)],
   ];
@@ -2359,9 +3354,13 @@ function selectTab(name) {
   }
   // A diagram measured while its tab was hidden has no size to work from.
   if (name === 'Overview') drawTopology();
-  setPerfPolling(name === 'Performance');
+  // The Associations tab lists the recorder's closed associations too.
+  setPerfPolling(name === 'Performance' || name === 'Associations');
+  if (name === 'Associations') renderAssocs();
   setSopClassesPolling(name === 'SOP Classes');
   setHttpRequestsPolling(name === 'Associations');
+  // Once per visit, not polled: sizes change, but paging reads live anyway.
+  if (name === 'Log') loadLogFiles();
 }
 
 function setTabAvailable(name, available) {
@@ -2494,6 +3493,15 @@ function init() {
   }
 
   document.getElementById('log-level').addEventListener('change', rerenderLog);
+  document.getElementById('logfile-select').addEventListener('change', (ev) => openLogFile(ev.target.value));
+  document.getElementById('logfile-level').addEventListener('change', () => openLogFile());
+  // `change` fires on Enter and on leaving the field — not per keystroke,
+  // which would scan the file once per letter typed.
+  document.getElementById('logfile-q').addEventListener('change', () => openLogFile());
+  document.getElementById('logfile-first').addEventListener('click', () => openLogFile(null, true));
+  document.getElementById('logfile-last').addEventListener('click', () => openLogFile());
+  document.getElementById('logfile-older').addEventListener('click', loadOlderLogRecords);
+  document.getElementById('logfile-newer').addEventListener('click', loadNewerLogRecords);
   document.getElementById('transfer-filter').addEventListener('change', renderTransfers);
 
   for (const tab of tabs) {
@@ -2557,17 +3565,58 @@ function init() {
     if (opFilter.open && !opFilter.contains(ev.target)) opFilter.open = false;
   });
 
-  const chart = document.getElementById('perf-chart');
-  chart.addEventListener('pointermove', perfHover);
-  chart.addEventListener('pointerleave', hidePerfTooltip);
-  chart.addEventListener('click', (ev) => {
-    const point = nearestPoint(ev);
-    if (point) showPerfDetail(point.op.seq);
+  for (const id of ['perf-chart', 'perf-multiples']) {
+    const chart = document.getElementById(id);
+    chart.addEventListener('pointermove', perfHover);
+    chart.addEventListener('pointerleave', hidePerfTooltip);
+    chart.addEventListener('click', (ev) => {
+      const title = ev.target.closest('button[data-client]');
+      if (title) {
+        selectOnlyClient(title.dataset.client);
+        return;
+      }
+      const point = nearestPoint(ev);
+      if (point) showPerfDetail(point.op.seq);
+    });
+  }
+  const chartMode = document.getElementById('perf-chart-mode');
+  chartMode.value = perf.chartMode;
+  chartMode.addEventListener('change', () => {
+    setChartMode(chartMode.value);
+    renderPerf();
   });
+
+  const phases = document.getElementById('perf-summary-phases');
+  setSummaryPhases(loadStoredJson(PERF_PHASES_KEY, false) === true);
+  phases.addEventListener('change', () => {
+    setSummaryPhases(phases.checked);
+    storeJson(PERF_PHASES_KEY, phases.checked);
+  });
+  document.getElementById('perf-ops-all').addEventListener('click', () => {
+    perf.showAllOps = !perf.showAllOps;
+    renderPerf();
+  });
+  initPerfSections();
+
+  const clientTable = document.getElementById('perf-clients');
+  clientTable.addEventListener('change', (ev) => {
+    const box = ev.target.closest('input[data-client]');
+    if (box) setClientSelected(box.dataset.client, box.checked);
+  });
+  // The whole row toggles, not only its box.
+  clientTable.addEventListener('click', (ev) => {
+    if (ev.target.closest('input')) return;
+    const row = ev.target.closest('tr[data-client]');
+    if (row) setClientSelected(row.dataset.client, !perf.selected.includes(row.dataset.client));
+  });
+  document.getElementById('perf-clients-clear').addEventListener('click', clearClientSelection);
   document.getElementById('assoc-table').addEventListener('click', (ev) => {
     const row = ev.target.closest('tr[data-id]');
-    if (row) showAssocDetail(row.dataset.id);
+    if (row) showAssocDetail(Number(row.dataset.id));
   });
+  document.getElementById('assoc-direction').addEventListener('change', renderAssocs);
+  document.getElementById('assoc-window').addEventListener('change', renderAssocs);
+  document.getElementById('perf-assoc-link').addEventListener('click', () => selectTab('Associations'));
   document.getElementById('http-table').addEventListener('click', (ev) => {
     const row = ev.target.closest('tr[data-id]');
     if (row) showHttpRequestDetail(row.dataset.id);
@@ -2578,7 +3627,7 @@ function init() {
   });
   // The chart is laid out to its container's width.
   window.addEventListener('resize', () => {
-    if (perf.timer) renderPerf();
+    if (perf.timer && panelShown('Performance')) renderPerf();
   });
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden && perf.timer) loadPerf();

@@ -974,18 +974,22 @@ impl ArchiveStore {
         let view = FileView::open(path, ts)?;
         let values = current_values(&view)?;
         let get = |tag: Tag| values.get(&tag).map(String::as_str).and_then(opt);
+        // A rewrite grows the file by its Original Attributes item; a failed
+        // stat leaves the size NULL for a size query to fill in later.
+        let file_size = std::fs::metadata(path).ok().map(|m| m.len() as i64);
         let conn = self.db.get()?;
         let tx = conn.unchecked_transaction()?;
         tx.execute(
             "UPDATE instances SET patient_name = ?2, patient_id = ?3, issuer_of_patient_id = ?4, \
-                    patient_birth_date = ?5, patient_sex = ?6 WHERE sop_instance_uid = ?1",
+                    patient_birth_date = ?5, patient_sex = ?6, file_size = ?7 WHERE sop_instance_uid = ?1",
             rusqlite::params![
                 sop_uid,
                 get(TAG_PATIENT_NAME),
                 get(TAG_PATIENT_ID),
                 get(TAG_ISSUER_OF_PATIENT_ID),
                 get(TAG_PATIENT_BIRTH_DATE),
-                get(TAG_PATIENT_SEX)
+                get(TAG_PATIENT_SEX),
+                file_size
             ],
         )?;
         tx.execute(

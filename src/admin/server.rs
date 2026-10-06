@@ -101,6 +101,15 @@ pub struct AdminOptions {
     pub browse_roots: Vec<PathBuf>,
     /// `[archive] allow_patient_edit`: the Patients page may change patients.
     pub allow_patient_edit: bool,
+    /// Where this instance's log files are, for the Log tab's file viewer.
+    /// Set even when `log_file` is off: files an earlier run wrote are still
+    /// worth reading.
+    pub log_dir: Option<PathBuf>,
+    /// Whether this process writes log files, from `[log] file`.
+    pub log_file: bool,
+    /// Where the archive browser listens, when it is served — for the
+    /// Overview's link to it.
+    pub archive_browser: Option<SocketAddr>,
 }
 
 impl AdminOptions {
@@ -337,6 +346,9 @@ pub(super) fn build_router(state: AdminState) -> Router {
         .route("/api/perf/recording", post(api_perf_recording))
         .route("/api/sop-classes", get(super::sop_class_routes::api_sop_classes))
         .route("/api/sop-classes/forget", post(super::sop_class_routes::api_forget))
+        .route("/api/log-files", get(super::log_file_routes::api_log_files))
+        .route("/api/log-files/{name}", get(super::log_file_routes::api_log_file_page))
+        .route("/api/log-files/{name}/download", get(super::log_file_routes::api_log_file_download))
         .layer(middleware::from_fn_with_state(state.clone(), require_session))
         .layer(middleware::from_fn(security_headers))
         .layer(TraceLayer::new_for_http())
@@ -595,7 +607,8 @@ async fn index(State(state): State<AdminState>, req: Request) -> Html<String> {
             .replace("{{user}}", &attr_escape(user))
             .replace("{{name}}", &attr_escape(opts.title_name()))
             .replace("{{heading}}", &attr_escape(opts.name.as_deref().unwrap_or(&file)))
-            .replace("{{config_file}}", &attr_escape(if opts.name.is_some() { &file } else { "" })),
+            .replace("{{config_file}}", &attr_escape(if opts.name.is_some() { &file } else { "" }))
+            .replace("{{archive_browser}}", &opts.archive_browser.map(|a| a.to_string()).unwrap_or_default()),
     )
 }
 
@@ -809,7 +822,7 @@ pub(super) fn sop_class_name(uid: &str) -> String {
 
 // ── Performance ───────────────────────────────────────────────────────────────
 
-#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 struct PerfCursors {
     #[serde(default)]
     since_op_seq: u64,
@@ -817,6 +830,10 @@ struct PerfCursors {
     since_assoc_seq: u64,
     #[serde(default)]
     generation: u64,
+    /// Client ids to summarise the operations of, separated by `\` — the one
+    /// character neither an AE title nor an address or host name contains.
+    #[serde(default)]
+    clients: String,
 }
 
 /// Timings for the Performance tab: records newer than the cursors, plus the
@@ -828,10 +845,13 @@ async fn api_perf(
     State(state): State<AdminState>,
     Query(cursors): Query<PerfCursors>,
 ) -> Json<PerfReportDto> {
-    Json(state.gateway.perf.report(
+    let clients: Vec<String> =
+        cursors.clients.split('\\').filter(|id| !id.is_empty()).map(str::to_string).collect();
+    Json(state.gateway.perf.report_for(
         cursors.since_op_seq,
         cursors.since_assoc_seq,
         cursors.generation,
+        &clients,
     ))
 }
 
@@ -1042,5 +1062,28 @@ mod tests {
         assert_eq!(status, 204);
         let (status, _) = request(addr, "GET", "/api/perf/ops/1/requests?generation=0", None, "").await;
         assert_eq!(status, 404, "gone after a reset");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_operation_summary_follows_the_clients_named() {
+        let gateway = gateway();
+        for peer in ["A", "B", "B"] {
+            gateway.perf.record_op(&OpMeter::start(), OpDone {
+                kind: OpKind::CFind, outcome: Outcome::Success, status: Some(0), via: "archive", peer: peer.into(), assoc_id: None,
+            });
+        }
+        let addr = serve(gateway, Vec::new()).await;
+        let ok_count = |body: &str| -> serde_json::Value {
+            let report: serde_json::Value = serde_json::from_str(body).unwrap();
+            report["op_summary"][0]["total"]["ok"].clone()
+        };
+
+        let (status, body) = request(addr, "GET", "/api/perf", None, "").await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(ok_count(&body), 3);
+        let (_, body) = request(addr, "GET", "/api/perf?clients=ae%3AB", None, "").await;
+        assert_eq!(ok_count(&body), 2);
+        let (_, body) = request(addr, "GET", "/api/perf?clients=ae%3AA%5Cae%3AB", None, "").await;
+        assert_eq!(ok_count(&body), 3, "ids separated by a backslash");
     }
 }

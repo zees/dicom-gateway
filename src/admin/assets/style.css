@@ -269,6 +269,9 @@ button:hover { border-color: var(--accent); }
 
 #assoc-table tbody tr[data-id] { cursor: pointer; }
 #assoc-table tr.closed td { color: var(--muted); }
+/* A closed association that ended badly keeps its outcome's colour. */
+#assoc-table tr.closed td.outcome:is(.refused, .negotiation_failed) { color: var(--error); }
+#assoc-table tr.closed td.outcome:is(.aborted, .peer_aborted) { color: var(--warn); }
 
 #http-requests h2 { margin-top: 24px; }
 #http-table { table-layout: fixed; }
@@ -395,6 +398,48 @@ button:hover { border-color: var(--accent); }
   font-style: italic;
   padding: 3px 0;
 }
+
+/* ── Log files ── */
+
+.perf-heading .controls {
+  margin-left: auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 400;
+}
+
+.perf-heading input[type="search"] {
+  font: inherit;
+  font-size: 12px;
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 3px 8px;
+  width: 160px;
+}
+
+.logfile-nav {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 8px 0 6px;
+}
+
+.logfile-nav button:disabled { opacity: 0.4; cursor: default; }
+.logfile-nav button:disabled:hover { border-color: var(--border); }
+
+.logfile-status {
+  flex: 1;
+  text-align: center;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.log-file { height: 480px; }
 
 /* ── Field lists ─────────────────────────────────────────────────────────── */
 
@@ -603,6 +648,13 @@ body.centered {
   font-size: 12px;
 }
 .link:hover { text-decoration: underline; }
+/* A link that switches tabs rather than leaving the page. */
+button.link {
+  font: inherit;
+  padding: 0;
+  border: 0;
+  background: none;
+}
 
 .note {
   margin: -4px 0 12px;
@@ -1212,6 +1264,34 @@ button.primary {
   border-top: 1px solid var(--border);
 }
 
+/* The operation summary's phase columns, shown only with "phases" ticked. */
+#perf-summary:not(.show-phases) .col-phase { display: none; }
+
+.perf-heading label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+}
+
+/* Sections that are closed by default: the heading is the toggle. */
+.perf-section > summary { list-style: none; cursor: pointer; }
+.perf-section > summary::-webkit-details-marker { display: none; }
+.perf-section > summary .perf-heading::before {
+  content: "▸";
+  color: var(--muted);
+  width: 10px;
+}
+.perf-section[open] > summary .perf-heading::before { content: "▾"; }
+.perf-section > summary:hover .perf-heading { color: var(--accent); }
+
+.perf-section-hint {
+  font-weight: 400;
+  font-size: 12px;
+  color: var(--muted);
+}
+.perf-section-hint.failure { color: var(--error); }
+
 .perf-ops tbody tr { cursor: pointer; }
 .perf-ops tbody tr:hover:not(.empty) { background: var(--bg); }
 
@@ -1267,7 +1347,69 @@ button.primary {
 .chart-dot.hollow.dimse    { stroke: var(--series-dimse); }
 .chart-dot.hollow.dicomweb { stroke: var(--series-dicomweb); }
 .chart-dot.hollow.fhir     { stroke: var(--series-fhir); }
+
+/* Selected clients on one chart: the same three categorical slots, which
+   stay apart pairwise in a scatter plot; any further client is neutral. */
+.chart-dot.client-0,     .legend-dot.client-0     { fill: var(--series-dimse);    background: var(--series-dimse); }
+.chart-dot.client-1,     .legend-dot.client-1     { fill: var(--series-dicomweb); background: var(--series-dicomweb); }
+.chart-dot.client-2,     .legend-dot.client-2     { fill: var(--series-fhir);     background: var(--series-fhir); }
+.chart-dot.client-other, .legend-dot.client-other { fill: var(--muted);           background: var(--muted); }
+.chart-dot.hollow.client-0     { fill: var(--surface); stroke: var(--series-dimse); }
+.chart-dot.hollow.client-1     { fill: var(--surface); stroke: var(--series-dicomweb); }
+.chart-dot.hollow.client-2     { fill: var(--surface); stroke: var(--series-fhir); }
+.chart-dot.hollow.client-other { fill: var(--surface); stroke: var(--muted); }
 .chart-dot.active { stroke: var(--text); }
+
+/* Where dots would pile up: p50–p95 per interval, and the median. */
+.chart-band   { fill: var(--muted); fill-opacity: 0.22; stroke: none; }
+.chart-median { fill: none; stroke: var(--muted); stroke-width: 2; stroke-linejoin: round; }
+.legend-band {
+  width: 14px;
+  height: 8px;
+  border-radius: 2px;
+  background: var(--muted);
+  opacity: 0.45;
+  border-top: 2px solid var(--muted);
+}
+
+/* Columns are set by the script, which lays each chart out to its width. */
+.perf-multiples {
+  display: grid;
+  gap: 12px;
+}
+
+.perf-panel {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 6px 0 0;
+  min-width: 0;
+}
+.perf-panel svg { display: block; }
+
+.perf-panel-title {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  width: 100%;
+  padding: 0 10px 2px;
+  border: 0;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+.perf-panel-title:hover .perf-panel-name { color: var(--accent); text-decoration: underline; }
+.perf-panel-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.perf-panel-meta { color: var(--muted); font-size: 11px; white-space: nowrap; }
+
+.perf-clients tbody tr:not(.empty) { cursor: pointer; }
+.perf-clients tbody tr:hover:not(.empty) { background: var(--bg); }
+.perf-clients tbody tr.selected td { font-weight: 600; }
+.perf-clients .col-pick { width: 1%; white-space: nowrap; }
+.perf-clients .col-pick input { margin: 0 6px 0 0; vertical-align: middle; cursor: pointer; }
+.perf-clients .col-pick .legend-dot { display: inline-block; vertical-align: middle; }
 
 .perf-tooltip {
   position: absolute;

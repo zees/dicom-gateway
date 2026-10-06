@@ -19,7 +19,7 @@
 //! one-element scope list.
 
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::future::{poll_fn, Future};
 use std::io::{Read, Write};
 use std::pin::pin;
@@ -418,15 +418,44 @@ struct Shared {
     /// The work queue. Only workers lock it, so an idle worker blocking on it
     /// never holds up the driver.
     queue: std::sync::Mutex<mpsc::Receiver<InstanceData>>,
+    /// Instances whose association broke under them, for another association
+    /// to deliver. Each gets one more attempt only.
+    retry: std::sync::Mutex<VecDeque<InstanceData>>,
     events: mpsc::UnboundedSender<Event>,
     pool: std::sync::Mutex<PoolState>,
-    /// An extra association was refused during this delivery: open no more.
+    /// An extra association was refused, or dropped before it stored anything,
+    /// during this delivery: open no more.
     extras_off: AtomicBool,
 }
 
 impl Shared {
     fn pool(&self) -> std::sync::MutexGuard<'_, PoolState> {
         self.pool.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn retry(&self) -> std::sync::MutexGuard<'_, VecDeque<InstanceData>> {
+        self.retry.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The next instance for a worker, and whether it is a retry. Retries go
+    /// first, but only to a `proven` worker — the first association, or one
+    /// that has stored something: a destination that drops extra associations
+    /// would drop a fresh one's retry too. A worker blocked on an idle queue
+    /// picks a retry up with the next queued instance or, at the latest, when
+    /// the queue ends.
+    fn next_instance(&self, proven: bool) -> Option<(InstanceData, bool)> {
+        let retry = || if proven { self.retry().pop_front() } else { None };
+        if let Some(data) = retry() {
+            return Some((data, true));
+        }
+        match self.queue.lock().unwrap_or_else(PoisonError::into_inner).blocking_recv() {
+            Some(data) => Some((data, false)),
+            None => retry().map(|data| (data, true)),
+        }
+    }
+
+    fn dest_label(&self) -> String {
+        format!("{}@{}", self.target.dest_aet, self.target.dest_addr)
     }
 
     fn send(&self, event: Event) {
@@ -524,6 +553,7 @@ async fn push_dimse_streaming(
         meter: meter.clone(),
         sop_pairs,
         queue: std::sync::Mutex::new(queue_rx),
+        retry: Default::default(),
         events: events_tx,
         pool: Default::default(),
         extras_off: AtomicBool::new(false),
@@ -603,18 +633,18 @@ fn run_worker(shared: &Shared, primary: bool) {
     // arms; both feed the same generic delivery loop.
     let refused = if cfg.use_tls_enabled() {
         match meter.delivery(|| establish_association_cstore_tls(cfg, &shared.sop_pairs, token)) {
-            Ok(assoc) => return deliver_queue(assoc, &exit, assoc_meter),
+            Ok(assoc) => return deliver_queue(assoc, &exit, assoc_meter, primary),
             Err(e) => e,
         }
     } else {
         match meter.delivery(|| establish_association_cstore(cfg, &shared.sop_pairs, token)) {
-            Ok(assoc) => return deliver_queue(assoc, &exit, assoc_meter),
+            Ok(assoc) => return deliver_queue(assoc, &exit, assoc_meter, primary),
             Err(e) => e,
         }
     };
     assoc_meter.set_outcome(establish_outcome(&refused));
 
-    let dest = format!("{}@{}", shared.target.dest_aet, shared.target.dest_addr);
+    let dest = shared.dest_label();
     if primary {
         warn!(destination = %dest, error = %refused, "execute_push: C-STORE association failed");
     } else {
@@ -643,10 +673,16 @@ fn note_refused_extra(dest: &str, error: &dyn std::fmt::Display) {
 
 /// C-STORE instances from the queue over `assoc` until the queue ends or the
 /// association breaks, then release it.
+///
+/// An instance lost to a broken association goes back for another
+/// association, once. Some destinations accept more associations than they
+/// serve and drop the extra ones on their first C-STORE; an extra association
+/// that breaks before it stored anything counts as refused, so no more open.
 fn deliver_queue<S: Read + Write + CloseSocket>(
     mut assoc: ClientAssociation<S>,
     exit: &WorkerExit<'_>,
     mut assoc_meter: AssocMeter,
+    primary: bool,
 ) {
     let shared = exit.shared;
     assoc_meter.established(&shared.target.dest_aet);
@@ -658,19 +694,34 @@ fn deliver_queue<S: Read + Write + CloseSocket>(
     exit.connected.set(true);
 
     let mut msg_id: u16 = 1;
-    loop {
-        let next = shared.queue.lock().unwrap_or_else(PoisonError::into_inner).blocking_recv();
-        let Some(data) = next else { break };
-        exit.in_flight.set(Some(data.sop_instance_uid.clone()));
+    let mut answered = 0usize;
+    while let Some((data, retried)) = shared.next_instance(primary || answered > 0) {
+        let sop = data.sop_instance_uid.clone();
+        exit.in_flight.set(Some(sop.clone()));
+        let spare = (!retried).then(|| data.clone());
         let (outcome, usable) = push_dimse_one(&mut assoc, &mut assoc_meter, data, msg_id, shared);
-        exit.in_flight.set(None);
-        shared.send(Event::SubOp(outcome));
         msg_id = msg_id.wrapping_add(1);
-        if !usable {
-            // The other workers carry on with the rest.
-            let _ = assoc.abort();
-            return;
+        if usable {
+            exit.in_flight.set(None);
+            shared.send(Event::SubOp(outcome));
+            answered += 1;
+            continue;
         }
+        // The association broke. The other workers carry on with the rest.
+        if !primary && answered == 0 {
+            shared.extras_off.store(true, Ordering::Relaxed);
+            note_refused_extra(&shared.dest_label(), &"association dropped before its first C-STORE completed");
+        }
+        match spare {
+            Some(data) => {
+                info!(sop = %sop, "execute_push: association lost; retrying the instance on another association");
+                shared.retry().push_back(data);
+            }
+            None => shared.send(Event::SubOp(outcome)),
+        }
+        exit.in_flight.set(None);
+        let _ = assoc.abort();
+        return;
     }
     if shared.meter.delivery(|| assoc.release()).is_ok() {
         assoc_meter.set_outcome(AssocOutcome::Released);
@@ -678,7 +729,8 @@ fn deliver_queue<S: Read + Write + CloseSocket>(
 }
 
 /// Accounts for a worker leaving, however it leaves. The last one out closes
-/// the queue and fails what is still in it — nothing else would deliver it.
+/// the queue and fails what is still in it and in the retries — nothing else
+/// would deliver it.
 struct WorkerExit<'a> {
     shared: &'a Shared,
     connected: Cell<bool>,
@@ -706,7 +758,8 @@ impl Drop for WorkerExit<'_> {
         if last {
             let mut queue = shared.queue.lock().unwrap_or_else(PoisonError::into_inner);
             queue.close();
-            while let Ok(data) = queue.try_recv() {
+            let retries = std::mem::take(&mut *shared.retry());
+            for data in std::iter::from_fn(|| queue.try_recv().ok()).chain(retries) {
                 shared.send(Event::SubOp(SubOp::Failed { sop: data.sop_instance_uid }));
             }
         }
@@ -1070,7 +1123,20 @@ mod tests {
     /// Answer every C-STORE-RQ with success, `delay` after it arrived, until
     /// the association is released or lost.
     fn answer_cstores(assoc: &mut ServerAssociation<std::net::TcpStream>, count: &Mutex<usize>, delay: Duration) {
+        answer_cstores_up_to(assoc, count, delay, usize::MAX);
+    }
+
+    /// Like `answer_cstores`, but return without answering once `limit`
+    /// C-STOREs were answered and another arrives — the caller then drops the
+    /// connection.
+    fn answer_cstores_up_to(
+        assoc: &mut ServerAssociation<std::net::TcpStream>,
+        count: &Mutex<usize>,
+        delay: Duration,
+        limit: usize,
+    ) {
         let mut pending_cmd: Vec<u8> = Vec::new();
+        let mut answered = 0usize;
         loop {
             match assoc.receive() {
                 Ok(Pdu::PData { data }) => {
@@ -1082,6 +1148,10 @@ mod tests {
                                 if let Ok((sop_class, sop_instance, msg_id, _)) =
                                     parse_c_store_rq_command(&pending_cmd)
                                 {
+                                    if answered == limit {
+                                        return;
+                                    }
+                                    answered += 1;
                                     std::thread::sleep(delay);
                                     *count.lock().unwrap() += 1;
                                     let rsp = build_c_store_rsp(&sop_class, &sop_instance, msg_id, 0x0000);
@@ -1348,8 +1418,21 @@ mod tests {
         handle: std::thread::JoinHandle<()>,
     }
 
+    /// Associations a `Dest` accepts and then drops: `count` of them after the
+    /// first `keep`, each once it answered `stores` C-STOREs.
+    #[derive(Clone, Copy)]
+    struct Drops {
+        keep: usize,
+        count: usize,
+        stores: usize,
+    }
+
     impl Dest {
         fn start(delay: Duration, accept: usize) -> Self {
+            Self::start_with(delay, accept, Drops { keep: usize::MAX, count: 0, stores: 0 })
+        }
+
+        fn start_with(delay: Duration, accept: usize, drops: Drops) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             listener.set_nonblocking(true).unwrap();
             let port = listener.local_addr().unwrap().port();
@@ -1374,12 +1457,14 @@ mod tests {
                         reject_association(stream);
                         continue;
                     }
-                    o.fetch_add(1, Ordering::SeqCst);
+                    let index = o.fetch_add(1, Ordering::SeqCst);
+                    let dropped = index >= drops.keep && index - drops.keep < drops.count;
+                    let limit = if dropped { drops.stores } else { usize::MAX };
                     let (r, m, open) = (r.clone(), m.clone(), open.clone());
                     sessions.push(std::thread::spawn(move || {
                         let mut assoc = establish_dest(stream);
                         m.fetch_max(open.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
-                        answer_cstores(&mut assoc, &r, delay);
+                        answer_cstores_up_to(&mut assoc, &r, delay, limit);
                         open.fetch_sub(1, Ordering::SeqCst);
                     }));
                 }
@@ -1486,6 +1571,47 @@ mod tests {
         let (received, opened, _, rejected) = dest.finish();
         assert_eq!((received, opened), (10, 1));
         assert!(rejected >= 1, "an extra association was never attempted");
+    }
+
+    /// A destination that accepts extra associations but drops each on its
+    /// first C-STORE loses no instance, and gets no more extra associations
+    /// after the first one it dropped.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_extra_association_dropped_on_its_first_cstore_loses_no_instance() {
+        let dest = Dest::start_with(Duration::from_millis(20), usize::MAX, Drops { keep: 1, count: usize::MAX, stores: 0 });
+        let result = push(&backend_with(10, None), dest.delivery(5), |_| {}).await;
+
+        assert_eq!((result.completed, result.failed), (10, 0));
+        let (received, opened, _, _) = dest.finish();
+        assert_eq!(received, 10);
+        // One extra may already be connecting when the first is dropped.
+        assert!((2..=3).contains(&opened), "{opened} associations were opened");
+    }
+
+    /// An instance lost to an extra association breaking later in the move is
+    /// delivered over another association.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_instance_on_an_association_lost_mid_move_is_retried() {
+        let dest = Dest::start_with(Duration::from_millis(20), usize::MAX, Drops { keep: 1, count: 1, stores: 2 });
+        let result = push(&backend_with(12, None), dest.delivery(3), |_| {}).await;
+
+        assert_eq!((result.completed, result.failed), (12, 0));
+        let (received, opened, _, _) = dest.finish();
+        assert_eq!(received, 12);
+        assert!(opened >= 2, "no extra association was opened");
+    }
+
+    /// An instance is retried once only: with every association dropped on
+    /// its first C-STORE, the move ends with every instance failed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_destination_dropping_every_association_fails_the_move() {
+        let dest = Dest::start_with(Duration::ZERO, usize::MAX, Drops { keep: 0, count: usize::MAX, stores: 0 });
+        let result = push(&backend_with(6, None), dest.delivery(3), |_| {}).await;
+
+        assert_eq!((result.completed, result.failed), (0, 6));
+        assert_eq!(result.failed_uids.len(), 6);
+        let (received, _, _, _) = dest.finish();
+        assert_eq!(received, 0);
     }
 
     /// Every association to the destination is timed for the Performance tab

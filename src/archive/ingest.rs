@@ -191,6 +191,10 @@ impl ArchiveStore {
         transfer_syntax: &str,
         meta: &InstanceMetadata,
     ) -> Result<()> {
+        // The file is in place (just written, or found by the reconcile), so
+        // its size is one stat of a cached inode. A failed stat leaves it NULL
+        // for a size query to fill in later.
+        let file_size = std::fs::metadata(file_path).ok().map(|m| m.len() as i64);
         conn.execute(
             "INSERT OR REPLACE INTO instances (
                 sop_instance_uid, sop_class_uid, transfer_syntax, file_path,
@@ -203,11 +207,11 @@ impl ArchiveStore {
                 structure_set_label, structure_set_name, structure_set_date, structure_set_time,
                 rt_plan_label, rt_plan_name, rt_plan_date, rt_plan_time,
                 rt_plan_geometry, plan_intent, treatment_site,
-                series_date, series_time, patient_age, issuer_of_patient_id
+                series_date, series_time, patient_age, issuer_of_patient_id, file_size
             ) VALUES (
                 ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,
                 ?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,?38,
-                ?39,?40,?41,?42
+                ?39,?40,?41,?42,?43
             )",
             rusqlite::params![
                 meta.sop_instance_uid, meta.sop_class_uid, transfer_syntax, file_path,
@@ -224,7 +228,7 @@ impl ArchiveStore {
                 meta.rt_plan_label, meta.rt_plan_name, meta.rt_plan_date, meta.rt_plan_time,
                 meta.rt_plan_geometry, meta.plan_intent, meta.treatment_site,
                 meta.series_date, meta.series_time, meta.patient_age,
-                meta.issuer_of_patient_id,
+                meta.issuer_of_patient_id, file_size,
             ],
         ).context("Failed to insert instance into archive DB")?;
         Ok(())

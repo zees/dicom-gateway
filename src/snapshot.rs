@@ -212,10 +212,22 @@ pub struct PerfReportDto {
     /// Highest sequence numbers held, for the next request's cursors.
     pub op_seq: u64,
     pub assoc_seq: u64,
-    /// Operations newer than the requested cursor, oldest first.
+    /// Operations newer than the requested cursor, oldest first, of every
+    /// client held.
     pub ops: Vec<OpRecordDto>,
     pub assocs: Vec<AssocRecordDto>,
+    /// Per operation kind: of the clients the request named, or of every
+    /// client when it named none.
     pub op_summary: Vec<OpSummaryDto>,
+    /// Every client held, in no particular order.
+    #[serde(default)]
+    pub clients: Vec<PerfClientDto>,
+    /// Operations kept per client: a client's oldest leave beyond it.
+    #[serde(default)]
+    pub ops_per_client: u64,
+    /// Clients forgotten since `since_unix_ms` because too many were held.
+    #[serde(default)]
+    pub clients_dropped: u64,
     /// Inbound associations only.
     pub assoc_summary: AssocSummaryDto,
     /// The C-STORE associations the gateway opened to move destinations.
@@ -253,10 +265,36 @@ pub struct PerfKindDto {
     pub excluded_in_config: bool,
 }
 
+/// One requester as the Performance tab tells them apart: a DIMSE calling AE
+/// title, an HTTP client's IP address, or a SEND-RS destination.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PerfClientDto {
+    /// `ae:<AE title>`, `ip:<address>` or `dest:<host>`; what
+    /// `OpRecordDto::client` and the `clients` query parameter name.
+    pub id: String,
+    pub label: String,
+    /// `ae`, `ip` or `destination`.
+    pub role: String,
+    /// Frontends it used: `dimse`, `dicomweb`, `fhir`.
+    pub protocols: Vec<String>,
+    /// For an AE title, the addresses its associations came from, most
+    /// recent last.
+    pub addrs: Vec<String>,
+    pub last_unix_ms: u64,
+    /// Operations held for it.
+    pub held: u64,
+    /// Over all its operation kinds.
+    pub recent: OpStatsDto,
+    pub total: OpStatsDto,
+}
+
 /// One finished operation: request start to last response byte.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OpRecordDto {
     pub seq: u64,
+    /// The `PerfClientDto::id` it belongs to.
+    #[serde(default)]
+    pub client: String,
     /// e.g. `c_find`, `wado_study`.
     pub kind: String,
     /// e.g. `C-FIND`, `WADO-RS study`.

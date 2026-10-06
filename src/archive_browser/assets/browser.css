@@ -221,6 +221,11 @@ button.small { padding: 1px 8px; font-size: 12px; }
 .cell.muted { color: var(--muted); }
 .cell.grow { flex: 1 1 auto; min-width: 0; }
 .cell.count { flex: none; color: var(--muted); font-size: 12px; margin-left: auto; padding-left: 8px; }
+.cell.size {
+  flex: none; min-width: 7ch; margin-left: auto; padding-left: 8px;
+  color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; text-align: right;
+}
+.cell.count + .cell.size { margin-left: 0; }
 
 .badge {
   flex: none;

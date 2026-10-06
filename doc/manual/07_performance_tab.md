@@ -4,8 +4,8 @@ The browser UI's **Performance** tab (see [Browser UI](06_operations.md#browser-
 
 Measurements are kept in memory only and are lost on restart:
 
-- per operation kind, totals **since start** and over the **last 5 minutes**;
-- the last 1000 operations and the last 500 DIMSE associations, one row each.
+- per operation kind, totals **since start** and over the **last 5 minutes**, for all clients and for each [client](#clients) separately;
+- the last 200 operations *of each client*, for up to 32 clients, and the last 500 DIMSE associations, one row each.
 
 The tab polls the gateway every 2 seconds while it is open. The gateway records whether or not anyone is watching, so opening the tab late loses nothing.
 
@@ -25,7 +25,7 @@ The **operations** menu has two columns:
 - **show** hides or shows a kind *on this page only*. It costs nothing, is remembered by this browser, and applies to the operations summary, the chart and the recent-operations table — not to the association tables, since hiding C-ECHO does not make the associations that carried one any shorter.
 - **record** tells the gateway whether to measure that kind at all. It applies to everyone and lasts until the next restart. Measurements already taken are kept.
 
-Recording is worth switching off for kinds that would otherwise flood the list. The 1000-row buffer is shared by all kinds, so a client polling one endpoint once a second pushes everything else out. The default for a restart comes from the configuration file:
+Recording is worth switching off for kinds that would otherwise flood the list. Each client's 200-row buffer is shared by all kinds, so a client polling one endpoint once a second pushes out its own other operations, though not other clients' operations. The default for a restart comes from the configuration file:
 
 ```toml
 [performance]
@@ -61,9 +61,36 @@ Not recorded: SEND-RS status polls, `OPTIONS`, `/capabilities`, `/health`, and t
 
 ---
 
+## Clients
+
+Who sent the operations. The gateway tells clients apart as follows:
+
+- **AE title**: a DIMSE requester, by its calling AE title. Several hosts may share one AE title; **Seen at** lists the addresses its associations came from (up to 8, most recent last).
+- **address**: an HTTP requester (DICOMweb or FHIR), by its IP address. The port is left out, because it changes with every connection. Behind a reverse proxy or NAT, every client shows as the proxy's address.
+- **SEND-RS**: a SEND-RS destination, by its host and port. The gateway is the sender here. The requester who asked for the transfer is not recorded.
+
+The gateway keeps each client's last 200 operations separately, so a busy client (a modality sending a large study, a viewer polling) cannot push a quiet client's operations out of the chart and the tables. Up to 32 clients are held at once. When a new client arrives beyond that, the one that has gone longest without an operation is forgotten, together with its rows and per-client figures. The note under the table says how many were forgotten. The all-client summaries keep counting them.
+
+| Column | Meaning |
+|---|---|
+| (box) | Selects the client; clicking anywhere on the row does the same. |
+| **Client** | The AE title, address or destination host. |
+| **Type** | AE title, address or SEND-RS, as above. |
+| **Protocols** | The frontends it used. |
+| **Seen at** | For an AE title, the addresses its associations came from. |
+| **Ops** | Operations in the **summaries** window, all kinds together. |
+| **Failed** | Failed or aborted operations in the window. |
+| **p50 / p95** | Latency over all its completed operations in the window. Kinds are mixed here, so this is an overview; the [Operations summary](#operations-summary) with the client selected breaks it down by kind. |
+| **Last seen** | Time since its last operation. |
+| **Held** | Operations held for the chart and the tables, at most 200. |
+
+**Selecting clients** narrows the tab to them: the [Operations summary](#operations-summary), which the gateway then merges over the selected clients only, the [chart](#latency-over-time-chart), [Recent operations](#recent-operations), and [Recent associations](#recent-associations), which then lists the associations the selected AE titles opened. The *DIMSE associations* and *Backend requests* summaries keep covering every client. The selection is remembered by this browser; **clear selection** returns to every client. The **protocol** filter hides clients that did not use that protocol, unless they are selected.
+
+---
+
 ## Operations (summary)
 
-One row per operation kind that has been measured, in a fixed order: DIMSE first, then DICOMweb, then FHIR. A kind with nothing in the selected window is left out. Hover a column heading for a short reminder of its meaning.
+One row per operation kind that has been measured, in a fixed order: DIMSE first, then DICOMweb, then FHIR. A kind with nothing in the selected window is left out. With [clients](#clients) selected, the figures cover only their operations. Hover a column heading for a short reminder of its meaning.
 
 | Column | Meaning |
 |---|---|
@@ -214,17 +241,24 @@ The durations cover requests that were answered and read to the end, whatever th
 
 ## Latency over time (chart)
 
-Not a table, but it plots the same operations as the table below. Each dot is one operation. Its position across marks when it finished; its height marks its total time, on a logarithmic scale — a C-ECHO and a whole-study retrieve can differ by five orders of magnitude. Colour marks the protocol. A hollow dot is an operation that failed or was aborted. Hover a dot for a summary; click it to open the detail dialog described below.
+Not a table, but it plots the same operations as the table below. Each dot is one operation. Its position across marks when it finished; its height marks its total time, on a logarithmic scale — a C-ECHO and a whole-study retrieve can differ by five orders of magnitude. A hollow dot is an operation that failed or was aborted. Hover a dot for a summary; click it to open the detail dialog described below. When the axis spans more than one day, its labels show the date (`MM-DD HH:MM`).
+
+**show** picks the layout:
+
+- **one chart**: every operation shown, on one chart. Colour marks the protocol. With two or more [clients](#clients) selected, colour marks the client instead: the first three selected get a colour each, kept for as long as they stay selected, and any further ones share a grey. The legend names them, and so does a swatch in the clients table.
+- **one chart per client**: a small chart for each selected client, or for every client when none is selected (busiest first). All use the same time and latency axes, so they can be compared at a glance. Colour marks the protocol. Click a chart's title to select only that client on one chart.
+
+Where the dots would pile up (more dots than half the chart's width in pixels), each short interval of time shows a band instead: a line at the median and shading up to the 95th percentile of its completed operations. Only operations slower than their interval's 95th percentile, failures, and intervals with fewer than five operations stay as dots, so outliers and errors remain visible and clickable.
 
 ---
 
 ## Recent operations
 
-The newest operations first. The number beside the heading counts how many rows the page holds after filtering, up to 1000. The table draws the newest 200 of them; the chart plots all of them. Click a row to open the [operation details](#operation-details).
+The newest operations first. The number beside the heading counts how many rows the page holds after filtering: up to 200 per client. The table draws the newest 200 of them; the chart plots all of them. Click a row to open the [operation details](#operation-details).
 
 | Column | Meaning |
 |---|---|
-| **Time** | When the operation started, in this browser's local time. |
+| **Time** | When the operation started, in this browser's local time, with the date in front when it was not today. |
 | **Operation** | The kind of request, as in the summary table. |
 | **Peer** | Who made the request. DIMSE: the calling AE title. HTTP: the client's IP address and port — the address of the last hop, such as a reverse proxy, if one sits in front. SEND-RS: the destination URL the instances were sent to. |
 | **Total** | Time from the request starting to arrive until the last response byte left. |
@@ -241,7 +275,7 @@ The newest operations first. The number beside the heading counts how many rows 
 
 Clicking a row or a chart dot opens a dialog with:
 
-- **Started**, **Protocol**, **Backend** (the **Via** value), **Peer** (**Destination** for SEND-RS), and **Association** — the DIMSE association's number, which ties the operation to a row in *Recent associations*.
+- **Started**, **Protocol**, **Backend** (the **Via** value), **Peer** (**Destination** for SEND-RS), **Client** (see [Clients](#clients)), and **Association** — the DIMSE association's number, which ties the operation to a row in *Recent associations*.
 - **Outcome**, with the exact DIMSE status (e.g. `0xB000`) or HTTP status (e.g. `404`).
 - What the request was about: the **Study UID**, **Series UID** and **SOP instance** it named — wildcards and blank keys are left out — and the **SOP classes** moved, with a count each. A SOP instance UID also appears when exactly one instance was moved.
 - **First result after**, **Instances**, and **Size**, with the average size per instance when more than one was moved. The size per instance is what tells a heavy RT Dose from a light RT Plan in the same retrieve.
@@ -266,11 +300,11 @@ Clicking a row or a chart dot opens a dialog with:
 
 ## Recent associations
 
-The newest DIMSE associations first, recorded when each one ends. The number beside the heading counts those held, up to 500; the table draws the newest 100. This table is empty unless the protocol filter is *all* or *DIMSE*.
+The newest DIMSE associations first, recorded when each one ends. The number beside the heading counts those held, up to 500; the table draws the newest 100. This table is empty unless the protocol filter is *all* or *DIMSE*. With [clients](#clients) selected, it lists only the inbound associations their AE titles opened.
 
 | Column | Meaning |
 |---|---|
-| **Time** | When the TCP connection was accepted (in) or first attempted (out), in this browser's local time. |
+| **Time** | When the TCP connection was accepted (in) or first attempted (out), in this browser's local time, with the date in front when it was not today. |
 | **Dir** | ↓ in: a peer opened it. ↑ out: the gateway opened it, with what it was for beneath — *backend* for one the DIMSE backend opened to serve an operation, *destination* for a C-STORE association to a move or SEND-RS destination. See [the summary](#dimse-associations-summary). |
 | **Peer AE** | Inbound: the calling AE title from the A-ASSOCIATE-RQ, or a dash when negotiation never got that far. Outbound: the destination's AE title. |
 | **Address** | The peer's IP address and port. |

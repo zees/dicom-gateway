@@ -43,21 +43,46 @@ impl ArchiveStore {
 
         // 1. Snapshot the current index: sop_uid -> file_path, plus the set of
         //    already-indexed paths (so unchanged files are skipped without decoding).
+        //    Rows still without a file size (indexed before it was recorded)
+        //    are noted, so the stat the prune pass makes anyway fills it in.
+        let mut without_size: HashSet<String> = HashSet::new();
         let indexed: HashMap<String, String> = {
             let conn = self.db.get()?;
-            let mut stmt = conn.prepare("SELECT sop_instance_uid, file_path FROM instances")?;
-            let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
-            rows.collect::<Result<HashMap<_, _>, _>>()?
+            let mut stmt = conn.prepare(
+                "SELECT sop_instance_uid, file_path, file_size IS NULL FROM instances",
+            )?;
+            let mut rows = stmt.query([])?;
+            let mut indexed = HashMap::new();
+            while let Some(row) = rows.next()? {
+                let sop_uid: String = row.get(0)?;
+                if row.get::<_, bool>(2)? {
+                    without_size.insert(sop_uid.clone());
+                }
+                indexed.insert(sop_uid, row.get::<_, String>(1)?);
+            }
+            indexed
         };
         let indexed_paths: HashSet<&str> = indexed.values().map(String::as_str).collect();
 
         // 2. Prune: any indexed row whose file no longer exists on disk.
+        let mut sizes = Vec::new();
         for (sop_uid, file_path) in &indexed {
-            if !Path::new(file_path).exists() {
-                self.delete_instance(sop_uid)?;
-                debug!(sop_instance = %sop_uid, path = %file_path, "Pruned missing archive file");
-                stats.pruned += 1;
+            match std::fs::metadata(file_path) {
+                Ok(m) => {
+                    if without_size.contains(sop_uid) {
+                        sizes.push((sop_uid.clone(), m.len()));
+                    }
+                }
+                Err(_) => {
+                    self.delete_instance(sop_uid)?;
+                    debug!(sop_instance = %sop_uid, path = %file_path, "Pruned missing archive file");
+                    stats.pruned += 1;
+                }
             }
+        }
+        if !sizes.is_empty() {
+            self.set_file_sizes(&sizes)?;
+            info!(rows = sizes.len(), "Recorded file sizes for archive rows indexed without one");
         }
 
         // 3. Add: any *.dcm on disk not already indexed by path.

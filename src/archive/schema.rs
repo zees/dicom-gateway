@@ -58,7 +58,8 @@ CREATE TABLE IF NOT EXISTS instances (
     rt_plan_time            TEXT,
     rt_plan_geometry        TEXT,
     plan_intent             TEXT,
-    treatment_site          TEXT
+    treatment_site          TEXT,
+    file_size               INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_study_uid   ON instances(study_instance_uid);
 CREATE INDEX IF NOT EXISTS idx_series_uid  ON instances(series_instance_uid);
@@ -149,4 +150,7 @@ pub(super) const MIGRATE_ADD_COLUMNS: &[&str] = &[
     "ALTER TABLE instances ADD COLUMN plan_intent TEXT",
     "ALTER TABLE instances ADD COLUMN treatment_site TEXT",
     "ALTER TABLE instances ADD COLUMN issuer_of_patient_id TEXT",
+    // Bytes on disk; NULL on rows indexed before it existed, until the startup
+    // reconcile or a size query fills it in.
+    "ALTER TABLE instances ADD COLUMN file_size INTEGER",
 ];
