@@ -49,6 +49,11 @@ The **DICOM-GATEWAY-SCP** accepts C-STORE-RQ for all Storage SOP classes listed 
 
 The C-STORE-RSP is sent before transfer recording bookkeeping completes (the peer is not blocked waiting for side-effects).
 
+**Pipelines (alpha).** Besides `[frontend.scp] ae_title`, the SCP answers on the AE titles of `[[frontend.scp.pipelines]]`, and as before it accepts associations whatever called AE title they carry. On a pipeline AE title a configured script sees every received instance:
+
+- Before the instance is forwarded, the script may change any attribute except SOP Class UID and SOP Instance UID. The changed dataset is forwarded in the transfer syntax it was received in. If the script fails, the C-STORE-RSP carries a failure status (`C000`) and nothing is forwarded.
+- After the instance was stored, and when the association ends, the script may create new instances of any Storage SOP Class, which the gateway stores to the same backend as their creator. Their status never affects a C-STORE-RSP. They are encoded in the transfer syntax of the dataset they were made from, or Explicit VR Little Endian for one made from scratch.
+
 The same accepted set governs C-GET retrieval: the storage presentation contexts a C-GET SCU proposes for its sub-operations are negotiated against it, so an instance of a SOP Class the gateway did not accept cannot be returned on that association and is counted as a failed sub-operation.
 
 When `accept_unknown_sop_classes` is enabled, services the gateway does not implement are refused after negotiation rather than during it: a C-FIND, C-GET or C-MOVE request on a Query/Retrieve information model other than Patient Root or Study Root (for example Modality Worklist) is answered with status 0122H (SOP Class not supported), and any DIMSE-N request (for example MPPS or Storage Commitment) causes an A-ABORT.

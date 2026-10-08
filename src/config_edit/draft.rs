@@ -1515,6 +1515,24 @@ note = "keep me"
         assert!(out.contains("note = \"keep me\""));
     }
 
+    /// Pipelines (plan 33) are configured in the file only; a save from the
+    /// editor must keep them.
+    #[test]
+    fn pipelines_survive_a_save_from_the_editor() {
+        let original = format!(
+            "{SAMPLE}\n[[frontend.scp.pipelines]]\nae_title = \"ADD-ATTRS\"\nscript = \"hooks.rhai\"\n\
+             [frontend.scp.pipelines.params]\nsuffix = \" [GW]\"\n"
+        );
+        let mut draft = draft_of(&original);
+        draft.scp.ae_title = "NEW-AET".to_string();
+        let out = written(&mut draft, &original);
+        let cfg: Config = toml::from_str(&out).expect("still parses");
+        assert_eq!(cfg.frontend.scp.ae_title, "NEW-AET");
+        assert_eq!(cfg.frontend.scp.pipelines.len(), 1, "{out}");
+        let params = &cfg.frontend.scp.pipelines[0].params;
+        assert_eq!(params.get("suffix").and_then(|v| v.as_str()), Some(" [GW]"));
+    }
+
     #[test]
     fn an_edited_field_lands_in_the_file_and_nothing_else_moves() {
         let mut draft = draft_of(SAMPLE);

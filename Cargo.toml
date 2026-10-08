@@ -117,6 +117,7 @@ eframe = { version = "0.36", default-features = false, features = ["default_font
 # Opens log files / folders in the desktop's default handler.
 opener = "0.8"
 http-body = "1"
+rhai = { version = "1.26", features = ["sync"] }
 
 [dev-dependencies]
 tempfile = "3"

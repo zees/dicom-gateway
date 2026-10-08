@@ -33,7 +33,8 @@ use tokio::sync::OwnedSemaphorePermit;
 use tracing::{debug, error, info, warn};
 
 use crate::{
-    backend::{Backend, Stored},
+    backend::{Backend, InstanceData, Stored},
+    pipeline::{ClosedGuard, ObserveCtx, PipelineRegistry},
     config::{BackendMode, Config, DimseService, ScpConfig},
     dimse::auth::{GatewayAccessControl, PresentedIdentity},
     limits::PeerSlot,
@@ -93,6 +94,7 @@ pub async fn handle_connection(
     config: &Config,
     backend: &Backend,
     tls_config: Option<Arc<rustls::ServerConfig>>,
+    pipelines: &PipelineRegistry,
     guard: ScpAssocGuard,
     admission: Admission,
 ) -> Result<()> {
@@ -167,7 +169,7 @@ pub async fn handle_connection(
         }
         guard.set_details(association_details(&assoc, true, &presented));
         let token = presented.jwt();
-        return run_association(assoc, peer, peer_ip, config, backend, guard, admission, token, &mut assoc_meter).await;
+        return run_association(assoc, peer, peer_ip, config, backend, pipelines, guard, admission, token, &mut assoc_meter).await;
     }
 
     let assoc = tokio::task::block_in_place(|| {
@@ -176,7 +178,7 @@ pub async fn handle_connection(
     })?;
     guard.set_details(association_details(&assoc, false, &presented));
     let token = presented.jwt();
-    run_association(assoc, peer, peer_ip, config, backend, guard, admission, token, &mut assoc_meter).await
+    run_association(assoc, peer, peer_ip, config, backend, pipelines, guard, admission, token, &mut assoc_meter).await
 }
 
 /// Role negotiation handler for the C-GET SCP association.
@@ -274,6 +276,7 @@ async fn run_association<S>(
     peer_ip: String,
     config: &Config,
     backend: &Backend,
+    pipelines: &PipelineRegistry,
     guard: ScpAssocGuard,
     mut admission: Admission,
     token: Option<String>,
@@ -335,6 +338,20 @@ where
                     return Ok(());
                 }
             }
+
+    // ── Scripted pipeline (plan 33), chosen by the called AE title ────────────
+    let pipeline = pipelines.for_called_aet(assoc.called_ae_title());
+    let calling_aet = assoc.peer_ae_title().trim().to_string();
+    if let Some(p) = &pipeline {
+        info!(peer = %peer, pipeline = %p.ae_title, "Association runs through a pipeline");
+    }
+    // Tells the pipeline the association is over, however this returns.
+    let _closed = ClosedGuard {
+        pipeline: pipeline.clone(),
+        assoc_id: guard.id,
+        calling_aet: calling_aet.clone(),
+        token: token.clone(),
+    };
 
     // ── Main receive loop ─────────────────────────────────────────────────────
     loop {
@@ -516,10 +533,34 @@ where
                 // Bytes: the clone below shares the buffer with the backend
                 // store — no copy of the instance payload.
                 let data_bytes = bytes::Bytes::from(data_bytes);
+                let pipe_ctx = ObserveCtx { assoc_id: guard.id, calling_aet: &calling_aet, token: token.as_deref() };
+                let as_instance = |bytes: &bytes::Bytes| InstanceData {
+                    sop_class_uid: cmd.affected_sop_class.clone(),
+                    sop_instance_uid: cmd.affected_sop_instance.clone(),
+                    transfer_syntax: ts_uid.clone(),
+                    payload: bytes.clone().into(),
+                };
+                // A pipeline's on_receive may change what is forwarded; a
+                // script error fails this C-STORE.
+                let received = match &pipeline {
+                    Some(p) if p.has_on_receive() => tokio::task::block_in_place(|| {
+                        p.receive(&as_instance(&data_bytes), &pipe_ctx)?
+                            .map(|changed| changed.payload.bytes().map_err(anyhow::Error::from))
+                            .transpose()
+                    }),
+                    _ => Ok(None),
+                };
+                let (data_bytes, store_result) = match received {
+                    Ok(changed) => {
+                        let data_bytes = changed.unwrap_or(data_bytes);
+                        let result = meter.backend(
+                            handle_cstore(&cmd, data_bytes.clone(), &ts_uid, backend, token.as_deref()),
+                        ).await;
+                        (data_bytes, result)
+                    }
+                    Err(e) => (data_bytes, Err(anyhow!("pipeline on_receive: {e}"))),
+                };
                 let size = data_bytes.len() as u64;
-                let store_result = meter.backend(
-                    handle_cstore(&cmd, data_bytes.clone(), &ts_uid, backend, token.as_deref()),
-                ).await;
                 guard.set_op(ScpOp::Idle);
                 let status = match &store_result {
                     Ok(_) => STATUS_SUCCESS,
@@ -540,6 +581,10 @@ where
                     meter.bytes(size);
                 }
                 assoc_meter.record(&meter, OpKind::CStore, status);
+                // The response is out: on_stored never delays this one.
+                if let (Some(p), Ok(_)) = (&pipeline, &store_result) {
+                    tokio::task::block_in_place(|| p.stored(&as_instance(&data_bytes), &pipe_ctx));
+                }
                 // Fire-and-forget: record transfer after response is sent.
                 // UID extraction happens inside the task (it owns data_bytes)
                 // so the association loop can receive the next message at once.
@@ -759,6 +804,7 @@ mod tests {
     use dicom_ul::association::server::ServerAssociationOptions;
 
     use super::handle_connection;
+    use crate::pipeline::PipelineRegistry;
 
     const CT_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.2";
 
@@ -850,7 +896,7 @@ mod tests {
         let (backend, _) = test_backend(true, vec![], false, vec![]);
         let gateway = test_gateway();
         let guard = gateway.register_scp_assoc("127.0.0.1:0".to_string());
-        handle_connection(stream, &test_config(), &backend, None, guard, Admission::default()).await.unwrap();
+        handle_connection(stream, &test_config(), &backend, None, &PipelineRegistry::default(), guard, Admission::default()).await.unwrap();
         scu.join().unwrap();
 
         // The closed association keeps what it negotiated for the admin UI.
@@ -898,7 +944,7 @@ mod tests {
         let (backend, _) = test_backend(true, vec![], false, vec![]);
         let gateway = test_gateway();
         let guard = gateway.register_scp_assoc("127.0.0.1:0".to_string());
-        handle_connection(stream, &test_config(), &backend, None, guard, admission).await.unwrap();
+        handle_connection(stream, &test_config(), &backend, None, &PipelineRegistry::default(), guard, admission).await.unwrap();
         scu.join().unwrap();
         assert_eq!(pool.available_permits(), 1, "global permit returned");
         assert!(peers.try_admit(ip).is_some(), "peer slot returned");
@@ -952,7 +998,7 @@ mod tests {
         );
         let gateway = test_gateway();
         let guard = gateway.register_scp_assoc("127.0.0.1:0".to_string());
-        handle_connection(stream, &test_config(), &backend, None, guard, Admission::default()).await.unwrap();
+        handle_connection(stream, &test_config(), &backend, None, &PipelineRegistry::default(), guard, Admission::default()).await.unwrap();
         scu.join().unwrap();
     }
 
@@ -1011,7 +1057,7 @@ mod tests {
         let (backend, _) = test_backend(true, vec![], true, vec![]); // find_fail = true
         let gateway = test_gateway();
         let guard = gateway.register_scp_assoc("127.0.0.1:0".to_string());
-        handle_connection(stream, &test_config(), &backend, None, guard, Admission::default()).await.unwrap();
+        handle_connection(stream, &test_config(), &backend, None, &PipelineRegistry::default(), guard, Admission::default()).await.unwrap();
         scu.join().unwrap();
     }
 
@@ -1041,7 +1087,7 @@ mod tests {
         let (backend, store_calls) = test_backend(true, vec![], false, vec![]);
         let gateway = test_gateway();
         let guard = gateway.register_scp_assoc("127.0.0.1:0".to_string());
-        handle_connection(stream, &test_config(), &backend, None, guard, Admission::default()).await.unwrap();
+        handle_connection(stream, &test_config(), &backend, None, &PipelineRegistry::default(), guard, Admission::default()).await.unwrap();
         scu.join().unwrap();
 
         let calls = store_calls.lock().unwrap();
@@ -1073,7 +1119,7 @@ mod tests {
         let (backend, _) = test_backend(true, vec![], false, vec![]);
         let gateway = test_gateway();
         let guard = gateway.register_scp_assoc("127.0.0.1:0".to_string());
-        handle_connection(stream, &test_config(), &backend, None, guard, Admission::default()).await.unwrap();
+        handle_connection(stream, &test_config(), &backend, None, &PipelineRegistry::default(), guard, Admission::default()).await.unwrap();
         scu.join().unwrap();
 
         let report = gateway.perf.report(0, 0, 0);
@@ -1263,7 +1309,7 @@ mod tests {
         let (backend, _) = test_backend(true, vec![], false, vec![]);
         let gateway = test_gateway();
         let guard = gateway.register_scp_assoc("127.0.0.1:0".to_string());
-        handle_connection(stream, &test_config(), &backend, None, guard, Admission::default()).await.unwrap();
+        handle_connection(stream, &test_config(), &backend, None, &PipelineRegistry::default(), guard, Admission::default()).await.unwrap();
         scu.join().unwrap();
     }
 
@@ -1283,7 +1329,7 @@ mod tests {
         let guard = gateway.register_scp_assoc("127.0.0.1:0".to_string());
         // Dest exists in config but retrieve is empty — gateway never connects to it.
         let cfg = config_with_dest("DEST-SCP", "127.0.0.1", 19999);
-        handle_connection(stream, &cfg, &backend, None, guard, Admission::default()).await.unwrap();
+        handle_connection(stream, &cfg, &backend, None, &PipelineRegistry::default(), guard, Admission::default()).await.unwrap();
         scu.join().unwrap();
     }
 
@@ -1308,7 +1354,7 @@ mod tests {
         let gateway = test_gateway();
         let guard = gateway.register_scp_assoc("127.0.0.1:0".to_string());
         let cfg = config_with_dest("DEST-SCP", "127.0.0.1", dest_port);
-        handle_connection(stream, &cfg, &backend, None, guard, Admission::default()).await.unwrap();
+        handle_connection(stream, &cfg, &backend, None, &PipelineRegistry::default(), guard, Admission::default()).await.unwrap();
 
         scu.join().unwrap();
         dest_handle.join().unwrap();
@@ -1341,7 +1387,7 @@ mod tests {
         let gateway = test_gateway();
         let guard = gateway.register_scp_assoc("127.0.0.1:0".to_string());
         let cfg = config_with_dest("DEST-SCP", "127.0.0.1", dest_port);
-        handle_connection(stream, &cfg, &backend, None, guard, Admission::default()).await.unwrap();
+        handle_connection(stream, &cfg, &backend, None, &PipelineRegistry::default(), guard, Admission::default()).await.unwrap();
 
         let (status, pending) = scu.join().unwrap();
         dest_handle.join().unwrap();
@@ -1370,7 +1416,7 @@ mod tests {
         let (backend, _) = test_backend(true, vec![], false, instances);
         let gateway = test_gateway();
         let guard = gateway.register_scp_assoc("127.0.0.1:0".to_string());
-        handle_connection(stream, &test_config(), &backend, None, guard, Admission::default()).await.unwrap();
+        handle_connection(stream, &test_config(), &backend, None, &PipelineRegistry::default(), guard, Admission::default()).await.unwrap();
 
         scu.join().unwrap();
         dest_handle.join().unwrap();
@@ -1406,7 +1452,7 @@ mod tests {
             tls_client_key: None,
             max_associations: None,
         }];
-        handle_connection(stream, &cfg, &backend, None, guard, Admission::default()).await.unwrap();
+        handle_connection(stream, &cfg, &backend, None, &PipelineRegistry::default(), guard, Admission::default()).await.unwrap();
         scu.join().unwrap();
     }
 
@@ -1449,7 +1495,7 @@ mod tests {
         let (backend, _) = test_backend(true, vec![], false, instances);
         let gateway = test_gateway();
         let guard = gateway.register_scp_assoc("127.0.0.1:0".to_string());
-        handle_connection(stream, &test_config(), &backend, None, guard, Admission::default()).await.unwrap();
+        handle_connection(stream, &test_config(), &backend, None, &PipelineRegistry::default(), guard, Admission::default()).await.unwrap();
         scu.join().unwrap();
     }
 
@@ -1501,7 +1547,7 @@ mod tests {
         };
         let gateway = test_gateway();
         let guard = gateway.register_scp_assoc("127.0.0.1:0".to_string());
-        handle_connection(stream, &test_config(), &backend, None, guard, Admission::default()).await.unwrap();
+        handle_connection(stream, &test_config(), &backend, None, &PipelineRegistry::default(), guard, Admission::default()).await.unwrap();
         assert_eq!(scu.join().unwrap(), (1, 5), "one delivered, five reported as failed");
     }
 
@@ -1554,7 +1600,7 @@ mod tests {
         let (backend, _) = test_backend(true, vec![], false, instances);
         let gateway = test_gateway();
         let guard = gateway.register_scp_assoc("127.0.0.1:0".to_string());
-        handle_connection(stream, &test_config(), &backend, None, guard, Admission::default()).await.unwrap();
+        handle_connection(stream, &test_config(), &backend, None, &PipelineRegistry::default(), guard, Admission::default()).await.unwrap();
         scu.join().unwrap();
     }
 
@@ -1594,7 +1640,7 @@ mod tests {
         let (backend, _) = test_backend(true, vec![], false, vec![]);
         let gateway = test_gateway();
         let guard = gateway.register_scp_assoc("127.0.0.1:0".to_string());
-        handle_connection(stream, &test_config(), &backend, None, guard, Admission::default()).await.unwrap();
+        handle_connection(stream, &test_config(), &backend, None, &PipelineRegistry::default(), guard, Admission::default()).await.unwrap();
 
         let scp_confirmed = scu.join().unwrap();
         assert!(
@@ -1623,7 +1669,7 @@ mod tests {
             .await.unwrap();
         let gateway = test_gateway();
         let guard = gateway.register_scp_assoc("127.0.0.1:0".to_string());
-        handle_connection(stream, cfg, backend, None, guard, Admission::default()).await.unwrap();
+        handle_connection(stream, cfg, backend, None, &PipelineRegistry::default(), guard, Admission::default()).await.unwrap();
     }
 
     /// A DIMSE command set with an arbitrary command field.
@@ -1958,7 +2004,7 @@ mod tests {
         let (backend, _) = test_backend(true, vec![], false, vec![]);
         let gateway = test_gateway();
         let guard = gateway.register_scp_assoc("127.0.0.1:0".to_string());
-        handle_connection(stream, &test_config(), &backend, None, guard, Admission::default()).await.unwrap();
+        handle_connection(stream, &test_config(), &backend, None, &PipelineRegistry::default(), guard, Admission::default()).await.unwrap();
         scu.join().unwrap();
 
         let Backend::Test { retrieve_options, .. } = &backend else { unreachable!() };
@@ -2004,7 +2050,7 @@ mod tests {
         let gateway = test_gateway();
         let guard = gateway.register_scp_assoc("127.0.0.1:0".to_string());
         guard.set_aet("ARCHIVE2");
-        handle_connection(stream, &test_config(), &backend, None, guard, Admission::default()).await.unwrap();
+        handle_connection(stream, &test_config(), &backend, None, &PipelineRegistry::default(), guard, Admission::default()).await.unwrap();
 
         let outcome = scu.join().unwrap();
         assert_eq!((outcome.status, outcome.failed), (0xC000, 2));
@@ -2083,7 +2129,7 @@ mod tests {
                 let (cfg, backend, gateway) = (Arc::clone(&cfg), Arc::clone(&backend), Arc::clone(&gateway));
                 tokio::spawn(async move {
                     let guard = gateway.register_scp_assoc("127.0.0.1:0".to_string());
-                    let _ = handle_connection(stream, &cfg, &backend, None, guard, Admission::default()).await;
+                    let _ = handle_connection(stream, &cfg, &backend, None, &PipelineRegistry::default(), guard, Admission::default()).await;
                 });
             }
         });
@@ -2349,5 +2395,142 @@ mod presented_identity_tests {
     #[test]
     fn without_binding_any_registered_token_is_accepted() {
         assert_eq!(associate("CT1", false), (true, Some("CT1".to_string())));
+    }
+}
+
+/// Plan 33: an association to a pipeline's AE title runs through its script,
+/// one to any other AE title does not.
+#[cfg(test)]
+mod pipeline_tests {
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    use dicom_core::{DataElement, PrimitiveValue, Tag, VR};
+    use dicom_object::InMemDicomObject;
+    use dicom_transfer_syntax_registry::entries::IMPLICIT_VR_LITTLE_ENDIAN;
+
+    use super::{handle_connection, Admission};
+    use crate::backend::{Backend, InstanceData};
+    use crate::config::{Config, PipelineConfig};
+    use crate::dimse::scu::client::establish_association_cstore;
+    use crate::dimse::scu::cstore::{execute_cstore, find_pc_for_abstract_syntax};
+    use crate::dimse::IMPLICIT_VR_LE;
+    use crate::pipeline::PipelineRegistry;
+
+    const CT: &str = "1.2.840.10008.5.1.4.1.1.2";
+    const SC: &str = "1.2.840.10008.5.1.4.1.1.7";
+
+    /// Suffix the series description, and per association and per patient
+    /// (after 1 s of quiet) emit a secondary capture.
+    const SCRIPT: &str = r#"
+        fn on_receive(ctx, ds) {
+            ds.set("SeriesDescription", ds.get("SeriesDescription") + " [GW]");
+            ds
+        }
+        fn on_stored(ctx, ds) {
+            ctx.assoc_push("seen", ds.sop_instance_uid);
+            ctx.collect(ds.get("PatientID"), ds.sop_instance_uid, 1);
+        }
+        fn summary(uid, text) {
+            let ds = new_dataset();
+            ds.set("SOPClassUID", "1.2.840.10008.5.1.4.1.1.7");
+            ds.set("SOPInstanceUID", uid);
+            ds.set("SeriesDescription", text);
+            ds
+        }
+        fn on_association_closed(ctx) {
+            ctx.emit(summary("1.2.3.90", `association: ${ctx.assoc_items("seen").len()}`));
+        }
+        fn on_settled(ctx, key, items) {
+            ctx.emit(summary("1.2.3.91", `settled ${key}: ${items.len()}`));
+        }
+    "#;
+
+    fn ct() -> Vec<u8> {
+        let mut obj = InMemDicomObject::new_empty();
+        for (tag, value) in [
+            (Tag(0x0008, 0x0016), CT),
+            (Tag(0x0008, 0x0018), "1.2.3.10"),
+            (Tag(0x0010, 0x0020), "P1"),
+            (Tag(0x0020, 0x000D), "1.2.3"),
+            (Tag(0x0020, 0x000E), "1.2.3.4"),
+            (Tag(0x0008, 0x103E), "CHEST"),
+        ] {
+            let vr = if tag.group() == 0x0010 || tag.element() == 0x103E { VR::LO } else { VR::UI };
+            obj.put(DataElement::new(tag, vr, PrimitiveValue::from(value)));
+        }
+        let mut bytes = Vec::new();
+        obj.write_dataset_with_ts(&mut bytes, &IMPLICIT_VR_LITTLE_ENDIAN.erased()).unwrap();
+        bytes
+    }
+
+    fn series_description(instance: &InstanceData) -> String {
+        let bytes = instance.payload.bytes().unwrap();
+        let obj = InMemDicomObject::read_dataset_with_ts(&bytes[..], &IMPLICIT_VR_LITTLE_ENDIAN.erased())
+            .or_else(|_| InMemDicomObject::read_dataset_with_ts(
+                &bytes[..], &dicom_transfer_syntax_registry::entries::EXPLICIT_VR_LITTLE_ENDIAN.erased()))
+            .unwrap();
+        obj.element(Tag(0x0008, 0x103E)).unwrap().to_str().unwrap().trim().to_string()
+    }
+
+    /// Send one CT to `called_aet`; what reached the backend 2 s later.
+    async fn send_to(called_aet: &'static str) -> Vec<InstanceData> {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("hooks.rhai"), SCRIPT).unwrap();
+        let mut cfg: Config = toml::from_str("").unwrap();
+        cfg.frontend.scp.pipelines = vec![PipelineConfig {
+            ae_title: "SCRIPTED".to_string(),
+            script: dir.path().join("hooks.rhai"),
+            files: None,
+            params: Default::default(),
+        }];
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let scu = std::thread::spawn(move || {
+            let mut scu = super::tests::scu_cfg(port);
+            scu.called_ae_title = called_aet.to_string();
+            let pairs = [(CT.to_string(), IMPLICIT_VR_LE.to_string())];
+            let mut assoc = establish_association_cstore(&scu, &pairs, None).unwrap();
+            let pc = find_pc_for_abstract_syntax(&assoc, CT).unwrap();
+            execute_cstore(&mut assoc, pc, CT, "1.2.3.10", ct().into(), 1, None).unwrap();
+            assoc.release().unwrap();
+        });
+
+        let store_calls = Arc::new(Mutex::new(Vec::new()));
+        let backend = Arc::new(Backend::Test {
+            echo_ok: true,
+            find_result: Default::default(),
+            find_fail: false,
+            retrieve_result: Default::default(),
+            store_calls: Arc::clone(&store_calls),
+            retrieve_stream: Default::default(),
+            retrieve_options: Default::default(),
+            inventory: None,
+        });
+        let gateway = crate::pipeline::test_support::gateway();
+        let pipelines = PipelineRegistry::build(&cfg.frontend.scp, Arc::clone(&backend), Arc::clone(&gateway)).unwrap();
+        let stream = tokio::task::spawn_blocking(move || listener.accept().unwrap().0).await.unwrap();
+        let guard = gateway.register_scp_assoc("127.0.0.1:0".to_string());
+        handle_connection(stream, &cfg, &backend, None, &pipelines, guard, Admission::default()).await.unwrap();
+        scu.join().unwrap();
+
+        tokio::time::sleep(std::time::Duration::from_millis(2000)).await;
+        store_calls.lock().unwrap().clone()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pipeline_ae_title_runs_the_script_and_the_main_one_does_not() {
+        let stored = send_to("SCRIPTED").await;
+        let summary: Vec<_> = stored.iter().map(|i| (i.sop_class_uid.as_str(), series_description(i))).collect();
+        assert_eq!(summary, [
+            (CT, "CHEST [GW]".to_string()),
+            (SC, "association: 1".to_string()),
+            (SC, "settled P1: 1".to_string()),
+        ]);
+
+        let plain = send_to("GATEWAY").await;
+        assert_eq!(plain.len(), 1, "forwarded only");
+        assert_eq!(series_description(&plain[0]), "CHEST", "unchanged");
     }
 }

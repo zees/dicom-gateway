@@ -51,6 +51,25 @@ Used when `frontend.mode = "dimse"` or `"both"`.
 | `cmove_associations` | integer | `5` | Most C-STORE associations a C-MOVE opens to its destination at once, for every destination including `RET<port>` auto-routing. The first opens with the first instance; another opens only while instances wait for a free association, so a small move still uses one. A destination that refuses an extra association, or accepts one and drops it before its first C-STORE completes, gets the rest of the move over the associations it kept; the gateway logs this once per destination at `info`. An instance lost to a dropped association is retried once over another association. `[[move_destinations]] max_associations` overrides it per destination. `0` behaves as `1`. |
 | `disabled_services` | array of strings | `[]` | DIMSE services this SCP does not provide, from `"c_echo"`, `"c_find"`, `"c_get"`, `"c_move"`, `"c_store"`. See [Switching services off](#switching-services-off). |
 
+### `[[frontend.scp.pipelines]]` — Pipelines
+
+Each entry is an extra AE title on the SCP whose instances run through a [Rhai](https://rhai.rs/book/) script on their way to the backend: the script can change an instance before it is forwarded and create new instances for the same backend. Associations to `ae_title` or any other AE title are not affected. Alpha; see [Pipelines](11_pipelines.md) for the hooks and functions a script can use. Pipelines are configured in this file only; the browser editor keeps them when it saves.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `ae_title` | string | — | Called AE title that selects the pipeline. Must differ from `[frontend.scp] ae_title` and from every other pipeline. |
+| `script` | path | — | The Rhai script, relative to this file. Compiled when the gateway starts; one that does not compile stops the SCP. |
+| `files` | path | — | The only folder the script may read DICOM files from (`load()`), relative to this file. |
+| `params` | table | `{}` | Handed to the script as `ctx.params`, as written. |
+
+```toml
+[[frontend.scp.pipelines]]
+ae_title = "ADD-SUFFIX"
+script   = "pipelines/examples/append_series_description.rhai"
+[frontend.scp.pipelines.params]
+suffix = " [via gateway]"
+```
+
 ## `[frontend.dicomweb]` — DICOMWeb HTTP frontend
 
 Required when `frontend.mode = "dicom_web"` or `"both"`.
