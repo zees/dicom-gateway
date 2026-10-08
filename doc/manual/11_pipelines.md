@@ -56,7 +56,7 @@ fn parameters() {
 With a declaration:
 
 - **`ctx.params` holds every declared parameter** that is set or has a default, so a script does not need `?? fallback` for those.
-- **The configuration is checked when the gateway starts**: a parameter the script does not declare (a misspelling, say), a value of the wrong type, one outside `min`/`max`, a missing required one, or a `file` that does not exist in the `files` folder is refused. The SCP does not start, and the log names the pipeline and every problem.
+- **The configuration is checked when the gateway starts**: a parameter the script does not declare (a misspelling, say), a value of the wrong type, one outside `min`/`max`, a missing required one, or a `file` that does not exist in the `files` folder is logged as a warning naming the pipeline and every problem. The gateway starts anyway, so the configuration can still be repaired in the browser editor, and files can be put in place later. A value of the wrong type is replaced by the default, if there is one; everything else is handed to the script as configured, and a hook that depends on it fails when it runs (for `on_receive`, the C-STORE fails).
 - **The browser editor shows a field per parameter.**
 
 A script without `parameters()` gets `params` exactly as written, unchecked.
@@ -72,7 +72,7 @@ The configuration editor has a **Pipelines** tab under Frontend (while the DIMSE
 - For a script with `parameters()`, one field per parameter, of its type: a text box, a checkbox, a file name with Browse (inside the files folder), or a text area with one value or `key = value` per line. An empty field means the default.
 - For a script without a declaration, or one that does not compile, a text area with the `params` table as TOML. A compile error is shown above it.
 
-Choosing another script or files folder reloads the card with that script's parameters; **Load parameters** does the same by hand. A parameter the configuration sets but the script no longer declares is listed and dropped on save. Problems with the parameters as they stand are shown on the card, and **Save** refuses a configuration whose scripts do not compile or whose parameters are not accepted, so a save can never leave the gateway unable to start.
+Choosing another script or files folder reloads the card with that script's parameters; **Load parameters** does the same by hand. A parameter the configuration sets but the script no longer declares is listed and dropped on save. Problems with the parameters as they stand are shown on the card as a warning; they do not stop a save. **Save** refuses a configuration whose scripts do not compile, since that would leave the gateway unable to start.
 
 ---
 

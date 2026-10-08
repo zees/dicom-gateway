@@ -766,7 +766,11 @@ fn render_pipelines(body: &mut String, draft: &ConfigDraft, read_only: bool, con
             let _ = write!(body, r#"<p class="banner error">{}</p>"#, escape(&format!("{e:#}")));
         }
         if let Some(problem) = inspection.as_ref().and_then(|i| i.params_problem.as_ref()) {
-            let _ = write!(body, r#"<p class="banner error">Not accepted as it stands: {}</p>"#, escape(problem));
+            let _ = write!(
+                body,
+                r#"<p class="banner warn">Parameter problems (the pipeline starts anyway, but may fail when it runs): {}</p>"#,
+                escape(problem)
+            );
         }
         body.push_str("</div></div>");
     }
@@ -1131,14 +1135,14 @@ mod tests {
         assert!(html.contains(">Suffix</label>"));
         assert!(html.contains(r#"value="reload-pipeline:0""#));
         assert!(!html.contains(r#"name="pipeline.0.params""#), "no text box for a declaring script");
-        assert!(!html.contains("Not accepted"), "{html}");
+        assert!(!html.contains("Parameter problems"), "{html}");
     }
 
     #[test]
     fn a_misspelled_parameter_is_shown_as_not_accepted() {
         let dir = tempfile::tempdir().unwrap();
         let html = pipeline_page(dir.path(), DECLARING, "sufix = \"x\"\n");
-        assert!(html.contains("Not accepted as it stands"), "{html}");
+        assert!(html.contains("Parameter problems"), "{html}");
         assert!(html.contains("removed on save: sufix"));
     }
 

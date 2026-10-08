@@ -198,10 +198,21 @@ fn describe(kind: ParamKind) -> &'static str {
     }
 }
 
-/// The parameters a hook sees: the configured ones checked against the
-/// declaration, defaults filled in. Every problem is reported, not only the
-/// first.
-pub fn effective(specs: &[ParamSpec], given: &toml::Table, files: Option<&Path>) -> Result<toml::Table> {
+/// The configured parameters checked against a declaration.
+pub struct Checked {
+    /// What a hook sees in `ctx.params`.
+    pub params: toml::Table,
+    /// Everything that does not fit the declaration, each as one sentence.
+    pub problems: Vec<String>,
+}
+
+/// The parameters a hook sees, and what is wrong with them.
+///
+/// Problems do not stop the pipeline (the gateway warns and starts, so it can
+/// still be repaired from the browser editor): a value of the wrong type
+/// gives way to the default, if there is one, and everything else is passed
+/// on as configured. A hook that depends on it fails when it runs.
+pub fn effective(specs: &[ParamSpec], given: &toml::Table, files: Option<&Path>) -> Checked {
     let mut problems = Vec::new();
     for name in given.keys() {
         if !specs.iter().any(|s| s.name == *name) {
@@ -213,7 +224,12 @@ pub fn effective(specs: &[ParamSpec], given: &toml::Table, files: Option<&Path>)
             ));
         }
     }
-    let mut out = toml::Table::new();
+    // Undeclared names are passed on as written.
+    let mut out: toml::Table = given
+        .iter()
+        .filter(|(name, _)| !specs.iter().any(|s| s.name == **name))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
     for spec in specs {
         let Some(value) = given.get(&spec.name).or(spec.default.as_ref()) else {
             if spec.required {
@@ -223,6 +239,7 @@ pub fn effective(specs: &[ParamSpec], given: &toml::Table, files: Option<&Path>)
         };
         if let Err(e) = check_value(spec.kind, value) {
             problems.push(format!("parameter {:?}: {e}", spec.name));
+            out.insert(spec.name.clone(), spec.default.clone().unwrap_or_else(|| value.clone()));
             continue;
         }
         if let Some(n) = value.as_float().or_else(|| value.as_integer().map(|i| i as f64))
@@ -248,10 +265,7 @@ pub fn effective(specs: &[ParamSpec], given: &toml::Table, files: Option<&Path>)
         }
         out.insert(spec.name.clone(), value.clone());
     }
-    if !problems.is_empty() {
-        bail!("{}", problems.join("; "));
-    }
-    Ok(out)
+    Checked { params: out, problems }
 }
 
 // ── The config editor's side ────────────────────────────────────────────────────
@@ -348,17 +362,24 @@ mod tests {
     #[test]
     fn configured_values_are_checked_and_defaults_filled_in() {
         let s = specs(DECLARED).unwrap();
-        let out = effective(&s, &table("[defaults]\nInstitutionName = \"X\""), None).unwrap();
+        let ok = effective(&s, &table("[defaults]\nInstitutionName = \"X\""), None);
+        assert!(ok.problems.is_empty(), "{:?}", ok.problems);
+        let out = ok.params;
         assert_eq!(out["suffix"].as_str(), Some(" [GW]"));
         assert_eq!(out["settle_secs"].as_integer(), Some(60));
         assert!(!out.contains_key("aets"), "no default, not given: absent");
 
-        let err = effective(&s, &table("sufix = \"x\"\nsettle_secs = 0\nstrict = \"yes\""), None)
-            .unwrap_err().to_string();
+        let bad = effective(&s, &table("sufix = \"x\"\nsettle_secs = 0\nstrict = \"yes\""), None);
+        let err = bad.problems.join("; ");
         for expected in ["unknown parameter \"sufix\"", "outside 1..3600", "\"strict\": expected true or false",
                          "\"defaults\" is required"] {
             assert!(err.contains(expected), "{expected}: {err}");
         }
+        // Still usable: the wrong type gives way to the default, the rest is
+        // passed on as configured.
+        assert_eq!(bad.params["strict"].as_bool(), Some(false));
+        assert_eq!(bad.params["settle_secs"].as_integer(), Some(0));
+        assert_eq!(bad.params["sufix"].as_str(), Some("x"));
     }
 
     #[test]
@@ -366,10 +387,11 @@ mod tests {
         let s = specs(r#"#{ plan: #{ type: "file" } }"#).unwrap();
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("plan.dcm"), b"x").unwrap();
-        assert!(effective(&s, &table("plan = \"plan.dcm\""), Some(dir.path())).is_ok());
-        assert!(effective(&s, &table("plan = \"other.dcm\""), Some(dir.path())).unwrap_err().to_string().contains("does not exist"));
-        assert!(effective(&s, &table("plan = \"../x\""), Some(dir.path())).is_err());
-        assert!(effective(&s, &table("plan = \"plan.dcm\""), None).unwrap_err().to_string().contains("no files folder"));
+        let problems = |t: &str, dir: Option<&Path>| effective(&s, &table(t), dir).problems.join("; ");
+        assert_eq!(problems("plan = \"plan.dcm\"", Some(dir.path())), "");
+        assert!(problems("plan = \"other.dcm\"", Some(dir.path())).contains("does not exist"));
+        assert!(problems("plan = \"../x\"", Some(dir.path())).contains("inside the files folder"));
+        assert!(problems("plan = \"plan.dcm\"", None).contains("no files folder"));
     }
 
     #[test]

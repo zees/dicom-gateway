@@ -77,8 +77,9 @@ impl PipelineRegistry {
     }
 }
 
-/// Compile every pipeline of `scp` and check its parameters, without
-/// running anything: what the config editor checks before it saves.
+/// Compile every pipeline of `scp`, without running anything: what the
+/// config editor checks before it saves. Parameter problems do not fail it;
+/// the editor shows them on the pipeline's card.
 pub fn check_all(scp: &ScpConfig) -> Result<()> {
     for cfg in &scp.pipelines {
         Pipeline::new(cfg, Emitter::Collect(Arc::default()))?;
@@ -100,7 +101,7 @@ pub fn inspect(script: &Path, files: Option<&Path>, given: &toml::Table) -> Insp
     match Script::compile("EDITOR", script, files.map(Path::to_path_buf)) {
         Err(e) => Inspection { declared: Err(format!("{e:#}")), params_problem: None },
         Ok(s) => Inspection {
-            params_problem: s.parameters(given, files).err().map(|e| format!("{e:#}")),
+            params_problem: Some(s.parameters(given, files).problems.join("; ")).filter(|p| !p.is_empty()),
             declared: Ok(s.declared),
         },
     }
@@ -125,10 +126,15 @@ impl Pipeline {
         let ae_title = cfg.ae_title.trim().to_string();
         let script = Script::compile(&ae_title, &cfg.script, cfg.files.clone())
             .with_context(|| format!("pipeline {ae_title}"))?;
-        let params = script
-            .parameters(&cfg.params, cfg.files.as_deref())
-            .with_context(|| format!("pipeline {ae_title}: params"))?;
-        let shared = Arc::new(Shared::new(&ae_title, &params, script.hooks.on_settled));
+        // A parameter problem warns and does not stop the pipeline: an
+        // instance that does not start cannot be repaired from the browser
+        // editor, and the files a parameter names may only arrive later.
+        let checked = script.parameters(&cfg.params, cfg.files.as_deref());
+        if !checked.problems.is_empty() {
+            warn!(ae_title = %ae_title, problems = %checked.problems.join("; "),
+                  "Pipeline parameters do not match the script's parameters(); starting anyway");
+        }
+        let shared = Arc::new(Shared::new(&ae_title, &checked.params, script.hooks.on_settled));
         Ok(Arc::new(Self { ae_title, script, shared, emitter }))
     }
 

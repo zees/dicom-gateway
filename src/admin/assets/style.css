@@ -770,6 +770,7 @@ button.primary {
 
 .banner.ok    { border-color: var(--ok);    color: var(--ok); }
 .banner.error { border-color: var(--error); color: var(--error); }
+.banner.warn { border-color: var(--warn); color: var(--warn); }
 
 .warnings ul { margin: 0; padding-left: 20px; }
 .warnings li { color: var(--warn); font-size: 13px; }

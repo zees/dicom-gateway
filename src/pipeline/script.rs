@@ -114,11 +114,12 @@ impl Script {
         Ok(script)
     }
 
-    /// The parameters a hook sees: checked against the declaration, defaults
-    /// filled in; as given when the script declares none.
-    pub fn parameters(&self, given: &toml::Table, files: Option<&Path>) -> Result<toml::Table> {
+    /// The parameters a hook sees, and what is wrong with them: checked
+    /// against the declaration with defaults filled in; as given, without
+    /// problems, when the script declares none.
+    pub fn parameters(&self, given: &toml::Table, files: Option<&Path>) -> params::Checked {
         match &self.declared {
-            None => Ok(given.clone()),
+            None => params::Checked { params: given.clone(), problems: Vec::new() },
             Some(specs) => params::effective(specs, given, files),
         }
     }

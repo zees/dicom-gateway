@@ -60,7 +60,7 @@ Each entry is an extra AE title on the SCP whose instances run through a [Rhai](
 | `ae_title` | string | — | Called AE title that selects the pipeline. Must differ from `[frontend.scp] ae_title` and from every other pipeline. |
 | `script` | path | — | The Rhai script, relative to this file. Compiled when the gateway starts; one that does not compile stops the SCP. |
 | `files` | path | — | The only folder the script may read DICOM files from (`load()`), relative to this file. |
-| `params` | table | `{}` | Handed to the script as `ctx.params`. When the script declares `parameters()`, checked against it at startup (an undeclared name, a wrong type or a missing required value is refused) and completed with its defaults. |
+| `params` | table | `{}` | Handed to the script as `ctx.params`. When the script declares `parameters()`, checked against it at startup and completed with its defaults; an undeclared name, a wrong type, a missing required value or a missing file is logged as a warning, and the gateway starts anyway. |
 
 ```toml
 [[frontend.scp.pipelines]]
