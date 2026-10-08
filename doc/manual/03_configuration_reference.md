@@ -53,14 +53,14 @@ Used when `frontend.mode = "dimse"` or `"both"`.
 
 ### `[[frontend.scp.pipelines]]` — Pipelines
 
-Each entry is an extra AE title on the SCP whose instances run through a [Rhai](https://rhai.rs/book/) script on their way to the backend: the script can change an instance before it is forwarded and create new instances for the same backend. Associations to `ae_title` or any other AE title are not affected. Alpha; see [Pipelines](11_pipelines.md) for the hooks and functions a script can use. Pipelines are configured in this file only; the browser editor keeps them when it saves.
+Each entry is an extra AE title on the SCP whose instances run through a [Rhai](https://rhai.rs/book/) script on their way to the backend: the script can change an instance before it is forwarded and create new instances for the same backend. Associations to `ae_title` or any other AE title are not affected. Alpha; see [Pipelines](11_pipelines.md) for the hooks and functions a script can use. The browser editor edits them on the Frontend → Pipelines tab, with a field for each parameter the script declares.
 
 | Key | Type | Default | Description |
 |---|---|---|---|
 | `ae_title` | string | — | Called AE title that selects the pipeline. Must differ from `[frontend.scp] ae_title` and from every other pipeline. |
 | `script` | path | — | The Rhai script, relative to this file. Compiled when the gateway starts; one that does not compile stops the SCP. |
 | `files` | path | — | The only folder the script may read DICOM files from (`load()`), relative to this file. |
-| `params` | table | `{}` | Handed to the script as `ctx.params`, as written. |
+| `params` | table | `{}` | Handed to the script as `ctx.params`. When the script declares `parameters()`, checked against it at startup (an undeclared name, a wrong type or a missing required value is refused) and completed with its defaults. |
 
 ```toml
 [[frontend.scp.pipelines]]

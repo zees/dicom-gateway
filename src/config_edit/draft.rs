@@ -242,6 +242,55 @@ pub struct MoveDestEdit {
     pub send_rs_url: String,
 }
 
+/// `t` as a table to insert, built fresh so that it is laid out where it is
+/// inserted rather than where it was parsed.
+fn toml_table(t: &toml::Table) -> Table {
+    fn val(v: &toml::Value) -> toml_edit::Value {
+        match v {
+            toml::Value::String(s) => s.as_str().into(),
+            toml::Value::Integer(i) => (*i).into(),
+            toml::Value::Float(f) => (*f).into(),
+            toml::Value::Boolean(b) => (*b).into(),
+            toml::Value::Datetime(d) => d.to_string().into(),
+            toml::Value::Array(a) => toml_edit::Value::Array(a.iter().map(val).collect()),
+            toml::Value::Table(t) => {
+                let mut inline = toml_edit::InlineTable::new();
+                for (k, v) in t {
+                    inline.insert(k, val(v));
+                }
+                toml_edit::Value::InlineTable(inline)
+            }
+        }
+    }
+    let mut out = Table::new();
+    for (key, v) in t {
+        match v {
+            toml::Value::Table(sub) => { out.insert(key, Item::Table(toml_table(sub))); }
+            other => { out.insert(key, Item::Value(val(other))); }
+        }
+    }
+    out
+}
+
+/// One `[[frontend.scp.pipelines]]` entry (plan 33).
+#[derive(Default, Clone)]
+pub struct PipelineEdit {
+    pub ae_title: String,
+    pub script: String,
+    /// Empty = key absent.
+    pub files: String,
+    /// The `params` table as TOML text. The browser editor fills it from the
+    /// fields the script declares, or from a text box for a script that
+    /// declares none; [`ConfigDraft::check`] refuses text that is not TOML.
+    pub params: String,
+}
+
+impl PipelineEdit {
+    pub fn params_table(&self) -> Result<toml::Table> {
+        toml::from_str(&self.params).context("params are not valid TOML")
+    }
+}
+
 /// The browser administration UI.
 ///
 /// Accounts are deliberately absent: a password belongs in
@@ -438,6 +487,7 @@ pub struct ConfigDraft {
     pub archive: ArchiveEdit,
     pub dimse_client: DimseClientEdit,
     pub move_destinations: Vec<MoveDestEdit>,
+    pub pipelines: Vec<PipelineEdit>,
     pub log: LogEdit,
     pub auth: AuthEdit,
     pub admin: AdminEdit,
@@ -514,6 +564,12 @@ impl ConfigDraft {
         self.scp.accept_unknown_sop_classes = cfg.frontend.scp.accept_unknown_sop_classes;
         self.scp.cmove_associations = cfg.frontend.scp.cmove_associations.to_string();
         self.scp.services = ServiceSwitches::of(&cfg.frontend.scp.disabled_services, DimseService::id);
+        self.pipelines = cfg.frontend.scp.pipelines.iter().map(|p| PipelineEdit {
+            ae_title: p.ae_title.clone(),
+            script: p.script.display().to_string(),
+            files: p.files.as_ref().map(|f| f.display().to_string()).unwrap_or_default(),
+            params: toml::to_string(&p.params).unwrap_or_default(),
+        }).collect();
 
         // Frontend
         self.frontend.mode = match cfg.frontend.mode {
@@ -833,6 +889,34 @@ impl ConfigDraft {
                     set_value(st, "cmove_associations", n);
                 }
                 self.scp.services.write(st);
+
+                // [[frontend.scp.pipelines]]
+                if self.pipelines.is_empty() {
+                    st.remove("pipelines");
+                } else {
+                    let mut arr = toml_edit::ArrayOfTables::new();
+                    for pipeline in &self.pipelines {
+                        let mut t = Table::new();
+                        set_value(&mut t, "ae_title", pipeline.ae_title.trim());
+                        set_value(&mut t, "script", pipeline.script.trim());
+                        if !pipeline.files.trim().is_empty() {
+                            set_value(&mut t, "files", pipeline.files.trim());
+                        }
+                        // Text that is not TOML is left out here; `check`
+                        // refuses it before anything is written.
+                        if let Ok(params) = pipeline.params_table()
+                            && !params.is_empty()
+                        {
+                            // Implicit: a header only when it holds values of
+                            // its own, not before `[…params.defaults]` alone.
+                            let mut params = toml_table(&params);
+                            params.set_implicit(true);
+                            t.insert("params", Item::Table(params));
+                        }
+                        arr.push(t);
+                    }
+                    st.insert("pipelines", Item::ArrayOfTables(arr));
+                }
             }
 
             let has_dw = self.frontend.mode == 1 || self.frontend.mode == 2;
@@ -1210,6 +1294,9 @@ impl ConfigDraft {
     /// and an instance that cannot start serves no page to fix itself from —
     /// so the check happens before the write, not after.
     pub fn check(&mut self, path: &Path) -> Result<()> {
+        for pipeline in &self.pipelines {
+            pipeline.params_table().with_context(|| format!("pipeline {}", pipeline.ae_title.trim()))?;
+        }
         let text = self.rendered(path)?;
         let mut cfg: Config = toml::from_str(&text).context("The result is not a valid configuration")?;
         config::resolve_paths(&mut cfg, path);
@@ -1531,6 +1618,61 @@ note = "keep me"
         assert_eq!(cfg.frontend.scp.pipelines.len(), 1, "{out}");
         let params = &cfg.frontend.scp.pipelines[0].params;
         assert_eq!(params.get("suffix").and_then(|v| v.as_str()), Some(" [GW]"));
+    }
+
+    #[test]
+    fn pipelines_edited_in_the_draft_are_written_with_nested_params() {
+        let mut draft = draft_of(SAMPLE);
+        draft.pipelines = vec![
+            PipelineEdit {
+                ae_title: "FILL-IN".into(),
+                script: "pipelines/fill.rhai".into(),
+                files: String::new(),
+                params: "[defaults]\nInstitutionName = \"Example Hospital\"\n".into(),
+            },
+            PipelineEdit {
+                ae_title: "SUFFIX".into(),
+                script: "pipelines/suffix.rhai".into(),
+                files: "pipelines/files".into(),
+                params: "suffix = \" [GW]\"\nlimit = 3\n".into(),
+            },
+        ];
+        let out = written(&mut draft, SAMPLE);
+        let cfg: Config = toml::from_str(&out).expect("parses");
+        let p = &cfg.frontend.scp.pipelines;
+        assert_eq!(p.len(), 2, "{out}");
+        assert_eq!(p[0].params["defaults"]["InstitutionName"].as_str(), Some("Example Hospital"), "{out}");
+        assert!(!out.contains("[frontend.scp.pipelines.params]
+
+[frontend.scp.pipelines.params.defaults]"),
+                "no empty header: {out}");
+        assert!(p[0].files.is_none());
+        assert_eq!(p[1].params["limit"].as_integer(), Some(3));
+        assert_eq!(p[1].files.as_deref(), Some(Path::new("pipelines/files")));
+
+        let reread = draft_of(&out);
+        assert_eq!(reread.pipelines.len(), 2);
+        assert_eq!(reread.pipelines[0].params_table().unwrap(), p[0].params);
+
+        draft.pipelines.clear();
+        let out = written(&mut draft, &out);
+        assert!(!out.contains("pipelines"), "{out}");
+    }
+
+    #[test]
+    fn params_that_are_not_toml_are_refused_before_anything_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, SAMPLE).unwrap();
+        let mut draft = ConfigDraft::read(&path).unwrap();
+        draft.pipelines = vec![PipelineEdit {
+            ae_title: "BROKEN".into(),
+            script: "x.rhai".into(),
+            files: String::new(),
+            params: "suffix = ".into(),
+        }];
+        let err = draft.check(&path).unwrap_err();
+        assert!(format!("{err:#}").contains("pipeline BROKEN: params are not valid TOML"), "{err:#}");
     }
 
     #[test]

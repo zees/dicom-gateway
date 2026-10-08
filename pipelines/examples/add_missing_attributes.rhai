@@ -10,8 +10,15 @@
 //   ReferringPhysicianName = "UNKNOWN"
 //   AccessionNumber      = "NONE"
 
+fn parameters() {
+    #{
+        defaults: #{ type: "map", required: true, label: "Attributes to fill in",
+                     help: "keyword = value; set where an instance lacks it or has it empty" },
+    }
+}
+
 fn on_receive(ctx, ds) {
-    let defaults = ctx.params.defaults ?? #{};
+    let defaults = ctx.params.defaults;
     let changed = false;
     for keyword in defaults.keys() {
         let value = ds.get(keyword);

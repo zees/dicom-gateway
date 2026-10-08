@@ -24,7 +24,8 @@ Normal traffic must not be affected: an instance sent to the gateway's usual AE 
 | Examples | `pipelines/examples/` (published); `pipelines/internal/` is ignored by git for a site's own scripts |
 | Frontend | **DIMSE SCP only** for now; STOW-RS later |
 | Backend | **Any backend**, since everything goes through `BackendTrait` |
-| Configuration | `[[frontend.scp.pipelines]]` in the TOML file; no config editor form |
+| Configuration | `[[frontend.scp.pipelines]]` in the TOML file, and a Pipelines tab in the browser editor (added later the same day) |
+| Parameters | Declared by the script in `fn parameters()`; undeclared or invalid values are refused at startup, with the reason in the log |
 | Status | **Alpha**: the script API may change |
 
 ## Why Rhai
@@ -88,6 +89,16 @@ No module resolver (no `import`), no `eval`, no file access except `load()`, 50 
 | `src/pipeline/script.rs` | The engine and its limits, `ctx`, per-association lists, `collect`, `mark`, helpers |
 | `src/pipeline/dataset.rs` | `Dataset` and its methods, tag parsing, value conversion, encoding |
 
+## Parameters and the browser editor (added 2026-10-08)
+
+**Declaration.** A script may define `fn parameters()` returning a map of name → `#{ type, default_value, required, label, help, min, max }`, with types `string`, `int`, `float`, `bool`, `file`, `list`, `map`. It is plain Rhai, so no second parser is needed, it compiles and fails like the rest of the script, and it cannot drift from a separate format. It is called once at compile time. (`default` is reserved in Rhai, hence `default_value`.) Implemented in `src/pipeline/params.rs`.
+
+**Checking.** `Script::parameters` checks `params` against the declaration: unknown names, wrong types, `min`/`max`, missing required values, and `file` values that do not name a file in the `files` folder; every problem is reported at once. Defaults are filled in, so `ctx.params` is complete. Decided: a problem refuses the configuration (the SCP does not start) and is logged at `warn` with the pipeline. A script without a declaration gets `params` unchecked.
+
+**Editor.** A Pipelines sub-tab under Frontend with one card per pipeline (AE title, script, files folder, Browse) and add/remove, like the C-MOVE destinations. The page compiles each script it shows (`pipeline::inspect`) and renders a field per declared parameter, named `pipeline.<row>.param.<kind>.<name>` so the form can be read back without the declaration; a checkbox carries a marker, since an unticked one is not posted. A script without a declaration, or that does not compile, gets a TOML text area. Changing the script or files field reloads the card ("Load parameters", pressed by the page on change). Save runs the library's `ConfigDraft::check` and then `pipeline::check_all` on the rendered configuration, because the engine lives in the service binary. The picker's roots include each pipeline's script and files folder; a file parameter is stored relative to the files folder.
+
+**Draft.** `PipelineEdit { ae_title, script, files, params }` with `params` as TOML text; written as `[[frontend.scp.pipelines]]` with the params tables built fresh (so they land under their pipeline) and marked implicit (no empty header before a sub-table).
+
 ## Phases
 
 1. Config, validation, path resolution, routing by called AE title, the hooks in the SCP.
@@ -105,6 +116,8 @@ No module resolver (no `import`), no `eval`, no file access except `load()`, 50 
 5. A script with an endless loop is stopped; `import` and `eval` are refused; `load` cannot leave its folder (unit tests).
 6. `pipeline-test` with a site script over sample files writes the expected instances.
 7. Against a real target: a fixed-up instance is accepted where the original was refused. *Not yet done.*
+
+Added with the editor: unit tests for declarations, checking, form text conversion, the form's reading of typed fields, the draft round trip with nested params, and the page's cards; checked live on a scratch instance (cards render, a misspelled parameter is refused with the file unchanged, a typed field saves and the instance restarts with it).
 
 ## Open points
 

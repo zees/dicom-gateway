@@ -24,9 +24,55 @@ defaults = { InstitutionName = "Example Hospital" }
 | `ae_title` | Called AE title of the pipeline. Must differ from `[frontend.scp] ae_title` and from every other pipeline. Senders keep host and port and only change the called AE title. |
 | `script` | The Rhai script. Compiled when the SCP starts; a script that does not compile, or that defines no hook, stops the SCP. |
 | `files` | Folder the script may read DICOM files from with `load()`. Without it, `load()` fails. |
-| `params` | Any TOML table. The script reads it as `ctx.params` (`ctx.params.defaults.InstitutionName`). |
+| `params` | A TOML table. The script reads it as `ctx.params` (`ctx.params.defaults.InstitutionName`). Checked against the script's `parameters()`, if it declares them. |
 
-Pipelines are set in the configuration file only. The browser editor keeps them when it saves.
+Pipelines can be edited in the configuration file or in the browser editor (Frontend → Pipelines, see below).
+
+---
+
+## Declaring parameters
+
+A script says which parameters it takes with a function `parameters()` that returns a map, one entry per parameter:
+
+```rhai
+fn parameters() {
+    #{
+        suffix: #{ type: "string", default_value: " [via gateway]", label: "Suffix",
+                   help: "appended to the Series Description" },
+        settle_secs: #{ type: "int", default_value: 60, min: 1, max: 3600 },
+        defaults: #{ type: "map", required: true },
+    }
+}
+```
+
+| Key | Meaning |
+|---|---|
+| `type` | `string`, `int`, `float`, `bool`, `file` (a file name inside the pipeline's `files` folder), `list` (of values), `map` (`key = value`) |
+| `default_value` | Used when the configuration does not set the parameter. (`default` is a reserved word in Rhai; a quoted `"default"` key works too.) |
+| `required` | `true` if the configuration must set it (and there is no default) |
+| `label`, `help` | What the browser editor shows; the label defaults to the name |
+| `min`, `max` | Limits for `int` and `float` |
+
+With a declaration:
+
+- **`ctx.params` holds every declared parameter** that is set or has a default, so a script does not need `?? fallback` for those.
+- **The configuration is checked when the gateway starts**: a parameter the script does not declare (a misspelling, say), a value of the wrong type, one outside `min`/`max`, a missing required one, or a `file` that does not exist in the `files` folder is refused. The SCP does not start, and the log names the pipeline and every problem.
+- **The browser editor shows a field per parameter.**
+
+A script without `parameters()` gets `params` exactly as written, unchecked.
+
+`parameters()` is called once, when the script is compiled. It must not depend on anything but constants.
+
+---
+
+## Editing pipelines in the browser
+
+The configuration editor has a **Pipelines** tab under Frontend (while the DIMSE frontend is on). Each pipeline is a card with its AE title, script and files folder, and below them its parameters:
+
+- For a script with `parameters()`, one field per parameter, of its type: a text box, a checkbox, a file name with Browse (inside the files folder), or a text area with one value or `key = value` per line. An empty field means the default.
+- For a script without a declaration, or one that does not compile, a text area with the `params` table as TOML. A compile error is shown above it.
+
+Choosing another script or files folder reloads the card with that script's parameters; **Load parameters** does the same by hand. A parameter the configuration sets but the script no longer declares is listed and dropped on save. Problems with the parameters as they stand are shown on the card, and **Save** refuses a configuration whose scripts do not compile or whose parameters are not accepted, so a save can never leave the gateway unable to start.
 
 ---
 
@@ -136,7 +182,7 @@ Files changed by `on_receive` are written to `out/forwarded/`, emitted instances
 
 ## Examples
 
-In [`pipelines/examples/`](../../pipelines/examples/):
+In [`pipelines/examples/`](../../pipelines/examples/), both with a `parameters()` declaration:
 
 | Script | What it does |
 |---|---|

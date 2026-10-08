@@ -26,6 +26,7 @@
 //! to any other AE title never see a pipeline.
 
 mod dataset;
+pub mod params;
 mod script;
 
 use std::collections::HashMap;
@@ -58,7 +59,9 @@ impl PipelineRegistry {
         let mut by_aet = HashMap::new();
         for cfg in &scp.pipelines {
             let emitter = Emitter::to_backend(cfg.ae_title.trim(), Arc::clone(&backend), Arc::clone(&gateway));
-            let pipeline = Pipeline::new(cfg, emitter)?;
+            let pipeline = Pipeline::new(cfg, emitter).inspect_err(|e| {
+                warn!(ae_title = %cfg.ae_title.trim(), error = %format!("{e:#}"), "Pipeline refused; the SCP does not start");
+            })?;
             if pipeline.script.hooks.on_settled {
                 tokio::spawn(Arc::clone(&pipeline).run_settled());
             }
@@ -71,6 +74,35 @@ impl PipelineRegistry {
     /// The pipeline an association to `called_aet` runs through, if any.
     pub fn for_called_aet(&self, called_aet: &str) -> Option<Arc<Pipeline>> {
         self.by_aet.get(called_aet.trim()).cloned()
+    }
+}
+
+/// Compile every pipeline of `scp` and check its parameters, without
+/// running anything: what the config editor checks before it saves.
+pub fn check_all(scp: &ScpConfig) -> Result<()> {
+    for cfg in &scp.pipelines {
+        Pipeline::new(cfg, Emitter::Collect(Arc::default()))?;
+    }
+    Ok(())
+}
+
+/// What the config editor shows for one pipeline row.
+pub struct Inspection {
+    /// The script's declaration: `Ok(None)` when it declares nothing,
+    /// `Err` when it does not compile.
+    pub declared: Result<Option<Vec<params::ParamSpec>>, String>,
+    /// What is wrong with the configured parameters, if anything.
+    pub params_problem: Option<String>,
+}
+
+/// Compile `script` and check `given` against its declaration.
+pub fn inspect(script: &Path, files: Option<&Path>, given: &toml::Table) -> Inspection {
+    match Script::compile("EDITOR", script, files.map(Path::to_path_buf)) {
+        Err(e) => Inspection { declared: Err(format!("{e:#}")), params_problem: None },
+        Ok(s) => Inspection {
+            params_problem: s.parameters(given, files).err().map(|e| format!("{e:#}")),
+            declared: Ok(s.declared),
+        },
     }
 }
 
@@ -93,7 +125,10 @@ impl Pipeline {
         let ae_title = cfg.ae_title.trim().to_string();
         let script = Script::compile(&ae_title, &cfg.script, cfg.files.clone())
             .with_context(|| format!("pipeline {ae_title}"))?;
-        let shared = Arc::new(Shared::new(&ae_title, &cfg.params, script.hooks.on_settled));
+        let params = script
+            .parameters(&cfg.params, cfg.files.as_deref())
+            .with_context(|| format!("pipeline {ae_title}: params"))?;
+        let shared = Arc::new(Shared::new(&ae_title, &params, script.hooks.on_settled));
         Ok(Arc::new(Self { ae_title, script, shared, emitter }))
     }
 

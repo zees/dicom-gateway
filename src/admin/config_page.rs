@@ -306,6 +306,9 @@ pub fn render(
         if section.key == ARCHIVE_KEY {
             render_allowed_callers(&mut body, draft, read_only);
         }
+        if section.key == form::PIPELINES_KEY {
+            render_pipelines(&mut body, draft, read_only, config_path);
+        }
         render_probe(&mut body, section.key, read_only);
         body.push_str("</section>");
     }
@@ -574,6 +577,203 @@ fn render_move_destinations(body: &mut String, draft: &ConfigDraft, read_only: b
     let _ = write!(
         body,
         r#"<button type="submit" name="action" value="add-move-dest" class="add"{disabled}>Add destination</button></div>"#
+    );
+}
+
+/// The pipelines: one card per entry, plus add and remove.
+///
+/// A card's parameters are rendered from what its script declares, so the
+/// page compiles each script it shows. Choosing another script (or folder)
+/// re-renders the form from the values on screen — the "Load parameters"
+/// button, which the page also presses when the script field changes.
+fn render_pipelines(body: &mut String, draft: &ConfigDraft, read_only: bool, config_path: &Path) {
+    use crate::pipeline::params::{to_form, ParamKind};
+
+    let disabled = if read_only { " disabled" } else { "" };
+    let prefix = form::PIPELINE_PREFIX;
+    let base = config_path.parent().unwrap_or(Path::new("."));
+    let resolve = |p: &str| {
+        let p = Path::new(p.trim());
+        if p.is_absolute() { p.to_path_buf() } else { base.join(p) }
+    };
+
+    let _ = write!(
+        body,
+        r#"<div class="move-dests pipelines">
+        <p class="note">Senders choose a pipeline by calling its AE title. The script's
+        <code>parameters()</code> decide the fields below; see the manual's Pipelines chapter.</p>
+        <input type="hidden" name="{marker}" value="1">"#,
+        marker = form::list_marker(prefix)
+    );
+    if draft.pipelines.is_empty() {
+        body.push_str(r#"<p class="note">No pipelines yet.</p>"#);
+    }
+
+    for (row, pipeline) in draft.pipelines.iter().enumerate() {
+        let name = |field: &str| format!("{prefix}.{row}.{field}");
+        let reload = format!("pipeline-reload-{row}");
+        let files_dir = (!pipeline.files.trim().is_empty()).then(|| resolve(&pipeline.files));
+        let _ = write!(
+            body,
+            r#"<div class="move-dest pipeline"><div class="move-dest-head"><h4>{title}</h4>
+            <button type="submit" name="action" value="remove-pipeline:{row}"{disabled}>Remove</button></div>
+            <div class="fields-grid">"#,
+            title = if pipeline.ae_title.trim().is_empty() {
+                format!("Pipeline {}", row + 1)
+            } else {
+                escape(pipeline.ae_title.trim())
+            }
+        );
+        for (field, label, value, browse, hint) in [
+            ("ae_title", "AE title", &pipeline.ae_title, false, "the called AE title senders use"),
+            ("script", "Script", &pipeline.script, true, "a .rhai file"),
+            ("files", "Files folder", &pipeline.files, true, "optional: the only folder the script may load() from"),
+        ] {
+            let id = format!("f-{}", name(field));
+            let reload_attr = if browse { format!(r#" data-reload="{reload}""#) } else { String::new() };
+            let input = format!(
+                r#"<input type="text" id="{id}" name="{n}" value="{v}"{reload_attr}{disabled}>"#,
+                n = escape(&name(field)),
+                v = escape(value)
+            );
+            let input = if browse {
+                format!(r#"<span class="with-button">{input}<button type="button" class="browse" data-for="{id}"{disabled}>Browse</button></span>"#)
+            } else {
+                input
+            };
+            let _ = write!(
+                body,
+                r#"<div class="field"><label for="{id}">{label}</label>{input}<span class="hint">{hint}</span></div>"#,
+                hint = escape(hint)
+            );
+        }
+        body.push_str("</div>");
+        let _ = write!(
+            body,
+            r#"<div class="pipeline-params"><h5>Parameters
+            <button type="submit" name="action" value="reload-pipeline:{row}" id="{reload}"{disabled}>Load parameters</button></h5>"#
+        );
+
+        let given = pipeline.params_table();
+        let empty = toml::Table::new();
+        let inspection = (!pipeline.script.trim().is_empty()).then(|| {
+            crate::pipeline::inspect(&resolve(&pipeline.script), files_dir.as_deref(), given.as_ref().unwrap_or(&empty))
+        });
+        let raw_box = |body: &mut String, note: &str| {
+            let id = format!("f-{}", name("params"));
+            let _ = write!(
+                body,
+                r#"<p class="note">{note}</p><div class="field"><label for="{id}">params (TOML)</label>
+                <textarea id="{id}" name="{n}" rows="4" spellcheck="false"{disabled}>{v}</textarea></div>"#,
+                n = escape(&name("params")),
+                v = escape(&pipeline.params)
+            );
+        };
+        match inspection.as_ref().map(|i| &i.declared) {
+            None => raw_box(body, "Choose a script to see the parameters it declares."),
+            Some(Err(e)) => {
+                let _ = write!(body, r#"<p class="banner error">The script does not load: {}</p>"#, escape(e));
+                raw_box(body, "Until it loads, the parameters are edited as text.");
+            }
+            Some(Ok(None)) => raw_box(body, "This script declares no parameters(); they are handed to it as written."),
+            Some(Ok(Some(specs))) => {
+                let _ = write!(
+                    body,
+                    r#"<input type="hidden" name="{}" value="1"><div class="fields-grid">"#,
+                    escape(&name("declared"))
+                );
+                let given = given.as_ref().ok();
+                if specs.is_empty() {
+                    body.push_str(r#"<p class="note">This script takes no parameters.</p>"#);
+                }
+                for spec in specs {
+                    let field = name(&format!("param.{}.{}", spec.kind.name(), spec.name));
+                    let id = format!("f-{field}");
+                    let configured = given.and_then(|g| g.get(&spec.name));
+                    let current = configured.map(to_form).unwrap_or_default();
+                    let default = spec.default.as_ref().map(to_form).unwrap_or_default();
+                    let input = match spec.kind {
+                        ParamKind::Bool => {
+                            let on = configured.or(spec.default.as_ref()).and_then(toml::Value::as_bool).unwrap_or(false);
+                            format!(
+                                r#"<input type="hidden" name="{marker}" value="1"><input type="checkbox" id="{id}" name="{f}"{checked}{disabled}>"#,
+                                marker = escape(&name(&format!("bool.{}", spec.name))),
+                                f = escape(&field),
+                                checked = if on { " checked" } else { "" }
+                            )
+                        }
+                        ParamKind::List | ParamKind::Map => format!(
+                            r#"<textarea id="{id}" name="{f}" rows="3" spellcheck="false" placeholder="{ph}"{disabled}>{v}</textarea>"#,
+                            f = escape(&field),
+                            ph = escape(&default),
+                            v = escape(&current)
+                        ),
+                        ParamKind::File => format!(
+                            r#"<span class="with-button"><input type="text" id="{id}" name="{f}" value="{v}" placeholder="{ph}" data-base="{base}"{disabled}><button type="button" class="browse" data-for="{id}"{disabled}>Browse</button></span>"#,
+                            f = escape(&field),
+                            v = escape(&current),
+                            ph = escape(&default),
+                            base = escape(&files_dir.as_ref().map(|d| d.display().to_string()).unwrap_or_default())
+                        ),
+                        _ => format!(
+                            r#"<input type="text" id="{id}" name="{f}" value="{v}" placeholder="{ph}"{disabled}>"#,
+                            f = escape(&field),
+                            v = escape(&current),
+                            ph = escape(&default)
+                        ),
+                    };
+                    let mut hints: Vec<String> = Vec::new();
+                    if !spec.help.is_empty() {
+                        hints.push(spec.help.clone());
+                    }
+                    match spec.kind {
+                        ParamKind::List => hints.push("one per line".into()),
+                        ParamKind::Map => hints.push("one key = value per line".into()),
+                        ParamKind::File => hints.push("a file in the files folder".into()),
+                        _ => {}
+                    }
+                    if spec.required {
+                        hints.push("required".into());
+                    }
+                    if !default.is_empty() && spec.kind != ParamKind::Bool {
+                        hints.push("empty uses the default".into());
+                    }
+                    let _ = write!(
+                        body,
+                        r#"<div class="field"><label for="{id}">{label}</label>{input}<span class="hint">{hint}</span></div>"#,
+                        label = escape(&spec.label),
+                        hint = escape(&hints.join("; "))
+                    );
+                }
+                body.push_str("</div>");
+                if let Some(given) = given {
+                    let stray: Vec<&str> = given
+                        .keys()
+                        .map(String::as_str)
+                        .filter(|k| !specs.iter().any(|s| s.name == *k))
+                        .collect();
+                    if !stray.is_empty() {
+                        let _ = write!(
+                            body,
+                            r#"<p class="note">Not declared by the script, removed on save: {}</p>"#,
+                            escape(&stray.join(", "))
+                        );
+                    }
+                }
+            }
+        }
+        if let Err(e) = &given {
+            let _ = write!(body, r#"<p class="banner error">{}</p>"#, escape(&format!("{e:#}")));
+        }
+        if let Some(problem) = inspection.as_ref().and_then(|i| i.params_problem.as_ref()) {
+            let _ = write!(body, r#"<p class="banner error">Not accepted as it stands: {}</p>"#, escape(problem));
+        }
+        body.push_str("</div></div>");
+    }
+
+    let _ = write!(
+        body,
+        r#"<button type="submit" name="action" value="add-pipeline" class="add"{disabled}>Add pipeline</button></div>"#
     );
 }
 
@@ -890,5 +1090,67 @@ mod tests {
         // left unhidden, and the Frontend one is not.
         assert!(html.contains(r#"data-group-tabs="backend">"#), "backend bar hidden");
         assert!(html.contains(r#"data-group-tabs="frontend" hidden>"#), "frontend bar shown");
+    }
+
+    /// A page whose config lives in `dir`, with one pipeline running `script`.
+    fn pipeline_page(dir: &Path, script: &str, params: &str) -> String {
+        std::fs::write(dir.join("hooks.rhai"), script).unwrap();
+        let mut draft = ConfigDraft::new();
+        draft.pipelines.push(dicom_gateway::config_edit::draft::PipelineEdit {
+            ae_title: "FILL-IN".into(),
+            script: "hooks.rhai".into(),
+            files: String::new(),
+            params: params.into(),
+        });
+        let config_path = dir.join("config.toml");
+        let page_ctx = PageContext { config_path: &config_path, name: None, csrf: "csrf", user: "ops", read_only: false };
+        render(&draft, &page_ctx, None, &[], Some(form::PIPELINES_KEY))
+    }
+
+    const DECLARING: &str = r#"
+        fn parameters() {
+            #{
+                suffix: #{ type: "string", default_value: " [GW]", label: "Suffix", help: "appended" },
+                strict: #{ type: "bool" },
+                defaults: #{ type: "map" },
+            }
+        }
+        fn on_receive(ctx, ds) {}
+    "#;
+
+    #[test]
+    fn declared_parameters_become_fields_of_their_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        let html = pipeline_page(dir.path(), DECLARING, "strict = true\n[defaults]\nInstitutionName = \"X\"\n");
+        assert!(html.contains(r#"name="pipeline.listed""#));
+        assert!(html.contains(r#"name="pipeline.0.declared""#));
+        assert!(html.contains(r#"name="pipeline.0.param.string.suffix" value="" placeholder=" [GW]""#), "{html}");
+        assert!(html.contains(r#"name="pipeline.0.bool.strict""#));
+        assert!(html.contains(r#"name="pipeline.0.param.bool.strict" checked"#));
+        assert!(html.contains(">InstitutionName = X</textarea>"));
+        assert!(html.contains(">Suffix</label>"));
+        assert!(html.contains(r#"value="reload-pipeline:0""#));
+        assert!(!html.contains(r#"name="pipeline.0.params""#), "no text box for a declaring script");
+        assert!(!html.contains("Not accepted"), "{html}");
+    }
+
+    #[test]
+    fn a_misspelled_parameter_is_shown_as_not_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        let html = pipeline_page(dir.path(), DECLARING, "sufix = \"x\"\n");
+        assert!(html.contains("Not accepted as it stands"), "{html}");
+        assert!(html.contains("removed on save: sufix"));
+    }
+
+    #[test]
+    fn a_script_without_declaration_or_that_does_not_load_gets_the_text_box() {
+        let dir = tempfile::tempdir().unwrap();
+        let html = pipeline_page(dir.path(), "fn on_receive(ctx, ds) {}", "x = 1");
+        assert!(html.contains("declares no parameters()"));
+        assert!(html.contains(r#"name="pipeline.0.params""#));
+
+        let html = pipeline_page(dir.path(), "fn on_receive(ctx, ds) { let }", "x = 1");
+        assert!(html.contains("The script does not load"), "{html}");
+        assert!(html.contains(r#"name="pipeline.0.params""#));
     }
 }

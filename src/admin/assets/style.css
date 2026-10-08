@@ -1050,6 +1050,25 @@ button.primary {
 
 .move-dests .add { margin-top: 10px; }
 
+/* A pipeline's parameters, as its script declares them. */
+.pipeline-params {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--border);
+}
+
+.pipeline-params h5 {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 0 0 8px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.pipeline-params .banner { margin: 8px 0 0; }
+
 /* A token is shown once; make it unmistakable and easy to select. */
 .banner.token {
   border: 1px solid var(--ok);

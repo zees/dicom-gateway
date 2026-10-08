@@ -27,6 +27,7 @@ use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
 use super::dataset::{self, Dataset, ScriptResult};
+use super::params::{self, ParamSpec};
 
 /// Operations one hook call may take before it is stopped.
 const MAX_OPERATIONS: u64 = 50_000_000;
@@ -53,6 +54,8 @@ pub struct Script {
     engine: Engine,
     ast: AST,
     pub hooks: Hooks,
+    /// What `fn parameters()` declares; `None` without one.
+    pub declared: Option<Vec<ParamSpec>>,
 }
 
 impl Script {
@@ -80,7 +83,15 @@ impl Script {
             .compile_file(path.to_path_buf())
             .map_err(|e| anyhow!("{}: {e}", path.display()))?;
         let mut hooks = Hooks::default();
+        let mut declares = false;
         for f in ast.iter_functions() {
+            if f.name == "parameters" {
+                if !f.params.is_empty() {
+                    bail!("{}: parameters() takes no parameters", path.display());
+                }
+                declares = true;
+                continue;
+            }
             let Some((_, arity)) = HOOKS.iter().find(|(name, _)| *name == f.name) else { continue };
             if f.params.len() != *arity {
                 bail!("{}: {} takes {arity} parameter(s), not {}", path.display(), f.name, f.params.len());
@@ -95,7 +106,21 @@ impl Script {
         if !(hooks.on_receive || hooks.on_stored || hooks.on_association_closed || hooks.on_settled) {
             bail!("{}: defines none of on_receive, on_stored, on_association_closed, on_settled", path.display());
         }
-        Ok(Self { engine, ast, hooks })
+        let mut script = Self { engine, ast, hooks, declared: None };
+        if declares {
+            let declared = script.call("parameters", ())?;
+            script.declared = Some(params::specs_from(declared).map_err(|e| anyhow!("{}: {e}", path.display()))?);
+        }
+        Ok(script)
+    }
+
+    /// The parameters a hook sees: checked against the declaration, defaults
+    /// filled in; as given when the script declares none.
+    pub fn parameters(&self, given: &toml::Table, files: Option<&Path>) -> Result<toml::Table> {
+        match &self.declared {
+            None => Ok(given.clone()),
+            Some(specs) => params::effective(specs, given, files),
+        }
     }
 
     pub fn call(&self, hook: &str, args: impl FuncArgs) -> Result<Dynamic> {
@@ -341,7 +366,7 @@ pub fn derived_uid(parts: &[String]) -> String {
 }
 
 /// `name` inside `dir`, refusing anything that would leave it.
-fn file_in(dir: &Path, name: &str) -> Result<PathBuf> {
+pub fn file_in(dir: &Path, name: &str) -> Result<PathBuf> {
     let relative = Path::new(name);
     if relative.components().any(|c| !matches!(c, Component::Normal(_))) {
         bail!("{name:?} must be a path inside the files folder");

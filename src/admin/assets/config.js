@@ -192,6 +192,27 @@ async function browse(dir) {
   }
 }
 
+/**
+ * `path` relative to `base` when it lies inside it: a pipeline's file
+ * parameter names a file inside its files folder, not an absolute path.
+ */
+function relativeTo(base, path) {
+  if (!base) return path;
+  const norm = (p) => p.replace(/\\/g, '/').replace(/\/+$/, '');
+  const b = norm(base);
+  const p = norm(path);
+  return p.toLowerCase().startsWith(`${b.toLowerCase()}/`) ? p.slice(b.length + 1) : path;
+}
+
+// A pipeline's script or files folder decides its parameter fields, so a
+// change re-renders the form from the values on screen.
+for (const field of document.querySelectorAll('[data-reload]')) {
+  field.addEventListener('change', () => {
+    const button = document.getElementById(field.dataset.reload);
+    if (button && !button.disabled) button.click();
+  });
+}
+
 function entryRow(entry) {
   const li = document.createElement('li');
   const button = document.createElement('button');
@@ -202,7 +223,8 @@ function entryRow(entry) {
     if (entry.is_dir) {
       browse(entry.path);
     } else if (pickerTarget) {
-      pickerTarget.value = entry.path;
+      pickerTarget.value = relativeTo(pickerTarget.dataset.base, entry.path);
+      pickerTarget.dispatchEvent(new Event('change', { bubbles: true }));
       closePicker();
     }
   });

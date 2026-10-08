@@ -169,7 +169,7 @@ pub async fn post_config(
 
     // Checked before anything is written: this save restarts the instance, and
     // an instance that cannot start serves no page to repair itself from.
-    if let Err(e) = draft.check(&path) {
+    if let Err(e) = draft.check(&path).and_then(|()| check_pipelines(&mut draft, &path)) {
         warn!(user = %user, error = %format!("{e:#}"), "Rejected a configuration change");
         return Html(config_page::render(
             &draft,
@@ -200,6 +200,16 @@ pub async fn post_config(
             refuse(&state, &csrf, &user, &format!("Save failed: {e:#}"))
         }
     }
+}
+
+/// Compile every pipeline the draft would write and check its parameters:
+/// the part of "will it start" the library's `check` cannot see, because the
+/// script engine lives in the service.
+fn check_pipelines(draft: &mut ConfigDraft, path: &std::path::Path) -> anyhow::Result<()> {
+    let text = draft.rendered(path)?;
+    let mut cfg: crate::config::Config = toml::from_str(&text)?;
+    crate::config::resolve_paths(&mut cfg, path);
+    crate::pipeline::check_all(&cfg.frontend.scp)
 }
 
 /// Where a successful save sends the browser: a get that renders the same page,
@@ -244,6 +254,24 @@ fn apply_action(action: &str, draft: &mut ConfigDraft, user: &str) -> Option<Ban
             }
             None
         }
+
+        "add-pipeline" => {
+            draft.pipelines.push(Default::default());
+            None
+        }
+
+        "remove-pipeline" => {
+            if let Some(row) = row
+                && row < draft.pipelines.len()
+            {
+                let removed = draft.pipelines.remove(row);
+                info!(user = %user, ae_title = %removed.ae_title, "pipeline removed in the editor");
+            }
+            None
+        }
+
+        // Re-render with the script now named on screen.
+        "reload-pipeline" => None,
 
         "add-caller" => {
             draft.archive.allowed_callers.push(Default::default());

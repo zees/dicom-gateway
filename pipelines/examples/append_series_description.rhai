@@ -10,8 +10,15 @@
 // Try it without a network:
 //   dicom-gateway --config config.toml pipeline-test --ae ADD-SUFFIX --out out/ some/dicom/folder
 
+fn parameters() {
+    #{
+        suffix: #{ type: "string", default_value: " [via gateway]", label: "Suffix",
+                   help: "appended to the Series Description" },
+    }
+}
+
 fn on_receive(ctx, ds) {
-    let suffix = ctx.params.suffix ?? " [via gateway]";
+    let suffix = ctx.params.suffix;
     let current = ds.get("SeriesDescription") ?? "";
     if current.ends_with(suffix) {
         return;                 // nothing returned: forwarded unchanged
