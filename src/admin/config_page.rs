@@ -330,6 +330,7 @@ pub fn render(
         <h3>Choose a file</h3>
         <p class="note" id="picker-path"></p>
         <ul class="picker-list" id="picker-list"></ul>
+        <button type="button" id="picker-choose" hidden>Use this folder</button>
         <button type="button" id="picker-close">Cancel</button>
     </div></div>"#);
     // What the page raises over itself after a save, while it waits for the
@@ -384,10 +385,12 @@ fn render_field(
         Kind::Path => format!(
             r#"<span class="with-button">
                 <input type="text" id="{id}" name="{name}" value="{value}"{disabled}>
-                <button type="button" class="browse" data-for="{id}"{disabled}>Browse</button>
+                <button type="button" class="browse" data-for="{id}"{pick}{disabled}>Browse</button>
             </span>"#,
             name = escape(field.name),
-            value = escape(&field.value)
+            value = escape(&field.value),
+            // A field naming a directory gets a picker that chooses folders.
+            pick = if field.name.ends_with(".dir") { r#" data-pick="dir""# } else { "" }
         ),
         Kind::Secret => format!(
             r#"<input type="password" id="{id}" name="{name}" value="{value}" autocomplete="off"{disabled}>"#,
@@ -637,7 +640,9 @@ fn render_pipelines(body: &mut String, draft: &ConfigDraft, read_only: bool, con
                 v = escape(value)
             );
             let input = if browse {
-                format!(r#"<span class="with-button">{input}<button type="button" class="browse" data-for="{id}"{disabled}>Browse</button></span>"#)
+                // The files folder is a folder: its picker offers folders.
+                let pick = if field == "files" { r#" data-pick="dir""# } else { "" };
+                format!(r#"<span class="with-button">{input}<button type="button" class="browse" data-for="{id}"{pick}{disabled}>Browse</button></span>"#)
             } else {
                 input
             };
@@ -1134,6 +1139,8 @@ mod tests {
         assert!(html.contains(">InstitutionName = X</textarea>"));
         assert!(html.contains(">Suffix</label>"));
         assert!(html.contains(r#"value="reload-pipeline:0""#));
+        assert!(html.contains(r#"data-for="f-pipeline.0.files" data-pick="dir""#), "the files folder picks folders");
+        assert!(!html.contains(r#"data-for="f-pipeline.0.script" data-pick"#), "the script picks a file");
         assert!(!html.contains(r#"name="pipeline.0.params""#), "no text box for a declaring script");
         assert!(!html.contains("Parameter problems"), "{html}");
     }
