@@ -60,11 +60,24 @@ impl ReadAheadBudget {
     /// count against the budget until the last clone of the returned `Bytes`
     /// — or of any slice of it — is dropped.
     pub async fn admit(&self, bytes: Bytes) -> Bytes {
-        let wanted = bytes.len().div_ceil(UNIT).min(self.total as usize) as u32;
-        match Arc::clone(&self.permits).acquire_many_owned(wanted).await {
-            Ok(permit) => Bytes::from_owner(Held { bytes, _permit: permit }),
-            Err(_) => bytes, // the semaphore is never closed
+        match self.reserve(bytes.len()).await {
+            Some(permit) => Bytes::from_owner(Held { bytes, _permit: permit }),
+            None => bytes,
         }
+    }
+
+    /// Wait until `len` bytes fit the budget and hold them until the returned
+    /// permit is dropped: for data that is held as more than one `Bytes`.
+    pub async fn reserve(&self, len: usize) -> Option<OwnedSemaphorePermit> {
+        let wanted = len.div_ceil(UNIT).min(self.total as usize) as u32;
+        // The semaphore is never closed.
+        Arc::clone(&self.permits).acquire_many_owned(wanted).await.ok()
+    }
+
+    /// [`reserve`](Self::reserve) for synchronous code. Blocks the calling
+    /// thread; never call it from async code.
+    pub fn reserve_blocking(&self, len: usize) -> Option<OwnedSemaphorePermit> {
+        self.runtime.block_on(self.reserve(len))
     }
 
     /// [`admit`](Self::admit) for synchronous code, such as a DIMSE receive
@@ -125,6 +138,15 @@ mod tests {
         assert!(completes(budget.admit(kib(1))).await.is_none(), "it takes the whole budget");
         drop(big);
         assert!(completes(budget.admit(kib(1))).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_reservation_holds_until_its_permit_is_dropped() {
+        let budget = ReadAheadBudget::with_limit(4 * UNIT);
+        let held = completes(budget.reserve(3 * UNIT)).await.expect("fits");
+        assert!(completes(budget.reserve(3 * UNIT)).await.is_none(), "must wait while held");
+        drop(held);
+        assert!(completes(budget.reserve(100 * UNIT)).await.is_some(), "larger than the budget passes when free");
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -422,6 +422,16 @@ impl Backend {
         }
     }
 
+    /// A relaying backend with no `auth_token` to fall back on: work that
+    /// has no client token behind it reaches the remote side without one.
+    pub fn relays_without_fallback_token(&self) -> bool {
+        match self {
+            Backend::DicomWeb { config, .. } => config.auth_token.is_none(),
+            Backend::Dimse { config, .. } => config.auth_token.is_none(),
+            _ => false,
+        }
+    }
+
     fn effective_token<'a>(&'a self, client_token: Option<&'a str>) -> Option<&'a str> {
         match self {
             Backend::DicomWeb { config, .. } => client_token.or(config.auth_token.as_deref()),

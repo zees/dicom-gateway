@@ -210,7 +210,8 @@ sequenceDiagram
     EM->>BE: store_batch (association's token, none for on_settled)
 ```
 
-- **Inline vs. after the response.** Only `on_receive` stands between the sender and its C-STORE-RSP. `on_stored` runs after the response is out but on the association's task, so it delays the next request on that association, not this one; the hooks of one association therefore run in order.
+- **Inline vs. after the response.** Only `on_receive` stands between the sender and its C-STORE-RSP. `on_stored` runs after the response is out but on the association's task, so it delays the next request on that association, not this one; the hooks of one association therefore run in order. Both are timed as the C-STORE's *script* phase in the Performance tab.
+- **Back-pressure.** The emit queue holds at most 64 MiB per pipeline. A hook that emits into a full queue waits until the emitter task has stored earlier batches, so a slow backend slows the sender (through `on_stored`) rather than filling memory.
 - **Unchanged instances are forwarded byte for byte.** `on_receive` decodes the dataset only if the script looks past its UIDs, and re-encodes only if it changed something. A changed instance must keep its SOP Class and SOP Instance UID; new instances are emitted from the later hooks instead.
 - **Failures.** An `on_receive` error fails that C-STORE. An error in any other hook, a dataset that cannot be encoded, or an emitted instance the backend refuses is logged and never changes what the sender saw.
 - **Offline.** `dicom-gateway pipeline-test --ae <AE> --out <dir> <files…>` runs the same hooks over files as one association, then calls `on_settled` for every collected key at once, and writes forwarded and generated instances to an output folder.

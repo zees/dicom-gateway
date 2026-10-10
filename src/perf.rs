@@ -279,6 +279,9 @@ struct MeterInner {
     receive_us: AtomicU64,
     backend_us: AtomicU64,
     delivery_us: AtomicU64,
+    /// Pipeline script hooks run for the operation — see [`OpMeter::script`].
+    script_us: AtomicU64,
+    scripted: AtomicBool,
     first_us: AtomicU64,
     instances: AtomicU64,
     bytes: AtomicU64,
@@ -376,6 +379,8 @@ impl OpMeter {
             receive_us: AtomicU64::new(0),
             backend_us: AtomicU64::new(0),
             delivery_us: AtomicU64::new(0),
+            script_us: AtomicU64::new(0),
+            scripted: AtomicBool::new(false),
             first_us: AtomicU64::new(UNSET),
             instances: AtomicU64::new(0),
             bytes: AtomicU64::new(0),
@@ -413,6 +418,17 @@ impl OpMeter {
 
     pub fn add_delivery(&self, d: Duration) {
         self.0.delivery_us.fetch_add(micros(d), Ordering::Relaxed);
+    }
+
+    /// Run blocking `f`, a pipeline script hook, counting it as script time.
+    /// Marks the record as scripted, so its script time means something even
+    /// when it is zero.
+    pub fn script<T>(&self, f: impl FnOnce() -> T) -> T {
+        let t = Instant::now();
+        let out = f();
+        self.0.script_us.fetch_add(micros(t.elapsed()), Ordering::Relaxed);
+        self.0.scripted.store(true, Ordering::Relaxed);
+        out
     }
 
     /// Await `fut`, counting the wait as backend time.
@@ -1719,6 +1735,8 @@ struct OpRecord {
     receive_us: u64,
     backend_us: u64,
     delivery_us: u64,
+    /// Pipeline script hooks, when a pipeline ran for the operation.
+    script_us: Option<u64>,
     first_us: Option<u64>,
     instances: u64,
     bytes: u64,
@@ -1835,13 +1853,14 @@ impl DimseTiming {
 }
 
 impl OpRecord {
-    /// Whatever is not receiving, backend or delivery: decoding, transcoding,
-    /// encoding, scheduling.
+    /// Whatever is not receiving, backend, delivery or script: decoding,
+    /// transcoding, encoding, scheduling.
     fn gateway_us(&self) -> u64 {
         self.total_us
             .saturating_sub(self.receive_us)
             .saturating_sub(self.backend_us)
             .saturating_sub(self.delivery_us)
+            .saturating_sub(self.script_us.unwrap_or(0))
     }
 
     fn to_dto(&self) -> OpRecordDto {
@@ -1859,6 +1878,7 @@ impl OpRecord {
             receive_us: self.receive_us,
             backend_us: self.backend_us,
             delivery_us: self.delivery_us,
+            script_us: self.script_us,
             gateway_us: self.gateway_us(),
             first_us: self.first_us,
             instances: self.instances,
@@ -2220,6 +2240,9 @@ struct OpStats {
     sum_resume_us: u64,
     /// Completed operations the archive timed.
     phased_n: u64,
+    sum_script_us: u64,
+    /// Completed operations a pipeline script ran for.
+    scripted_n: u64,
     /// Summed DICOMweb phases, in [`DicomWebTiming`] order, and requests.
     sum_dicomweb_us: [u64; 7],
     sum_requests: u64,
@@ -2263,6 +2286,10 @@ impl OpStats {
             self.sum_resume_us += resume;
             self.phased_n += 1;
         }
+        if let Some(us) = r.script_us {
+            self.sum_script_us += us;
+            self.scripted_n += 1;
+        }
         if let Some(dw) = &r.dicomweb {
             for (sum, us) in self.sum_dicomweb_us.iter_mut().zip(dw.phases_us) {
                 *sum += us;
@@ -2300,6 +2327,7 @@ impl OpStats {
             mean_file_us: mean(self.sum_file_us, self.phased_n),
             mean_queue_us: mean(self.sum_queue_us, self.phased_n),
             mean_resume_us: mean(self.sum_resume_us, self.phased_n),
+            mean_script_us: mean(self.sum_script_us, self.scripted_n),
             dicomweb: (self.relayed_n > 0).then(|| {
                 let [pool_us, server_us, upload_us, download_us, decode_us, retry_us, resume_us] =
                     self.sum_dicomweb_us.map(|sum| sum / self.relayed_n);
@@ -2354,6 +2382,8 @@ impl Merge for OpStats {
         self.sum_queue_us += o.sum_queue_us;
         self.sum_resume_us += o.sum_resume_us;
         self.phased_n += o.phased_n;
+        self.sum_script_us += o.sum_script_us;
+        self.scripted_n += o.scripted_n;
         for (sum, theirs) in self.sum_dicomweb_us.iter_mut().zip(o.sum_dicomweb_us) {
             *sum += theirs;
         }
@@ -2925,6 +2955,7 @@ impl PerfRecorder {
             receive_us: m.receive_us.load(Ordering::Relaxed),
             backend_us: m.backend_us.load(Ordering::Relaxed),
             delivery_us: m.delivery_us.load(Ordering::Relaxed),
+            script_us: m.scripted.load(Ordering::Relaxed).then(|| m.script_us.load(Ordering::Relaxed)),
             first_us: (first_us != UNSET).then_some(first_us),
             instances: m.instances.load(Ordering::Relaxed),
             bytes: m.bytes.load(Ordering::Relaxed),
@@ -3365,6 +3396,25 @@ mod tests {
         assert!(op.first_us.is_some());
         assert_eq!(op.kind, "c_get");
         assert_eq!(op.protocol, "dimse");
+    }
+
+    #[test]
+    fn script_time_is_its_own_phase_and_averaged_over_scripted_operations() {
+        let perf = PerfRecorder::new();
+        let meter = OpMeter::start();
+        meter.add_backend(Duration::from_millis(2));
+        meter.script(|| std::thread::sleep(Duration::from_millis(5)));
+        perf.record_op(&meter, done(OpKind::CStore, Outcome::Success));
+        perf.record_op(&OpMeter::start(), done(OpKind::CStore, Outcome::Success));
+
+        let report = perf.report(0, 0, 0);
+        let (scripted, plain): (Vec<_>, Vec<_>) = report.ops.iter().partition(|op| op.script_us.is_some());
+        assert_eq!((scripted.len(), plain.len()), (1, 1));
+        let script = scripted[0].script_us.unwrap();
+        assert!(script >= 5000, "script {script}");
+        assert!(scripted[0].gateway_us < 1000, "script time is not gateway time: {}", scripted[0].gateway_us);
+        let stats = &report.op_summary[0].total;
+        assert!(stats.mean_script_us.unwrap() >= 5000, "averaged over the scripted operation only");
     }
 
     #[test]

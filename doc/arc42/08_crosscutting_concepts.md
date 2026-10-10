@@ -101,7 +101,7 @@ The runtime is built with `Runtime::new()`, so the blocking pool is the tokio de
 - The `tracing` crate is used throughout. Output goes to stdout / journal, or to rotated files (`[log] file`, `max_file_size`, `retain_days`, `max_files`). Rotation happens per start and per size. Pruning is by age first, then count, and never touches the current file.
 - `GatewayState` holds the last 1000 log lines, the 200 most recent incoming and outgoing transfers, open and recently closed SCP associations, the HTTP request log, counters, performance records and SOP-class counters.
 - One adapter (`tui::wire`) turns the state into a `Snapshot`. The TUI, `attach`, the tray and the admin UI all read that same shape (see [ADR-09](09_architecture_decisions.md#adr-09-one-snapshot-many-views)).
-- **Performance:** each operation carries an `OpMeter` with receive / backend-wait / deliver phases, backend request rows (connect, TLS, TTFB, transfer) and outbound association timings. `[performance] exclude` omits noisy kinds (default: `changes`). Archive-browser traffic is deliberately not recorded. See the [manual — Performance tab](../../doc/manual/07_performance_tab.md).
+- **Performance:** each operation carries an `OpMeter` with receive / backend-wait / deliver phases (plus script time for pipelines), backend request rows (connect, TLS, TTFB, transfer) and outbound association timings. `[performance] exclude` omits noisy kinds (default: `changes`). Archive-browser traffic is deliberately not recorded. See the [manual — Performance tab](../../doc/manual/07_performance_tab.md).
 - `TCP_NODELAY` is set on DIMSE, DICOMweb and archive-browser sockets. Without it, Nagle's algorithm and delayed ACKs cost about 40 ms per response.
 - No patient-identifying values are logged: only DICOM tags, UIDs, AE titles and counts.
 
@@ -145,11 +145,12 @@ Pipelines run site-written Rhai scripts inside the gateway process (ADR-23). The
 | Reaching outside the script | No module resolver (`import` fails), `eval` disabled; no file, network or process access is registered |
 | Reading files | Only `load(name)`, only below the pipeline's `files` folder; absolute paths and `..` are refused |
 | Runaway scripts | 50 million operations per hook call, call depth 64, expression depth 128, strings ≤ 16 MiB, arrays ≤ 1 M items, maps ≤ 100 k entries |
-| Unbounded state | At most 10 000 `collect` keys (the oldest settles early beyond that) and 100 000 values per `mark` set (the oldest is forgotten); quiet periods and mark lifetimes ≤ 24 h |
+| Unbounded state | At most 10 000 `collect` keys (the oldest settles early beyond that) and 100 000 values per `mark` set (the oldest is forgotten); quiet periods and mark lifetimes ≤ 24 h; emitted instances queue within 64 MiB per pipeline, beyond which the emitting hook waits |
 | Changing what the sender sent | `on_receive` may not change the SOP Class or Instance UID and cannot `emit`; new instances come only from the later hooks |
 | Repeatable output | `derived_uid([...])` gives `2.25.<SHA-256 prefix>` UIDs, so a re-sent trigger regenerates the same instances rather than duplicates |
 
 - **State** (`assoc_push` lists, `collect` buckets, `mark` sets) is per pipeline and in memory only. Per-association lists are dropped when the association ends.
 - **Parameters** come from `[frontend.scp.pipelines.params]`. When a script declares `fn parameters()`, the values are checked and defaults filled in (`params.rs`), and the config editor renders matching fields; otherwise the table is passed through as is. A problem logs a warning and the pipeline starts anyway.
 - **Logging**: `print`, `log_info` and `log_warn` go to the gateway log tagged with the pipeline's AE title. The rule of §8.9 applies to scripts too: what a script logs is up to its author.
-- **Credentials**: emitted instances are stored with the token of the association that triggered them; `on_settled` runs after the association is gone and stores with no client token (a relay backend falls back to its `auth_token`).
+- **Credentials**: emitted instances are stored with the token of the association that triggered them; `on_settled` runs after the association is gone and stores with no client token (a relay backend falls back to its `auth_token`). Startup warns when a pipeline has `on_settled` and a relay backend has no `auth_token`.
+- **Cost**: `on_receive` and `on_stored` are timed per C-STORE as the *script* phase of the `OpMeter`, shown in the Performance tab.

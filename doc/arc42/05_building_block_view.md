@@ -142,7 +142,7 @@ A pipeline is a hook beside the backend, not a backend arm (ADR-23). Association
 | `on_association_closed(ctx)` | When the association ends (released or aborted), via `ClosedGuard` | `emit`, read `assoc_items` |
 | `on_settled(ctx, key, items)` | From a pipeline task, once a `collect` key has been quiet for its period | `emit` |
 
-Emitted datasets are encoded and queued per pipeline; one task stores each batch with `store_batch`, using the token of the association that triggered it (none for `on_settled`). They appear in the transfer list as `<AE> (generated)` and raise subscription events like any other new instance.
+Emitted datasets are encoded and queued per pipeline, within a 64 MiB budget (`ReadAheadBudget::reserve`): when it is full, the emitting hook waits. One task stores each batch with `store_batch`, using the token of the association that triggered it (none for `on_settled`). They appear in the transfer list as `<AE> (generated)` and raise subscription events like any other new instance.
 
 ### DIMSE SCU (`src/dimse/scu/`)
 
@@ -191,7 +191,7 @@ graph LR
 
 - **Observe endpoint** (`src/observe/`, client in `src/observe_client/`): unix socket or named pipe, restricted to the owning user (optionally a group), read-only unless `[observe] allow_control`.
 - **Admin UI** (`src/admin/`): in-process axum listener with static assets in `admin/assets/`. Tabs are Overview, Transfers, Associations (DIMSE + HTTP requests), Performance, SOP Classes, Log, TLS and Subscriptions. It also offers a config editor (`config_routes.rs`, `config_page.rs`, `form.rs`) with one card per pipeline whose parameter fields come from the script's `parameters()`, connection tests (`src/probe/`, with trust-on-first-use of a backend CA after a failed handshake), a file browser limited to known directories, and session login with lockout (`auth.rs`, `passwd.rs`).
-- **PerfRecorder** (`src/perf.rs`): an `OpMeter` follows each request from first byte in to last byte out (receive / backend wait / deliver phases, backend request rows, outbound associations) and feeds recent records and per-kind aggregates to the Performance tab.
+- **PerfRecorder** (`src/perf.rs`): an `OpMeter` follows each request from first byte in to last byte out (receive / backend wait / deliver phases, script time for pipeline hooks, backend request rows, outbound associations) and feeds recent records and per-kind aggregates to the Performance tab.
 
 ### Configuration (`src/config.rs`, `src/config_edit/`)
 

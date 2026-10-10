@@ -543,11 +543,11 @@ where
                 // A pipeline's on_receive may change what is forwarded; a
                 // script error fails this C-STORE.
                 let received = match &pipeline {
-                    Some(p) if p.has_on_receive() => tokio::task::block_in_place(|| {
+                    Some(p) if p.has_on_receive() => tokio::task::block_in_place(|| meter.script(|| {
                         p.receive(&as_instance(&data_bytes), &pipe_ctx)?
                             .map(|changed| changed.payload.bytes().map_err(anyhow::Error::from))
                             .transpose()
-                    }),
+                    })),
                     _ => Ok(None),
                 };
                 let (data_bytes, store_result) = match received {
@@ -580,11 +580,15 @@ where
                     meter.instance(&cmd.affected_sop_class, &cmd.affected_sop_instance);
                     meter.bytes(size);
                 }
-                assoc_meter.record(&meter, OpKind::CStore, status);
-                // The response is out: on_stored never delays this one.
-                if let (Some(p), Ok(_)) = (&pipeline, &store_result) {
-                    tokio::task::block_in_place(|| p.stored(&as_instance(&data_bytes), &pipe_ctx));
+                // The response is out: on_stored never delays this one, but
+                // it holds up the next request, so it counts as the
+                // operation's script time.
+                if let (Some(p), Ok(_)) = (&pipeline, &store_result)
+                    && p.has_on_stored()
+                {
+                    tokio::task::block_in_place(|| meter.script(|| p.stored(&as_instance(&data_bytes), &pipe_ctx)));
                 }
+                assoc_meter.record(&meter, OpKind::CStore, status);
                 // Fire-and-forget: record transfer after response is sent.
                 // UID extraction happens inside the task (it owns data_bytes)
                 // so the association loop can receive the next message at once.

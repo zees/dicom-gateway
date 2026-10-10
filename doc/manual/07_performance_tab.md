@@ -42,14 +42,15 @@ Valid ids: `c_echo`, `c_find`, `c_get`, `c_move`, `c_store`, `qido_studies`, `qi
 
 Not recorded: SEND-RS status polls, `OPTIONS`, `/capabilities`, `/health`, and the admin UI's own requests.
 
-**Where the time goes.** Each operation's total is split into four parts:
+**Where the time goes.** Each operation's total is split into four parts, and a fifth for a C-STORE that ran through a [pipeline](11_pipelines.md):
 
 | Part | Meaning |
 |---|---|
 | **Receive** | Receiving the request's payload: the dataset PDUs of a C-STORE, the multipart body of a STOW-RS. Zero for requests without a payload. |
 | **Backend** | Waiting on the backend: the DICOMweb or DIMSE target, or the local archive. This is the time the operation actually *waited*. The DICOMweb backend fetches several instances in parallel, so a retrieve can show less backend time than its individual downloads add up to. Every backend splits this further; see [Archive split](#archive-split), [DICOMweb split](#dicomweb-split) and [DIMSE split](#dimse-split). |
 | **Delivery** | Writing the response to the requester — C-FIND responses, C-STORE sub-operations of a C-GET, HTTP body frames — or, for C-MOVE and SEND-RS, sending the instances to the destination. |
-| **Gateway** | What is left: total − receive − backend − delivery, clamped at zero. Decoding, transcoding, encoding, and waiting to be scheduled. A STOW-RS is stored as its body arrives, so its receive and backend overlap and its gateway figure reads 0. |
+| **Script** | Only for a C-STORE to a pipeline's AE title: time in the pipeline's `on_receive` hook, before the C-STORE-RSP, and its `on_stored` hook, after it. `on_stored` does not delay the response, but the association waits for it before the next request, so it is part of the operation's total. It includes waiting for room in the pipeline's emit queue. |
+| **Gateway** | What is left: total − receive − backend − delivery − script, clamped at zero. Decoding, transcoding, encoding, and waiting to be scheduled. A STOW-RS is stored as its body arrives, so its receive and backend overlap and its gateway figure reads 0. |
 
 **Operation time.** The sum of the **Total** of all completed operations in the window. The throughput columns divide by this rather than by wall-clock time. Ten retrieves running side by side for one second count as ten seconds, so the figures describe how fast one operation moves data, not how much the instance moves per second overall.
 
@@ -106,6 +107,7 @@ One row per operation kind that has been measured, in a fixed order: DIMSE first
 | **Max** | The slowest completed operation, exact. |
 | **Receive** | Mean receive time per completed operation. A dash for kinds that carry no payload. |
 | **Backend** | Mean backend wait per completed operation. A second line splits it further; see [Archive split](#archive-split), [DICOMweb split](#dicomweb-split) and [DIMSE split](#dimse-split) below. |
+| **Script** | Mean pipeline script time, averaged over the completed operations a pipeline ran for. A dash for every other kind and backend. Hidden like the other phase columns. |
 | **Gateway** | Mean time in the gateway itself per completed operation. |
 | **Delivery** | Mean delivery time per completed operation. |
 | **First** | Mean time from the start to the *first result*, averaged over the operations that produced one. The first result is the first C-FIND pending response; the first instance delivered, for C-GET, C-MOVE and SEND-RS; or, for HTTP requests, the moment the response headers are ready. A large gap between **First** and **p50** means the requester starts receiving quickly but the rest takes long. |
@@ -281,7 +283,7 @@ Clicking a row or a chart dot opens a dialog with:
 - **First result after**, **Instances**, and **Size**, with the average size per instance when more than one was moved. The size per instance is what tells a heavy RT Dose from a light RT Plan in the same retrieve.
 - With the DICOMweb backend: **Backend requests**, the number of requests the operation made by kind (e.g. `1 QIDO-RS + 212 WADO-RS · 3 retries`), and **Downloaded** / **Uploaded**, the bytes moved with the rate while the transfer was under way. The rate is measured over the [download](#dicomweb-split) (or upload) time of the whole operation, so parallel downloads count together here.
 - With the DIMSE backend: **Backend requests**, the associations the operation opened and what each was for (e.g. `1 C-GET + 1 C-FIND`), and **Received** / **Sent**, the dataset bytes moved with the rate over the [stream](#dimse-split) (or send) time.
-- A bar chart of where the time went: receive, backend (with the archive, DICOMweb or DIMSE split beneath it), gateway and delivery, each as a share of the total.
+- A bar chart of where the time went: receive, backend (with the archive, DICOMweb or DIMSE split beneath it), script (pipelines only), gateway and delivery, each as a share of the total.
 - A **Backend requests** table with one row per request, in the order they were queued:
 
   | Column | Meaning |

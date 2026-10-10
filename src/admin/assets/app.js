@@ -2166,7 +2166,7 @@ function renderPerfSummary(rows, windowKey) {
     let text = windowKey === 'recent' ? 'no operations in the last 5 minutes' : 'no operations measured yet';
     if (perf.selected.length) text += ' from the selected clients';
     if (perf.hiddenKinds.size) text += ' among the operations shown';
-    emptyRow(table, 17, text);
+    emptyRow(table, 18, text);
     return;
   }
 
@@ -2198,6 +2198,7 @@ function renderPerfSummary(rows, windowKey) {
         queue_us: st.mean_queue_us,
         resume_us: st.mean_resume_us,
       }, st.dicomweb, st.dimse)),
+      phase(numCell(st.mean_script_us == null ? '—' : fmtUs(st.mean_script_us))),
       phase(numCell(fmtUs(st.mean_gateway_us))),
       phase(numCell(fmtUs(st.mean_delivery_us))),
       phase(numCell(fmtUs(st.mean_first_us))),
@@ -3136,6 +3137,10 @@ function renderBreakdown(op) {
     for (const [key, , name, hint] of DIMSE_PHASES) {
       if (op.dimse[key] > 0) parts.push([name, op.dimse[key], hint, true]);
     }
+  }
+  if (op.script_us != null) {
+    parts.push(['Script', op.script_us,
+      'Pipeline script hooks: on_receive before the response, on_stored after it (it holds up the next request)']);
   }
   parts.push(
     ['Gateway', op.gateway_us, 'Decoding, transcoding, encoding and scheduling in the gateway'],

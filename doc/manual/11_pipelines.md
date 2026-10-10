@@ -87,7 +87,13 @@ A script defines one or more of these functions. Each is optional.
 | `on_association_closed(ctx)` | once the association ended, released or aborted | `emit`, read `assoc_items` |
 | `on_settled(ctx, key, items)` | once nothing was `collect`ed under `key` for its quiet period | `emit` |
 
-Hooks of one association run in order: every `on_stored` has finished before `on_association_closed` starts. An error in any hook other than `on_receive` is logged at `warn` and changes nothing the sender sees. What a hook emits is stored to the backend after the hook returns, in the order emitted; a failure to store it is logged and shown in the Transfers view.
+Hooks of one association run in order: every `on_stored` has finished before `on_association_closed` starts. An error in any hook other than `on_receive` is logged at `warn` and changes nothing the sender sees. What a hook emits is stored to the backend after the hook returns, in the order emitted. Stored instances appear in the Transfers view from `<AE title> (generated)`; a failure to store one is logged.
+
+Emitted instances wait in a queue of at most 64 MiB per pipeline. When the backend falls behind and the queue is full, the hook that emits waits for room: after `on_stored`, the sender's next C-STORE waits with it. A single emit larger than the queue waits until the queue is empty.
+
+**Credentials.** Instances emitted by `on_stored` and `on_association_closed` are stored with the token the sender presented (DICOMweb or DIMSE backend), or the backend's `auth_token` if it presented none. `on_settled` runs after the association is gone, so its instances always use the backend's `auth_token`. If the backend requires a token and has no `auth_token`, those instances are refused; the gateway warns about this at startup.
+
+The time `on_receive` and `on_stored` take shows as **Script** in the [Performance tab](07_performance_tab.md).
 
 ---
 

@@ -38,7 +38,7 @@ use rhai::{Array, ImmutableString};
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
-use crate::backend::{Backend, BackendTrait, InstanceData, Stored};
+use crate::backend::{Backend, BackendTrait, InstanceData, ReadAheadBudget, Stored};
 use crate::config::{PipelineConfig, ScpConfig};
 use crate::tui::GatewayState;
 use crate::tui::state::{SubscriptionEvent, TransferEntry, TransferProtocol};
@@ -63,6 +63,11 @@ impl PipelineRegistry {
                 warn!(ae_title = %cfg.ae_title.trim(), error = %format!("{e:#}"), "Pipeline refused; the SCP does not start");
             })?;
             if pipeline.script.hooks.on_settled {
+                if backend.relays_without_fallback_token() {
+                    warn!(ae_title = %pipeline.ae_title,
+                          "Pipeline on_settled stores with no client token and the backend has no auth_token; \
+                           a backend that requires a token will refuse those instances");
+                }
                 tokio::spawn(Arc::clone(&pipeline).run_settled());
             }
             info!(ae_title = %pipeline.ae_title, script = %cfg.script.display(), "Pipeline ready");
@@ -142,6 +147,10 @@ impl Pipeline {
         self.script.hooks.on_receive
     }
 
+    pub fn has_on_stored(&self) -> bool {
+        self.script.hooks.on_stored
+    }
+
     /// `on_receive`: the instance to forward instead, or `None` to forward
     /// it unchanged. An error fails the C-STORE. Blocks for the script.
     pub fn receive(&self, instance: &InstanceData, ctx: &ObserveCtx) -> Result<Option<InstanceData>> {
@@ -168,7 +177,7 @@ impl Pipeline {
 
     /// `on_stored`, after the C-STORE-RSP is out. Blocks for the script, so
     /// the hooks of one association run in order; what it emits is sent in
-    /// the background.
+    /// the background, once the emit queue has room for it.
     pub fn stored(&self, instance: &InstanceData, ctx: &ObserveCtx) {
         if !self.script.hooks.on_stored {
             return;
@@ -252,21 +261,32 @@ impl Drop for ClosedGuard {
 
 // ── Emitting ──────────────────────────────────────────────────────────────────
 
+/// Bytes of emitted instances one pipeline holds before its hooks wait for
+/// the backend to catch up.
+const EMIT_QUEUE_BYTES: usize = 64 << 20;
+
 struct Batch {
     trigger: String,
     instances: Vec<InstanceData>,
     token: Option<String>,
+    /// The batch's share of the queue budget, given back once it is stored.
+    _held: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 /// Where emitted instances go: the backend, in the order they were emitted,
 /// or a list (the offline test and unit tests).
 enum Emitter {
-    Backend(mpsc::UnboundedSender<Batch>),
+    Backend { tx: mpsc::UnboundedSender<Batch>, budget: ReadAheadBudget },
     Collect(Arc<Mutex<Vec<InstanceData>>>),
 }
 
 impl Emitter {
+    /// Create inside the Tokio runtime.
     fn to_backend(ae_title: &str, backend: Arc<Backend>, gateway: Arc<GatewayState>) -> Self {
+        Self::to_backend_with_limit(ae_title, backend, gateway, EMIT_QUEUE_BYTES)
+    }
+
+    fn to_backend_with_limit(ae_title: &str, backend: Arc<Backend>, gateway: Arc<GatewayState>, limit: usize) -> Self {
         let (tx, mut rx) = mpsc::unbounded_channel::<Batch>();
         let ae_title = ae_title.to_string();
         tokio::spawn(async move {
@@ -274,13 +294,25 @@ impl Emitter {
                 store(&ae_title, &backend, &gateway, batch).await;
             }
         });
-        Emitter::Backend(tx)
+        Emitter::Backend { tx, budget: ReadAheadBudget::with_limit(limit) }
     }
 
+    /// Queue `instances` for the backend. When the batches not yet stored
+    /// hold the whole budget, this waits for them, so a backend slower than
+    /// the script holds up the hook instead of filling memory. A batch larger
+    /// than the budget waits until nothing else is queued. Blocks; call it
+    /// from the hooks' blocking threads only.
     fn submit(&self, trigger: &str, instances: Vec<InstanceData>, token: Option<&str>) {
         match self {
-            Emitter::Backend(tx) => {
-                let _ = tx.send(Batch { trigger: trigger.to_string(), instances, token: token.map(str::to_string) });
+            Emitter::Backend { tx, budget } => {
+                let len: u64 = instances.iter().map(|i| i.payload.len()).sum();
+                let held = budget.reserve_blocking(usize::try_from(len).unwrap_or(usize::MAX));
+                let _ = tx.send(Batch {
+                    trigger: trigger.to_string(),
+                    instances,
+                    token: token.map(str::to_string),
+                    _held: held,
+                });
             }
             Emitter::Collect(list) => list.lock().unwrap_or_else(|e| e.into_inner()).extend(instances),
         }
@@ -624,6 +656,35 @@ mod tests {
         let run = run_offline(&config(&s, ""), "SENDER", &s.inputs).unwrap();
         assert_eq!(run.generated.len(), 1);
         assert_eq!(value(&run.generated[0], tags::SERIES_DESCRIPTION).as_deref(), Some("P1: 2, marked true"));
+    }
+
+    /// Batches over the queue budget wait for earlier ones, and every one of
+    /// them reaches the backend: the budget is given back after each store.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_emit_queue_is_bounded_and_drains() {
+        let store_calls = Arc::new(Mutex::new(Vec::new()));
+        let backend = Arc::new(Backend::Test {
+            echo_ok: true,
+            find_result: Default::default(),
+            find_fail: false,
+            retrieve_result: Default::default(),
+            store_calls: Arc::clone(&store_calls),
+            retrieve_stream: Default::default(),
+            retrieve_options: Default::default(),
+            inventory: None,
+        });
+        let one = ct("1.2.3.4.1", "CHEST");
+        let limit = one.payload.len() as usize;
+        let emitter = Emitter::to_backend_with_limit("TEST", backend, test_support::gateway(), limit);
+        tokio::task::spawn_blocking(move || {
+            for _ in 0..5 {
+                emitter.submit("t", vec![one.clone(), one.clone()], None);
+            }
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(store_calls.lock().unwrap().len(), 10);
     }
 
     #[test]
