@@ -21,6 +21,9 @@ The security risks here summarise the STRIDE analysis in [`doc/stride/`](../../d
 | **`dicom-rs` API changes** between minor versions (0.9 → 0.10 already required changes) | Medium | Medium | Pin `0.10`; workarounds are documented at their call sites |
 | **Blocking thread pool exhaustion** under heavy DIMSE load | Low | High | `max_associations` and per-peer caps bound concurrency; the 512-thread tokio default is the real ceiling (see debt) |
 | **Parallel C-GET overwhelms a PACS.** Several associations per retrieve, on by default | Medium | Medium | Rejections are retried; thresholds are configurable; **not yet verified against a real PACS** |
+| **A pipeline script slows or fails stores.** `on_receive` runs inline on every C-STORE to its AE title; an error fails the C-STORE, and a slow `on_stored` delays the next request on that association | Medium | Medium | Only associations to a pipeline's AE title are affected; operation limit per hook call; test scripts with `pipeline-test` before switching senders over |
+| **A script changes or generates wrong data.** Scripts run with the gateway's access to the backend and can rewrite any attribute except the SOP UIDs | Low | High | Scripts are configuration, written by the operator and kept outside the repository; `pipeline-test` shows forwarded and generated instances before go-live |
+| **Pipeline state lost on restart.** `collect` buckets and `mark` sets live in memory; a restart (including a config save) drops instances waiting to settle | Medium | Medium | Re-sending the trigger regenerates the same instances (`derived_uid`); persistent per-pipeline state is plan 34 |
 | **SQLite archive used at production scale** | High (if misused) | Medium | Documented as test / small-deployment only |
 | **Snapshot / observe protocol drift** between binaries of different versions (tray vs. gateway) | Low | Low | Ship the three binaries together from one build |
 
@@ -36,6 +39,9 @@ The security risks here summarise the STRIDE analysis in [`doc/stride/`](../../d
 | C-CANCEL | C-CANCEL-RQ is only recognised between operations (and ignored there, per PS3.7); a C-FIND / C-GET / C-MOVE in progress is not interrupted and runs to completion | Low | Open |
 | Backend pool fairness is per operation, not per client | `FairPool` does not know which client an operation belongs to. Per-client fairness relies on frontend per-peer caps; fixing it means passing the caller's identity through every `BackendTrait` call | Low | Open |
 | Blocking-thread ceiling not derived from config | `Runtime::new()` keeps `max_blocking_threads` at 512 regardless of `max_associations`; the two should be sized together | Low | Open |
+| Pipelines on DIMSE only | STOW-RS does not run pipelines; it would need the same hooks in `store_stream` | Low | Open |
+| Pipeline emit queue unbounded | Emitted batches queue on an unbounded channel per pipeline; a backend slower than the generated output grows memory without limit or back-pressure | Low | Open |
+| Pipeline API is alpha | Hook signatures and `ctx` functions may change; site scripts may need edits on upgrade | Low | Accepted |
 | Admin UI step 6 | The last step of plan 19 is not built | Low | Open |
 | Fuzzing | No fuzz targets for the DIMSE PDU / DICOM JSON / multipart parsers (STRIDE P3 item 11) | Low | Open |
 | ~~Blocking HTTP client in DIMSE SCU path~~ | ~~`reqwest::blocking` with its own runtime~~ | — | **Resolved**: own async clients (ADR-03) |

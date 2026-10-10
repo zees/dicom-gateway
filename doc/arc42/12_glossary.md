@@ -47,22 +47,31 @@
 | **`attach`** | `dicom-gateway attach`: renders the TUI of a running instance via the observe endpoint |
 | **Backend** | The outbound side of the gateway: DICOMweb, DIMSE SCU or local archive. Exactly one per instance |
 | **BackendTrait** | Rust trait all frontends call: `echo`, `find`, `retrieve`, `store`, `store_batch`, `store_stream`, `list_sop_classes`, `delete` |
+| **`collect`** | Pipeline state primitive: values held under a key until nothing was added for a quiet period, then handed to `on_settled` |
 | **Changes feed** | Non-standard `GET {mount}/changes?since=` over the archive's monotonic change log |
+| **`derived_uid`** | Pipeline helper that makes a deterministic `2.25.` UID from a list of parts, so re-processing yields the same UIDs |
 | **`disabled_services`** | Per-interface switch list that turns individual DIMSE / DICOMweb services off |
+| **Emit** | A pipeline hook producing a new instance (`ctx.emit`), which the gateway stores through the backend |
 | **`execute_push`** | Shared find → retrieve → deliver pipeline behind C-MOVE, SEND-RS and archive-browser sends |
 | **FairPool** | Backend connection pool that divides its slots between the operations in flight |
 | **Frontend** | The inbound side: DIMSE SCP, DICOMweb HTTP, FHIR |
 | **GatewayState** | In-process state: associations, HTTP request log, counters, log ring, transfer rings, perf records, SOP-class counters |
+| **Hook** | A pipeline script function the gateway calls: `on_receive`, `on_stored`, `on_association_closed`, `on_settled` |
 | **InstanceData** | Internal type carrying the instance bytes (`Bytes`) plus SOP class / instance UID and transfer syntax |
 | **InstanceId** | Enum identifying a retrieve scope: Study, Series or Instance |
 | **Instance (gateway)** | One running gateway process with its own `.toml`; the file stem is its name |
 | **Learned SOP classes** | Storage classes the DIMSE backend discovered its PACS holds; proposed up front afterwards |
 | **Local archive** | Built-in backend storing Part-10 files on disk, indexed by SQLite |
+| **`mark`** | Pipeline state primitive: a named set of remembered values, each with a lifetime (`is_marked` checks it) |
 | **Move listener** | The single C-STORE SCP a DIMSE backend binds for C-MOVE sub-operations |
 | **Observe endpoint** | Owner-only unix socket / named pipe carrying `Snapshot`s of a running instance |
 | **OpMeter** | Per-request timing collector feeding the Performance tab |
 | **PeerLimiter** | Per-source-IP concurrency cap at the frontends |
+| **Pipeline** | A Rhai script attached to an extra called AE title of the SCP; C-STOREs to that AE title run through its hooks (ADR-23) |
+| **`pipeline-test`** | `dicom-gateway pipeline-test`: runs a configured pipeline's script over files, offline |
+| **Pipeline parameters** | Values in `[frontend.scp.pipelines.params]`, checked against the script's `fn parameters()` declaration |
 | **Plan NN** | Numbered design document in `src/doc/plan-NN-*.md` |
+| **Rhai** | Embedded, sandboxed scripting language written in pure Rust; the language of pipeline scripts |
 | **Readahead budget** | Byte limit on instances received but not yet delivered |
 | **Reconcile** | Startup two-way sync between the archive index and the files on disk |
 | **RET\<port\>** | C-MOVE auto-routing: a MoveDestination of the form `RET11112` routes to the caller's IP on port 11112, without TLS |
