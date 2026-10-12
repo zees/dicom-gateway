@@ -44,39 +44,24 @@ pub(super) async fn find(
     store: &Arc<ArchiveStore>,
     query: &FindQuery,
 ) -> Result<Vec<InMemDicomObject>> {
-    use crate::archive::{
-        cfind_to_archive_filters, instance_row_to_cfind_dataset,
-        requested_tags, series_row_to_cfind_dataset, study_row_to_cfind_dataset,
-    };
+    use crate::archive::QueryLevel;
     let store = Arc::clone(store);
-    let filters = cfind_to_archive_filters(&query.identifier);
-    let req = requested_tags(&query.identifier);
-    let level = query.level.clone();
+    let identifier = query.identifier.clone();
+    let level = QueryLevel::parse(&query.level);
     let phases = BackendPhases::archive();
     let timing = phases.clone();
-    phases.spawn_blocking(move || -> Result<Vec<InMemDicomObject>> {
-        // Only the queries are database time; building the response datasets
-        // from the rows is the gateway's own work.
-        let rows: Vec<InMemDicomObject> = match level.as_str() {
-            "SERIES" => timing
-                .db(|| store.find_series(&filters))?
-                .iter()
-                .filter_map(|r| series_row_to_cfind_dataset(r, &req).ok())
-                .collect(),
-            "IMAGE" | "INSTANCE" => timing
-                .db(|| store.find_instances(&filters))?
-                .iter()
-                .filter_map(|r| instance_row_to_cfind_dataset(r, &req).ok())
-                .collect(),
-            _ => timing
-                .db(|| store.find_studies(&filters))?
-                .iter()
-                .filter_map(|r| study_row_to_cfind_dataset(r, &req).ok())
-                .collect(),
-        };
-        Ok(rows)
-    })
-    .await?
+    phases
+        .spawn_blocking(move || store.query(&identifier, level, &timing))
+        .await?
+}
+
+impl crate::archive::Phases for BackendPhases {
+    fn db<T>(&self, f: impl FnOnce() -> T) -> T {
+        BackendPhases::db(self, f)
+    }
+    fn file<T>(&self, f: impl FnOnce() -> T) -> T {
+        BackendPhases::file(self, f)
+    }
 }
 
 pub(super) async fn retrieve(

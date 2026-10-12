@@ -313,6 +313,18 @@ pub fn build_cfind_rsp_command(
     status: u16,
     has_dataset: bool,
 ) -> Vec<u8> {
+    build_cfind_rsp_command_with_comment(sop_class, msg_id, status, has_dataset, None)
+}
+
+/// [`build_cfind_rsp_command`] with an Error Comment `(0000,0902)`, which
+/// tells the SCU why a query failed. LO: cut to 64 characters.
+pub fn build_cfind_rsp_command_with_comment(
+    sop_class: &str,
+    msg_id: u16,
+    status: u16,
+    has_dataset: bool,
+    comment: Option<&str>,
+) -> Vec<u8> {
     let dataset_type: u16 = if has_dataset {
         DATASET_PRESENT
     } else {
@@ -326,9 +338,30 @@ pub fn build_cfind_rsp_command(
     tail.extend(encode_us_elem(0x0000, 0x0120, msg_id)); // MessageIDBeingRespondedTo
     tail.extend(encode_us_elem(0x0000, 0x0800, dataset_type)); // CommandDataSetType
     tail.extend(encode_us_elem(0x0000, 0x0900, status)); // Status
+    if let Some(comment) = comment {
+        tail.extend(encode_lo_elem(0x0000, 0x0902, comment)); // ErrorComment
+    }
 
     let mut buf = encode_ul_elem(0x0000, 0x0000, tail.len() as u32); // CommandGroupLength
     buf.extend(tail);
+    buf
+}
+
+/// Encode an LO element: at most 64 characters, ASCII (the command set has
+/// no character set), space-padded to even length.
+fn encode_lo_elem(group: u16, element: u16, value: &str) -> Vec<u8> {
+    let mut bytes: Vec<u8> = value
+        .chars()
+        .map(|c| if c.is_ascii() && !c.is_ascii_control() && c != '\\' { c as u8 } else { b'?' })
+        .take(64)
+        .collect();
+    if !bytes.len().is_multiple_of(2) {
+        bytes.push(b' ');
+    }
+    let mut buf = Vec::with_capacity(8 + bytes.len());
+    buf.extend_from_slice(&encode_tag(group, element));
+    buf.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&bytes);
     buf
 }
 
@@ -507,6 +540,23 @@ mod tests {
         assert_eq!(cmd.message_id_resp, 1);
         assert_eq!(cmd.status, STATUS_SUCCESS);
         assert!(!cmd.has_dataset());
+    }
+
+    #[test]
+    fn cfind_rsp_carries_an_error_comment() {
+        let bytes = build_cfind_rsp_command_with_comment(
+            STUDY_ROOT_FIND, 3, STATUS_FAILURE_CANNOT_UNDERSTAND, false,
+            Some("(300C,0060) needs SeriesInstanceUID or SOPInstanceUID in the query"),
+        );
+        let cmd = DimseCommand::parse(&bytes).unwrap();
+        assert_eq!(cmd.status, STATUS_FAILURE_CANNOT_UNDERSTAND);
+        let group_length = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+        assert_eq!(group_length, bytes.len() - 12);
+        let comment = [0x00, 0x00, 0x02, 0x09];
+        let at = bytes.windows(4).position(|w| w == comment).expect("Error Comment present");
+        let len = u32::from_le_bytes(bytes[at + 4..at + 8].try_into().unwrap()) as usize;
+        assert!(len <= 64 && len.is_multiple_of(2));
+        assert!(bytes[at + 8..].starts_with(b"(300C,0060) needs"));
     }
 
     #[test]

@@ -40,7 +40,7 @@ use std::{net::SocketAddr, sync::Arc};
 
 use anyhow::Context;
 use axum::{
-    extract::{Path, Query, Request, State},
+    extract::{Path, Query, RawQuery, Request, State},
     http::{header, HeaderValue, StatusCode},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
@@ -58,10 +58,11 @@ use crate::{
     dicomweb::server::qido::{
         handlers::{dicom_json_response, run_cfind},
         params::{
-            build_instance_identifier, build_series_identifier, build_study_identifier,
+            add_query_keys, build_instance_identifier, build_series_identifier, build_study_identifier,
             InstanceQueryParams, Page, SeriesQueryParams, StudyQueryParams,
         },
     },
+    error::GatewayError,
     perf::OpMeter,
     tui::GatewayState,
 };
@@ -401,8 +402,9 @@ async fn sop_class(Query(q): Query<SopClassQuery>) -> Json<SopClassAnswer> {
 async fn search_studies(
     State(state): State<BrowserState>,
     Query(params): Query<StudyQueryParams>,
+    RawQuery(raw): RawQuery,
 ) -> Response {
-    let identifier = build_study_identifier(&params);
+    let identifier = add_query_keys(build_study_identifier(&params), raw.as_deref());
     search(&state, identifier, params.page()).await
 }
 
@@ -410,8 +412,9 @@ async fn search_series(
     State(state): State<BrowserState>,
     Path(study): Path<String>,
     Query(params): Query<SeriesQueryParams>,
+    RawQuery(raw): RawQuery,
 ) -> Response {
-    let identifier = build_series_identifier(&study, &params);
+    let identifier = add_query_keys(build_series_identifier(&study, &params), raw.as_deref());
     search(&state, identifier, params.page()).await
 }
 
@@ -419,12 +422,18 @@ async fn search_instances(
     State(state): State<BrowserState>,
     Path((study, series)): Path<(String, String)>,
     Query(params): Query<InstanceQueryParams>,
+    RawQuery(raw): RawQuery,
 ) -> Response {
-    let identifier = build_instance_identifier(&study, &series, &params);
+    let identifier = add_query_keys(build_instance_identifier(&study, &series, &params), raw.as_deref());
     search(&state, identifier, params.page()).await
 }
 
-async fn search(state: &BrowserState, identifier: Vec<u8>, page: Page) -> Response {
+/// `identifier` is the search's, or why it cannot be made.
+async fn search(state: &BrowserState, identifier: Result<Vec<u8>, GatewayError>, page: Page) -> Response {
+    let identifier = match identifier {
+        Ok(identifier) => identifier,
+        Err(e) => return e.into_response(),
+    };
     let Some(backend) = state.backend() else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,

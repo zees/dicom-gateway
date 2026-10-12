@@ -46,7 +46,8 @@ use crate::{
     },
 };
 use crate::dimse::{
-    build_cfind_rsp_command, build_cget_rsp_command, build_cmove_rsp_command,
+    build_cfind_rsp_command, build_cfind_rsp_command_with_comment, build_cget_rsp_command,
+    build_cmove_rsp_command,
     build_cecho_rsp_command, build_cstore_rsp_command, is_supported_qr_model,
     C_CANCEL_RQ, EXPLICIT_VR_LE, IMPLICIT_VR_LE,
     PATIENT_ROOT_FIND, PATIENT_ROOT_GET, PATIENT_ROOT_MOVE,
@@ -405,10 +406,12 @@ where
                 ).await {
                     Ok(()) => STATUS_SUCCESS,
                     Err(e) => {
-                        error!(error = %e, "C-FIND processing error");
-                        let rsp = build_cfind_rsp_command(
+                        error!(error = %format!("{e:#}"), "C-FIND processing error");
+                        // A refused query says why; other failures keep no comment.
+                        let rsp = build_cfind_rsp_command_with_comment(
                             &cmd.affected_sop_class, cmd.message_id,
                             STATUS_FAILURE_CANNOT_UNDERSTAND, false,
+                            crate::error::GatewayError::bad_query(&e),
                         );
                         let _ = tokio::task::block_in_place(|| meter.delivery(|| send_command(&mut assoc, ctx_id, rsp)));
                         STATUS_FAILURE_CANNOT_UNDERSTAND

@@ -319,6 +319,8 @@ mod tests {
             series_number: None,
             series_date: date.map(str::to_string),
             series_time: time.map(str::to_string),
+            pps_start_date: None,
+            pps_start_time: None,
             number_of_series_related_instances: 3,
         }
     }

@@ -210,7 +210,10 @@ The gateway exposes the following QIDO-RS search endpoints:
 | `SeriesDescription` | (0008,103E) | LO |
 | `SeriesInstanceUID` | (0020,000E) | UI |
 | `SeriesNumber` | (0020,0011) | IS |
+| `SeriesDate` | (0008,0021) | DA |
+| `SeriesTime` | (0008,0031) | TM |
 | `PerformedProcedureStepStartDate` | (0040,0244) | DA |
+| `PerformedProcedureStepStartTime` | (0040,0245) | TM |
 
 *Instance level (in addition to study + series UIDs from path):*
 
@@ -222,7 +225,18 @@ The gateway exposes the following QIDO-RS search endpoints:
 
 **Response:** `200 OK` with `Content-Type: application/dicom+json`; JSON array of DICOM attribute objects.
 
-**Limitations:** Pagination (`limit`, `offset`), `includefield`, and `fuzzymatching` query parameters are not implemented. All matches are returned in a single response.
+*Any other attribute*, on every route: as keyword or as eight hex digits,
+with dotted paths into sequences (`300C0060.00081155=1.2.3` is a sequence
+with one item holding the value). `includefield` takes a comma-separated
+list of the same forms and adds them as return keys; `includefield=all`
+adds nothing beyond the defaults. An unknown keyword, a dotted path through
+an attribute that is not a sequence, and a value on a binary attribute are
+answered `400 Bad Request`. What the Local Archive does with these keys is
+in 9.4: at IMAGE level they are matched and returned from the stored files;
+at STUDY and SERIES level a value on one it has no index for gets `400`.
+
+`limit` and `offset` page the matches; `fuzzymatching` is accepted and
+ignored.
 
 ### 5.3.2.5 Send Transaction (SEND-RS)
 

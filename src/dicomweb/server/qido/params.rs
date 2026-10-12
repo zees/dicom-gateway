@@ -13,8 +13,16 @@
 //! QIDO-RS HTTP query parameter structs and their mapping to DIMSE C-FIND
 //! identifier datasets (Implicit VR LE encoded).
 
+use dicom_core::dictionary::{DataDictionary, DataDictionaryEntry};
+use dicom_core::header::Header;
+use dicom_core::value::DataSetSequence;
+use dicom_core::{DataElement, DicomValue, Length, PrimitiveValue, Tag, VR};
+use dicom_dictionary_std::StandardDataDictionary;
+use dicom_object::InMemDicomObject;
 use serde::Deserialize;
 
+use crate::dimse::{IMPLICIT_VR_LE, scp::pdu::{decode_dataset, encode_dataset}};
+use crate::error::GatewayError;
 use crate::dimse::scu::{
     cfind::{instance_return_attrs, series_return_attrs, study_return_attrs},
     encode::{encode_empty, encode_identifier_dataset, encode_str, encode_uid},
@@ -75,6 +83,8 @@ pub struct SeriesQueryParams {
     pub series_time: Option<String>,
     #[serde(rename = "PerformedProcedureStepStartDate", alias = "00400244")]
     pub performed_procedure_step_start_date: Option<String>,
+    #[serde(rename = "PerformedProcedureStepStartTime", alias = "00400245")]
+    pub performed_procedure_step_start_time: Option<String>,
     #[serde(rename = "limit")]
     pub limit: Option<usize>,
     #[serde(rename = "offset")]
@@ -185,6 +195,7 @@ pub fn build_series_identifier(study_uid: &str, params: &SeriesQueryParams) -> V
     push_uid(&mut elements, 0x0020, 0x000E, params.series_instance_uid.as_deref());
     push_str(&mut elements, 0x0020, 0x0011, params.series_number.as_deref());
     push_str(&mut elements, 0x0040, 0x0244, params.performed_procedure_step_start_date.as_deref());
+    push_str(&mut elements, 0x0040, 0x0245, params.performed_procedure_step_start_time.as_deref());
 
     elements.extend(series_return_attrs());
 
@@ -217,6 +228,125 @@ pub fn build_instance_identifier(
     elements.extend(instance_return_attrs());
 
     encode_identifier_dataset(&elements)
+}
+
+// ─── Any other attribute (plan 37) ───────────────────────────────────────────
+//
+// The structs above name the keys each route has always taken; serde drops
+// every other parameter. The raw query string is read as well, so a key the
+// structs do not know reaches the identifier — matched, or refused by a
+// backend that cannot match it — instead of vanishing.
+
+/// Parameters of every search that are not attributes.
+const CONTROL_PARAMS: &[&str] = &["limit", "offset", "fuzzymatching"];
+
+/// Add to an identifier the attributes of `raw_query` it does not carry yet:
+/// `Keyword=value` or `ggggeeee=value`, with dotted paths into sequences
+/// (`300C0060.00081155=1.2.3` is a sequence with one item), and
+/// `includefield` as return keys. An attribute the identifier already has a
+/// value for keeps it. Fails on an unknown keyword or a value on a binary
+/// attribute.
+pub fn add_query_keys(identifier: Vec<u8>, raw_query: Option<&str>) -> Result<Vec<u8>, GatewayError> {
+    let Some(raw) = raw_query.filter(|q| !q.is_empty()) else { return Ok(identifier) };
+    let mut extra = InMemDicomObject::new_empty();
+    let mut non_ascii = false;
+    for (key, value) in form_urlencoded::parse(raw.as_bytes()) {
+        if CONTROL_PARAMS.contains(&key.as_ref()) {
+            continue;
+        }
+        if key == "includefield" {
+            // `all` would be every attribute of every match: the defaults stand.
+            for field in value.split(',').map(str::trim).filter(|f| !f.is_empty() && *f != "all") {
+                insert_key(&mut extra, &parse_path(field)?, None)?;
+            }
+            continue;
+        }
+        insert_key(&mut extra, &parse_path(&key)?, Some(&value))?;
+        non_ascii |= !value.is_ascii();
+    }
+    if extra.iter().next().is_none() {
+        return Ok(identifier);
+    }
+
+    let to_dicom = |e: anyhow::Error| GatewayError::DicomParse(format!("{e:#}"));
+    let mut merged = decode_dataset(&identifier, IMPLICIT_VR_LE).map_err(to_dicom)?;
+    for elem in extra {
+        let given = merged.element(elem.tag()).ok().is_some_and(|e| match e.value() {
+            DicomValue::Primitive(v) => !v.to_str().trim_matches([' ', '\0']).is_empty(),
+            DicomValue::Sequence(seq) => !seq.items().is_empty(),
+            DicomValue::PixelSequence(_) => true,
+        });
+        if !given {
+            merged.put(elem);
+        }
+    }
+    // The values arrive as UTF-8; the identifier's existing text is
+    // re-encoded with them.
+    if non_ascii {
+        merged.put(DataElement::new(Tag(0x0008, 0x0005), VR::CS, PrimitiveValue::from("ISO_IR 192")));
+    }
+    encode_dataset(&merged, IMPLICIT_VR_LE).map_err(to_dicom)
+}
+
+/// `Keyword` or `ggggeeee`, dot-separated into nested sequences.
+fn parse_path(path: &str) -> Result<Vec<Tag>, GatewayError> {
+    path.split('.')
+        .map(|segment| {
+            if segment.len() == 8 && segment.chars().all(|c| c.is_ascii_hexdigit()) {
+                let group = u16::from_str_radix(&segment[..4], 16).expect("hex");
+                let element = u16::from_str_radix(&segment[4..], 16).expect("hex");
+                return Ok(Tag(group, element));
+            }
+            StandardDataDictionary
+                .by_name(segment)
+                .map(|e| e.tag())
+                .ok_or_else(|| GatewayError::BadQuery(format!("unknown attribute {segment:?}")))
+        })
+        .collect()
+}
+
+fn dictionary_vr(tag: Tag) -> VR {
+    StandardDataDictionary.by_tag(tag).map(|e| e.vr().relaxed()).unwrap_or(VR::UN)
+}
+
+/// Put a key at `path` into `obj`: a matching key with a value, a return key
+/// without. Sequences along the path hold one item, shared by every key
+/// below them.
+fn insert_key(obj: &mut InMemDicomObject, path: &[Tag], value: Option<&str>) -> Result<(), GatewayError> {
+    let (&tag, rest) = path.split_first().expect("a path has a tag");
+    let vr = dictionary_vr(tag);
+    if rest.is_empty() {
+        match value {
+            Some(v) => {
+                if vr == VR::SQ || crate::dicomweb::json::is_binary_vr(vr)
+                    || matches!(vr, VR::US | VR::SS | VR::UL | VR::SL | VR::UV | VR::SV | VR::FL | VR::FD | VR::AT)
+                {
+                    return Err(GatewayError::BadQuery(format!("{tag} cannot be matched on a value")));
+                }
+                obj.put(DataElement::new(tag, vr, PrimitiveValue::from(v)));
+            }
+            None if obj.element(tag).is_err() => {
+                obj.put(if vr == VR::SQ {
+                    DataElement::new(tag, VR::SQ, DataSetSequence::new(Vec::new(), Length::UNDEFINED))
+                } else {
+                    DataElement::new(tag, vr, PrimitiveValue::Empty)
+                });
+            }
+            None => {}
+        }
+        return Ok(());
+    }
+    if vr != VR::SQ && vr != VR::UN {
+        return Err(GatewayError::BadQuery(format!("{tag} is not a sequence")));
+    }
+    let mut item = obj
+        .take_element(tag)
+        .ok()
+        .and_then(|e| e.items().and_then(|items| items.first().cloned()))
+        .unwrap_or_else(InMemDicomObject::new_empty);
+    insert_key(&mut item, rest, value)?;
+    obj.put(DataElement::new(tag, VR::SQ, DataSetSequence::new(vec![item], Length::UNDEFINED)));
+    Ok(())
 }
 
 // ─── Private helpers ──────────────────────────────────────────────────────────
@@ -441,6 +571,73 @@ mod tests {
         let mut items = vec![1, 2, 3];
         assert!(!Page::new(None, Some(5)).apply(&mut items));
         assert!(items.is_empty());
+    }
+
+    fn with_keys(identifier: Vec<u8>, query: &str) -> Result<InMemDicomObject, GatewayError> {
+        add_query_keys(identifier, Some(query)).map(|bytes| decode(&bytes))
+    }
+
+    fn instances() -> Vec<u8> {
+        build_instance_identifier("1.2.3", "1.2.3.4", &InstanceQueryParams::default())
+    }
+
+    #[test]
+    fn dotted_paths_and_includefield_reach_the_identifier() {
+        let obj = with_keys(instances(), "300C0060.00081155=1.2.9&includefield=300C0002&limit=3").unwrap();
+        let items = obj.element(Tag(0x300C, 0x0060)).unwrap().items().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(tag_str(&items[0], Tag(0x0008, 0x1155)), "1.2.9");
+        let plan = obj.element(Tag(0x300C, 0x0002)).unwrap();
+        assert!(plan.items().unwrap().is_empty(), "an empty return key");
+        assert_eq!(tag_str(&obj, Tag(0x0020, 0x000E)), "1.2.3.4", "the path's UIDs stay");
+    }
+
+    #[test]
+    fn keys_below_one_sequence_share_its_item() {
+        let obj = with_keys(
+            instances(),
+            "ReferencedStructureSetSequence.ReferencedSOPInstanceUID=1.2.9&includefield=300C0060.00081150",
+        )
+        .unwrap();
+        let items = obj.element(Tag(0x300C, 0x0060)).unwrap().items().unwrap();
+        assert_eq!(items.len(), 1);
+        assert!(items[0].element(Tag(0x0008, 0x1150)).is_ok());
+        assert_eq!(tag_str(&items[0], Tag(0x0008, 0x1155)), "1.2.9");
+    }
+
+    #[test]
+    fn a_key_the_route_left_empty_gets_its_value() {
+        let series = build_series_identifier("1.2.3", &SeriesQueryParams::default());
+        let obj = with_keys(series, "PatientName=Doe*&includefield=all").unwrap();
+        assert_eq!(tag_str(&obj, Tag(0x0010, 0x0010)), "Doe*");
+    }
+
+    #[test]
+    fn non_ascii_values_declare_utf8() {
+        let obj = with_keys(instances(), "PatientName=M%C3%BCller").unwrap();
+        assert_eq!(tag_str(&obj, Tag(0x0008, 0x0005)), "ISO_IR 192");
+        assert_eq!(tag_str(&obj, Tag(0x0010, 0x0010)), "Müller");
+    }
+
+    #[test]
+    fn unknown_keywords_and_binary_values_are_refused() {
+        assert!(matches!(with_keys(instances(), "NoSuchKeyword=1"), Err(GatewayError::BadQuery(_))));
+        assert!(matches!(with_keys(instances(), "BitsAllocated=16"), Err(GatewayError::BadQuery(_))));
+        assert!(matches!(with_keys(instances(), "PatientName.PatientID=1"), Err(GatewayError::BadQuery(_))));
+    }
+
+    #[test]
+    fn known_parameters_alone_leave_the_identifier_as_it_is() {
+        let built = instances();
+        assert_eq!(add_query_keys(built.clone(), Some("limit=1&offset=2&fuzzymatching=false")).unwrap(), built);
+        assert_eq!(add_query_keys(built.clone(), None).unwrap(), built);
+    }
+
+    #[test]
+    fn series_params_take_the_pps_start_time() {
+        let p: SeriesQueryParams = parse("00400245=0800-");
+        let obj = decode(&build_series_identifier("1.2.3", &p));
+        assert_eq!(tag_str(&obj, Tag(0x0040, 0x0245)), "0800-");
     }
 
     #[test]

@@ -61,6 +61,15 @@ fn minimal_obj() -> InMemDicomObject {
     obj
 }
 
+/// A STUDY-level identifier for the study of `minimal_obj()`. The archive
+/// refuses values on keys it cannot match at a level (plan 37), so a whole
+/// instance is no identifier for it.
+fn study_query() -> FindQuery {
+    let mut identifier = InMemDicomObject::new_empty();
+    identifier.put(DataElement::new(Tag(0x0020, 0x000D), VR::UI, PrimitiveValue::from("1.2.3")));
+    FindQuery { level: "STUDY".to_string(), identifier }
+}
+
 /// Serialize `minimal_obj()` to IMPLICIT_VR_LE bytes, wrapped in InstanceData.
 fn minimal_instance() -> InstanceData {
     let ts = IMPLICIT_VR_LITTLE_ENDIAN.erased();
@@ -99,8 +108,7 @@ async fn local_archive_store_then_find_returns_study() {
 
     backend.store(&minimal_instance(), None).await.unwrap();
 
-    let query = FindQuery { level: "STUDY".to_string(), identifier: minimal_obj() };
-    let results = backend.find(&query, None).await.unwrap();
+    let results = backend.find(&study_query(), None).await.unwrap();
     assert_eq!(results.len(), 1);
 }
 
@@ -223,8 +231,7 @@ async fn local_archive_delete_removes_stored_study() {
     assert_eq!(backend.delete(&id, None).await.unwrap(), Some(1));
     // Second delete finds nothing, and the study is gone from find.
     assert_eq!(backend.delete(&id, None).await.unwrap(), Some(0));
-    let query = FindQuery { level: "STUDY".to_string(), identifier: minimal_obj() };
-    assert!(backend.find(&query, None).await.unwrap().is_empty());
+    assert!(backend.find(&study_query(), None).await.unwrap().is_empty());
 }
 
 // ── DicomWeb backend ──────────────────────────────────────────────────────

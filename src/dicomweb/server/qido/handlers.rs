@@ -16,7 +16,7 @@ use std::io::Cursor;
 use std::sync::Arc;
 
 use axum::{
-    extract::{Extension, Path, Query, State},
+    extract::{Extension, Path, Query, RawQuery, State},
     http::{header, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     Json,
@@ -36,7 +36,7 @@ use crate::{
     AppState,
 };
 use super::params::{
-    build_instance_identifier, build_series_identifier, build_study_identifier,
+    add_query_keys, build_instance_identifier, build_series_identifier, build_study_identifier,
     InstanceQueryParams, Page, SeriesQueryParams, StudyQueryParams,
 };
 
@@ -100,10 +100,14 @@ pub async fn search_studies(
     Extension(auth): Extension<Option<AuthToken>>,
     meter: Option<Extension<OpMeter>>,
     Query(params): Query<StudyQueryParams>,
+    RawQuery(raw): RawQuery,
 ) -> Response {
     info!(params = ?params, "QIDO-RS: search studies");
     let token = auth.map(|t| t.0);
-    let identifier = build_study_identifier(&params);
+    let identifier = match add_query_keys(build_study_identifier(&params), raw.as_deref()) {
+        Ok(identifier) => identifier,
+        Err(e) => return e.into_response(),
+    };
     match run_cfind(&state.backend, identifier, token.as_deref(), &meter_of(meter)).await {
         Ok(objects) => {
             info!(count = objects.len(), "QIDO study search: {} results", objects.len());
@@ -119,10 +123,14 @@ pub async fn search_series(
     meter: Option<Extension<OpMeter>>,
     Path(study_uid): Path<String>,
     Query(params): Query<SeriesQueryParams>,
+    RawQuery(raw): RawQuery,
 ) -> Response {
     info!(study_uid = %study_uid, params = ?params, "QIDO-RS: search series");
     let token = auth.map(|t| t.0);
-    let identifier = build_series_identifier(&study_uid, &params);
+    let identifier = match add_query_keys(build_series_identifier(&study_uid, &params), raw.as_deref()) {
+        Ok(identifier) => identifier,
+        Err(e) => return e.into_response(),
+    };
     let meter = meter_of(meter);
     meter.scope(Some(&study_uid), None, None);
     match run_cfind(&state.backend, identifier, token.as_deref(), &meter).await {
@@ -140,10 +148,15 @@ pub async fn search_instances(
     meter: Option<Extension<OpMeter>>,
     Path((study_uid, series_uid)): Path<(String, String)>,
     Query(params): Query<InstanceQueryParams>,
+    RawQuery(raw): RawQuery,
 ) -> Response {
-    info!(study_uid = %study_uid, series_uid = %series_uid, "QIDO-RS: search instances");
+    info!(study_uid = %study_uid, series_uid = %series_uid, query = ?raw, "QIDO-RS: search instances");
     let token = auth.map(|t| t.0);
-    let identifier = build_instance_identifier(&study_uid, &series_uid, &params);
+    let built = build_instance_identifier(&study_uid, &series_uid, &params);
+    let identifier = match add_query_keys(built, raw.as_deref()) {
+        Ok(identifier) => identifier,
+        Err(e) => return e.into_response(),
+    };
     let meter = meter_of(meter);
     meter.scope(Some(&study_uid), Some(&series_uid), None);
     match run_cfind(&state.backend, identifier, token.as_deref(), &meter).await {

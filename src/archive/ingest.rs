@@ -207,11 +207,12 @@ impl ArchiveStore {
                 structure_set_label, structure_set_name, structure_set_date, structure_set_time,
                 rt_plan_label, rt_plan_name, rt_plan_date, rt_plan_time,
                 rt_plan_geometry, plan_intent, treatment_site,
-                series_date, series_time, patient_age, issuer_of_patient_id, file_size
+                series_date, series_time, patient_age, issuer_of_patient_id, file_size,
+                referring_physician_name, pps_start_date, pps_start_time
             ) VALUES (
                 ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,
                 ?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,?38,
-                ?39,?40,?41,?42,?43
+                ?39,?40,?41,?42,?43,?44,?45,?46
             )",
             rusqlite::params![
                 meta.sop_instance_uid, meta.sop_class_uid, transfer_syntax, file_path,
@@ -229,8 +230,14 @@ impl ArchiveStore {
                 meta.rt_plan_geometry, meta.plan_intent, meta.treatment_site,
                 meta.series_date, meta.series_time, meta.patient_age,
                 meta.issuer_of_patient_id, file_size,
+                // '' rather than NULL: NULL is what the startup backfill fills in.
+                meta.referring_physician_name.as_deref().unwrap_or(""),
+                meta.pps_start_date.as_deref().unwrap_or(""),
+                meta.pps_start_time.as_deref().unwrap_or(""),
             ],
         ).context("Failed to insert instance into archive DB")?;
+        // The file may not be the one the cached attributes were read from.
+        Self::forget_attrs(conn, &meta.sop_instance_uid)?;
         Ok(())
     }
 
@@ -238,10 +245,13 @@ impl ArchiveStore {
     /// pass when a file has disappeared from disk.
     pub(super) fn delete_instance(&self, sop_instance_uid: &str) -> Result<()> {
         let conn = self.db.get()?;
-        conn.execute(
+        let tx = conn.unchecked_transaction()?;
+        tx.execute(
             "DELETE FROM instances WHERE sop_instance_uid = ?1",
             rusqlite::params![sop_instance_uid],
         )?;
+        Self::forget_attrs(&tx, sop_instance_uid)?;
+        tx.commit()?;
         Ok(())
     }
 }

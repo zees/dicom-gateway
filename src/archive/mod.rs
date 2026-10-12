@@ -25,6 +25,8 @@
 //! * [`delete`] — the non-standard DICOMWeb delete (files + rows);
 //! * [`reconcile`] — startup DB ↔ filesystem sync;
 //! * [`cfind`] — C-FIND querying and filter translation;
+//! * [`extended`] — IMAGE-level keys without a column, read from the files
+//!   and cached in `instance_attrs` (plan 37);
 //! * [`response`] — building C-FIND response datasets;
 //! * [`retrieve`] — C-GET/C-MOVE file lookup;
 //! * [`sizes`] — bytes on disk per study, series or instance;
@@ -44,6 +46,7 @@ use tracing::{debug, info, warn};
 mod cfind;
 mod changes;
 mod delete;
+mod extended;
 mod ingest;
 mod metadata;
 mod modify;
@@ -60,13 +63,13 @@ mod subscriptions;
 
 use pool::{open_db_connection, ConnectionPool};
 use schema::{
-    CREATE_CHANGES_SQL, CREATE_PATIENT_OPS_SQL, CREATE_SCHEMA_SQL, CREATE_SUBSCRIPTIONS_SQL,
-    MIGRATE_ADD_COLUMNS,
+    CREATE_CHANGES_SQL, CREATE_INSTANCE_ATTRS_SQL, CREATE_PATIENT_OPS_SQL, CREATE_SCHEMA_SQL,
+    CREATE_SUBSCRIPTIONS_SQL, MIGRATE_ADD_COLUMNS,
 };
 
 // Public API surface, re-exported so callers use `crate::archive::*`.
-pub use cfind::{cfind_to_archive_filters, requested_tags};
 pub use changes::{start_change_recorder_task, ChangeRow};
+pub use extended::{Phases, QueryLevel};
 pub use metadata::extract_instance_metadata;
 pub(crate) use metadata::ARCHIVE_INDEXED_TAGS;
 pub use part10::open_instance_payload;
@@ -76,14 +79,13 @@ pub use delete::DeleteScope;
 pub use patients::{PatientOpBusy, PatientOpJob, PatientOpKind, PatientOpRequest, PatientValues};
 pub use retrieve::ScopeColumn;
 pub use ingest::PendingRow;
-pub use response::{
-    instance_row_to_cfind_dataset, series_row_to_cfind_dataset, study_row_to_cfind_dataset,
-};
 pub use rows::*;
 
 // Re-exports used only by the test module's `use super::*`.
 #[cfg(test)]
-use cfind::dicom_to_sql_like;
+use cfind::{cfind_to_archive_filters, dicom_to_sql_like};
+#[cfg(test)]
+use response::{instance_row_to_cfind_dataset, series_row_to_cfind_dataset, study_row_to_cfind_dataset};
 #[cfg(test)]
 use metadata::compute_patient_age;
 #[cfg(test)]
@@ -109,6 +111,10 @@ pub struct ArchiveStore {
     patient_op_busy: AtomicBool,
     /// Live progress of the running patient operation.
     patient_progress: Mutex<Option<patients::Progress>>,
+    /// Files read for instance-level queries (plan 37), so tests can tell a
+    /// cached answer from one read from the files.
+    #[cfg(test)]
+    attr_file_reads: std::sync::atomic::AtomicUsize,
 }
 
 impl ArchiveStore {
@@ -130,11 +136,13 @@ impl ArchiveStore {
             .context("Failed to create changes schema")?;
         conn.execute_batch(CREATE_PATIENT_OPS_SQL)
             .context("Failed to create patient operations schema")?;
+        conn.execute_batch(CREATE_INSTANCE_ATTRS_SQL)
+            .context("Failed to create instance attribute cache")?;
 
-        // A new database has no older rows to fill the issuer in for.
+        // A new database has no older rows to fill columns in for.
         let empty: bool = conn.query_row("SELECT NOT EXISTS (SELECT 1 FROM instances)", [], |r| r.get(0))?;
         if empty {
-            conn.execute_batch(&format!("PRAGMA user_version = {}", reconcile::SCHEMA_VERSION_ISSUER))?;
+            conn.execute_batch(&format!("PRAGMA user_version = {}", reconcile::SCHEMA_VERSION_LATEST))?;
         }
 
         info!(db = %db_path.display(), "Archive database opened");
@@ -145,6 +153,8 @@ impl ArchiveStore {
             changes_oldest: AtomicI64::new(0),
             patient_op_busy: AtomicBool::new(false),
             patient_progress: Mutex::new(None),
+            #[cfg(test)]
+            attr_file_reads: Default::default(),
         };
         store.refresh_changes_oldest();
         if let Err(e) = store.recover_patient_ops() {

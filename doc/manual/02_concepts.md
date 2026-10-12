@@ -248,7 +248,28 @@ graph TD
     DB -.->|file_path| FS
 ```
 
-The SQLite `instances` table holds patient, study, series, and instance metadata plus a `file_path` column pointing to the stored `.dcm` file. Indexes exist on `study_uid`, `series_uid`, `patient_id`, and `study_date` to support efficient C-FIND / QIDO-RS queries.
+The SQLite `instances` table holds patient, study, series, and instance metadata plus a `file_path` column pointing to the stored `.dcm` file. Indexes exist on `study_uid`, `series_uid`, `patient_id`, and `study_date` to support efficient C-FIND / QIDO-RS queries. The `instance_attrs` table keeps attributes read from the files for instance-level queries (below).
+
+### Queries on the local archive
+
+Study and series searches are answered from the `instances` table. They match on the attributes it has columns for — at study level Patient's Name, Patient ID, Birth Date, Sex, Study Date and Time, Accession Number, Study Description, Study ID, Study Instance UID, Referring Physician's Name, Modality and Modalities in Study; at series level Study and Series Instance UID, Patient's Name and ID, Modality, Series Description, Number, Date and Time, and the Performed Procedure Step start date and time. A value on any other attribute is **refused** rather than ignored: ignoring it would answer with every study, and the client could not tell. An empty attribute the archive does not have is simply left out of the answer.
+
+Instance searches can use **any attribute of the stored instances**, including sequences — for example the RT Doses that reference one structure set:
+
+```
+findscu -S -aec GATEWAY host 11112 -k 0008,0052=IMAGE -k 0020,000D=<study> \
+    -k 0020,000E=<dose series> -k "300C,0060[0].0008,1155=<structure set UID>"
+```
+
+```
+GET /dicomweb/studies/<study>/series/<series>/instances?300C0060.00081155=<uid>&includefield=300C0002
+```
+
+An attribute without a column is read from the instance's file the first time a search needs it and kept in the database, so the next search on it is answered without opening the file. Elements larger than 64 KB, such as a structure set's ROI Contour Sequence, are read from the file each time instead of being kept. Storing an instance again, deleting it and a patient change drop what was kept for it.
+
+Such a search must name **one series or one instance** (a single Series or SOP Instance UID, no wildcards); otherwise it is refused, whether or not the values happen to be known already. This keeps the file reads to one series. Patient and study attributes in an instance search are read from the file too. The first QIDO-RS instance search of a series reads every header in it once, since QIDO-RS returns Bits Allocated by default.
+
+A refused C-FIND fails with status `0xC000` and an Error Comment naming the attribute; a refused QIDO-RS search gets `400` with the same text. The full rules are in the DICOM Conformance Statement, section 9.4.
 
 ---
 
