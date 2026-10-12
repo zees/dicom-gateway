@@ -1,6 +1,6 @@
 # Plan 37 — Instance-level queries on any attribute, extracted on demand
 
-> *Status: written 2026-10-12, nothing built. Open points decided the same day: unsupported matching keys are refused at STUDY and SERIES level too; patient and study attributes at IMAGE level are read from the file; the size cap stays a constant and only limits what is cached (larger elements are read from the file on every query); ReferringPhysicianName and Performed Procedure Step Start Date/Time get columns instead of being refused.*
+> *Status: built 2026-10-12, all seven phases; unit tests and a live check on a scratch archive (findscu, curl: verification steps 1, 3, 8, 9, 10) pass. Open points decided the same day: unsupported matching keys are refused at STUDY and SERIES level too; patient and study attributes at IMAGE level are read from the file; the size cap stays a constant and only limits what is cached (larger elements are read from the file on every query); ReferringPhysicianName and Performed Procedure Step Start Date/Time get columns instead of being refused. The proposals below were built as written. Beyond the plan: query-model attributes (Instance Availability, Retrieve AE Title, the related counts) are never read from files; a sequence key with more than one item is refused; PatientID is also returned at IMAGE level from its column.*
 
 ## Motivation
 
