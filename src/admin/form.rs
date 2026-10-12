@@ -25,7 +25,7 @@ use std::collections::HashMap;
 
 use crate::config::{DicomWebService, DimseService, PERF_OPERATIONS};
 use dicom_gateway::config_edit::draft::{
-    AllowedCallerEdit, ConfigDraft, MoveDestEdit, RetrieveCacheEdit, ServiceSwitches, AUTH_MODES, BACKEND_ENCODINGS, BACKEND_MODES, FHIR_MODES,
+    AllowedCallerEdit, ConfigDraft, MoveDestEdit, PipelineEdit, RetrieveCacheEdit, ServiceSwitches, AUTH_MODES, BACKEND_ENCODINGS, BACKEND_MODES, FHIR_MODES,
     FRONTEND_CLIENT_AUTH_MODES, FRONTEND_ENCODINGS, FRONTEND_MODES, FRONTEND_TLS_VERSION_MODE_LABELS, LOG_LEVELS,
     RETRIEVE_METHODS,
 };
@@ -471,6 +471,16 @@ pub fn sections(d: &ConfigDraft) -> Vec<Section> {
             }),
         },
         Section {
+            key: PIPELINES_KEY,
+            group: Group::Frontend,
+            title: "Pipelines",
+            reason: "Only when the Frontend Mode is “dimse” or “both”",
+            when: DIMSE_FRONTEND,
+            note: "Extra AE titles whose instances run through a script on their way to the backend (alpha). Associations to any other AE title are not affected.",
+            fields: Vec::new(),
+            subsection: None,
+        },
+        Section {
             key: "frontend.dicomweb",
             group: Group::Frontend,
             title: "DICOMWeb Frontend",
@@ -892,6 +902,61 @@ pub fn apply(d: &mut ConfigDraft, form: &HashMap<String, String>) {
 
     apply_move_destinations(d, form);
     apply_allowed_callers(d, form);
+    apply_pipelines(d, form);
+}
+
+/// Key of the Pipelines sub-tab, which the page renders the pipeline cards in.
+pub const PIPELINES_KEY: &str = "frontend.pipelines";
+
+/// Prefix of the repeating pipeline fields: `pipeline.<row>.<field>`.
+///
+/// A row's parameters arrive in one of two shapes. For a script that
+/// declares them, `pipeline.<row>.declared` is set and each is its own field,
+/// `pipeline.<row>.param.<kind>.<name>`; a checkbox also has a marker
+/// `pipeline.<row>.bool.<name>`, since an unticked one is not submitted. For
+/// any other script, `pipeline.<row>.params` holds the table as TOML text.
+pub const PIPELINE_PREFIX: &str = "pipeline";
+
+/// Rebuild the pipelines from the submitted rows.
+fn apply_pipelines(d: &mut ConfigDraft, form: &HashMap<String, String>) {
+    use crate::pipeline::params::{from_form, ParamKind};
+
+    let Some(rows) = submitted_rows(form, PIPELINE_PREFIX, ["ae_title", "script", "files"]) else {
+        return;
+    };
+    d.pipelines = rows
+        .into_iter()
+        .enumerate()
+        .map(|(row, [ae_title, script, files])| {
+            let at = |field: &str| format!("{PIPELINE_PREFIX}.{row}.{field}");
+            let params = if form.contains_key(&at("declared")) {
+                let mut table = toml::Table::new();
+                let typed = at("param.");
+                for (key, text) in form {
+                    let Some((kind, name)) = key.strip_prefix(&typed).and_then(|rest| rest.split_once('.')) else {
+                        continue;
+                    };
+                    if let Some(kind) = ParamKind::parse(kind)
+                        && let Some(value) = from_form(kind, text)
+                    {
+                        table.insert(name.to_string(), value);
+                    }
+                }
+                let unticked = at("bool.");
+                for key in form.keys() {
+                    if let Some(name) = key.strip_prefix(&unticked)
+                        && !table.contains_key(name)
+                    {
+                        table.insert(name.to_string(), toml::Value::Boolean(false));
+                    }
+                }
+                toml::to_string(&table).unwrap_or_default()
+            } else {
+                form.get(&at("params")).cloned().unwrap_or_default()
+            };
+            PipelineEdit { ae_title, script, files, params }
+        })
+        .collect();
 }
 
 /// Prefix of the repeating C-MOVE destination fields: `move_dest.<row>.<field>`.
@@ -1223,7 +1288,7 @@ mod relevance_tests {
 
         assert_eq!(
             of(Group::Frontend),
-            ["Mode", "DIMSE Frontend", "DICOMWeb Frontend", "FHIR", "Authentication", "TLS"]
+            ["Mode", "DIMSE Frontend", "Pipelines", "DICOMWeb Frontend", "FHIR", "Authentication", "TLS"]
         );
         assert_eq!(
             of(Group::Backend),
@@ -1436,6 +1501,63 @@ mod client_tests {
         apply(&mut d, &form);
         assert_eq!(d.auth.clients.len(), 1);
         assert_eq!(d.auth.clients[0].cert_serial, "0a");
+    }
+}
+
+#[cfg(test)]
+mod pipeline_tests {
+    use super::*;
+
+    fn form(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    #[test]
+    fn declared_parameters_are_read_by_their_kind() {
+        let mut d = ConfigDraft::new();
+        apply_pipelines(&mut d, &form(&[
+            ("pipeline.listed", "1"),
+            ("pipeline.0.ae_title", "FILL-IN"),
+            ("pipeline.0.script", "pipelines/fill.rhai"),
+            ("pipeline.0.files", ""),
+            ("pipeline.0.declared", "1"),
+            ("pipeline.0.param.int.settle_secs", "30"),
+            ("pipeline.0.param.string.suffix", ""),
+            ("pipeline.0.param.map.defaults", "InstitutionName = Example Hospital
+AccessionNumber = NONE"),
+            ("pipeline.0.param.list.aets", "A
+
+B"),
+            ("pipeline.0.bool.strict", "1"),
+            ("pipeline.0.bool.verbose", "1"),
+            ("pipeline.0.param.bool.verbose", "on"),
+        ]));
+        assert_eq!(d.pipelines.len(), 1);
+        let p = d.pipelines[0].params_table().unwrap();
+        assert_eq!(p["settle_secs"].as_integer(), Some(30));
+        assert!(!p.contains_key("suffix"), "empty: the default applies");
+        assert_eq!(p["defaults"]["InstitutionName"].as_str(), Some("Example Hospital"));
+        assert_eq!(p["aets"].as_array().unwrap().len(), 2);
+        assert_eq!(p["strict"].as_bool(), Some(false), "unticked");
+        assert_eq!(p["verbose"].as_bool(), Some(true));
+    }
+
+    #[test]
+    fn undeclared_parameters_are_taken_as_text_and_rows_can_go() {
+        let mut d = ConfigDraft::new();
+        apply_pipelines(&mut d, &form(&[
+            ("pipeline.listed", "1"),
+            ("pipeline.0.ae_title", "A"), ("pipeline.0.script", "a.rhai"), ("pipeline.0.params", "x = 1"),
+            ("pipeline.1.ae_title", "B"), ("pipeline.1.script", "b.rhai"),
+        ]));
+        assert_eq!(d.pipelines.len(), 2);
+        assert_eq!(d.pipelines[0].params, "x = 1");
+        assert_eq!(d.pipelines[1].params, "");
+
+        apply_pipelines(&mut d, &form(&[("csrf", "x")]));
+        assert_eq!(d.pipelines.len(), 2, "a form without the list leaves it alone");
+        apply_pipelines(&mut d, &form(&[("pipeline.listed", "1")]));
+        assert!(d.pipelines.is_empty(), "the marker alone empties it");
     }
 }
 

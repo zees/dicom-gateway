@@ -117,6 +117,15 @@ fn browse_roots(config: &Config, config_path: &Path) -> Vec<std::path::PathBuf> 
     if let Some(archive) = &config.archive {
         roots.push(archive.dir.clone());
     }
+    // Where the pipelines' scripts and files are, wherever they live.
+    for pipeline in &config.frontend.scp.pipelines {
+        if let Some(dir) = pipeline.script.parent() {
+            roots.push(dir.to_path_buf());
+        }
+        if let Some(dir) = &pipeline.files {
+            roots.push(dir.clone());
+        }
+    }
 
     // Canonicalised so the picker compares like with like; an entry that does
     // not exist yet is simply not a root.

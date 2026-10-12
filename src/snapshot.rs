@@ -311,7 +311,11 @@ pub struct OpRecordDto {
     pub receive_us: u64,
     pub backend_us: u64,
     pub delivery_us: u64,
-    /// `total − receive − backend − delivery`, clamped at zero.
+    /// Pipeline script hooks (`on_receive`, `on_stored`), when a pipeline ran
+    /// for the operation.
+    #[serde(default)]
+    pub script_us: Option<u64>,
+    /// `total − receive − backend − delivery − script`, clamped at zero.
     pub gateway_us: u64,
     pub first_us: Option<u64>,
     pub instances: u64,
@@ -573,6 +577,9 @@ pub struct OpStatsDto {
     pub mean_file_us: Option<u64>,
     pub mean_queue_us: Option<u64>,
     pub mean_resume_us: Option<u64>,
+    /// Mean script time, over the operations a pipeline script ran for.
+    #[serde(default)]
+    pub mean_script_us: Option<u64>,
     /// Means of the DICOMweb phases, over the operations that have them.
     #[serde(default)]
     pub dicomweb: Option<DicomWebMeansDto>,

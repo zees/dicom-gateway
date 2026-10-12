@@ -1,6 +1,6 @@
 # Use Cases
 
-Six annotated deployment scenarios covering all supported frontend/backend combinations. Each scenario includes an architecture diagram, a complete `config.toml`, and setup notes for the browser admin UI.
+Six annotated deployment scenarios covering all supported frontend/backend combinations, and one for changing instances on their way to a target. Each scenario includes an architecture diagram, a complete `config.toml`, and setup notes for the browser admin UI.
 
 | # | Scenario | Frontend | Backend | TLS |
 |---|---|---|---|---|
@@ -10,6 +10,7 @@ Six annotated deployment scenarios covering all supported frontend/backend combi
 | [4](04_dicomweb_to_dimse_tls.md) | DICOMWeb HTTPS → DIMSE-TLS | DICOMWeb HTTPS | DIMSE SCU (TLS) | Both ends |
 | [5](05_local_archive.md) | Local archive (both frontends) | DIMSE SCP + DICOMWeb | Local Archive | Optional |
 | [6](06_dicomweb_proxy.md) | DICOMWeb HTTPS proxy | DICOMWeb HTTPS | DICOMWeb | Frontend: HTTPS |
+| [7](07_scripted_pipelines.md) | Fixing up instances on the way to a target (pipeline script) | DIMSE SCP | any | Optional |
 
 ---
 
@@ -30,4 +31,7 @@ Do you need a local storage archive?
 Do you need TLS?
   └─ Frontend only → Scenario 2 (DICOM-TLS) or Scenario 6 (HTTPS)
   └─ Both ends → Scenario 4
+
+Does a target need attributes the senders do not provide?
+  └─ Yes → Scenario 7 (a pipeline AE title with a script)
 ```

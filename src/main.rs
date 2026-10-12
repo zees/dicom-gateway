@@ -24,6 +24,7 @@ mod archive;
 mod backend;
 mod fhir;
 mod perf;
+mod pipeline;
 mod push;
 mod tui;
 mod observe;
@@ -80,6 +81,23 @@ enum Command {
     Admin {
         #[command(subcommand)]
         command: AdminCommand,
+    },
+
+    /// Run a pipeline's script over DICOM files, offline: no network, no
+    /// backend. Writes what would be forwarded and what would be generated.
+    PipelineTest {
+        /// Called AE title of the pipeline, as in [[frontend.scp.pipelines]]
+        #[arg(long)]
+        ae: String,
+        /// Folder for the results (`forwarded/` and `generated/`)
+        #[arg(long)]
+        out: PathBuf,
+        /// Calling AE title the hooks see
+        #[arg(long, default_value = "PIPELINE-TEST")]
+        calling_aet: String,
+        /// DICOM files or folders, sent in this order as one association
+        #[arg(required = true)]
+        inputs: Vec<PathBuf>,
     },
 
     /// Attach the TUI to a running instance over its observe socket
@@ -162,6 +180,12 @@ fn main() -> Result<()> {
     if let Some(Command::Admin { command }) = &cli.command {
         let AdminCommand::Passwd { name } = command;
         return admin::passwd::run(name);
+    }
+
+    if let Some(Command::PipelineTest { ae, out, calling_aet, inputs }) = &cli.command {
+        tracing_subscriber::fmt().with_writer(std::io::stderr).with_target(false).init();
+        let config = config::parse_file(&config_path)?;
+        return pipeline::pipeline_test(&config, ae, calling_aet, inputs, out);
     }
 
     // Parsed, not yet checked: `config::validate` runs below, once logging is
@@ -310,6 +334,7 @@ fn main() -> Result<()> {
 
         // All handled before the config is loaded.
         Command::Admin { .. }
+        | Command::PipelineTest { .. }
         | Command::Service { .. }
         | Command::Install
         | Command::Uninstall

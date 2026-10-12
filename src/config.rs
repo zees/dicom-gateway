@@ -610,6 +610,26 @@ pub struct ScpConfig {
     /// is refused with 0122H (SOP Class not supported).
     #[serde(default)]
     pub disabled_services: Vec<DimseService>,
+    /// Scripted pipelines (plan 33): extra called AE titles whose instances
+    /// run through a script on their way to the backend. Associations to any
+    /// other AE title are not affected.
+    #[serde(default)]
+    pub pipelines: Vec<PipelineConfig>,
+}
+
+/// One `[[frontend.scp.pipelines]]` entry.
+#[derive(Debug, Clone, Deserialize)]
+pub struct PipelineConfig {
+    /// The called AE title that selects this pipeline.
+    pub ae_title: String,
+    /// The Rhai script with the pipeline's hooks.
+    pub script: PathBuf,
+    /// The only folder the script may read files from (`load`).
+    #[serde(default)]
+    pub files: Option<PathBuf>,
+    /// Handed to the script as `ctx.params`, as written.
+    #[serde(default)]
+    pub params: toml::Table,
 }
 
 impl Default for ScpConfig {
@@ -626,6 +646,7 @@ impl Default for ScpConfig {
             accept_unknown_sop_classes: false,
             cmove_associations: default_cmove_associations(),
             disabled_services: Vec::new(),
+            pipelines: Vec::new(),
         }
     }
 }
@@ -1582,6 +1603,10 @@ pub fn resolve_paths(config: &mut Config, config_path: &Path) {
             *path = Some(resolve_against(&base, &p));
         }
     };
+    for pipeline in config.frontend.scp.pipelines.iter_mut() {
+        pipeline.script = resolve_against(&base, &pipeline.script.clone());
+        anchor(&mut pipeline.files);
+    }
     anchor(&mut config.frontend.tls_cert);
     anchor(&mut config.frontend.tls_key);
     anchor(&mut config.frontend.tls_client_ca);
@@ -1828,6 +1853,48 @@ fn check_not_self(frontend: &DicomWebFrontendConfig, base_url: &str) -> Result<(
     Ok(())
 }
 
+/// `[[frontend.scp.pipelines]]`: what can be checked without compiling the
+/// scripts. They are compiled when the SCP builds the pipelines.
+fn validate_pipelines(config: &Config) -> Result<()> {
+    let scp = &config.frontend.scp;
+    if scp.pipelines.is_empty() {
+        return Ok(());
+    }
+    if config.frontend.mode == FrontendMode::DicomWeb {
+        return Err(anyhow!(
+            "[[frontend.scp.pipelines]] needs the DIMSE SCP: frontend.mode is \"dicom_web\""
+        ));
+    }
+    for (i, p) in scp.pipelines.iter().enumerate() {
+        let aet = p.ae_title.trim();
+        let section = format!("[[frontend.scp.pipelines]] ae_title = {aet:?}");
+        if aet.is_empty() || aet.len() > 16
+            || !aet.chars().all(|c| c.is_ascii() && !c.is_ascii_control() && c != '\\')
+        {
+            return Err(anyhow!(
+                "{section}: an AE title has 1 to 16 printable ASCII characters and no backslash"
+            ));
+        }
+        if aet == scp.ae_title.trim() {
+            return Err(anyhow!(
+                "{section}: the pipeline AE title must differ from [frontend.scp] ae_title"
+            ));
+        }
+        if scp.pipelines[..i].iter().any(|q| q.ae_title.trim() == aet) {
+            return Err(anyhow!("{section}: used by more than one pipeline"));
+        }
+        if !p.script.is_file() {
+            return Err(anyhow!("{section}: script {} is not a file", p.script.display()));
+        }
+        if let Some(dir) = &p.files
+            && !dir.is_dir()
+        {
+            return Err(anyhow!("{section}: files {} is not a folder", dir.display()));
+        }
+    }
+    Ok(())
+}
+
 pub fn validate(config: &Config) -> Result<()> {
     let extra_lists = std::iter::once(("frontend.scp", &config.frontend.scp.extra_sop_classes))
         .chain(config.dimse_client.as_ref().map(|dc| ("dimse_client", &dc.extra_sop_classes)));
@@ -1847,6 +1914,7 @@ pub fn validate(config: &Config) -> Result<()> {
              set frontend.mode to \"dicom_web\" instead"
         ));
     }
+    validate_pipelines(config)?;
     if config.dicomweb.as_ref().is_some_and(|dw| !dw.service_enabled(DicomWebService::SendRs)) {
         return Err(anyhow!(
             "[dicomweb] disabled_services: \"send_rs\" is a frontend service; \
@@ -2098,6 +2166,110 @@ mod tests {
 
     fn parse(toml: &str) -> Config {
         toml::from_str(toml).expect("TOML parse failed")
+    }
+
+    // ── Pipelines (plan 33) ──────────────────────────────────────────────────
+
+    /// Validate `entries` with `{dir}` standing for a folder that holds
+    /// `hooks.rhai`; "" when valid.
+    fn pipeline_error(entries: &str) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("hooks.rhai"), "fn on_stored(ctx, ds) {}").unwrap();
+        let text = entries.replace("{dir}", &dir.path().display().to_string().replace('\\', "/"));
+        match validate(&parse(&format!("[frontend]
+mode = \"dimse\"
+[archive]
+dir = \"archive\"
+{text}"))) {
+            Ok(()) => String::new(),
+            Err(e) => e.to_string(),
+        }
+    }
+
+    #[test]
+    fn a_pipeline_parses_with_its_params() {
+        let cfg = parse(
+            r#"
+            [[frontend.scp.pipelines]]
+            ae_title = "ADD-ATTRS"
+            script = "hooks.rhai"
+            [frontend.scp.pipelines.params]
+            suffix = " [GW]"
+            limit = 3
+            "#,
+        );
+        let p = &cfg.frontend.scp.pipelines[0];
+        assert_eq!(p.script, PathBuf::from("hooks.rhai"));
+        assert!(p.files.is_none());
+        assert_eq!(p.params.get("suffix").and_then(|v| v.as_str()), Some(" [GW]"));
+        assert_eq!(p.params.get("limit").and_then(|v| v.as_integer()), Some(3));
+        assert!(ScpConfig::default().pipelines.is_empty());
+    }
+
+    #[test]
+    fn a_valid_pipeline_set_is_accepted() {
+        let err = pipeline_error(
+            r#"
+            [[frontend.scp.pipelines]]
+            ae_title = "ONE"
+            script = "{dir}/hooks.rhai"
+            files = "{dir}"
+            [[frontend.scp.pipelines]]
+            ae_title = "TWO"
+            script = "{dir}/hooks.rhai"
+            "#,
+        );
+        assert_eq!(err, "");
+    }
+
+    #[test]
+    fn impossible_pipelines_are_refused() {
+        for (entries, expected) in [
+            ("ae_title = \"DICOM-GATEWAY\"
+script = \"{dir}/hooks.rhai\"", "must differ"),
+            ("ae_title = \"WAY-TOO-LONG-AE-TITLE\"
+script = \"{dir}/hooks.rhai\"", "1 to 16"),
+            ("ae_title = \"P\"
+script = \"{dir}/missing.rhai\"", "is not a file"),
+            ("ae_title = \"P\"
+script = \"{dir}/hooks.rhai\"
+files = \"{dir}/missing\"", "not a folder"),
+        ] {
+            let err = pipeline_error(&format!("[[frontend.scp.pipelines]]
+{entries}"));
+            assert!(err.contains(expected), "{entries}: {err}");
+        }
+        let twice = "[[frontend.scp.pipelines]]
+ae_title = \"P\"
+script = \"{dir}/hooks.rhai\"
+";
+        assert!(pipeline_error(&twice.repeat(2)).contains("more than one"));
+        let err = validate(&parse(
+            "[frontend]
+mode = \"dicom_web\"
+[frontend.dicomweb]
+bind_addr = \"0.0.0.0:8080\"
+             [[frontend.scp.pipelines]]
+ae_title = \"P\"
+script = \"hooks.rhai\"",
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("needs the DIMSE SCP"), "{err}");
+    }
+
+    #[test]
+    fn pipeline_paths_are_relative_to_the_config_file() {
+        let mut cfg = parse(
+            "[[frontend.scp.pipelines]]
+ae_title = \"P\"
+script = \"pipelines/a.rhai\"
+files = \"pipelines/files\"",
+        );
+        resolve_paths(&mut cfg, Path::new("/srv/gw/config.toml"));
+        let p = &cfg.frontend.scp.pipelines[0];
+        assert_eq!(p.script, Path::new("/srv/gw").join("pipelines/a.rhai"));
+        assert_eq!(p.files.as_deref(), Some(Path::new("/srv/gw").join("pipelines/files").as_path()));
     }
 
     // ── Service switches ──────────────────────────────────────────────────────

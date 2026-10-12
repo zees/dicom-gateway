@@ -248,6 +248,7 @@
           <th class="num">Max</th>
           <th class="num col-phase" title="Mean time receiving the request payload">Receive</th>
           <th class="num col-phase" title="Mean time waiting on the backend">Backend</th>
+          <th class="num col-phase" title="Mean time in pipeline script hooks, over the operations a pipeline ran for">Script</th>
           <th class="num col-phase" title="Mean time in the gateway itself: decoding, transcoding, encoding, scheduling">Gateway</th>
           <th class="num col-phase" title="Mean time writing the response to the requester or destination">Delivery</th>
           <th class="num col-phase" title="Mean time to the first result">First</th>
@@ -255,7 +256,7 @@
           <th class="num col-phase" title="Megabytes per second of operation time">MB/s</th>
         </tr>
       </thead>
-      <tbody><tr class="empty"><td colspan="17">no operations measured yet</td></tr></tbody>
+      <tbody><tr class="empty"><td colspan="18">no operations measured yet</td></tr></tbody>
     </table>
     </div>
     <p class="perf-note">Latency and throughput cover completed operations only.

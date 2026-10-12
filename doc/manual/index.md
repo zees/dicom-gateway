@@ -14,7 +14,8 @@ A configurable DICOM gateway written in Rust that bridges DIMSE and DICOMWeb tra
 8. [SOP Classes Tab](08_sop_classes_tab.md) — learned classes, recoveries, and classes peers could not use
 9. [Onboarding Clients](09_clients.md) — one page issuing a client's token, certificate and move destination as one bundle
 10. [Patients](10_patients.md) — correcting, merging and moving patients in the local archive, with undo
-11. [Use Cases](use_cases/index.md) — six annotated deployment scenarios with full configs
+11. [Pipelines](11_pipelines.md) — scripts that change instances on their way to the backend, or create new ones (alpha)
+12. [Use Cases](use_cases/index.md) — seven annotated deployment scenarios with full configs
 
 ---
 

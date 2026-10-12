@@ -7,8 +7,9 @@ The sequence diagrams for query, retrieve and SEND-RS as a client sees them are 
 1. Parse the CLI, load `config.toml`, bring up logging (stdout or rotated file), then run `validate`. An invalid config stops the process with a message naming the table and field. An admin-UI problem only refuses the admin listener.
 2. Build the Tokio runtime and the `Backend`. The DIMSE backend loads its learned SOP classes, opens its retrieve cache and binds the shared C-MOVE listener. A DICOMweb backend with `encoding = "binary"` behind a frontend offering JSON opens a retrieve cache too.
 3. The archive backend opens SQLite and schedules **reconcile** in the background, so listeners accept requests immediately while the index and files are synced.
-4. Start the configured listeners: DIMSE SCP, DICOMweb (+ FHIR), admin UI, archive browser, observe endpoint.
-5. Start the config watcher (mtime poll, 2 s).
+4. The DIMSE SCP compiles every `[[frontend.scp.pipelines]]` script. One that does not compile, or defines none of the hooks, stops the SCP from starting. Parameters that do not match the script's `parameters()` only log a warning. A pipeline with `on_settled` starts its timer task.
+5. Start the configured listeners: DIMSE SCP, DICOMweb (+ FHIR), admin UI, archive browser, observe endpoint.
+6. Start the config watcher (mtime poll, 2 s).
 
 ## 6.2 Admission
 
@@ -84,6 +85,8 @@ The gateway sends C-MOVE-RQ with `move_aet` as destination. The PACS opens assoc
 1. C-STORE: each instance calls `backend.store`. The DIMSE backend keeps as few outbound associations open as possible.
 2. STOW-RS (multipart or DICOM JSON): the parts are parsed while the upload is still arriving and fed into `store_stream`, so the first instance is on its way to the backend while the client still sends the next one. The response carries per-instance success/failure.
 3. On the archive: the Part-10 file is written, the index row inserted, a `changes` row appended, and a `SubscriptionEvent` broadcast (see 6.8).
+
+A C-STORE to a pipeline's AE title takes the same path, with script hooks around it (see 6.11).
 
 ## 6.6 C-MOVE (frontend) and SEND-RS
 
@@ -171,3 +174,44 @@ On Windows, a service started by the SCM does not come back this way (see [§11]
 - **`attach`** connects to the observe socket, receives `Snapshot`s, rebuilds a `GatewayState` from them and renders it with the same TUI code.
 - **Tray** polls every instance's observe socket for counters and state.
 - **Admin UI** pushes snapshots over server-sent events about once a second and reconnects on its own after a restart.
+
+## 6.11 Scripted pipeline
+
+An association whose called AE title belongs to a `[[frontend.scp.pipelines]]` entry runs every C-STORE through that pipeline's script (ADR-23). All other services on the association (C-ECHO, C-FIND, C-GET, C-MOVE) behave as usual.
+
+```mermaid
+sequenceDiagram
+    participant SND as Sender
+    participant SCP as SCP handler
+    participant PL as Pipeline (Rhai)
+    participant EM as Emitter task
+    participant BE as Backend
+
+    SND->>SCP: A-ASSOCIATE-RQ (called AE = pipeline)
+    loop each C-STORE
+        SND->>SCP: C-STORE-RQ
+        opt script defines on_receive
+            SCP->>PL: on_receive(ctx, ds)
+            PL-->>SCP: unchanged / changed dataset / error
+        end
+        SCP->>BE: store (changed bytes, or original bytes)
+        SCP->>SND: C-STORE-RSP (failure if on_receive or store failed)
+        opt store succeeded and script defines on_stored
+            SCP->>PL: on_stored(ctx, ds)
+            PL->>EM: emitted instances
+        end
+    end
+    SND->>SCP: A-RELEASE-RQ / A-ABORT
+    SCP->>PL: on_association_closed(ctx) (background)
+    PL->>EM: emitted instances
+    Note over PL: collect key quiet for its period
+    PL->>PL: on_settled(ctx, key, items)
+    PL->>EM: emitted instances
+    EM->>BE: store_batch (association's token, none for on_settled)
+```
+
+- **Inline vs. after the response.** Only `on_receive` stands between the sender and its C-STORE-RSP. `on_stored` runs after the response is out but on the association's task, so it delays the next request on that association, not this one; the hooks of one association therefore run in order. Both are timed as the C-STORE's *script* phase in the Performance tab.
+- **Back-pressure.** The emit queue holds at most 64 MiB per pipeline. A hook that emits into a full queue waits until the emitter task has stored earlier batches, so a slow backend slows the sender (through `on_stored`) rather than filling memory.
+- **Unchanged instances are forwarded byte for byte.** `on_receive` decodes the dataset only if the script looks past its UIDs, and re-encodes only if it changed something. A changed instance must keep its SOP Class and SOP Instance UID; new instances are emitted from the later hooks instead.
+- **Failures.** An `on_receive` error fails that C-STORE. An error in any other hook, a dataset that cannot be encoded, or an emitted instance the backend refuses is logged and never changes what the sender saw.
+- **Offline.** `dicom-gateway pipeline-test --ae <AE> --out <dir> <files…>` runs the same hooks over files as one association, then calls `on_settled` for every collected key at once, and writes forwarded and generated instances to an output folder.

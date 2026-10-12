@@ -29,6 +29,15 @@ max_associations = 200
 # DIMSE services to switch off, e.g. to act like a PACS without C-GET:
 # "c_echo", "c_find", "c_get", "c_move", "c_store". All are on by default.
 #disabled_services = ["c_get"]
+# Pipelines (alpha): extra AE titles whose instances run through a Rhai
+# script on their way to the backend. Other AE titles are not affected.
+# See doc/manual/11_pipelines.md and pipelines/examples/.
+#[[frontend.scp.pipelines]]
+#ae_title = "ADD-SUFFIX"
+#script   = "pipelines/examples/append_series_description.rhai"
+#files    = "pipelines/files"        # the only folder load() may read
+#[frontend.scp.pipelines.params]
+#suffix   = " [via gateway]"
 
 [frontend.dicomweb]
 bind_addr = "0.0.0.0:5136"

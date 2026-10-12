@@ -6,7 +6,7 @@ The crate builds a library (`src/lib.rs`) and two binaries:
 
 | Binary | Source | Role |
 |---|---|---|
-| `dicom-gateway` | `src/main.rs` | The gateway itself. Subcommands: `run` (interactive with TUI), `service` (install / start / stop / … a per-config OS service), `attach` (TUI or `--json` against a running instance), `admin passwd` (hash an admin UI password), plus the Windows SCM entry points |
+| `dicom-gateway` | `src/main.rs` | The gateway itself. Subcommands: `run` (interactive with TUI), `service` (install / start / stop / … a per-config OS service), `attach` (TUI or `--json` against a running instance), `admin passwd` (hash an admin UI password), `pipeline-test` (run a pipeline's script over files offline), plus the Windows SCM entry points |
 | `dicom-gateway-tray` | `src/bin/service_gui/` | Tray application. It discovers every `.toml` in a deployment folder, shows per-instance state via the observe endpoint, checks for port clashes, and starts, stops, installs or elevates by shelling out to `dicom-gateway service …`. **Edit** opens a config in the desktop's text editor; **Certificate** writes self-signed pairs for the frontend or admin listener (`src/pki.rs`) and saves the paths through `config_edit` |
 
 The tray links the library (`config`, `config_edit`, `snapshot`, `observe_client`, `service_ctl`, `pki`), not the service internals.
@@ -24,6 +24,7 @@ graph TD
         LIM[Admission control<br/>src/limits.rs]
         AUTH[Auth<br/>src/auth.rs, dimse/auth.rs]
         PUSH[Push pipeline<br/>src/push.rs]
+        PIPE[Scripted pipelines<br/>src/pipeline]
         TRAIT[[BackendTrait / Backend<br/>src/backend.rs]]
         subgraph Backends
             BE_DW[DICOMweb backend<br/>backend/dicomweb.rs + dicomweb/client]
@@ -47,6 +48,8 @@ graph TD
     FE_D & FE_W & FE_F --> AUTH
     FE_D & FE_W --> TRAIT
     FE_D -->|C-MOVE| PUSH
+    FE_D -->|C-STORE hooks| PIPE
+    PIPE -->|store_batch| TRAIT
     FE_W -->|SEND-RS| PUSH
     ABR -->|send| PUSH
     ABR -->|QIDO subset| BE_AR
@@ -68,6 +71,7 @@ graph TD
 | **Admission control** | `PeerLimiter` caps concurrent associations / requests per source IP; `FairPool` shares backend connection pools between operations; excess load is shed with A-ASSOCIATE-RJ or `503 Retry-After` |
 | **Auth** | JWT validation against `[auth]` for the archive (hash, and signature and expiry for tokens that carry `exp`); identity binding of calling AE title and client-certificate CN to the token's subject; capture and relay of client tokens (Bearer, PS3.7 User Identity) for gateway backends; `auth_token` fallback |
 | **Push pipeline** | find → retrieve → deliver (STOW-RS or C-STORE) for C-MOVE, SEND-RS and archive-browser sends, with progress counters |
+| **Scripted pipelines** | Rhai scripts chosen by called AE title; hooks around each C-STORE on the SCP, which may change the instance or emit new ones that are stored through the same backend (ADR-23) |
 | **BackendTrait / Backend** | The single contract to the backends (see Level 2) |
 | **DICOMweb backend** | Async QIDO/WADO/STOW clients, streaming multipart parser, parallel instance-level WADO above a threshold, retry on 503/429, per-phase timing; binary or JSON encoding; `/metadata` pass-through (JSON) or retrieve cache (binary behind a JSON frontend) |
 | **DIMSE backend** | Outbound associations on blocking threads; C-FIND, C-GET (parallel across associations) or C-MOVE with a shared move listener, C-STORE; capped presentation-context builder, learned SOP classes, retrieve cache for `/metadata` |
@@ -118,6 +122,28 @@ Callers apply their own terminal-status rules: SEND-RS treats an empty retrieve 
 | `cfind.rs`, `cget.rs`, `cmove.rs`, `cstore.rs`, `echo.rs` | One file per DIMSE service; C-MOVE resolves the destination (`[[move_destinations]]` or `RET<port>`) and calls `execute_push` |
 | `mapping.rs` | Identifier ↔ `FindQuery` mapping |
 
+`run.rs` builds the `PipelineRegistry` at startup and `handler.rs` looks up the pipeline for each association's called AE title (see below).
+
+### Scripted pipelines (`src/pipeline/`)
+
+A pipeline is a hook beside the backend, not a backend arm (ADR-23). Associations to any other AE title never see one.
+
+| Module | Role |
+|---|---|
+| `mod.rs` | `PipelineRegistry` (pipelines by called AE title, compiled at SCP start), `Pipeline` (calls the hooks), the emitter, `ClosedGuard`, and the offline runner behind `pipeline-test`. `check_all` and `inspect` let the config editor compile scripts and check parameters before a save |
+| `script.rs` | The Rhai engine with its limits, the `ctx` object the hooks receive, and `Shared`: the state one pipeline keeps between hook calls (per-association lists, `collect` buckets, `mark` sets). Helpers `derived_uid`, `load`, `now_date` / `now_time`, `log_info` / `log_warn` |
+| `dataset.rs` | `Dataset`, the DICOM dataset as scripts see it: decoded only when the script looks past the SOP Class / Instance UID, copy-on-write, re-encoded only when changed |
+| `params.rs` | The parameters a script declares in `fn parameters()` (string, int, float, bool, file, list, map): checked against `[frontend.scp.pipelines.params]` with defaults filled in, and rendered as form fields in the config editor |
+
+| Hook | Called | May |
+|---|---|---|
+| `on_receive(ctx, ds)` | Before the C-STORE reaches the backend, inline | Return a changed dataset (same SOP Class / Instance UID); an error fails the C-STORE. No `emit` |
+| `on_stored(ctx, ds)` | After a successful C-STORE-RSP is sent | `emit` new instances, `assoc_push`, `collect`, `mark` |
+| `on_association_closed(ctx)` | When the association ends (released or aborted), via `ClosedGuard` | `emit`, read `assoc_items` |
+| `on_settled(ctx, key, items)` | From a pipeline task, once a `collect` key has been quiet for its period | `emit` |
+
+Emitted datasets are encoded and queued per pipeline, within a 64 MiB budget (`ReadAheadBudget::reserve`): when it is full, the emitting hook waits. One task stores each batch with `store_batch`, using the token of the association that triggered it (none for `on_settled`). They appear in the transfer list as `<AE> (generated)` and raise subscription events like any other new instance.
+
 ### DIMSE SCU (`src/dimse/scu/`)
 
 | Module | Role |
@@ -164,8 +190,8 @@ graph LR
 ```
 
 - **Observe endpoint** (`src/observe/`, client in `src/observe_client/`): unix socket or named pipe, restricted to the owning user (optionally a group), read-only unless `[observe] allow_control`.
-- **Admin UI** (`src/admin/`): in-process axum listener with static assets in `admin/assets/`. Tabs are Overview, Transfers, Associations (DIMSE + HTTP requests), Performance, SOP Classes, Log, TLS and Subscriptions. It also offers a config editor (`config_routes.rs`, `config_page.rs`, `form.rs`), connection tests (`src/probe/`, with trust-on-first-use of a backend CA after a failed handshake), a file browser limited to known directories, and session login with lockout (`auth.rs`, `passwd.rs`).
-- **PerfRecorder** (`src/perf.rs`): an `OpMeter` follows each request from first byte in to last byte out (receive / backend wait / deliver phases, backend request rows, outbound associations) and feeds recent records and per-kind aggregates to the Performance tab.
+- **Admin UI** (`src/admin/`): in-process axum listener with static assets in `admin/assets/`. Tabs are Overview, Transfers, Associations (DIMSE + HTTP requests), Performance, SOP Classes, Log, TLS and Subscriptions. It also offers a config editor (`config_routes.rs`, `config_page.rs`, `form.rs`) with one card per pipeline whose parameter fields come from the script's `parameters()`, connection tests (`src/probe/`, with trust-on-first-use of a backend CA after a failed handshake), a file browser limited to known directories, and session login with lockout (`auth.rs`, `passwd.rs`).
+- **PerfRecorder** (`src/perf.rs`): an `OpMeter` follows each request from first byte in to last byte out (receive / backend wait / deliver phases, script time for pipeline hooks, backend request rows, outbound associations) and feeds recent records and per-kind aggregates to the Performance tab.
 
 ### Configuration (`src/config.rs`, `src/config_edit/`)
 

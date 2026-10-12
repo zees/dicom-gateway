@@ -23,6 +23,7 @@ use crate::{
     limits::PeerLimiter,
     config::Config,
     frontend_tls::{self, FrontendListener, ServerTls},
+    pipeline::PipelineRegistry,
     tui::GatewayState,
 };
 use super::handler::{handle_connection, reject_connection, Admission};
@@ -79,6 +80,13 @@ pub async fn run(
             None
         }
     };
+    // Compiled before the first association, so a script that does not
+    // compile stops the SCP rather than surfacing at the first instance.
+    let pipelines = Arc::new(PipelineRegistry::build(
+        &config.frontend.scp,
+        Arc::clone(&backend),
+        Arc::clone(&gateway),
+    )?);
     let config = Arc::new(config);
     let semaphore = Arc::new(Semaphore::new(config.frontend.scp.max_associations));
     // Second, per-source-IP cap: the global semaphore bounds the process but
@@ -153,12 +161,13 @@ pub async fn run(
 
                         let config = Arc::clone(&config);
                         let backend = Arc::clone(&backend);
+                        let pipelines = Arc::clone(&pipelines);
                         let tls = tls_config.clone();
                         let guard = gateway.register_scp_assoc(peer_addr.to_string());
                         let admission = Admission::new(permit, peer_slot);
 
                         tokio::spawn(async move {
-                            if let Err(e) = handle_connection(std_stream, &config, &backend, tls, guard, admission).await {
+                            if let Err(e) = handle_connection(std_stream, &config, &backend, tls, &pipelines, guard, admission).await {
                                 error!(peer = %peer_addr, error = %e, "Connection handler error");
                             }
                         });

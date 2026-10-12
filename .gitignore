@@ -30,3 +30,8 @@ tmp/
 
 # Observe endpoint socket, created next to a running instance's config
 .dicom-gateway-*.sock
+
+# Pipeline scripts and files for internal use cases; only the examples are
+# published (plan 33).
+pipelines/internal/
+src/doc/plan-34-series-kos.md

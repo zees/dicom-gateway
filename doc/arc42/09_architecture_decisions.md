@@ -313,3 +313,22 @@ The detailed reasoning for most decisions lives in the plan documents (`src/doc/
 - A rebuilt database keeps the corrections but not the journal, so history and undo start empty. The file trace would allow rebuilding it; that is not implemented.
 - A non-ASCII value in a file without Specific Character Set adds `ISO_IR 192`; undo keeps it. Files in Big Endian or Deflated transfer syntaxes cannot be rewritten and fail alone.
 
+## ADR-23: Pipelines are scripts, run by a hook beside the backend and chosen by called AE title
+
+**Context:** Sites need instances changed on their way to a target (attributes a target requires, local conventions), and sometimes instances created from what arrives. What exactly is site-specific, and some of it reflects internal processes that do not belong in a published code base. It must not happen to normal traffic, and it must work in front of any backend. Plan 33.
+
+**Decision:**
+- **Selected by called AE title.** `[[frontend.scp.pipelines]]` adds AE titles to the SCP. An association to one of them runs through that pipeline; every other association is unchanged. The SCP already accepted any called AE title, so negotiation does not change.
+- **A hook, not a backend.** The frontends take the `Backend` enum, which C-GET, C-MOVE and SEND-RS share. Instead of a wrapping backend arm, the SCP calls the pipeline before a C-STORE reaches the backend (`on_receive`, which may replace the dataset), after the C-STORE-RSP is out (`on_stored`) and when the association ends. The pipeline holds its own handle on the backend and stores what a script emits there with `store_batch`, so it works with every backend and can send from a timer (`on_settled`) after the association is gone.
+- **Rhai scripts.** The behaviour lives in a script per pipeline, next to the configuration and outside the repository; the repository ships the engine and neutral examples. Rhai is pure Rust (no C toolchain on any build target), sandboxed by default, and has built-in limits on operations, call depth and sizes. Lua (mlua) would bring a C build and needs care to sandbox; an external process (e.g. Python) would need an interpreter on every machine and a process protocol; JavaScript or WASM engines are much heavier for an alpha.
+- **Sandboxed.** No module loading, no `eval`, no file access except `load()` from one configured folder, 50 million operations per hook call.
+- **Generic state primitives instead of use-case code:** per-association lists, `collect` (keyed, decided after a quiet period) and `mark` (remembered values with a lifetime). `derived_uid` gives deterministic UIDs, so a re-sent trigger regenerates the same instances.
+- **An offline runner.** `dicom-gateway pipeline-test` runs a configured script over files, without network or backend, so a script can be checked before senders are switched over.
+
+**Consequences:**
+- The open-source gateway carries no site-specific behaviour; a site's scripts can stay private.
+- `on_receive` runs inline: its time adds to every C-STORE on that AE title, and its errors fail the C-STORE. All other hooks never change what the sender sees.
+- A received instance is decoded only when a script looks past its UIDs, and forwarded byte for byte when the script does not change it.
+- State kept by `collect` and `mark` is in memory; a restart loses it.
+- The API is alpha and may change. DIMSE frontend only; STOW-RS would need the same hooks in `store_stream`.
+

@@ -155,12 +155,27 @@ function certOffer(kind, cert, probeButton) {
 const picker = document.getElementById('picker');
 const pickerList = document.getElementById('picker-list');
 const pickerPath = document.getElementById('picker-path');
+const pickerChoose = document.getElementById('picker-choose');
 let pickerTarget = null;
+/** 'file' picks a file; 'dir' (a Browse with data-pick="dir") picks a folder. */
+let pickerMode = 'file';
+/** The folder the picker shows, for "Use this folder". */
+let pickerDir = '';
 
 function closePicker() {
   picker.hidden = true;
   pickerTarget = null;
 }
+
+/** Put a chosen path into the field the picker was opened for. */
+function choose(path) {
+  if (!pickerTarget) return;
+  pickerTarget.value = relativeTo(pickerTarget.dataset.base, path);
+  pickerTarget.dispatchEvent(new Event('change', { bubbles: true }));
+  closePicker();
+}
+
+pickerChoose.addEventListener('click', () => choose(pickerDir));
 
 async function browse(dir) {
   let listing;
@@ -182,14 +197,39 @@ async function browse(dir) {
   }
 
   pickerPath.textContent = listing.dir || 'This instance’s folders';
+  pickerDir = listing.dir || '';
+  // The list of roots is not a folder one could choose.
+  pickerChoose.hidden = pickerMode !== 'dir' || !pickerDir;
   pickerList.replaceChildren();
 
   if (listing.parent) {
     pickerList.appendChild(entryRow({ name: '..', path: listing.parent, is_dir: true }));
   }
   for (const entry of listing.entries) {
+    if (pickerMode === 'dir' && !entry.is_dir) continue;
     pickerList.appendChild(entryRow(entry));
   }
+}
+
+/**
+ * `path` relative to `base` when it lies inside it: a pipeline's file
+ * parameter names a file inside its files folder, not an absolute path.
+ */
+function relativeTo(base, path) {
+  if (!base) return path;
+  const norm = (p) => p.replace(/\\/g, '/').replace(/\/+$/, '');
+  const b = norm(base);
+  const p = norm(path);
+  return p.toLowerCase().startsWith(`${b.toLowerCase()}/`) ? p.slice(b.length + 1) : path;
+}
+
+// A pipeline's script or files folder decides its parameter fields, so a
+// change re-renders the form from the values on screen.
+for (const field of document.querySelectorAll('[data-reload]')) {
+  field.addEventListener('change', () => {
+    const button = document.getElementById(field.dataset.reload);
+    if (button && !button.disabled) button.click();
+  });
 }
 
 function entryRow(entry) {
@@ -201,9 +241,8 @@ function entryRow(entry) {
   button.addEventListener('click', () => {
     if (entry.is_dir) {
       browse(entry.path);
-    } else if (pickerTarget) {
-      pickerTarget.value = entry.path;
-      closePicker();
+    } else {
+      choose(entry.path);
     }
   });
   li.appendChild(button);
@@ -213,10 +252,18 @@ function entryRow(entry) {
 for (const button of document.querySelectorAll('.browse')) {
   button.addEventListener('click', () => {
     pickerTarget = document.getElementById(button.dataset.for);
+    pickerMode = button.dataset.pick === 'dir' ? 'dir' : 'file';
     picker.hidden = false;
-    // Start where the field already points, so an existing path opens in place.
+    // Start where the field already points, so an existing path opens in
+    // place: the folder itself, or the folder of a file. A relative value
+    // starts at the field's base (a pipeline's file parameter: its files
+    // folder), or at the instance's folders.
     const current = pickerTarget.value.trim();
-    browse(current ? current.replace(/\/[^/]*$/, '') : '');
+    const base = pickerTarget.dataset.base || '';
+    const absolute = /^([a-zA-Z]:)?[\\/]/.test(current);
+    let start = base;
+    if (absolute) start = pickerMode === 'dir' ? current : current.replace(/[\\/][^\\/]*$/, '');
+    browse(start);
   });
 }
 

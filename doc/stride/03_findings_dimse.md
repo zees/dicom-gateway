@@ -80,6 +80,10 @@ Three limits remain:
 - **It is a concurrency cap, not a rate limit.** A peer that opens and closes associations rapidly stays under the cap while still consuming disproportionate service. `idle_timeout_secs` bounds how long a *silent* peer can hold a slot but does not throttle churn.
 - **Backend fan-out is not charged to the caller.** One C-GET can become several upstream associations (parallel retrieve, on by default). The backend pool is fair per operation, not per client, so the upstream PACS sees load proportional to what callers ask for, not to how many callers there are.
 
+### Pipeline scripts run inside the gateway
+
+`[[frontend.scp.pipelines]]` (plan 33) runs a Rhai script for every instance sent to a pipeline AE title. The script can change what is forwarded and create new instances for the backend (`T17`); any caller allowed to associate with the SCP can trigger it, and the called AE title is the only selector (`S2`). The script is code executed in the gateway process, so whoever can change the script file or the configuration can change data on its way to the target: they need the same protection as the binary (`E4`). The engine limits the damage a faulty script can do: no module loading or `eval`, no file access except DICOM files from one configured folder, no network, and a bound on operations per call against endless loops (`D3`). A failing `on_receive` fails the C-STORE rather than forwarding an instance that was meant to be changed. Pipelines are off unless configured, and each is logged at startup.
+
 ---
 
 [← System Overview](02_system_overview.md) | Next: [Findings — DICOMWeb →](04_findings_dicomweb.md)
