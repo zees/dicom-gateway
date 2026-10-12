@@ -518,6 +518,9 @@ pub struct Config {
     /// What the admin UI's Performance tab records.
     #[serde(default)]
     pub performance: PerformanceConfig,
+    /// Decoding pixel data into viewable images (plan 36).
+    #[serde(default)]
+    pub render: RenderConfig,
     pub auth: Option<AuthConfig>,
     /// The gateway's own certificate authority, which issues client
     /// certificates on the admin UI's Clients page.
@@ -1486,9 +1489,34 @@ impl Default for PerformanceConfig {
     }
 }
 
+/// Rendering pixel data to JPEG/PNG for viewing: the archive browser's
+/// `/rendered` today, the DICOMweb frontend's later.
+///
+/// Its own section rather than part of a listener's: the switch and the limit
+/// belong to the renderer, wherever it is served.
+#[derive(Debug, Clone, Deserialize)]
+pub struct RenderConfig {
+    /// Off: nothing is decoded, and the rendered resources answer 404.
+    /// Decoding is the most CPU- and memory-hungry request the gateway
+    /// answers, which an exposed instance may not want to offer.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Largest decoded frame rendered, in bytes; a bigger one is refused
+    /// before anything is read or decoded.
+    #[serde(default = "default_render_max_decoded_bytes")]
+    pub max_decoded_bytes: u64,
+}
+
+impl Default for RenderConfig {
+    fn default() -> Self {
+        Self { enabled: true, max_decoded_bytes: default_render_max_decoded_bytes() }
+    }
+}
+
 // ── Defaults ──────────────────────────────────────────────────────────────────
 
 fn default_perf_exclude() -> Vec<String> { vec!["changes".to_string()] }
+fn default_render_max_decoded_bytes() -> u64 { 256 << 20 }
 fn default_retrieve_cache_max_bytes() -> u64 { 4 << 30 }
 fn default_retrieve_cache_idle_secs() -> u64 { 600 }
 fn default_retrieve_cache_max_age_secs() -> u64 { 3600 }

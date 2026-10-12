@@ -25,6 +25,7 @@ mod backend;
 mod fhir;
 mod perf;
 mod pipeline;
+mod render;
 mod push;
 mod tui;
 mod observe;
@@ -664,6 +665,9 @@ fn log_disabled_services(config: &config::Config) {
         if let Some(disabled) = disabled {
             warn!(interface, disabled = %disabled, "Services disabled by configuration");
         }
+    }
+    if !config.render.enabled {
+        warn!("Image rendering disabled by configuration ([render] enabled = false)");
     }
     if let Some(dc) = config.dimse_client.as_ref().filter(|_| config.backend.mode == BackendMode::Dimse) {
         match dc.effective_retrieve_method() {
