@@ -32,6 +32,7 @@
 
 mod delete;
 mod dump;
+mod image;
 mod send;
 mod sizes;
 
@@ -82,6 +83,8 @@ pub struct BrowserOptions {
     wado: Option<WadoLink>,
     /// The configuration's `name`, when it sets one.
     name: Option<String>,
+    /// `[render]`: whether and how big frames are rendered.
+    render: crate::config::RenderConfig,
 }
 
 /// This instance's WADO-RS endpoint, as a URL would name it.
@@ -134,6 +137,7 @@ pub fn prepare(config: &Config) -> Option<BrowserOptions> {
             allow_delete: archive.allow_delete,
             wado: wado_link(config),
             name: config.display_name(),
+            render: config.render.clone(),
         }),
         Err(e) => {
             error!(error = %e, "Archive browser not started");
@@ -156,6 +160,7 @@ struct BrowserState {
     wado_json: Arc<str>,
     /// `Host` values answered while bound to loopback; `None` answers any.
     allowed_hosts: Option<Arc<[String]>>,
+    renderer: Arc<crate::render::Renderer>,
 }
 
 impl BrowserState {
@@ -194,6 +199,7 @@ pub fn spawn(
         allow_delete: opts.allow_delete,
         wado_json: serde_json::to_string(&opts.wado).unwrap_or_else(|_| "null".into()).into(),
         allowed_hosts,
+        renderer: Arc::new(crate::render::Renderer::new(&opts.render)),
     };
 
     tokio::spawn(async move {
@@ -257,6 +263,8 @@ fn router(state: BrowserState) -> Router {
         .route("/dicomweb/studies/{study}/series", get(search_series))
         .route("/dicomweb/studies/{study}/series/{series}/instances", get(search_instances))
         .route("/api/instances/{sop}/dump", get(dump::get_dump))
+        .route("/api/instances/{sop}/image", get(image::get_image))
+        .route("/api/instances/{sop}/rendered", get(image::get_rendered))
         .route("/api/sizes", post(sizes::post_sizes))
         .route("/api/delete", post(delete::post_delete))
         .route("/api/send", post(send::post_send))
@@ -301,7 +309,8 @@ async fn check_host(State(state): State<BrowserState>, req: Request, next: Next)
     next.run(req).await
 }
 
-/// The admin UI's policy: everything from this origin, nothing cached.
+/// The admin UI's policy: everything from this origin, nothing cached —
+/// unless the handler says otherwise, as rendered images do.
 async fn security_headers(req: Request, next: Next) -> Response {
     let mut res = next.run(req).await;
     let headers = res.headers_mut();
@@ -314,7 +323,7 @@ async fn security_headers(req: Request, next: Next) -> Response {
     );
     headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     headers.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.entry(header::CACHE_CONTROL).or_insert(HeaderValue::from_static("no-store"));
     res
 }
 

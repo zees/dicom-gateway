@@ -355,6 +355,17 @@ impl ServiceSwitches {
     }
 }
 
+/// `[render]`: whether pixel data is rendered for viewing (plan 36).
+pub struct RenderEdit {
+    pub enabled: bool,
+}
+
+impl Default for RenderEdit {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
 /// Which operation kinds the admin UI's Performance tab records.
 ///
 /// Held as the file's exclusion list rather than a flag per kind, so an id this
@@ -492,6 +503,7 @@ pub struct ConfigDraft {
     pub auth: AuthEdit,
     pub admin: AdminEdit,
     pub performance: PerformanceEdit,
+    pub render: RenderEdit,
 }
 
 impl ConfigDraft {
@@ -818,6 +830,9 @@ impl ConfigDraft {
 
         // Performance recording
         self.performance.exclude = cfg.performance.exclude.clone();
+
+        // Rendering
+        self.render.enabled = cfg.render.enabled;
 
         // Auth
         if let Some(auth_cfg) = &cfg.auth {
@@ -1186,6 +1201,23 @@ impl ConfigDraft {
             set_value(t, "exclude", Array::from_iter(self.performance.exclude.iter().map(|e| e.trim())));
         }
 
+        // [render]
+        //
+        // Only `enabled = false` is written: the default is on, so a section
+        // holding only defaults is left out, and `max_decoded_bytes`, which
+        // the editor does not show, is kept as the file has it.
+        if self.render.enabled {
+            if let Some(t) = doc.get_mut("render").and_then(Item::as_table_mut) {
+                t.remove("enabled");
+                if t.is_empty() {
+                    doc.remove("render");
+                }
+            }
+        } else {
+            let render = doc["render"].or_insert(Item::Table(Table::new()));
+            set_value(render.as_table_mut().unwrap(), "enabled", false);
+        }
+
         // [auth] + [[auth.clients]]
         if self.auth.enabled {
             if self.auth.secret_key.trim().is_empty() {
@@ -1516,6 +1548,37 @@ note = "keep me"
 
         let reloaded: Config = toml::from_str(&out).unwrap();
         assert_eq!(reloaded.performance.exclude, ["changes", "from_a_newer_gateway", "c_find"]);
+    }
+
+    #[test]
+    fn switching_rendering_off_is_written_and_back_on_leaves_no_section() {
+        let mut draft = draft_of(SAMPLE);
+        assert!(draft.render.enabled, "a configuration without [render] renders");
+        let out = written(&mut draft, SAMPLE);
+        assert!(!out.contains("[render]"), "unexpected section:\n{out}");
+
+        draft.render.enabled = false;
+        let off = written(&mut draft, SAMPLE);
+        let reloaded: Config = toml::from_str(&off).expect("the gateway accepts the result");
+        assert!(!reloaded.render.enabled);
+        assert!(!draft_of(&off).render.enabled);
+
+        let mut draft = draft_of(&off);
+        draft.render.enabled = true;
+        let on = written(&mut draft, &off);
+        assert!(!on.contains("[render]"), "only defaults left:\n{on}");
+        assert!(toml::from_str::<Config>(&on).unwrap().render.enabled);
+    }
+
+    #[test]
+    fn a_file_only_render_limit_survives_the_switch() {
+        let original = format!("{SAMPLE}\n[render]\nmax_decoded_bytes = 1048576\n");
+        let mut draft = draft_of(&original);
+        draft.render.enabled = true;
+        let out = written(&mut draft, &original);
+        let reloaded: Config = toml::from_str(&out).unwrap();
+        assert_eq!(reloaded.render.max_decoded_bytes, 1 << 20);
+        assert!(reloaded.render.enabled);
     }
 
     #[test]

@@ -12,6 +12,11 @@ path = "src/main.rs"
 name = "dicom-gateway-tray"
 path = "src/bin/service_gui/mod.rs"
 
+[features]
+# JPEG-LS decoding for rendered images, through CharLS (C++): opt-in, so the
+# default build — and the Windows one — needs no C++ toolchain (plan 36).
+jpegls = ["dicom-pixeldata/charls"]
+
 [dependencies]
 # DICOM Upper Layer (association / PDU)
 dicom-ul = { version = "0.10", features = ["sync-tls"] }
@@ -26,6 +31,12 @@ dicom-dictionary-std = { version = "0.10", features = ["sop-class"] }
 
 # DICOMweb JSON serialisation (shared between client and server paths)
 dicom-json = "0.10"
+# Pixel data decoding and display conversion for rendered images (plan 36).
+# Pure-Rust codecs only, so the Windows build takes no C/C++ toolchain risk:
+# JPEG baseline/extended/lossless, RLE, JPEG 2000 (openjp2, a Rust port).
+dicom-pixeldata = { version = "0.10", default-features = false, features = ["image", "jpeg", "rle", "openjp2", "rayon"] }
+# Encodes rendered images; already built for the tray, through eframe.
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 
 # HTTP client for WADO-RS / QIDO-RS / STOW-RS (own clients in src/dicomweb/client/*)
 # "query" was previously unified in transitively via dicom-web (now removed).

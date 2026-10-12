@@ -1,6 +1,6 @@
 # Plan 36 — Rendered images: viewing pixel data in the archive browser
 
-> *Status: written 2026-10-11, revised 2026-10-12 (rendering switchable in the web UI, Decision 10), nothing built. Phase B (WADO-RS `/rendered` on the DICOMweb frontend) is optional and may never be needed.*
+> *Status: written 2026-10-11, revised 2026-10-12 (rendering switchable in the web UI, Decision 10). **A1 and A2 built 2026-10-12**, uncommitted, verified live on a scratch instance with curl (see "Implementation notes"). A3 (the page) and Phase B are open. Phase B (WADO-RS `/rendered` on the DICOMweb frontend) is optional and may never be needed.*
 
 ## Motivation
 
@@ -168,6 +168,18 @@ A1 and A2 are one change; A3 follows after discussion; B is separate.
 - **Bulk attributes stripped from `meta.dataset`.** If a LUT that the conversion needs is missed in A1 step 4, the result is silently wrong windowing, not an error. Test a VOI LUT Sequence object explicitly.
 - **Memory.** A JPEG 2000 whole-slide or tomosynthesis frame decodes to hundreds of MB; Decision 6 bounds it, but the limit has to be checked before decoding, from Rows/Columns, not after.
 - **Windows.** Pure-Rust codecs only, but the build is still uncompiled there; `rayon` inside `spawn_blocking` under the render semaphore must not oversubscribe the cores (set the semaphore to `cores / 2` if renders contend).
+
+## Implementation notes (A1 + A2, 2026-10-12)
+
+- **Files.** `src/render/` (`mod.rs` renderer, `convert.rs` samples → 8-bit image, `params.rs` PS3.18 parameters, `rle.rs`, `tests.rs`), `src/archive_browser/image.rs` (routes + route tests), `[render]` in `config.rs`, `RenderEdit` in `config_edit/draft.rs`, the checkbox in `admin/form.rs`, the startup warning in `main.rs`. Cargo: `dicom-pixeldata` (Decision 3's features), `image` with `jpeg`/`png`, and an opt-in `jpegls` feature (`dicom-pixeldata/charls`).
+- **RLE decoded by the gateway.** `dicom-transfer-syntax-registry` 0.10's RLE decoder writes 8-bit single-sample frames one pixel to the right (first pixel 0, last lost) and labels YBR_FULL frames RGB without converting them. `render/rle.rs` decodes RLE to native data instead; the `rle` feature stays so the registry still reports RLE as decodable.
+- **Done beside `dicom-pixeldata`.** Palette Color (it would show grey indices; segmented palettes are refused), 32-bit monochrome (RT Dose; it refuses Bits Allocated 32), native YBR_FULL_422 (expanded to YBR_FULL; single-frame only, since `read_frames` sizes a native 422 frame as 3 bytes a pixel). A frame with no window that is constant is shown black (white for MONOCHROME1) — the library's normalisation showed it white.
+- **Per-frame functional groups** are cut to the rendered frame's item, so rescale and window are that frame's. LUT Data (VOI/Modality LUT items, palette data) read as bulk is put back before decoding.
+- **`ImageInfo` JSON**: windows and rescale are objects (`{center, width, explanation}`, `{slope, intercept, kind}`), and `renderable` is a boolean with the reason beside it in `reason`.
+- **Errors**: 400 bad parameter, 404 instance/frame/pixel data missing or switched off, 413 over `max_decoded_bytes`, 415 no decoder or image kind not rendered (float pixel data, YBR_PARTIAL native, 1-bit multi-frame…), 500 decode failure, 503 archive not open. `/image` errors are JSON `{error}`, like the dump.
+- **Caching**: `ETag` = SHA-256 of SOP + file size + all parameters; `If-None-Match` answers 304 without rendering. The browser's `no-store` middleware now only fills in `Cache-Control` when the handler set none.
+- **Renderer ownership**: the browser listener owns the `Renderer` (switch, limit, semaphore of *cores* permits). Phase B should move it into `GatewayState` so both listeners share one semaphore.
+- **Verified**: unit tests as listed under "A tests" (JPEG 2000 only through the `#[ignore]` sample test: `RENDER_SAMPLES=a.dcm:b.dcm [RENDER_OUT=dir] [RENDER_MIDDLE=1] cargo test -- --ignored samples`). Sample run over one file per SOP class in the local archives (all native): CT, MR, RT Image, RT Dose (32-bit, 291 frames), PET, Segmentation (fractional, 33 frames, 1482×1475) render correctly; objects without pixel data and a float Parametric Map are refused with their reason. 512×512 CT slice ≈ 6–10 ms, the 2.2 MP segmentation frame ≈ 70 ms (release build). Live on a scratch instance: 200/304/400/421, and `[render] enabled = false` → `/rendered` 404 with the explanation, `/image` gives the reason, startup log warns. Not yet tried: JPEG Lossless / JPEG 2000 / JPEG-LS files, DCMTK comparison, the web UI checkbox in a browser, Windows.
 
 ## Resolved (2026-10-11)
 

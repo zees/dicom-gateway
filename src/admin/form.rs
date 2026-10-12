@@ -753,6 +753,8 @@ pub fn sections(d: &ConfigDraft) -> Vec<Section> {
             fields: vec![
                 text("name", "Name", &d.name,
                     "Shown on this instance's web pages next to the configuration file name"),
+                boolean("render.enabled", "Render images", d.render.enabled,
+                    "decode pixel data to JPEG/PNG for viewing (archive browser, WADO-RS /rendered); off saves CPU and memory"),
             ],
             subsection: None,
         },
@@ -780,6 +782,7 @@ pub fn apply(d: &mut ConfigDraft, form: &HashMap<String, String>) {
     }
 
     text_field!("name" => name);
+    d.render.enabled = b("render.enabled");
     index_field!("frontend.mode", FRONTEND_MODES => frontend.mode);
     text_field!("scp.ae_title" => scp.ae_title);
     text_field!("scp.host" => scp.host);
@@ -1143,6 +1146,19 @@ mod tests {
         apply(&mut draft, &form);
 
         assert_eq!(draft.performance.exclude, ["c_echo"], "the change feed ticked back on, C-ECHO off");
+    }
+
+    #[test]
+    fn the_render_checkbox_sits_in_general_and_parses() {
+        let mut draft = ConfigDraft::new();
+        assert!(draft.render.enabled, "rendering is on by default");
+        let general = sections(&draft).into_iter().find(|s| s.key == "general").unwrap();
+        assert!(general.all_fields().any(|f| f.name == "render.enabled"));
+
+        apply(&mut draft, &HashMap::new());
+        assert!(!draft.render.enabled, "unticked");
+        apply(&mut draft, &HashMap::from([("render.enabled".to_string(), "on".to_string())]));
+        assert!(draft.render.enabled);
     }
 
     #[test]
