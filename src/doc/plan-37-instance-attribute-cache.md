@@ -1,6 +1,6 @@
 # Plan 37 — Instance-level queries on any attribute, extracted on demand
 
-> *Status: written 2026-10-12, nothing built. Open points decided the same day: unsupported matching keys are refused at STUDY and SERIES level too; patient and study attributes at IMAGE level are read from the file; the size cap stays a constant; ReferringPhysicianName and Performed Procedure Step Start Date/Time get columns instead of being refused.*
+> *Status: written 2026-10-12, nothing built. Open points decided the same day: unsupported matching keys are refused at STUDY and SERIES level too; patient and study attributes at IMAGE level are read from the file; the size cap stays a constant and only limits what is cached (larger elements are read from the file on every query); ReferringPhysicianName and Performed Procedure Step Start Date/Time get columns instead of being refused.*
 
 ## Motivation
 
@@ -22,7 +22,7 @@ Instance-level queries are rare, so a table holding every attribute of every ins
 | Backends | **Archive only.** DIMSE and DICOMweb relay backends pass the identifier on to the PACS as today |
 | STUDY and SERIES level | **Matching keys the archive cannot match on are refused** there too (no on-demand extraction at these levels). Unsupported *return* keys stay omitted from the response, as PS3.4 allows: the QIDO-RS frontend always requests some (InstanceAvailability, NumberOfStudyRelated…), so refusing them would break every study search |
 | Patient and study attributes at IMAGE level | PatientName, StudyDate etc. at IMAGE level are **extended keys, read from the file**, not mapped onto the existing columns. One rule for every key outside `find_instances` |
-| Size cap | **64 KB per cached element, a constant** in the code, not configuration |
+| Size cap | **64 KB per cached element, a constant** in the code, not configuration. It limits what is **stored**, never what can be queried |
 | ReferringPhysicianName, PerformedProcedureStepStartDate/Time | **Supported as matching keys** through new columns, so the refusal rule does not hit them. PS3.18 lists them as QIDO-RS matching attributes (study and series level); the QIDO-RS frontend already accepts the first two but the archive ignores them today |
 
 Proposed in this plan, to be confirmed:
@@ -31,7 +31,7 @@ Proposed in this plan, to be confirmed:
 |---|---|
 | What is cached | The **whole top-level element**, not the requested path. Caching all of (300C,0060) answers later queries on any key inside it |
 | Absence | Cached too (a row without a value), so an attribute an instance lacks is not looked for again |
-| Oversized elements | Larger than the cap (ROI Contour Sequence on an RTSTRUCT): refused as query keys with an Error Comment, not cached |
+| Oversized elements | Larger than the cap (ROI Contour Sequence on an RTSTRUCT, Beam Sequence on a VMAT RTPLAN): **answered from the file on every query, never cached**. The scope rule keeps that to the files of one series |
 | Bulk | Pixel Data and other bulk elements are refused as extended keys. Bulk values nested in a cached sequence are returned empty |
 | Missing QIDO routes | `/studies/{study}/instances` and `/instances` stay out of this plan. They would only serve the fixed columns; a separate gap |
 
@@ -72,7 +72,7 @@ In `backend/archive.rs::find` and `archive/cfind.rs`:
 1. **Split the identifier.** Fixed keys are the columns `find_instances` filters on or returns today. Mechanics are Query/Retrieve Level and Specific Character Set. Every other top-level element is an extended key: with a value it is a matching key, empty it is a return key. A sequence with an item holding a value is a matching key on the sequence.
 2. **Check the scope rule** if there are any extended keys: SeriesInstanceUID or SOPInstanceUID present, a single value without `*` or `?`. Also check bulk and binary-VR matching keys (step 6). Refuse otherwise (§4).
 3. **Run the existing SQL** with the fixed filters. These are the candidates.
-4. **Fill the cache.** One query loads `instance_attrs` for the candidates and extended tags. For each candidate missing a tag (or with a stale `file_size`), `part10_read::read_metadata` reads the file once. It stops before the pixel data and does not read bulk values. Every missing extended tag of that instance is taken from the result and written in one transaction per batch of instances. Oversized elements are refused (§4).
+4. **Fill the cache.** One query loads `instance_attrs` for the candidates and extended tags. For each candidate missing a tag (or with a stale `file_size`), `part10_read::read_metadata` reads the file once. It stops before the pixel data and does not read bulk values. Every missing extended tag of that instance is taken from the result and written in one transaction per batch of instances. An element over the cap is used for this query only and not written, so the next query reads the file again.
 5. **Match in Rust** on the cached elements. This is not SQL: the nested structure is easier to match in code.
 6. **Build the responses** from the fixed columns as now, plus each extended return or matching key.
 
@@ -87,7 +87,7 @@ Matching rules for extended keys (PS3.4 C.2.2.2):
 What the response carries for an extended key:
 
 - a plain element: its value, or empty if the instance has none;
-- a sequence: each item cut down to the keys of the query's item, recursively. An empty query item returns the items whole (up to the size cap).
+- a sequence: each item cut down to the keys of the query's item, recursively. An empty query item returns the items whole, whatever their size.
 
 Two queries that miss on the same instance at the same moment both read the file. Their writes are identical and `INSERT OR REPLACE` makes that harmless.
 
@@ -123,7 +123,7 @@ A new `GatewayError::BadQuery(String)`:
 - QIDO-RS: `IntoResponse` maps it to 400 with the message as the body.
 - `from_backend` passes it through like `NotFound`.
 
-Messages name the key and the reason, e.g. `(300C,0060) needs SeriesInstanceUID or SOPInstanceUID in the query`, `(3006,0039) is larger than 64 KB and cannot be queried`.
+Messages name the key and the reason, e.g. `(300C,0060) needs SeriesInstanceUID or SOPInstanceUID in the query`, `(7FE0,0010) is bulk data and cannot be queried`.
 
 ### 5. QIDO-RS parameters
 
@@ -146,7 +146,7 @@ The study and series routes parse the raw query string the same way, so an unkno
 4. Extraction and cache fill from `read_metadata`; absence rows; size cap; `file_size` check.
 5. Matching (single, wildcard, range, UID list, sequence) and response trimming, with unit tests on synthetic datasets.
 6. QIDO-RS raw parameter parsing, dotted paths, `includefield`.
-7. Docs: manual (archive backend, query support and the scope rule), DICOM Conformance Statement in `doc/dcs` (archive C-FIND keys, the refusal), arc42 (archive section, an ADR for on-demand extraction), STRIDE (a query now reads files: bounded by the scope rule and the size cap).
+7. Docs: manual (archive backend, query support and the scope rule), DICOM Conformance Statement in `doc/dcs` (archive C-FIND keys, the refusal), arc42 (archive section, an ADR for on-demand extraction), STRIDE (a query now reads files: bounded by the scope rule; the size cap bounds how far the cache can grow).
 
 ## Verification
 
@@ -158,7 +158,7 @@ Synthetic data: one study with a CT series (100 images), one RTSTRUCT, one RTPLA
 4. (300C,0060) as an empty return key: all three doses, the whole sequence each.
 5. An attribute none of the doses have, e.g. Referenced RT Plan Sequence on a dose without one: no match on a value, empty on return; a second query reads no file.
 6. Store one dose again with a different reference: the next query sees the new value. Patient rename of the study: the cache rows of all its instances are gone.
-7. ROI Contour Sequence on the RTSTRUCT as a key: refused, not cached. Pixel Data as a key: refused.
+7. ROI Contour Sequence on the RTSTRUCT as a return key: returned in full, no `instance_attrs` row written; the same query again reads the file again. Pixel Data as a key: refused.
 8. QIDO-RS `…/instances?300C0060.00081155=<uid>&includefield=300C0002` returns the two doses with both attributes. `?NoSuchKeyword=1` returns 400.
 9. STUDY level: a C-FIND with a value on a key the archive has no column for, e.g. InstitutionName = `X*`, is refused with an Error Comment. A C-FIND and a QIDO-RS study search with the usual return keys (including InstanceAvailability and the counts) still succeed.
 10. `GET /studies?ReferringPhysicianName=Smith*` returns only Smith's studies; `GET /studies/{uid}/series?PerformedProcedureStepStartDate=20260101-` only the series started since then. After the backfill on a copy of an older archive database, the same holds for instances stored before the upgrade.
