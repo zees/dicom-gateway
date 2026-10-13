@@ -209,6 +209,7 @@ pub fn instance_return_attrs() -> Vec<(u16, u16, Vec<u8>)> {
     vec![
         (0x0008, 0x0016, encode_empty()), // SOPClassUID
         (0x0020, 0x0013, encode_empty()), // InstanceNumber
+        (0x0028, 0x0008, encode_empty()), // NumberOfFrames
         (0x0028, 0x0010, encode_empty()), // Rows
         (0x0028, 0x0011, encode_empty()), // Columns
         (0x0028, 0x0100, encode_empty()), // BitsAllocated

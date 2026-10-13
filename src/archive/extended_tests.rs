@@ -44,6 +44,7 @@ const CONTOUR_SEQ: Tag = Tag(0x3006, 0x0040);
 const CONTOUR_DATA: Tag = Tag(0x3006, 0x0050);
 const INSTITUTION_NAME: Tag = Tag(0x0008, 0x0080);
 const BITS_ALLOCATED: Tag = Tag(0x0028, 0x0100);
+const NUMBER_OF_FRAMES: Tag = Tag(0x0028, 0x0008);
 
 fn text(tag: Tag, vr: VR, value: &str) -> InMemElement {
     DataElement::new(tag, vr, PrimitiveValue::from(value))
@@ -84,6 +85,7 @@ fn dose(sop: &str, ss: &str, plan: Option<&str>) -> InMemDicomObject {
         obj.put(seq(REF_PLAN_SEQ, vec![item(vec![text(REF_SOP_INSTANCE, VR::UI, plan)])]));
     }
     obj.put(DataElement::new(BITS_ALLOCATED, VR::US, PrimitiveValue::from(32u16)));
+    obj.put(text(NUMBER_OF_FRAMES, VR::IS, "4"));
     obj.put(DataElement::new(Tag(0x7FE0, 0x0010), VR::OW, PrimitiveValue::from(vec![7u8; 2048])));
     obj
 }
@@ -239,13 +241,31 @@ fn patient_attributes_at_image_level_are_read_from_the_file_and_cached() {
 }
 
 #[test]
-fn a_bits_allocated_return_key_comes_from_the_file() {
+fn the_qido_rs_default_return_keys_come_from_columns() {
     let (store, _dir) = seeded();
-    let results = run(&store, &image_query(Some(DOSES), vec![empty(BITS_ALLOCATED, VR::US)]), QueryLevel::Image).unwrap();
+    let keys = vec![empty(BITS_ALLOCATED, VR::US), empty(NUMBER_OF_FRAMES, VR::IS)];
+    let results = run(&store, &image_query(Some(DOSES), keys), QueryLevel::Image).unwrap();
     assert_eq!(results.len(), 3);
     for r in &results {
         assert_eq!(r.element(BITS_ALLOCATED).unwrap().to_int::<u16>().unwrap(), 32);
+        assert_eq!(r.element(NUMBER_OF_FRAMES).unwrap().to_str().unwrap().trim(), "4");
     }
+    assert_eq!(reads(&store), 0, "no file is read for them");
+}
+
+#[test]
+fn many_instances_are_looked_up_in_the_cache_in_batches() {
+    let dir = TempDir::new().unwrap();
+    let store = ArchiveStore::open(dir.path().to_path_buf()).unwrap();
+    let count = CACHE_LOOKUP_BATCH + 20;
+    for i in 0..count {
+        put(&store, &dose(&format!("dose.{i}"), "ss.1", None));
+    }
+    let query = image_query(Some(DOSES), vec![references("ss.1")]);
+    assert_eq!(run(&store, &query, QueryLevel::Image).unwrap().len(), count);
+    assert_eq!(reads(&store), count);
+    assert_eq!(run(&store, &query, QueryLevel::Image).unwrap().len(), count);
+    assert_eq!(reads(&store), count, "every instance found in the cache, across batches");
 }
 
 #[test]
@@ -380,11 +400,13 @@ fn the_backfill_fills_older_rows_once() {
     let store = ArchiveStore::open(dir.path().to_path_buf()).unwrap();
     let mut obj = base("old.1", RT_DOSE, DOSES);
     obj.put(text(TAG_REFERRING_PHYSICIAN_NAME, VR::PN, "Smith^Ann"));
+    obj.put(DataElement::new(BITS_ALLOCATED, VR::US, PrimitiveValue::from(16u16)));
     put(&store, &obj);
     let unread = || {
         let conn = store.db.get().unwrap();
         conn.execute_batch(
-            "UPDATE instances SET referring_physician_name = NULL, pps_start_date = NULL, pps_start_time = NULL",
+            "UPDATE instances SET referring_physician_name = NULL, pps_start_date = NULL, pps_start_time = NULL, \
+             number_of_frames = NULL, bits_allocated = NULL",
         )
         .unwrap();
     };
@@ -393,13 +415,36 @@ fn the_backfill_fills_older_rows_once() {
     };
     unread();
     store.db.get().unwrap().execute_batch("PRAGMA user_version = 1").unwrap();
-    store.backfill_matching_keys().unwrap();
+    store.backfill_columns().unwrap();
     assert_eq!(column("referring_physician_name").as_deref(), Some("Smith^Ann"));
     assert_eq!(column("pps_start_date").as_deref(), Some(""), "absent: '' rather than NULL");
+    assert_eq!(column("bits_allocated").as_deref(), Some("16"));
+    assert_eq!(column("number_of_frames").as_deref(), Some(""));
 
     unread();
-    store.backfill_matching_keys().unwrap();
+    store.backfill_columns().unwrap();
     assert_eq!(column("referring_physician_name"), None, "runs once per database");
+}
+
+#[test]
+fn a_database_with_the_matching_keys_gets_the_image_keys_filled_in() {
+    let dir = TempDir::new().unwrap();
+    let store = ArchiveStore::open(dir.path().to_path_buf()).unwrap();
+    put(&store, &dose("old.1", "ss.1", None));
+    store
+        .db
+        .get()
+        .unwrap()
+        .execute_batch("UPDATE instances SET number_of_frames = NULL, bits_allocated = NULL; PRAGMA user_version = 2")
+        .unwrap();
+    store.backfill_columns().unwrap();
+    let (frames, bits): (String, String) = store
+        .db
+        .get()
+        .unwrap()
+        .query_row("SELECT number_of_frames, bits_allocated FROM instances", [], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap();
+    assert_eq!((frames.as_str(), bits.as_str()), ("4", "32"));
 }
 
 // ── Invalidation ─────────────────────────────────────────────────────────────

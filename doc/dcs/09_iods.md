@@ -158,8 +158,10 @@ value, no wildcards). See 9.4.
 ### 9.4 Local Archive: keys the archive cannot answer
 
 The relay backends pass the identifier on unchanged. The Local Archive
-answers the keys listed above from its index. For every other key it
-behaves as follows, whatever it has answered before:
+answers the keys listed above from its index, and at IMAGE level also
+returns Rows, Columns, Number of Frames, Bits Allocated and the RT Dose,
+Structure Set and Plan labels from it. For every other key it behaves as
+follows, whatever it has answered before:
 
 | Level | Return key (empty) | Matching key (with a value) |
 |-------|--------------------|-----------------------------|

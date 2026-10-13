@@ -52,6 +52,10 @@ use crate::error::GatewayError;
 /// query instead: this bounds what is stored, never what can be queried.
 pub(super) const MAX_CACHED_ELEMENT: usize = 64 << 10;
 
+/// Instances per `instance_attrs` lookup: below SQLite's oldest limit of
+/// 999 parameters.
+const CACHE_LOOKUP_BATCH: usize = 500;
+
 /// The level a query runs at.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum QueryLevel {
@@ -108,7 +112,8 @@ impl QueryLevel {
 const IMAGE_COLUMN_RETURN_KEYS: &[Tag] = &[
     TAG_STUDY_INSTANCE_UID, TAG_SERIES_INSTANCE_UID, TAG_SOP_INSTANCE_UID, TAG_SOP_CLASS_UID,
     TAG_PATIENT_ID, TAG_INSTANCE_NUMBER, TAG_CONTENT_DATE, TAG_CONTENT_TIME,
-    TAG_IMAGE_POSITION_PATIENT, TAG_ROWS, TAG_COLUMNS, TAG_DOSE_TYPE, TAG_DOSE_SUMMATION_TYPE,
+    TAG_IMAGE_POSITION_PATIENT, TAG_ROWS, TAG_COLUMNS, TAG_NUMBER_OF_FRAMES, TAG_BITS_ALLOCATED,
+    TAG_DOSE_TYPE, TAG_DOSE_SUMMATION_TYPE,
     TAG_DOSE_GRID_SCALING, TAG_STRUCTURE_SET_LABEL, TAG_STRUCTURE_SET_NAME,
     TAG_STRUCTURE_SET_DATE, TAG_STRUCTURE_SET_TIME, TAG_RT_PLAN_LABEL, TAG_RT_PLAN_NAME,
     TAG_RT_PLAN_DATE, TAG_RT_PLAN_TIME, TAG_RT_PLAN_GEOMETRY, TAG_PLAN_INTENT, TAG_TREATMENT_SITE,
@@ -570,27 +575,39 @@ impl ArchiveStore {
     /// The cached `tags` of `rows`, where they were read from the file the
     /// instance has now.
     fn cached_attrs(&self, rows: &[InstanceRow], tags: &[Tag]) -> Result<Known> {
-        let wanted: HashSet<u32> = tags.iter().map(|t| tag_key(*t)).collect();
-        let conn = self.db.get()?;
-        let mut stmt = conn.prepare_cached(
-            "SELECT tag, value, file_size FROM instance_attrs WHERE sop_instance_uid = ?1",
-        )?;
+        // Only rows with a known size can be checked against what was cached.
+        let sizes: HashMap<&str, i64> = rows
+            .iter()
+            .filter_map(|r| r.file_size.map(|size| (r.sop_instance_uid.as_str(), size)))
+            .collect();
         let mut known = Known::new();
-        for row in rows {
-            let Some(current) = row.file_size else { continue };
-            let have = known.entry(row.sop_instance_uid.clone()).or_default();
-            let mut cached = stmt.query(rusqlite::params![row.sop_instance_uid])?;
+        if sizes.is_empty() || tags.is_empty() {
+            return Ok(known);
+        }
+        let tag_list = tags.iter().map(|t| tag_key(*t).to_string()).collect::<Vec<_>>().join(",");
+        let sops: Vec<&str> = sizes.keys().copied().collect();
+        let conn = self.db.get()?;
+        // One query per batch of instances, not per instance: a series has
+        // hundreds. The batch stays under SQLite's parameter limit.
+        for batch in sops.chunks(CACHE_LOOKUP_BATCH) {
+            let placeholders = vec!["?"; batch.len()].join(",");
+            let mut stmt = conn.prepare(&format!(
+                "SELECT sop_instance_uid, tag, value, file_size FROM instance_attrs \
+                 WHERE tag IN ({tag_list}) AND sop_instance_uid IN ({placeholders})"
+            ))?;
+            let mut cached = stmt.query(rusqlite::params_from_iter(batch.iter()))?;
             while let Some(c) = cached.next()? {
-                let key: u32 = c.get(0)?;
-                let size: i64 = c.get(2)?;
-                if !wanted.contains(&key) || size != current {
+                let sop: String = c.get(0)?;
+                let key: u32 = c.get(1)?;
+                let size: i64 = c.get(3)?;
+                if sizes.get(sop.as_str()) != Some(&size) {
                     continue;
                 }
                 let tag = Tag((key >> 16) as u16, key as u16);
-                let value: Option<Vec<u8>> = c.get(1)?;
+                let value: Option<Vec<u8>> = c.get(2)?;
                 match value.map(|bytes| decode_element(&bytes, tag)).transpose() {
                     Ok(elem) => {
-                        have.insert(tag, elem);
+                        known.entry(sop).or_default().insert(tag, elem);
                     }
                     // Unreadable: read from the file again and replaced.
                     Err(e) => warn!(tag = %tag, error = %format!("{e:#}"), "Cached attribute unreadable"),

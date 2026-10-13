@@ -20,9 +20,9 @@ use dicom_object::InMemDicomObject;
 use super::modify::TAG_ISSUER_OF_PATIENT_ID;
 use super::rows::InstanceMetadata;
 use crate::dimse::scp::mapping::{
-    TAG_ACCESSION_NUMBER, TAG_COLUMNS, TAG_CONTENT_DATE, TAG_CONTENT_TIME,
+    TAG_ACCESSION_NUMBER, TAG_BITS_ALLOCATED, TAG_COLUMNS, TAG_CONTENT_DATE, TAG_CONTENT_TIME,
     TAG_DOSE_GRID_SCALING, TAG_DOSE_SUMMATION_TYPE, TAG_DOSE_TYPE,
-    TAG_IMAGE_POSITION_PATIENT, TAG_INSTANCE_NUMBER, TAG_MODALITY,
+    TAG_IMAGE_POSITION_PATIENT, TAG_INSTANCE_NUMBER, TAG_MODALITY, TAG_NUMBER_OF_FRAMES,
     TAG_PATIENT_AGE, TAG_PATIENT_BIRTH_DATE, TAG_PATIENT_ID, TAG_PATIENT_NAME, TAG_PATIENT_SEX,
     TAG_PLAN_INTENT, TAG_PPS_START_DATE, TAG_PPS_START_TIME, TAG_REFERRING_PHYSICIAN_NAME, TAG_ROWS,
     TAG_RT_PLAN_DATE, TAG_RT_PLAN_GEOMETRY, TAG_RT_PLAN_LABEL, TAG_RT_PLAN_NAME, TAG_RT_PLAN_TIME,
@@ -65,8 +65,10 @@ pub(crate) const ARCHIVE_INDEXED_TAGS: &[Tag] = &[
     TAG_CONTENT_DATE,
     TAG_CONTENT_TIME,
     TAG_IMAGE_POSITION_PATIENT,
+    TAG_NUMBER_OF_FRAMES,
     TAG_ROWS,
     TAG_COLUMNS,
+    TAG_BITS_ALLOCATED,
     TAG_DOSE_TYPE,
     TAG_DOSE_SUMMATION_TYPE,
     TAG_DOSE_GRID_SCALING,
@@ -119,6 +121,8 @@ pub fn extract_instance_metadata(obj: &InMemDicomObject) -> Result<InstanceMetad
         image_position_patient:  optional_str(obj, TAG_IMAGE_POSITION_PATIENT),
         rows:                    optional_str(obj, TAG_ROWS),
         cols:                    optional_str(obj, TAG_COLUMNS),
+        number_of_frames:        optional_str(obj, TAG_NUMBER_OF_FRAMES),
+        bits_allocated:          optional_str(obj, TAG_BITS_ALLOCATED),
         dose_type:               optional_str(obj, TAG_DOSE_TYPE),
         dose_summation_type:     optional_str(obj, TAG_DOSE_SUMMATION_TYPE),
         dose_grid_scaling:       optional_str(obj, TAG_DOSE_GRID_SCALING),

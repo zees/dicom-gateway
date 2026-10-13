@@ -22,10 +22,10 @@ use std::collections::HashSet;
 use super::metadata::compute_patient_age;
 use super::rows::{InstanceRow, SeriesRow, StudyRow};
 use crate::dimse::scp::mapping::{
-    TAG_ACCESSION_NUMBER, TAG_COLUMNS, TAG_CONTENT_DATE, TAG_CONTENT_TIME,
+    TAG_ACCESSION_NUMBER, TAG_BITS_ALLOCATED, TAG_COLUMNS, TAG_CONTENT_DATE, TAG_CONTENT_TIME,
     TAG_DOSE_GRID_SCALING, TAG_DOSE_SUMMATION_TYPE, TAG_DOSE_TYPE,
     TAG_IMAGE_POSITION_PATIENT, TAG_INSTANCE_NUMBER, TAG_MODALITIES_IN_STUDY, TAG_MODALITY,
-    TAG_NUM_SERIES_INSTANCES,
+    TAG_NUM_SERIES_INSTANCES, TAG_NUMBER_OF_FRAMES,
     TAG_PATIENT_AGE, TAG_PATIENT_BIRTH_DATE, TAG_PATIENT_ID, TAG_PATIENT_NAME, TAG_PATIENT_SEX,
     TAG_PLAN_INTENT, TAG_PPS_START_DATE, TAG_PPS_START_TIME, TAG_QUERY_RETRIEVE_LEVEL,
     TAG_REFERRING_PHYSICIAN_NAME, TAG_ROWS,
@@ -133,6 +133,8 @@ pub fn instance_row_to_cfind_dataset(row: &InstanceRow, req: &HashSet<Tag>) -> R
     if req.contains(&TAG_IMAGE_POSITION_PATIENT) { obj.put(elem_opt(TAG_IMAGE_POSITION_PATIENT, VR::DS, row.image_position_patient.as_deref())); }
     if req.contains(&TAG_ROWS)                   { obj.put(elem_us_opt(TAG_ROWS,    row.rows.as_deref())); }
     if req.contains(&TAG_COLUMNS)                { obj.put(elem_us_opt(TAG_COLUMNS, row.cols.as_deref())); }
+    if req.contains(&TAG_NUMBER_OF_FRAMES)       { obj.put(elem_opt(TAG_NUMBER_OF_FRAMES,       VR::IS, row.number_of_frames.as_deref())); }
+    if req.contains(&TAG_BITS_ALLOCATED)         { obj.put(elem_us_opt(TAG_BITS_ALLOCATED, row.bits_allocated.as_deref())); }
     if req.contains(&TAG_DOSE_TYPE)              { obj.put(elem_opt(TAG_DOSE_TYPE,              VR::CS, row.dose_type.as_deref())); }
     if req.contains(&TAG_DOSE_SUMMATION_TYPE)    { obj.put(elem_opt(TAG_DOSE_SUMMATION_TYPE,    VR::CS, row.dose_summation_type.as_deref())); }
     if req.contains(&TAG_DOSE_GRID_SCALING)      { obj.put(elem_opt(TAG_DOSE_GRID_SCALING,      VR::DS, row.dose_grid_scaling.as_deref())); }

@@ -151,7 +151,8 @@ impl ArchiveStore {
              structure_set_label, structure_set_name, structure_set_date, structure_set_time,
              rt_plan_label, rt_plan_name, rt_plan_date, rt_plan_time,
              rt_plan_geometry, plan_intent, treatment_site,
-             patient_id, file_path, transfer_syntax, file_size
+             patient_id, file_path, transfer_syntax, file_size,
+             number_of_frames, bits_allocated
              FROM instances WHERE {}",
             where_str
         );
@@ -188,6 +189,8 @@ impl ArchiveStore {
                 file_path: row.get(25)?,
                 transfer_syntax: row.get(26)?,
                 file_size: row.get(27)?,
+                number_of_frames: row.get(28)?,
+                bits_allocated: row.get(29)?,
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)

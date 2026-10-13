@@ -59,6 +59,8 @@ pub const TAG_INSTANCE_NUMBER: Tag = Tag(0x0020, 0x0013);
 pub const TAG_IMAGE_POSITION_PATIENT: Tag = Tag(0x0020, 0x0032);
 pub const TAG_ROWS: Tag = Tag(0x0028, 0x0010);
 pub const TAG_COLUMNS: Tag = Tag(0x0028, 0x0011);
+pub const TAG_NUMBER_OF_FRAMES: Tag = Tag(0x0028, 0x0008);
+pub const TAG_BITS_ALLOCATED: Tag = Tag(0x0028, 0x0100);
 
 // RT Dose
 pub const TAG_DOSE_TYPE: Tag = Tag(0x3004, 0x0004);

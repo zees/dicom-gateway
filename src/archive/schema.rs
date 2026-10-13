@@ -62,7 +62,9 @@ CREATE TABLE IF NOT EXISTS instances (
     file_size               INTEGER,
     referring_physician_name TEXT,
     pps_start_date          TEXT,
-    pps_start_time          TEXT
+    pps_start_time          TEXT,
+    number_of_frames        TEXT,
+    bits_allocated          TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_study_uid   ON instances(study_instance_uid);
 CREATE INDEX IF NOT EXISTS idx_series_uid  ON instances(series_instance_uid);
@@ -176,4 +178,7 @@ pub(super) const MIGRATE_ADD_COLUMNS: &[&str] = &[
     "ALTER TABLE instances ADD COLUMN referring_physician_name TEXT",
     "ALTER TABLE instances ADD COLUMN pps_start_date TEXT",
     "ALTER TABLE instances ADD COLUMN pps_start_time TEXT",
+    // The same: QIDO-RS default return keys of an instance search.
+    "ALTER TABLE instances ADD COLUMN number_of_frames TEXT",
+    "ALTER TABLE instances ADD COLUMN bits_allocated TEXT",
 ];

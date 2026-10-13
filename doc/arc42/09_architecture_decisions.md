@@ -344,10 +344,10 @@ The detailed reasoning for most decisions lives in the plan documents (`src/doc/
 - **Scope rule.** Such keys are only served when the query names one series or one instance, and that holds whatever is cached, so the same query always gets the same answer. It bounds a query's file reads to one series.
 - **Refuse, don't ignore.** A key the archive cannot answer correctly is refused: an IMAGE-level key outside the columns without the scope, a value on a binary VR, bulk data as a key, and at STUDY and SERIES level a value on a key the SQL cannot match. C-FIND answers `0xC000` with an Error Comment, QIDO-RS `400`. Empty return keys the level does not have are still left out, as PS3.4 allows; QIDO-RS requests some on every study search.
 - **A size cap that limits the cache, not the queries.** Elements over 64 KB (an ROI Contour Sequence, a VMAT Beam Sequence) are answered from the file on every query and not kept.
-- **Columns for the standard QIDO-RS matching keys** Referring Physician's Name and Performed Procedure Step Start Date/Time instead of refusing them, filled in for older rows by a one-off backfill at startup.
+- **Columns for the standard QIDO-RS matching keys** Referring Physician's Name and Performed Procedure Step Start Date/Time instead of refusing them, and for the default instance return keys Number of Frames and Bits Allocated, so that a viewer's plain instance search never takes the file path. Older rows are filled in by a one-off backfill at startup.
 
 **Consequences:**
 - Any attribute can be queried at instance level, and a query either gets a correct answer or a refusal naming the key.
-- The first instance-level QIDO-RS search of a series reads every header in it, since Bits Allocated is a default return attribute without a column; later searches come from the cache. A `bits_allocated` column is the fix if that proves slow.
+- A plain instance-level QIDO-RS search is answered from the index alone. The first build left Bits Allocated to the files, which made every viewer's instance search read every header of the series once and then look each instance up in the cache; the performance tab showed them as unusually slow, and the column followed.
 - Clients that sent values on keys the archive cannot match at STUDY or SERIES level now get a refusal instead of an over-broad answer.
 - Relay backends are unchanged: they pass the identifier on.

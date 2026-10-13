@@ -57,6 +57,10 @@ pub struct InstanceRow {
     pub image_position_patient: Option<String>,
     pub rows: Option<String>,
     pub cols: Option<String>,
+    /// Number of Frames and Bits Allocated: PS3.18 default return keys of a
+    /// QIDO-RS instance search.
+    pub number_of_frames: Option<String>,
+    pub bits_allocated: Option<String>,
     // RT Dose
     pub dose_type: Option<String>,
     pub dose_summation_type: Option<String>,
@@ -120,6 +124,8 @@ pub struct InstanceMetadata {
     pub image_position_patient: Option<String>,
     pub rows: Option<String>,
     pub cols: Option<String>,
+    pub number_of_frames: Option<String>,
+    pub bits_allocated: Option<String>,
     // RT Dose
     pub dose_type: Option<String>,
     pub dose_summation_type: Option<String>,
