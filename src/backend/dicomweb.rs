@@ -96,8 +96,8 @@ const SERIES_UID_TAG: Tag = Tag(0x0020, 0x000E);
 const SOP_INSTANCE_UID_TAG: Tag = Tag(0x0008, 0x0018);
 const SOP_CLASS_UID_TAG: Tag = Tag(0x0008, 0x0016);
 
-pub(super) async fn echo(config: &Arc<DicomWebConfig>, http: &reqwest::Client) -> Result<()> {
-    echo_dicomweb(config, http).await?;
+pub(super) async fn echo(config: &Arc<DicomWebConfig>, http: &reqwest::Client, token: Option<&str>) -> Result<()> {
+    echo_dicomweb(config, http, token).await?;
     Ok(())
 }
 

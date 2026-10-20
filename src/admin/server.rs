@@ -69,6 +69,17 @@ fn is_public(path: &str) -> bool {
     path == "/login" || path == "/health" || path.starts_with("/assets/")
 }
 
+/// The fallback token API (plan 40): called by a rotator script, which has no
+/// browser session, so it needs neither a login nor the CSRF header. Kept apart
+/// from [`is_public`] so the unauthenticated *write* API stays its own idea.
+///
+/// No web page can reach it through the operator's browser: `PUT` and `DELETE`
+/// with a JSON body are not CORS-simple, and this listener answers no
+/// preflight; `GET` reveals no token. Served only with `allow_token_api`.
+fn is_machine_api(path: &str) -> bool {
+    path == "/api/backend/auth-token"
+}
+
 #[derive(Debug, Clone)]
 pub struct AdminOptions {
     pub instance: String,
@@ -97,6 +108,8 @@ pub struct AdminOptions {
     pub config_path: PathBuf,
     /// Permit the editor to write that file.
     pub allow_config_write: bool,
+    /// `[admin] allow_token_api`: serve the fallback token API.
+    pub allow_token_api: bool,
     /// Directories the path picker may list. Everything else is refused.
     pub browse_roots: Vec<PathBuf>,
     /// `[archive] allow_patient_edit`: the Patients page may change patients.
@@ -308,7 +321,7 @@ async fn serve(state: AdminState) -> anyhow::Result<()> {
 }
 
 pub(super) fn build_router(state: AdminState) -> Router {
-    Router::new()
+    let router = Router::new()
         .route("/", get(index))
         .route("/login", get(login_page).post(login_submit))
         .route("/logout", post(logout))
@@ -348,7 +361,14 @@ pub(super) fn build_router(state: AdminState) -> Router {
         .route("/api/sop-classes/forget", post(super::sop_class_routes::api_forget))
         .route("/api/log-files", get(super::log_file_routes::api_log_files))
         .route("/api/log-files/{name}", get(super::log_file_routes::api_log_file_page))
-        .route("/api/log-files/{name}/download", get(super::log_file_routes::api_log_file_download))
+        .route("/api/log-files/{name}/download", get(super::log_file_routes::api_log_file_download));
+    let router = if state.opts.allow_token_api {
+        use super::token_routes::{delete_token, get_token, put_token};
+        router.route("/api/backend/auth-token", get(get_token).put(put_token).delete(delete_token))
+    } else {
+        router
+    };
+    router
         .layer(middleware::from_fn_with_state(state.clone(), require_session))
         .layer(middleware::from_fn(security_headers))
         .layer(TraceLayer::new_for_http())
@@ -401,6 +421,9 @@ async fn require_session(
     next: Next,
 ) -> Response {
     let path = req.uri().path().to_string();
+    if is_machine_api(&path) {
+        return next.run(req).await;
+    }
     let public = is_public(&path);
 
     let token = req

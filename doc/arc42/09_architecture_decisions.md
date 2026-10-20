@@ -28,6 +28,7 @@ The detailed reasoning for most decisions lives in the plan documents (`src/doc/
 | [22](#adr-22-patient-corrections-rewrite-the-files-the-archive-keeps-the-first-copy) | Patient corrections rewrite the files; the archive keeps the first copy | Accepted |
 | [23](#adr-23-pipelines-are-scripts-run-by-a-hook-beside-the-backend-and-chosen-by-called-ae-title) | Pipelines are scripts, run by a hook beside the backend | Accepted |
 | [24](#adr-24-instance-attributes-read-from-the-files-on-demand-unanswerable-queries-refused) | Instance attributes read from the files on demand; unanswerable queries refused | Accepted |
+| [25](#adr-25-runtime-fallback-token-memory-only) | Runtime fallback token, memory-only | Accepted |
 
 ---
 
@@ -351,3 +352,20 @@ The detailed reasoning for most decisions lives in the plan documents (`src/doc/
 - A plain instance-level QIDO-RS search is answered from the index alone. The first build left Bits Allocated to the files, which made every viewer's instance search read every header of the series once and then look each instance up in the cache; the performance tab showed them as unusually slow, and the column followed.
 - Clients that sent values on keys the archive cannot match at STUDY or SERIES level now get a refusal instead of an over-broad answer.
 - Relay backends are unchanged: they pass the identifier on.
+
+## ADR-25: Runtime fallback token, memory-only
+
+**Context:** A relaying backend presents its configured `auth_token` for clients that present none (plan 17). One deployment's token issuer expires tokens on a short schedule. Editing `config.toml` restarts the instance through the config watcher, which drops every association, transfer and admin session and starts the caches and pools cold. Plan 40.
+
+**Decision:**
+- **An admin API replaces the token at runtime:** `GET`/`PUT`/`DELETE /api/backend/auth-token` on the existing admin listener, for a rotator script. It is off unless `[admin] allow_token_api` is set, and it takes no session and no CSRF header, so it is protected by the listener's binding, TLS and client certificate alone (STRIDE §8, item 23).
+- **Memory-only.** The backend holds a `FallbackToken` (`src/backend/token.rs`): the configured value plus an optional runtime one, read per operation. Nothing is written to `config.toml`, which would restart the instance; after a restart the configured value applies again, and `GET` reports `source: "config"`.
+- **Only the fallback changes.** A client-presented token is still relayed in preference; SEND-RS destinations still get only the client's token.
+- **The token is never echoed.** Answers and logs carry a 12-character SHA-256 fingerprint and, for a JWT, its unverified `exp`.
+- **Rotation keeps the pools and caches useful.** Idle DIMSE associations opened under the old token are released at once. The retrieve cache fingerprints every fallback token as one identity, so its entries survive a rotation; client tokens are still kept apart (plan 28, Decision 6).
+
+**Consequences:**
+- A short-lived backend token can be kept current without interrupting traffic.
+- A rotator has to push again after every restart, or on a schedule shorter than the token's lifetime.
+- Replacing the token with one of *another* backend identity still serves cached entries the old one retrieved until they expire or the instance restarts.
+- Any local process that can reach the admin listener can replace the token while the switch is on.

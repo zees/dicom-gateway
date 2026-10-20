@@ -65,8 +65,8 @@ impl PipelineRegistry {
             if pipeline.script.hooks.on_settled {
                 if backend.relays_without_fallback_token() {
                     warn!(ae_title = %pipeline.ae_title,
-                          "Pipeline on_settled stores with no client token and the backend has no auth_token; \
-                           a backend that requires a token will refuse those instances");
+                          "Pipeline on_settled stores with no client token and the backend has no auth_token \
+                           (yet: the admin API may set one); a backend that requires a token will refuse those instances");
                 }
                 tokio::spawn(Arc::clone(&pipeline).run_settled());
             }

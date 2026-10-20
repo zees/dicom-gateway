@@ -24,6 +24,10 @@
 //! An entry is served only to a request with the same token as the one that
 //! filled it (Decision 6): with the relayed token the server decides access
 //! per token, and a shared entry would hand data to a caller it never checked.
+//! The backend's fallback token is the exception: it stands for the gateway's
+//! own identity whatever its current value, so its entries survive a rotation
+//! through the admin API (plan 40). Replacing it with a token of *another*
+//! identity still serves what the old one filled until the entries expire.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -37,7 +41,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
-use super::{InstanceData, InstanceId, InstanceUids, Payload};
+use super::{Credential, InstanceData, InstanceId, InstanceUids, Payload};
 use crate::config::RetrieveCacheConfig;
 use crate::dicomweb::json::{BulkUris, TagPath};
 use crate::dicomweb::part10::part10_header;
@@ -71,12 +75,19 @@ impl CacheLimits {
 /// The cache at a glance, for the Performance tab.
 pub type CacheStats = dicom_gateway::snapshot::RetrieveCacheDto;
 
-/// Whose request filled an entry: SHA-256 of the bearer token, empty without
-/// one.
+/// Whose request filled an entry: SHA-256 of a client's bearer token,
+/// [`FALLBACK`] for the backend's fallback token, empty without one.
 type Fingerprint = String;
 
-fn fingerprint(token: Option<&str>) -> Fingerprint {
-    token.map(|t| hex::encode(Sha256::digest(t.as_bytes()))).unwrap_or_default()
+/// The fingerprint of every fallback token: not hex, so no client token's.
+const FALLBACK: &str = "fallback";
+
+fn fingerprint(cred: &Credential<'_>) -> Fingerprint {
+    match cred {
+        Credential::Client(token) => hex::encode(Sha256::digest(token.as_bytes())),
+        Credential::Fallback(_) => FALLBACK.to_string(),
+        Credential::None => String::new(),
+    }
 }
 
 /// A cached instance file; deleted when the last holder drops it, so an
@@ -359,7 +370,7 @@ impl RetrieveCache {
     pub async fn metadata<F, Fut>(
         self: &Arc<Self>,
         id: &InstanceId,
-        token: Option<&str>,
+        cred: &Credential<'_>,
         uris: &BulkUris,
         retrieve: F,
     ) -> Result<mpsc::Receiver<Result<serde_json::Value>>>
@@ -367,7 +378,7 @@ impl RetrieveCache {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<mpsc::Receiver<Result<InstanceData>>>>,
     {
-        let fp = fingerprint(token);
+        let fp = fingerprint(cred);
         if let Some(hit) = self.complete(&fp, id) {
             return Ok(self.serve_json(hit, uris));
         }
@@ -442,12 +453,12 @@ impl RetrieveCache {
     /// One instance, for bulk data or frames: from the cache, after any
     /// retrieve under way that will bring it, or by an instance-level
     /// `retrieve`.
-    pub async fn instance<F, Fut>(self: &Arc<Self>, id: &InstanceUids, token: Option<&str>, retrieve: F) -> Result<Cached>
+    pub async fn instance<F, Fut>(self: &Arc<Self>, id: &InstanceUids, cred: &Credential<'_>, retrieve: F) -> Result<Cached>
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<mpsc::Receiver<Result<InstanceData>>>>,
     {
-        let fp = fingerprint(token);
+        let fp = fingerprint(cred);
         let hit = |cache: &Self| {
             cache.get(&fp, &id.sop_uid).filter(|c| c.study_uid == id.study_uid && c.series_uid == id.series_uid)
         };
@@ -496,8 +507,8 @@ impl RetrieveCache {
 
     /// A WADO-RS retrieve of a scope `/metadata` retrieved completely under
     /// this token, served from the cached files.
-    pub fn complete_scope_instances(&self, id: &InstanceId, token: Option<&str>) -> Option<mpsc::Receiver<Result<InstanceData>>> {
-        let hit = self.complete(&fingerprint(token), id)?;
+    pub fn complete_scope_instances(&self, id: &InstanceId, cred: &Credential<'_>) -> Option<mpsc::Receiver<Result<InstanceData>>> {
+        let hit = self.complete(&fingerprint(cred), id)?;
         self.hits.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel(hit.len().max(1));
         for cached in hit {
@@ -651,20 +662,20 @@ mod tests {
         let sops: Vec<String> = (0..5).map(|i| format!("1.{i}")).collect();
         let refs: Vec<&str> = sops.iter().map(String::as_str).collect();
 
-        let json = drain(cache.metadata(&series(), Some("t1"), &uris(), || counting(&count, &refs)).await.unwrap()).await;
+        let json = drain(cache.metadata(&series(), &Credential::Client("t1"), &uris(), || counting(&count, &refs)).await.unwrap()).await;
         assert_eq!(json.len(), 5);
         assert!(json[0]["7FE00010"]["BulkDataURI"].as_str().unwrap().contains("/series/S/instances/1.0/bulkdata/"));
 
         for i in 0..50 {
             let sop = &sops[i % 5];
-            let cached = cache.instance(&uids(sop), Some("t1"), || counting(&count, &[])).await.unwrap();
+            let cached = cache.instance(&uids(sop), &Credential::Client("t1"), || counting(&count, &[])).await.unwrap();
             let frames = cached.read_frames(&[1]).unwrap();
             assert_eq!(frames.len(), 8);
         }
         // And the metadata again, from the complete scope.
-        assert_eq!(drain(cache.metadata(&series(), Some("t1"), &uris(), || counting(&count, &refs)).await.unwrap()).await.len(), 5);
+        assert_eq!(drain(cache.metadata(&series(), &Credential::Client("t1"), &uris(), || counting(&count, &refs)).await.unwrap()).await.len(), 5);
         assert_eq!(count.load(Ordering::SeqCst), 1, "one retrieve for everything");
-        assert!(cache.complete_scope_instances(&series(), Some("t1")).is_some());
+        assert!(cache.complete_scope_instances(&series(), &Credential::Client("t1")).is_some());
     }
 
     #[tokio::test]
@@ -672,12 +683,28 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cache = RetrieveCache::open(dir.path().join("rc"), limits()).unwrap();
         let count = Arc::new(AtomicUsize::new(0));
-        drain(cache.metadata(&series(), Some("t1"), &uris(), || counting(&count, &["1.1"])).await.unwrap()).await;
-        drain(cache.metadata(&series(), Some("t2"), &uris(), || counting(&count, &["1.1"])).await.unwrap()).await;
+        drain(cache.metadata(&series(), &Credential::Client("t1"), &uris(), || counting(&count, &["1.1"])).await.unwrap()).await;
+        drain(cache.metadata(&series(), &Credential::Client("t2"), &uris(), || counting(&count, &["1.1"])).await.unwrap()).await;
         assert_eq!(count.load(Ordering::SeqCst), 2);
-        assert!(cache.complete_scope_instances(&series(), None).is_none());
-        cache.instance(&uids("1.1"), None, || counting(&count, &["1.1"])).await.unwrap();
+        assert!(cache.complete_scope_instances(&series(), &Credential::None).is_none());
+        cache.instance(&uids("1.1"), &Credential::None, || counting(&count, &["1.1"])).await.unwrap();
         assert_eq!(count.load(Ordering::SeqCst), 3, "no token is a token of its own");
+    }
+
+    #[tokio::test]
+    async fn a_rotated_fallback_token_keeps_its_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = RetrieveCache::open(dir.path().join("rc"), limits()).unwrap();
+        let count = Arc::new(AtomicUsize::new(0));
+        let (old, new) = (Credential::Fallback("token-a".into()), Credential::Fallback("token-b".into()));
+        drain(cache.metadata(&series(), &old, &uris(), || counting(&count, &["1.1"])).await.unwrap()).await;
+        assert!(cache.complete_scope_instances(&series(), &new).is_some(), "hit after a rotation");
+        cache.instance(&uids("1.1"), &new, || counting(&count, &[])).await.unwrap();
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+
+        assert!(cache.complete_scope_instances(&series(), &Credential::Client("token-b")).is_none(),
+                "a client presenting the fallback's value is still a client");
+        assert!(cache.complete_scope_instances(&series(), &Credential::Client("t1")).is_none());
     }
 
     #[tokio::test]
@@ -689,7 +716,7 @@ mod tests {
             CacheLimits { max_age: Duration::from_millis(50), ..limits() },
         ] {
             let cache = RetrieveCache::open(dir.path().join("rc"), limits).unwrap();
-            cache.instance(&uids("1.1"), None, || counting(&count, &["1.1"])).await.unwrap();
+            cache.instance(&uids("1.1"), &Credential::None, || counting(&count, &["1.1"])).await.unwrap();
             tokio::time::sleep(Duration::from_millis(80)).await;
             cache.sweep();
             assert_eq!(cache.stats().instances, 0);
@@ -705,13 +732,13 @@ mod tests {
         let big = |sop: &str| vec![instance("S", sop, 10_000)];
         let cache = RetrieveCache::open(dir.path().join("rc"), CacheLimits { max_bytes: 25_000, ..limits() }).unwrap();
         for sop in ["1.1", "1.2"] {
-            cache.instance(&uids(sop), None, || retrieve_of(&count, big(sop))).await.unwrap();
+            cache.instance(&uids(sop), &Credential::None, || retrieve_of(&count, big(sop))).await.unwrap();
         }
         // 1.1 is used again, so 1.2 is the least recently used.
-        cache.instance(&uids("1.1"), None, || counting(&count, &[])).await.unwrap();
-        cache.instance(&uids("1.3"), None, || retrieve_of(&count, big("1.3"))).await.unwrap();
-        assert!(cache.get(&fingerprint(None), "1.2").is_none());
-        assert!(cache.get(&fingerprint(None), "1.1").is_some());
+        cache.instance(&uids("1.1"), &Credential::None, || counting(&count, &[])).await.unwrap();
+        cache.instance(&uids("1.3"), &Credential::None, || retrieve_of(&count, big("1.3"))).await.unwrap();
+        assert!(cache.get(&fingerprint(&Credential::None), "1.2").is_none());
+        assert!(cache.get(&fingerprint(&Credential::None), "1.1").is_some());
         assert!(cache.stats().bytes <= 25_000);
         assert_eq!(cache.stats().instances, 2);
     }
@@ -721,11 +748,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let count = Arc::new(AtomicUsize::new(0));
         let cache = RetrieveCache::open(dir.path().join("rc"), limits()).unwrap();
-        let cached = cache.instance(&uids("1.1"), None, || counting(&count, &["1.1"])).await.unwrap();
+        let cached = cache.instance(&uids("1.1"), &Credential::None, || counting(&count, &["1.1"])).await.unwrap();
         let frames = cached.read_frames(&[1]).unwrap();
         let path = cached.file.path.clone();
         drop(cached);
-        remove_entry(&mut cache.index(), &(fingerprint(None), "1.1".into()));
+        remove_entry(&mut cache.index(), &(fingerprint(&Credential::None), "1.1".into()));
         assert!(path.exists(), "a response still reads it");
         assert_eq!(frames.parts[0][0].bytes().unwrap().len(), 8);
         drop(frames);
@@ -742,7 +769,7 @@ mod tests {
                 let (cache, count) = (Arc::clone(&cache), Arc::clone(&count));
                 tokio::spawn(async move {
                     cache
-                        .instance(&uids("1.1"), None, || async {
+                        .instance(&uids("1.1"), &Credential::None, || async {
                             tokio::time::sleep(Duration::from_millis(30)).await;
                             counting(&count, &["1.1"]).await
                         })
@@ -764,10 +791,10 @@ mod tests {
         let count = Arc::new(AtomicUsize::new(0));
         let (tx, rx) = mpsc::channel(4);
         count.fetch_add(1, Ordering::SeqCst);
-        let json = cache.metadata(&series(), None, &uris(), || async { Ok(rx) }).await.unwrap();
+        let json = cache.metadata(&series(), &Credential::None, &uris(), || async { Ok(rx) }).await.unwrap();
         let waiting = {
             let (cache, count) = (Arc::clone(&cache), Arc::clone(&count));
-            tokio::spawn(async move { cache.instance(&uids("1.2"), None, || counting(&count, &["1.2"])).await })
+            tokio::spawn(async move { cache.instance(&uids("1.2"), &Credential::None, || counting(&count, &["1.2"])).await })
         };
         tokio::time::sleep(Duration::from_millis(20)).await;
         tx.send(Ok(instance("S", "1.1", 8))).await.unwrap();

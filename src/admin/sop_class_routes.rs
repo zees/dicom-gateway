@@ -216,7 +216,16 @@ pub(super) mod tests {
         accounts: Vec<Account>,
         allow_patient_edit: bool,
     ) -> SocketAddr {
-        serve_opts(gateway, accounts, allow_patient_edit, None).await
+        serve_opts(gateway, accounts, allow_patient_edit, None, false).await
+    }
+
+    /// [`serve`], choosing `[admin] allow_token_api`.
+    pub(in crate::admin) async fn serve_token_api(
+        gateway: Arc<GatewayState>,
+        accounts: Vec<Account>,
+        allow_token_api: bool,
+    ) -> SocketAddr {
+        serve_opts(gateway, accounts, false, None, allow_token_api).await
     }
 
     /// [`serve`], with the Log tab's file viewer reading `log_dir`.
@@ -225,7 +234,7 @@ pub(super) mod tests {
         accounts: Vec<Account>,
         log_dir: Option<std::path::PathBuf>,
     ) -> SocketAddr {
-        serve_opts(gateway, accounts, false, log_dir).await
+        serve_opts(gateway, accounts, false, log_dir, false).await
     }
 
     async fn serve_opts(
@@ -233,6 +242,7 @@ pub(super) mod tests {
         accounts: Vec<Account>,
         allow_patient_edit: bool,
         log_dir: Option<std::path::PathBuf>,
+        allow_token_api: bool,
     ) -> SocketAddr {
         let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
         let state = AdminState {
@@ -249,6 +259,7 @@ pub(super) mod tests {
                 session_ttl: Duration::from_secs(60),
                 config_path: "config.toml".into(),
                 allow_config_write: false,
+                allow_token_api,
                 browse_roots: Vec::new(),
                 allow_patient_edit,
                 log_file: log_dir.is_some(),

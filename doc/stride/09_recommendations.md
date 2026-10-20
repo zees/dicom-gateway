@@ -34,6 +34,7 @@ Each item points at the section that motivates it. Item numbers are stable — t
 | 16 | Optional mTLS on the frontends | P3 | **Implemented** |
 | 21 | systemd sandboxing directives | P3 | Open — new |
 | 22 | Gateway CA key out of the configuration folder | P3 | Open — new |
+| 23 | Authenticate the backend token API | P3 | Open — new (plan 40) |
 
 ## P1 — Fix Soon
 
@@ -147,6 +148,10 @@ The gateway's writable paths are known: the archive, the retrieve cache, `logs/`
 ### 22. Keep the gateway CA key out of the configuration folder — [§8](08_findings_management.md)
 
 `pki/<instance>/ca.key` lets anyone who reads it mint client certificates the frontend trusts. Offer a `ca_key` path outside the folder that is backed up with the configuration, set an explicit owner-only ACL on Windows, and consider a passphrase or an external signer for installations that onboard rarely. Limits `S2`, `I5`.
+
+### 23. Authenticate the backend token API — [§8](08_findings_management.md#admin-ui-the-backend-token-api)
+
+`/api/backend/auth-token` (plan 40) takes no credential, by request, and is off by default. Where it is switched on, any local process can replace the backend's fallback token. Give it its own credential: a static API key, a client-certificate identity on the admin listener scoped to this endpoint, or a separate loopback-only listener. Until then, keep the admin listener on loopback with TLS, or behind `require_client_cert`. Limits `T2`, `D1`.
 
 ## Summary
 
