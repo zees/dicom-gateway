@@ -19,7 +19,6 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::{anyhow, Result};
 use dicom_object::InMemDicomObject;
-use dicom_transfer_syntax_registry::entries::IMPLICIT_VR_LITTLE_ENDIAN;
 use dicom_ul::association::{CloseSocket, SyncAssociation};
 use dicom_ul::ClientAssociation;
 use tokio::sync::mpsc;
@@ -28,13 +27,14 @@ use tracing::{debug, info, warn};
 use crate::config::{aet_implied_port, DimseClientConfig, DimseService, RetrieveMethod};
 use crate::error::GatewayError;
 use crate::dimse::scu::{
-    cfind::{execute_cfind, find_study_root_pc},
+    cfind::{execute_cfind, execute_cfind_with, find_study_root_pc, FindExchange, Identifier},
     cget::{execute_cget_with, find_study_root_get_pc, CGetOutcome, CGetResult},
     client::{
         establish_association, establish_association_cget, establish_association_cget_tls,
         establish_association_cmove, establish_association_cmove_tls,
         establish_association_cstore, establish_association_cstore_tls,
         establish_association_echo, establish_association_echo_tls, establish_association_tls,
+        STUDY_ROOT_FIND,
     },
     cmove::{execute_cmove_with, find_study_root_move_pc},
     move_listener::MoveTicket,
@@ -51,6 +51,7 @@ use crate::perf::{
     self, AssocMeter, AssocOutcome, BackendPhases, BackendRequest, OutboundAssocs, RequestKind,
 };
 
+use super::dimse_assoc::{on_conn, Conn, IdlePool, Open, PoolKey, Service};
 use super::learned::{LearnedClasses, RecoveryRecord};
 use super::{FindQuery, InstanceData, InstanceId, RetrieveOptions, Stored};
 
@@ -107,7 +108,7 @@ const RETRIEVE_READ_AHEAD: usize = 32;
 /// shares fairly is the retrieve, not each of its associations.
 struct Slot {
     lease: Arc<PoolLease>,
-    _permit: PoolPermit,
+    permit: PoolPermit,
 }
 
 /// Take a slot, giving up after `acquire_timeout_secs`.
@@ -118,15 +119,130 @@ struct Slot {
 /// it for the whole transfer. `max_connections` stays the ceiling on
 /// associations open to the PACS, which is what its own limit is set against.
 async fn acquire_permit(config: &DimseClientConfig, pool: &Arc<FairPool>) -> Result<Slot> {
-    let lease = pool.lease();
+    acquire_on(config, pool.lease()).await
+}
+
+async fn acquire_on(config: &DimseClientConfig, lease: Arc<PoolLease>) -> Result<Slot> {
     match lease.acquire().await {
-        Ok(permit) => Ok(Slot { lease, _permit: permit }),
+        Ok(permit) => Ok(Slot { lease, permit }),
         Err(PoolError::Timeout) => Err(anyhow::Error::new(GatewayError::BackendBusy(format!(
             "no outbound DIMSE association free after {}s (all {} in use)",
             config.acquire_timeout_secs, config.max_connections,
         )))),
         Err(PoolError::Closed) => Err(anyhow!("outbound DIMSE association pool closed")),
     }
+}
+
+/// Take a slot for a C-FIND or C-ECHO: an idle association for `key` with its
+/// permit when there is one, which costs no wait and no association setup;
+/// a permit for a new association otherwise.
+async fn pooled_slot(
+    config: &DimseClientConfig,
+    pool: &Arc<FairPool>,
+    idle: &IdlePool,
+    key: &PoolKey,
+) -> Result<(Slot, Option<Open>)> {
+    let lease = pool.lease();
+    if let Some((open, parked)) = idle.take(key) {
+        let permit = lease.adopt(parked);
+        return Ok((Slot { lease, permit }, Some(open)));
+    }
+    acquire_on(config, lease).await.map(|slot| (slot, None))
+}
+
+/// What one operation on a poolable association came to.
+struct Pooled<T> {
+    out: Result<T>,
+    /// The PACS answered at all. A request that met an association the PACS
+    /// had already closed gets no answer, and is safe to send again.
+    answered: bool,
+    /// The association is fit for another operation.
+    reusable: bool,
+}
+
+/// Drive one C-FIND or C-ECHO on `reused`, an idle association taken for
+/// `key`, or on a new one, and keep the association for the next operation
+/// with the same key afterwards.
+///
+/// A PACS may close an idle association without a word. A request on a
+/// reused association that failed before any response is therefore sent
+/// once more, on a new association; C-FIND and C-ECHO are idempotent, which
+/// makes that safe. Only a successful operation leaves its association in
+/// the pool: after an error or a failure status its state is not worth the
+/// risk.
+#[allow(clippy::too_many_arguments)]
+fn on_pooled_association<T>(
+    cfg: &DimseClientConfig,
+    assocs: &OutboundAssocs,
+    idle: &IdlePool,
+    key: PoolKey,
+    slot: Slot,
+    reused: Option<Open>,
+    open: impl Fn() -> crate::error::Result<Conn>,
+    mut drive: impl FnMut(&mut Open) -> Pooled<T>,
+) -> Result<T> {
+    let mut fresh = reused.is_none();
+    let mut assoc = match reused {
+        Some(assoc) => assoc,
+        None => Open::establish(cfg, assocs, &open)?,
+    };
+    loop {
+        let Pooled { out, answered, reusable } = assoc.drive(&mut drive);
+        if let Err(e) = &out
+            && !answered
+            && !fresh
+        {
+            info!(error = %e, "A reused DIMSE association failed before any response; \
+                               retrying on a new one");
+            drop(assoc);
+            assoc = Open::establish(cfg, assocs, &open)?;
+            fresh = true;
+            continue;
+        }
+        match (&out, reusable) {
+            (Ok(_), true) => idle.put(key, assoc, slot.permit),
+            (Ok(_), false) => assoc.release(),
+            (Err(_), _) => drop(assoc),
+        }
+        return out;
+    }
+}
+
+fn open_find(cfg: &DimseClientConfig, token: Option<&str>) -> crate::error::Result<Conn> {
+    if cfg.use_tls_enabled() {
+        establish_association_tls(cfg, token).map(Conn::Tls)
+    } else {
+        establish_association(cfg, token).map(Conn::Plain)
+    }
+}
+
+fn open_echo(cfg: &DimseClientConfig, token: Option<&str>) -> crate::error::Result<Conn> {
+    if cfg.use_tls_enabled() {
+        establish_association_echo_tls(cfg, token).map(Conn::Tls)
+    } else {
+        establish_association_echo(cfg, token).map(Conn::Plain)
+    }
+}
+
+fn open_cget(
+    cfg: &DimseClientConfig,
+    contexts: &StorageContexts,
+    token: Option<&str>,
+) -> crate::error::Result<Conn> {
+    if cfg.use_tls_enabled() {
+        establish_association_cget_tls(cfg, contexts, token).map(Conn::Tls)
+    } else {
+        establish_association_cget(cfg, contexts, token).map(Conn::Plain)
+    }
+}
+
+/// A failure status the PACS answered with: the association it came on is
+/// still in a known state, unlike after a broken exchange.
+fn refused(e: &anyhow::Error) -> bool {
+    matches!(
+        e.downcast_ref::<GatewayError>(),
+        Some(GatewayError::DimseStatus(_) | GatewayError::BadQuery(_))
+    )
 }
 
 /// Open one association to the PACS and drive it, filing it as an outbound
@@ -186,25 +302,28 @@ fn note<T>(req: &mut BackendRequest, outcome: &Result<T>) {
 pub(super) async fn echo(
     config: &Arc<DimseClientConfig>,
     pool: &Arc<FairPool>,
+    idle: &Arc<IdlePool>,
     assocs: &OutboundAssocs,
 ) -> Result<()> {
     let phases = BackendPhases::dimse();
     let mut req = phases.request(RequestKind::CEcho);
-    let _permit = phases.permit(acquire_permit(config, pool)).await?;
+    // No client request stands behind an echo, so the configured token is the
+    // only credential available — a PACS that requires one would otherwise
+    // reject the probe and look unreachable.
+    let key = PoolKey { service: Service::Echo, token: config.auth_token.clone() };
+    let (slot, reused) = phases.permit(pooled_slot(config, pool, idle, &key)).await?;
     let cfg = Arc::clone(config);
+    let idle = Arc::clone(idle);
     let assocs = assocs.clone();
     phases
         .spawn_blocking(move || -> Result<()> {
             let _driving = req.driver().enter();
-            // No client request stands behind an echo, so the configured token
-            // is the only credential available — a PACS that requires one would
-            // otherwise reject the probe and look unreachable.
-            let token = cfg.auth_token.as_deref();
-            let out = if cfg.use_tls_enabled() {
-                on_association(&cfg, &assocs, || establish_association_echo_tls(&cfg, token), do_echo)
-            } else {
-                on_association(&cfg, &assocs, || establish_association_echo(&cfg, token), do_echo)
-            };
+            let token = key.token.clone();
+            let out = on_pooled_association(
+                &cfg, &assocs, &idle, key, slot, reused,
+                || open_echo(&cfg, token.as_deref()),
+                do_echo,
+            );
             note(&mut req, &out);
             out
         })
@@ -215,6 +334,7 @@ pub(super) async fn echo(
 pub(super) async fn find(
     config: &Arc<DimseClientConfig>,
     pool: &Arc<FairPool>,
+    idle: &Arc<IdlePool>,
     assocs: &OutboundAssocs,
     query: &FindQuery,
     token: Option<&str>,
@@ -222,46 +342,45 @@ pub(super) async fn find(
     let phases = BackendPhases::dimse();
     let mut req = phases.request(RequestKind::CFind);
     req.scope(&query.level.to_lowercase());
-    let permit = phases.permit(acquire_permit(config, pool)).await?;
+    let key = PoolKey { service: Service::Find, token: token.map(String::from) };
+    let (slot, reused) = phases.permit(pooled_slot(config, pool, idle, &key)).await?;
     let cfg = Arc::clone(config);
+    let idle = Arc::clone(idle);
     let assocs = assocs.clone();
-    let tok = token.map(String::from);
-    // Re-encode identifier to IMPLICIT_VR_LE bytes for execute_cfind.
-    let mut id_bytes = Vec::new();
-    let ts = IMPLICIT_VR_LITTLE_ENDIAN.erased();
-    query.identifier.write_dataset_with_ts(&mut id_bytes, &ts)
-        .map_err(|e| anyhow!("Failed to encode C-FIND identifier: {e}"))?;
+    // Encoded only on the association, for the syntax the PACS accepted there.
+    let identifier = query.identifier.clone();
+    let max_results = query.max_results;
     phases
         .spawn_blocking(move || -> Result<Vec<InMemDicomObject>> {
-            let _permit = permit;
             let _driving = req.driver().enter();
-            let out = if cfg.use_tls_enabled() {
-                on_association(&cfg, &assocs, || establish_association_tls(&cfg, tok.as_deref()), |a| {
-                    do_cfind(a, id_bytes)
-                })
-            } else {
-                on_association(&cfg, &assocs, || establish_association(&cfg, tok.as_deref()), |a| {
-                    do_cfind(a, id_bytes)
-                })
-            };
+            let token = key.token.clone();
+            let out = on_pooled_association(
+                &cfg, &assocs, &idle, key, slot, reused,
+                || open_find(&cfg, token.as_deref()),
+                |assoc| do_cfind(assoc, &identifier, max_results),
+            );
             note(&mut req, &out);
             out
         })
         .await?
 }
 
-/// Places the learned classes have: what the base list — Study Root GET, the
-/// built-in storage classes and `extra_sop_classes` — leaves of the
+/// Places the learned classes have: what the base list — Study Root GET and
+/// FIND, the built-in storage classes and `extra_sop_classes` — leaves of the
 /// association.
 pub(super) fn learned_capacity(config: &DimseClientConfig) -> usize {
     base_contexts(config, &[]).remaining()
 }
 
 /// What a C-GET proposes when the requester did not say what it can receive:
-/// the built-in storage classes, the configured extras, then the learned
+/// Study Root FIND for the inventory a split or a recovery takes, the
+/// built-in storage classes, the configured extras, then the learned
 /// classes, most recently needed first, until the association is full.
 fn base_contexts(config: &DimseClientConfig, learned: &[String]) -> StorageContexts {
     let mut contexts = StorageContexts::new(1);
+    if config.service_enabled(DimseService::CFind) {
+        contexts = contexts.with_find();
+    }
     for class in STORAGE_SOP_CLASSES {
         contexts.add_class(class);
     }
@@ -273,11 +392,15 @@ fn base_contexts(config: &DimseClientConfig, learned: &[String]) -> StorageConte
 
 /// What a C-GET proposes for a requester that named its classes. It was held
 /// to 128 contexts with at least one Q/R context of its own, so its classes
-/// and Study Root GET always fit.
-fn requester_contexts(classes: &[String]) -> StorageContexts {
+/// and Study Root GET always fit; Study Root FIND, for a split's inventory,
+/// only where a context is left over.
+fn requester_contexts(config: &DimseClientConfig, classes: &[String]) -> StorageContexts {
     let mut contexts = StorageContexts::new(1);
     for class in classes {
         contexts.add_class(class);
+    }
+    if config.splits_retrieves() {
+        contexts = contexts.with_find();
     }
     contexts
 }
@@ -718,21 +841,31 @@ pub(super) async fn store(
 
 // ── Association drivers ─────────────────────────────────────────────────────────
 
-fn do_echo<S>(mut assoc: ClientAssociation<S>) -> Result<()>
-where S: Read + Write + CloseSocket, ClientAssociation<S>: SyncAssociation<S>
-{
-    execute_cecho(&mut assoc, 1)?;
-    let _ = assoc.abort();
-    Ok(())
+fn do_echo(assoc: &mut Open) -> Pooled<()> {
+    let message_id = assoc.next_message_id();
+    let out = on_conn!(&mut assoc.conn, a => execute_cecho(a, message_id));
+    // A status is an answer; a broken exchange may have been a dead association.
+    let answered = matches!(&out, Ok(()) | Err(GatewayError::DimseStatus(_)));
+    Pooled { reusable: out.is_ok(), answered, out: out.map_err(anyhow::Error::from) }
 }
 
-fn do_cfind<S>(mut assoc: ClientAssociation<S>, id_bytes: Vec<u8>) -> Result<Vec<InMemDicomObject>>
-where S: Read + Write + CloseSocket, ClientAssociation<S>: SyncAssociation<S>
-{
-    let pc_id = find_study_root_pc(&assoc)?;
-    let results = execute_cfind(&mut assoc, pc_id, 1, id_bytes)?;
-    let _ = assoc.release();
-    Ok(results)
+fn do_cfind(
+    assoc: &mut Open,
+    identifier: &InMemDicomObject,
+    max_results: Option<usize>,
+) -> Pooled<Vec<InMemDicomObject>> {
+    let message_id = assoc.next_message_id();
+    let mut exchange = FindExchange::default();
+    let out = on_conn!(&mut assoc.conn, a => find_study_root_pc(a).and_then(|pc_id| {
+        execute_cfind_with(a, pc_id, message_id, Identifier::Object(identifier), max_results, &mut exchange)
+    }));
+    Pooled {
+        // A cancel the PACS did not confirm may still be acted on: not on an
+        // association another search will use.
+        reusable: out.is_ok() && !exchange.cancel_unconfirmed,
+        answered: exchange.answered,
+        out: out.map_err(anyhow::Error::from),
+    }
 }
 
 // ── C-GET with recovery ─────────────────────────────────────────────────────────
@@ -777,7 +910,7 @@ fn cget_retrieve(
     let cfg = scu.cfg;
     let contexts = match requester {
         Some(classes) => {
-            let contexts = requester_contexts(classes);
+            let contexts = requester_contexts(cfg, classes);
             info!(contexts = contexts.total(), source = "requester", "C-GET storage negotiation");
             contexts
         }
@@ -802,38 +935,43 @@ fn cget_retrieve(
     };
 
     // A large scope is split over several associations, which needs its
-    // inventory; a recovery pass then reuses the same one.
-    let mut inventory = take_inventory(scu, id);
+    // inventory; a recovery pass then reuses the same one. It is taken on the
+    // first C-GET association, which then goes on to the C-GET.
+    let (mut inventory, mut first) = take_inventory(scu, id, &contexts)?;
     let failed = match inventory.as_mut().filter(|i| i.shares.len() > 1) {
-        Some(split) => {
-            run_split_cget(scu, id, &contexts, std::mem::take(&mut split.shares), &tracking)?
-        }
+        Some(split) => run_split_cget(
+            scu, id, &contexts, std::mem::take(&mut split.shares), first.take(), &tracking,
+        )?,
         None => {
             let request =
                 CGetRequest { identifier: instance_id_to_bytes(id), per_instance: Vec::new() };
-            let first =
-                run_cget(scu, &contexts, id, std::slice::from_ref(&request), &mut |r| tracking(r))?
-                    [0];
-            if first.failed == 0 {
-                return if first.completed() {
+            let requests = std::slice::from_ref(&request);
+            let (outcomes, assoc) =
+                run_cget(scu, &contexts, id, requests, &mut |r| tracking(r), first.take())?;
+            let outcome = outcomes[0];
+            if outcome.failed == 0 {
+                assoc.release();
+                return if outcome.completed() {
                     Ok(())
                 } else {
-                    Err(GatewayError::DimseStatus(first.status).into())
+                    Err(GatewayError::DimseStatus(outcome.status).into())
                 };
             }
-            u64::from(first.failed)
+            // Kept up: a recovery pass may take its inventory on it.
+            first = Some(assoc);
+            u64::from(outcome.failed)
         }
     };
-    if failed == 0 {
-        return Ok(());
-    }
     // Recovery takes an inventory by C-FIND, which the PACS may be configured
     // not to be asked.
-    if requester.is_some() || !cfg.service_enabled(DimseService::CFind) {
+    if failed == 0 || requester.is_some() || !cfg.service_enabled(DimseService::CFind) {
+        if let Some(assoc) = first {
+            assoc.release();
+        }
         return failed_subops(clamped(failed));
     }
     let known = inventory.map(|i| i.items);
-    recover(scu, learned, id, &contexts, failed, &delivered, known, &tracking)
+    recover(scu, learned, id, &contexts, failed, &delivered, known, first, &tracking)
 }
 
 /// What one inventory C-FIND told us about a retrieve's scope: every instance in
@@ -860,21 +998,57 @@ struct Share {
     attempts: u8,
 }
 
-fn take_inventory(scu: &Scu<'_>, id: &InstanceId) -> Option<Inventory> {
+/// Take the inventory a split needs, on the retrieve's first C-GET
+/// association — which is returned, still open, for the C-GET to go on with.
+///
+/// The association is opened under the inventory's row, the first thing it
+/// carries, so the C-GET's row then shows no setup of its own. A PACS that
+/// refuses Study Root FIND beside C-GET gets the inventory on an association
+/// of its own instead, after this one is released: a retrieve holds one
+/// association until it splits.
+fn take_inventory(
+    scu: &Scu<'_>,
+    id: &InstanceId,
+    contexts: &StorageContexts,
+) -> Result<(Option<Inventory>, Option<Open>)> {
     if !scu.cfg.splits_retrieves() {
-        return None;
+        return Ok((None, None));
     }
     // An instance-level retrieve is one instance: never worth splitting, and
     // never worth the round trip of asking what is in it.
     if matches!(id, InstanceId::Instance { .. }) {
-        return None;
+        return Ok((None, None));
     }
-    let items = match inventory(scu, id) {
+    let Scu { cfg, phases, assocs, token, .. } = *scu;
+    let mut req = phases.request(RequestKind::CFind);
+    req.scope(&scope_path(id));
+    let _driving = req.driver().enter();
+    let mut assoc = match Open::establish(cfg, assocs, || open_cget(cfg, contexts, token)) {
+        Ok(assoc) => assoc,
+        Err(e) => {
+            let out = Err(e);
+            note(&mut req, &out);
+            return out;
+        }
+    };
+    let (items, assoc) = if assoc.conn.accepted(STUDY_ROOT_FIND) {
+        let items = assoc.drive(|a| do_inventory(a, id));
+        // A refused query leaves the association as it was; a broken exchange
+        // may not have.
+        let fit = items.as_ref().map_or_else(refused, |_| true);
+        (items, fit.then_some(assoc))
+    } else {
+        debug!("PACS refused Study Root FIND beside C-GET; inventory on an association of its own");
+        assoc.release();
+        (own_inventory(scu, id), None)
+    };
+    note(&mut req, &items);
+    let items = match items {
         Ok(items) => items,
         Err(e) => {
             warn!(error = %e, "Inventory C-FIND for a parallel retrieve failed; \
                                retrieving over one association");
-            return None;
+            return Ok((None, assoc));
         }
     };
     let associations = scu.cfg.retrieve_associations_for(items.len());
@@ -891,7 +1065,7 @@ fn take_inventory(scu: &Scu<'_>, id: &InstanceId) -> Option<Inventory> {
     } else {
         Vec::new()
     };
-    Some(Inventory { items, shares })
+    Ok((Some(Inventory { items, shares }), assoc))
 }
 
 /// Split a scope's instances over `associations` shares: whole series where they
@@ -937,11 +1111,15 @@ fn share_out(items: &[InventoryItem], associations: usize) -> Vec<Vec<&Inventory
 /// that. A share no association could take counts its instances as failed, and
 /// a retrieve that delivered nothing at all fails outright, as a
 /// single-association one does.
+///
+/// `first` is the association the inventory was taken on, if it is still up:
+/// the first worker's first share goes on it.
 fn run_split_cget(
     scu: &Scu<'_>,
     id: &InstanceId,
     contexts: &StorageContexts,
     shares: Vec<Share>,
+    first: Option<Open>,
     on_instance: &(dyn Fn(CGetResult) -> bool + Send + Sync),
 ) -> Result<u64> {
     let associations = shares.len();
@@ -956,12 +1134,13 @@ fn run_split_cget(
     let failed = AtomicU64::new(0);
     let extras_wanted = AtomicBool::new(true);
     let error: Mutex<Option<anyhow::Error>> = Mutex::new(None);
+    let first = Mutex::new(first);
 
     std::thread::scope(|scope| {
         let workers: Vec<_> = (0..associations)
             .map(|worker| {
                 let (pending, delivered, failed) = (&pending, &delivered, &failed);
-                let (extras_wanted, error) = (&extras_wanted, &error);
+                let (extras_wanted, error, first) = (&extras_wanted, &error, &first);
                 scope.spawn(move || loop {
                     if worker > 0 && !extras_wanted.load(Ordering::Relaxed) {
                         return;
@@ -991,9 +1170,20 @@ fn run_split_cget(
                         return;
                     };
                     share.attempts += 1;
+                    let open = if worker == 0 {
+                        first.lock().unwrap_or_else(PoisonError::into_inner).take()
+                    } else {
+                        None
+                    };
                     let out = run_cget(scu, contexts, id, &share.requests, &mut |r| {
                         delivered.fetch_add(1, Ordering::Relaxed);
                         on_instance(r)
+                    }, open);
+                    // Released before its permit goes back: the PACS counts the
+                    // association until A-RELEASE-RP.
+                    let out = out.map(|(outcomes, assoc)| {
+                        assoc.release();
+                        outcomes
                     });
                     drop(permit);
                     match out {
@@ -1071,7 +1261,10 @@ struct CGetRequest {
     per_instance: Vec<Vec<u8>>,
 }
 
-/// Issue `requests` in turn on one C-GET association proposing `contexts`.
+/// Issue `requests` in turn on one C-GET association proposing `contexts`:
+/// `open` when the retrieve has one already, a new one otherwise. The
+/// association comes back still open with the outcomes; the caller releases
+/// it, after any inventory a recovery pass takes on it.
 ///
 /// One association is one row in the operation's backend requests, so a
 /// retrieve that needed a recovery pass shows both, and — with parallel
@@ -1082,24 +1275,24 @@ fn run_cget(
     scope: &InstanceId,
     requests: &[CGetRequest],
     on_instance: &mut dyn FnMut(CGetResult) -> bool,
-) -> Result<Vec<CGetOutcome>> {
+    open: Option<Open>,
+) -> Result<(Vec<CGetOutcome>, Open)> {
     let Scu { cfg, phases, assocs, token, .. } = *scu;
     let mut req = phases.request(RequestKind::CGet);
     req.scope(&scope_path(scope));
     let _driving = req.driver().enter();
-    let out = if cfg.use_tls_enabled() {
-        on_association(cfg, assocs, || establish_association_cget_tls(cfg, contexts, token), |a| {
-            do_cget_requests(a, requests, on_instance)
-        })
-    } else {
-        on_association(cfg, assocs, || establish_association_cget(cfg, contexts, token), |a| {
-            do_cget_requests(a, requests, on_instance)
-        })
-    };
+    let out = (|| {
+        let mut assoc = match open {
+            Some(assoc) => assoc,
+            None => Open::establish(cfg, assocs, || open_cget(cfg, contexts, token))?,
+        };
+        let outcomes = assoc.drive(|a| do_cget_requests(a, requests, on_instance))?;
+        Ok((outcomes, assoc))
+    })();
     // The worst status of the association's requests is the row's: a refused
     // C-GET among them is what the waterfall has to show.
     match &out {
-        Ok(outcomes) => {
+        Ok((outcomes, _)) => {
             let worst = outcomes.iter().find(|o| !o.completed()).or_else(|| outcomes.first());
             match worst {
                 Some(o) if !o.completed() => req.dimse_status(o.status),
@@ -1115,32 +1308,40 @@ fn run_cget(
     out
 }
 
-fn do_cget_requests<S>(
-    mut assoc: ClientAssociation<S>,
+fn do_cget_requests(
+    assoc: &mut Open,
+    requests: &[CGetRequest],
+    on_instance: &mut dyn FnMut(CGetResult) -> bool,
+) -> Result<Vec<CGetOutcome>> {
+    let Open { conn, message_id, .. } = assoc;
+    on_conn!(conn, a => cget_requests_on(a, message_id, requests, on_instance))
+}
+
+fn cget_requests_on<S>(
+    assoc: &mut ClientAssociation<S>,
+    message_id: &mut u16,
     requests: &[CGetRequest],
     on_instance: &mut dyn FnMut(CGetResult) -> bool,
 ) -> Result<Vec<CGetOutcome>>
 where S: Read + Write + CloseSocket, ClientAssociation<S>: SyncAssociation<S>
 {
-    let pc_id = find_study_root_get_pc(&assoc)?;
-    let mut message_id: u16 = 0;
+    let pc_id = find_study_root_get_pc(assoc)?;
     let mut outcomes = Vec::with_capacity(requests.len());
     for request in requests {
-        message_id = message_id.wrapping_add(1);
-        let outcome = execute_cget_with(&mut assoc, pc_id, message_id, request.identifier.clone(), on_instance)?;
+        *message_id = message_id.wrapping_add(1);
+        let outcome = execute_cget_with(assoc, pc_id, *message_id, request.identifier.clone(), on_instance)?;
         let refused = !outcome.completed() && outcome.received == 0 && outcome.failed == 0;
         if refused && !request.per_instance.is_empty() {
             info!(status = format!("0x{:04X}", outcome.status), instances = request.per_instance.len(),
                   "PACS refused a C-GET for a list of instances; asking for each one");
             for single in &request.per_instance {
-                message_id = message_id.wrapping_add(1);
-                outcomes.push(execute_cget_with(&mut assoc, pc_id, message_id, single.clone(), on_instance)?);
+                *message_id = message_id.wrapping_add(1);
+                outcomes.push(execute_cget_with(assoc, pc_id, *message_id, single.clone(), on_instance)?);
             }
         } else {
             outcomes.push(outcome);
         }
     }
-    let _ = assoc.release();
     Ok(outcomes)
 }
 
@@ -1159,6 +1360,10 @@ struct InventoryItem {
 /// Instances already delivered are never asked for again. When the missing
 /// instances' classes were all proposed, the failures are the PACS's own and
 /// are reported as they are. Returns the failures still left.
+///
+/// `assoc` is the association that just finished the C-GET, if it is still
+/// up: an inventory not taken up front is taken on it, and it is released
+/// before any recovery C-GET opens another.
 #[allow(clippy::too_many_arguments)]
 fn recover(
     scu: &Scu<'_>,
@@ -1168,11 +1373,27 @@ fn recover(
     failed: u64,
     delivered: &Mutex<HashSet<String>>,
     known: Option<Vec<InventoryItem>>,
+    assoc: Option<Open>,
     on_instance: &(dyn Fn(CGetResult) -> bool + Send + Sync),
 ) -> Result<()> {
     // A split retrieve already took the inventory to decide how to split, so
     // recovering after one costs no extra C-FIND.
-    let inventory = match known.map(Ok).unwrap_or_else(|| inventory(scu, id)) {
+    let inventory = match (known, assoc) {
+        (Some(items), assoc) => {
+            if let Some(assoc) = assoc {
+                assoc.release();
+            }
+            Ok(items)
+        }
+        (None, Some(assoc)) if assoc.conn.accepted(STUDY_ROOT_FIND) => inventory_on(scu, id, assoc),
+        (None, assoc) => {
+            if let Some(assoc) = assoc {
+                assoc.release();
+            }
+            inventory(scu, id)
+        }
+    };
+    let inventory = match inventory {
         Ok(items) => items,
         Err(e) => {
             warn!(failed, error = %e,
@@ -1225,9 +1446,12 @@ fn recover(
         let items: Vec<&InventoryItem> =
             unproposed.iter().copied().filter(|i| chunk.contains(&class_of(i))).collect();
         let requests = uid_list_requests(study_uid, &items);
-        if let Err(e) = run_cget(scu, &contexts, id, &requests, &mut |r| on_instance(r)) {
-            warn!(error = %e, "Recovery C-GET failed");
-            break;
+        match run_cget(scu, &contexts, id, &requests, &mut |r| on_instance(r), None) {
+            Ok((_, assoc)) => assoc.release(),
+            Err(e) => {
+                warn!(error = %e, "Recovery C-GET failed");
+                break;
+            }
         }
     }
 
@@ -1300,36 +1524,65 @@ fn uid_list_requests(study_uid: &str, items: &[&InventoryItem]) -> Vec<CGetReque
 /// for an instance or a series; SERIES level, then IMAGE level per series, for
 /// a study — the Study Root model needs the series UID below study level.
 fn inventory(scu: &Scu<'_>, id: &InstanceId) -> Result<Vec<InventoryItem>> {
-    let Scu { cfg, phases, assocs, token, .. } = *scu;
-    let mut req = phases.request(RequestKind::CFind);
+    let mut req = scu.phases.request(RequestKind::CFind);
     req.scope(&scope_path(id));
     let _driving = req.driver().enter();
-    let out = if cfg.use_tls_enabled() {
-        on_association(cfg, assocs, || establish_association_tls(cfg, token), |a| do_inventory(a, id))
-    } else {
-        on_association(cfg, assocs, || establish_association(cfg, token), |a| do_inventory(a, id))
-    };
+    let out = own_inventory(scu, id);
     note(&mut req, &out);
     out
 }
 
-fn do_inventory<S>(mut assoc: ClientAssociation<S>, id: &InstanceId) -> Result<Vec<InventoryItem>>
+/// The inventory on an association opened for it alone, under the row the
+/// caller has entered.
+fn own_inventory(scu: &Scu<'_>, id: &InstanceId) -> Result<Vec<InventoryItem>> {
+    let Scu { cfg, assocs, token, .. } = *scu;
+    let mut assoc = Open::establish(cfg, assocs, || open_find(cfg, token))?;
+    let items = assoc.drive(|a| do_inventory(a, id))?;
+    assoc.release();
+    Ok(items)
+}
+
+/// The inventory on `assoc`, an association that accepted Study Root FIND,
+/// as a row of its own; the association is released after it.
+fn inventory_on(scu: &Scu<'_>, id: &InstanceId, mut assoc: Open) -> Result<Vec<InventoryItem>> {
+    let mut req = scu.phases.request(RequestKind::CFind);
+    req.scope(&scope_path(id));
+    let _driving = req.driver().enter();
+    let out = assoc.drive(|a| do_inventory(a, id));
+    note(&mut req, &out);
+    match &out {
+        Ok(_) => assoc.release(),
+        Err(e) if refused(e) => assoc.release(),
+        Err(_) => drop(assoc),
+    }
+    out
+}
+
+fn do_inventory(assoc: &mut Open, id: &InstanceId) -> Result<Vec<InventoryItem>> {
+    let Open { conn, message_id, .. } = assoc;
+    on_conn!(conn, a => inventory_on_assoc(a, message_id, id))
+}
+
+fn inventory_on_assoc<S>(
+    assoc: &mut ClientAssociation<S>,
+    message_id: &mut u16,
+    id: &InstanceId,
+) -> Result<Vec<InventoryItem>>
 where S: Read + Write + CloseSocket, ClientAssociation<S>: SyncAssociation<S>
 {
     const SERIES_UID: dicom_core::Tag = dicom_core::Tag(0x0020, 0x000E);
     const SOP_INSTANCE_UID: dicom_core::Tag = dicom_core::Tag(0x0008, 0x0018);
     const SOP_CLASS_UID: dicom_core::Tag = dicom_core::Tag(0x0008, 0x0016);
 
-    let pc_id = find_study_root_pc(&assoc)?;
-    let mut message_id: u16 = 0;
+    let pc_id = find_study_root_pc(assoc)?;
     let mut query = |assoc: &mut ClientAssociation<S>, identifier: Vec<u8>| {
-        message_id = message_id.wrapping_add(1);
-        execute_cfind(assoc, pc_id, message_id, identifier)
+        *message_id = message_id.wrapping_add(1);
+        execute_cfind(assoc, pc_id, *message_id, identifier)
     };
 
     let (study_uid, series, sop_uid) = match id {
         InstanceId::Study { study_uid } => {
-            let found = query(&mut assoc, encode_identifier_dataset(&[
+            let found = query(assoc, encode_identifier_dataset(&[
                 (0x0008, 0x0052, encode_str("SERIES")),
                 (0x0020, 0x000D, encode_uid(study_uid)),
                 (0x0020, 0x000E, encode_empty()),
@@ -1344,7 +1597,7 @@ where S: Read + Write + CloseSocket, ClientAssociation<S>: SyncAssociation<S>
 
     let mut items = Vec::new();
     for series_uid in &series {
-        let found = query(&mut assoc, encode_identifier_dataset(&[
+        let found = query(assoc, encode_identifier_dataset(&[
             (0x0008, 0x0016, encode_empty()),
             (0x0008, 0x0018, sop_uid.map(encode_uid).unwrap_or_default()),
             (0x0008, 0x0052, encode_str("IMAGE")),
@@ -1360,8 +1613,7 @@ where S: Read + Write + CloseSocket, ClientAssociation<S>: SyncAssociation<S>
             });
         }
     }
-    let _ = assoc.release();
-    debug!(series = series.len(), instances = items.len(), "C-FIND inventory for recovery");
+    debug!(series = series.len(), instances = items.len(), "C-FIND inventory of a retrieve scope");
     Ok(items)
 }
 
@@ -1543,6 +1795,7 @@ mod tests {
             max_pdu_length: 262_144,
             parallel_retrieve_threshold: 50,
             retrieve_associations: 4,
+            idle_association_secs: 0,
             use_tls: Some(false),
             tls_server_name: None,
             tls_ca_cert: None,

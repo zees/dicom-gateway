@@ -996,6 +996,8 @@ impl ArchiveStore {
             "UPDATE patient_op_instances SET state = ?3 WHERE op_id = ?1 AND sop_instance_uid = ?2",
             rusqlite::params![op_id, sop_uid, state],
         )?;
+        // The file was rewritten: what was read from it before is stale.
+        Self::forget_attrs(&tx, sop_uid)?;
         tx.commit()?;
         Ok(get(TAG_PATIENT_ID).unwrap_or_default().to_string())
     }

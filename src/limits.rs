@@ -33,7 +33,7 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
@@ -160,7 +160,6 @@ impl std::error::Error for PoolError {}
 /// would mean threading a caller identity through every backend call; instead
 /// the frontends' [`PeerLimiter`] bounds operations per client, and this bounds
 /// the pool per operation.
-#[derive(Debug)]
 pub struct FairPool {
     total: usize,
     sem: Arc<Semaphore>,
@@ -171,6 +170,33 @@ pub struct FairPool {
     changed: Notify,
     /// How long an acquire may wait before failing. `None` waits forever.
     acquire_timeout: Option<Duration>,
+    /// Acquires waiting for a permit right now. While there are any, nothing
+    /// should be [parked](PoolPermit::park): a parked permit would sit idle
+    /// while they wait.
+    waiting: AtomicUsize,
+    /// Gives back a [parked](PoolPermit::park) permit when an acquire finds
+    /// none free.
+    reclaimer: OnceLock<Weak<dyn Reclaim>>,
+}
+
+impl std::fmt::Debug for FairPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FairPool")
+            .field("total", &self.total)
+            .field("available", &self.sem.available_permits())
+            .field("leases", &self.leases)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Whoever holds [parked](PoolPermit::park) permits: asked to give one back
+/// when an acquire finds the pool empty.
+pub trait Reclaim: Send + Sync {
+    /// Start giving back one parked permit, the one least likely to be
+    /// wanted. It may return to the pool later — an association is released
+    /// before its permit is — and an acquire waiting by then takes it.
+    /// `false` when there was none.
+    fn reclaim_one(&self) -> bool;
 }
 
 impl FairPool {
@@ -182,7 +208,27 @@ impl FairPool {
             leases: AtomicUsize::new(0),
             changed: Notify::new(),
             acquire_timeout,
+            waiting: AtomicUsize::new(0),
+            reclaimer: OnceLock::new(),
         })
+    }
+
+    /// Register what holds this pool's parked permits. Set once.
+    pub fn set_reclaimer(&self, reclaimer: Weak<dyn Reclaim>) {
+        let _ = self.reclaimer.set(reclaimer);
+    }
+
+    /// Whether an acquire is waiting for a permit — a reason not to park one.
+    pub fn has_waiters(&self) -> bool {
+        self.waiting.load(Ordering::SeqCst) > 0
+    }
+
+    /// Ask the reclaimer to give back a parked permit.
+    fn reclaim(&self) -> bool {
+        self.reclaimer
+            .get()
+            .and_then(Weak::upgrade)
+            .is_some_and(|reclaimer| reclaimer.reclaim_one())
     }
 
     /// Start an operation. Its share is recomputed as leases come and go, so a
@@ -243,7 +289,16 @@ impl PoolLease {
         }
 
         // The slot is reserved; now wait for an actual permit. At most `share`
-        // of this lease's tasks can be parked here at once.
+        // of this lease's tasks can be parked here at once. Counted as waiting
+        // before the pool is searched, so a permit parked from here on is not
+        // left idle while this waits, and one parked before is given back.
+        let _waiting = Waiting::on(&self.pool);
+        if let Ok(permit) = Arc::clone(&self.pool.sem).try_acquire_owned() {
+            return Ok(PoolPermit { lease: Arc::clone(self), permit: Some(permit) });
+        }
+        // None free: an idle association gives its permit back once it is
+        // released, and the wait below takes it.
+        self.pool.reclaim();
         let permit = match deadline {
             Some(deadline) => {
                 match tokio::time::timeout_at(deadline, Arc::clone(&self.pool.sem).acquire_owned())
@@ -260,22 +315,32 @@ impl PoolLease {
             },
         };
 
-        Ok(PoolPermit { lease: Arc::clone(self), _permit: permit })
+        Ok(PoolPermit { lease: Arc::clone(self), permit: Some(permit) })
     }
 
     /// Take one permit if one is free right now, within this lease's share;
-    /// `None` rather than waiting.
+    /// `None` rather than waiting. A parked permit is not reclaimed for it:
+    /// it would come back only after this has given up.
     pub fn try_acquire(self: &Arc<Self>) -> Option<PoolPermit> {
         if !self.try_reserve_slot() {
             return None;
         }
         match Arc::clone(&self.pool.sem).try_acquire_owned() {
-            Ok(permit) => Some(PoolPermit { lease: Arc::clone(self), _permit: permit }),
+            Ok(permit) => Some(PoolPermit { lease: Arc::clone(self), permit: Some(permit) }),
             Err(_) => {
                 self.release_slot();
                 None
             }
         }
+    }
+
+    /// Hold `parked` as one of this lease's permits, with no wait: the
+    /// permit of an idle association taken up by this lease's operation. It
+    /// counts toward the lease's share even beyond it, as an operation never
+    /// gives back what it holds.
+    pub fn adopt(self: &Arc<Self>, parked: ParkedPermit) -> PoolPermit {
+        self.held.fetch_add(1, Ordering::AcqRel);
+        PoolPermit { lease: Arc::clone(self), permit: Some(parked.0) }
     }
 
     /// Claim a slot inside this lease's share, if one is free.
@@ -317,7 +382,17 @@ impl Drop for PoolLease {
 #[derive(Debug)]
 pub struct PoolPermit {
     lease: Arc<PoolLease>,
-    _permit: OwnedSemaphorePermit,
+    /// `None` only once [parked](Self::park).
+    permit: Option<OwnedSemaphorePermit>,
+}
+
+impl PoolPermit {
+    /// Keep the pool's permit but leave the operation: for an association
+    /// kept open after its operation ended, which still counts against the
+    /// pool's total. The lease's share slot is freed; the permit is not.
+    pub fn park(mut self) -> ParkedPermit {
+        ParkedPermit(self.permit.take().expect("a permit is parked once"))
+    }
 }
 
 impl Drop for PoolPermit {
@@ -325,6 +400,27 @@ impl Drop for PoolPermit {
         // Release the share slot first, then the semaphore permit drops with
         // the struct — both are visible to the waiters we then wake.
         self.lease.release_slot();
+    }
+}
+
+/// A permit held by no operation — see [`PoolPermit::park`]. Returns to the
+/// pool on drop.
+#[derive(Debug)]
+pub struct ParkedPermit(OwnedSemaphorePermit);
+
+/// Counts an acquire as waiting for a permit while it lives.
+struct Waiting<'a>(&'a FairPool);
+
+impl<'a> Waiting<'a> {
+    fn on(pool: &'a FairPool) -> Self {
+        pool.waiting.fetch_add(1, Ordering::SeqCst);
+        Self(pool)
+    }
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.waiting.fetch_sub(1, Ordering::SeqCst);
     }
 }
 

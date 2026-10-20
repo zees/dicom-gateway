@@ -111,6 +111,7 @@ impl ArchiveStore {
                 "DELETE FROM instances WHERE sop_instance_uid = ?1",
                 rusqlite::params![sop_uid],
             )?;
+            Self::forget_attrs(&tx, sop_uid)?;
         }
         if self.changes_enabled() {
             Self::record_change_on(&tx, &scope.to_change(patient_id))?;

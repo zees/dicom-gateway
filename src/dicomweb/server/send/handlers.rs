@@ -85,7 +85,7 @@ fn build_find_query(identifier_bytes: Vec<u8>) -> Option<FindQuery> {
         Cursor::new(&identifier_bytes), &ts,
     ).ok()?;
     let level = query_level(&identifier).unwrap_or_else(|| "STUDY".to_string());
-    Some(FindQuery { level, identifier })
+    Some(FindQuery { level, identifier, max_results: None })
 }
 
 // ── POST helper ───────────────────────────────────────────────────────────────

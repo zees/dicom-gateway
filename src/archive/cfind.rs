@@ -24,6 +24,7 @@ use super::ArchiveStore;
 use crate::dimse::scp::mapping::{
     TAG_ACCESSION_NUMBER, TAG_INSTANCE_NUMBER, TAG_MODALITIES_IN_STUDY, TAG_MODALITY,
     TAG_PATIENT_BIRTH_DATE, TAG_PATIENT_ID, TAG_PATIENT_NAME, TAG_PATIENT_SEX,
+    TAG_PPS_START_DATE, TAG_PPS_START_TIME, TAG_REFERRING_PHYSICIAN_NAME,
     TAG_SERIES_DATE, TAG_SERIES_DESCRIPTION, TAG_SERIES_INSTANCE_UID, TAG_SERIES_NUMBER, TAG_SERIES_TIME,
     TAG_SOP_CLASS_UID, TAG_SOP_INSTANCE_UID,
     TAG_STUDY_DATE, TAG_STUDY_DESCRIPTION, TAG_STUDY_ID, TAG_STUDY_INSTANCE_UID, TAG_STUDY_TIME,
@@ -43,6 +44,7 @@ impl ArchiveStore {
         add_text_filter("study_description", &f.study_description, &mut wheres, &mut params);
         add_text_filter("study_id", &f.study_id, &mut wheres, &mut params);
         add_text_filter("study_instance_uid", &f.study_instance_uid, &mut wheres, &mut params);
+        add_text_filter("referring_physician_name", &f.referring_physician_name, &mut wheres, &mut params);
         add_text_filter("modality", &f.modality, &mut wheres, &mut params);
         add_modalities_in_study_filter(&f.modalities_in_study, &mut wheres, &mut params);
 
@@ -56,7 +58,7 @@ impl ArchiveStore {
              MAX(study_date), MAX(study_time), MAX(accession_number),
              MAX(study_description), MAX(study_id),
              GROUP_CONCAT(DISTINCT modality) AS modalities_in_study,
-             MAX(patient_age)
+             MAX(patient_age), MAX(referring_physician_name)
              FROM instances WHERE {} GROUP BY study_instance_uid",
             where_str
         );
@@ -77,6 +79,7 @@ impl ArchiveStore {
                 study_id: row.get(9)?,
                 modalities_in_study: row.get(10)?,
                 patient_age: row.get(11)?,
+                referring_physician_name: row.get(12)?,
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
@@ -94,6 +97,8 @@ impl ArchiveStore {
         add_text_filter("series_number", &f.series_number, &mut wheres, &mut params);
         add_range_filter("series_date", &f.series_date, &mut wheres, &mut params);
         add_range_filter("series_time", &f.series_time, &mut wheres, &mut params);
+        add_range_filter("pps_start_date", &f.pps_start_date, &mut wheres, &mut params);
+        add_range_filter("pps_start_time", &f.pps_start_time, &mut wheres, &mut params);
 
         let where_str = if wheres.is_empty() { "1".to_string() } else { wheres.join(" AND ") };
         // Group by series and aggregate the rest: DISTINCT would emit duplicate rows
@@ -103,7 +108,8 @@ impl ArchiveStore {
             "SELECT series_instance_uid,
              MAX(study_instance_uid), MAX(modality),
              MAX(series_description), MAX(series_number),
-             MAX(series_date), MAX(series_time), COUNT(*)
+             MAX(series_date), MAX(series_time), COUNT(*),
+             MAX(pps_start_date), MAX(pps_start_time)
              FROM instances WHERE {} GROUP BY series_instance_uid",
             where_str
         );
@@ -120,6 +126,8 @@ impl ArchiveStore {
                 series_date: row.get(5)?,
                 series_time: row.get(6)?,
                 number_of_series_related_instances: row.get(7)?,
+                pps_start_date: row.get(8)?,
+                pps_start_time: row.get(9)?,
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
@@ -142,7 +150,9 @@ impl ArchiveStore {
              dose_type, dose_summation_type, dose_grid_scaling,
              structure_set_label, structure_set_name, structure_set_date, structure_set_time,
              rt_plan_label, rt_plan_name, rt_plan_date, rt_plan_time,
-             rt_plan_geometry, plan_intent, treatment_site
+             rt_plan_geometry, plan_intent, treatment_site,
+             patient_id, file_path, transfer_syntax, file_size,
+             number_of_frames, bits_allocated
              FROM instances WHERE {}",
             where_str
         );
@@ -175,6 +185,12 @@ impl ArchiveStore {
                 rt_plan_geometry: row.get(21)?,
                 plan_intent: row.get(22)?,
                 treatment_site: row.get(23)?,
+                patient_id: row.get(24)?,
+                file_path: row.get(25)?,
+                transfer_syntax: row.get(26)?,
+                file_size: row.get(27)?,
+                number_of_frames: row.get(28)?,
+                bits_allocated: row.get(29)?,
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
@@ -195,6 +211,7 @@ pub fn cfind_to_archive_filters(identifier: &InMemDicomObject) -> CfindFilters {
         study_description:  tag_filter_value(identifier, TAG_STUDY_DESCRIPTION),
         study_id:           tag_filter_value(identifier, TAG_STUDY_ID),
         study_instance_uid: tag_filter_value(identifier, TAG_STUDY_INSTANCE_UID),
+        referring_physician_name: tag_filter_value(identifier, TAG_REFERRING_PHYSICIAN_NAME),
         modality:           tag_filter_value(identifier, TAG_MODALITY),
         modalities_in_study: tag_filter_value(identifier, TAG_MODALITIES_IN_STUDY),
         series_description: tag_filter_value(identifier, TAG_SERIES_DESCRIPTION),
@@ -202,6 +219,8 @@ pub fn cfind_to_archive_filters(identifier: &InMemDicomObject) -> CfindFilters {
         series_number:      tag_filter_value(identifier, TAG_SERIES_NUMBER),
         series_date:        tag_filter_value(identifier, TAG_SERIES_DATE),
         series_time:        tag_filter_value(identifier, TAG_SERIES_TIME),
+        pps_start_date:     tag_filter_value(identifier, TAG_PPS_START_DATE),
+        pps_start_time:     tag_filter_value(identifier, TAG_PPS_START_TIME),
         sop_class_uid:      tag_filter_value(identifier, TAG_SOP_CLASS_UID),
         sop_instance_uid:   tag_filter_value(identifier, TAG_SOP_INSTANCE_UID),
         instance_number:    tag_filter_value(identifier, TAG_INSTANCE_NUMBER),

@@ -46,7 +46,8 @@ use crate::{
     },
 };
 use crate::dimse::{
-    build_cfind_rsp_command, build_cget_rsp_command, build_cmove_rsp_command,
+    build_cfind_rsp_command, build_cfind_rsp_command_with_comment, build_cget_rsp_command,
+    build_cmove_rsp_command,
     build_cecho_rsp_command, build_cstore_rsp_command, is_supported_qr_model,
     C_CANCEL_RQ, EXPLICIT_VR_LE, IMPLICIT_VR_LE,
     PATIENT_ROOT_FIND, PATIENT_ROOT_GET, PATIENT_ROOT_MOVE,
@@ -405,10 +406,12 @@ where
                 ).await {
                     Ok(()) => STATUS_SUCCESS,
                     Err(e) => {
-                        error!(error = %e, "C-FIND processing error");
-                        let rsp = build_cfind_rsp_command(
+                        error!(error = %format!("{e:#}"), "C-FIND processing error");
+                        // A refused query says why; other failures keep no comment.
+                        let rsp = build_cfind_rsp_command_with_comment(
                             &cmd.affected_sop_class, cmd.message_id,
                             STATUS_FAILURE_CANNOT_UNDERSTAND, false,
+                            crate::error::GatewayError::bad_query(&e),
                         );
                         let _ = tokio::task::block_in_place(|| meter.delivery(|| send_command(&mut assoc, ctx_id, rsp)));
                         STATUS_FAILURE_CANNOT_UNDERSTAND
@@ -867,6 +870,7 @@ mod tests {
             max_pdu_length: 262_144,
             parallel_retrieve_threshold: 0,
             retrieve_associations: 4,
+            idle_association_secs: 0,
             use_tls: Some(false),
             tls_server_name: None,
             tls_ca_cert: None,
@@ -2167,12 +2171,12 @@ mod tests {
         let (uids, errors) = retrieve_series(&relay).await;
         assert_eq!(uids, ["1.2.3.4.1", "1.2.3.4.5"], "{errors:?}");
         assert!(errors.is_empty(), "{errors:?}");
-        assert_eq!(connections.load(Ordering::SeqCst), 3, "C-GET, inventory C-FIND, recovery C-GET");
+        assert_eq!(connections.load(Ordering::SeqCst), 2, "C-GET with the inventory C-FIND on it, recovery C-GET");
         assert_eq!(relay.learned_sop_classes(), [PRIVATE_STORAGE]);
 
         let (uids, errors) = retrieve_series(&relay).await;
         assert_eq!(uids, ["1.2.3.4.1", "1.2.3.4.5"], "{errors:?}");
-        assert_eq!(connections.load(Ordering::SeqCst), 4, "the learned class is proposed up front");
+        assert_eq!(connections.load(Ordering::SeqCst), 3, "the learned class is proposed up front");
     }
 
     /// A split retrieve asks for instances by UID lists; the gateway's own
@@ -2230,7 +2234,7 @@ mod tests {
         assert_eq!(uids, ["1.2.3.4.1"]);
         assert_eq!(errors.len(), 1);
         assert!(errors[0].contains("failed 1 sub-operation"), "{errors:?}");
-        assert_eq!(connections.load(Ordering::SeqCst), 2, "C-GET and inventory only");
+        assert_eq!(connections.load(Ordering::SeqCst), 1, "C-GET and its inventory, on one association");
         assert!(relay.learned_sop_classes().is_empty());
     }
 

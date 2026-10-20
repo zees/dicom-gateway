@@ -14,7 +14,7 @@
 
 use std::io::{Read, Write};
 
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use dicom_ul::association::{server::ServerAssociation, CloseSocket, SyncAssociation};
 use tracing::{debug, info};
 
@@ -58,9 +58,10 @@ where
     let (study_uid, series_uid, sop_uid) = cget_uids(&identifier);
     meter.scope(study_uid.as_deref(), series_uid.as_deref(), sop_uid.as_deref());
 
-    let query = FindQuery { level: level.clone(), identifier };
+    let query = FindQuery { level: level.clone(), identifier, max_results: None };
+    // Context, not a new error: a refused query must reach the caller as one.
     let matches = meter.backend(backend.find(&query, token)).await
-        .map_err(|e| anyhow!("C-FIND backend error: {e}"))?;
+        .map_err(|e| e.context("C-FIND backend error"))?;
 
     let total = matches.len();
     meter.instances(total as u64);

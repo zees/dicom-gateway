@@ -164,6 +164,7 @@ fn delivery(target: &Target, settings: &SendSettings, gateway: &Arc<GatewayState
                 max_pdu_length: 262_144,
                 parallel_retrieve_threshold: 0,
                 retrieve_associations: 4,
+                idle_association_secs: 0,
                 // A typed target carries no TLS material.
                 use_tls: Some(false),
                 tls_server_name: None,

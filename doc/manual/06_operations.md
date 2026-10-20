@@ -289,8 +289,9 @@ When the backend cannot serve a DICOMweb request (QIDO-RS, WADO-RS), the status 
 | `503 Service Unavailable` | The backend is busy for now: the outbound connection pool stayed full for `acquire_timeout_secs`, the PACS kept refusing associations at its limit, or the DICOMweb server kept shedding requests after the gateway's own retries. Sent with `Retry-After: 1`, like the frontend's own load shedding. |
 | `504 Gateway Timeout` | The backend did not answer in time, for example a PACS that accepts the TCP connection but sends no A-ASSOCIATE response within 30 s. |
 | `500 Internal Server Error` | The local archive itself failed. |
+| `400 Bad Request` | The search asks for something the local archive cannot answer correctly, or names an unknown attribute. The body says which attribute and why; see [Queries on the local archive](02_concepts.md#queries-on-the-local-archive). |
 
-A DIMSE client sees a backend failure as a failed C-FIND, C-GET or C-MOVE (status `0xC000`). When the PACS behind the gateway fails only some sub-operations of a retrieve, the count is passed on: a DIMSE client gets warning status `0xB000` with those instances counted as failed, and a WADO-RS response ends without its closing boundary.
+A DIMSE client sees a backend failure as a failed C-FIND, C-GET or C-MOVE (status `0xC000`). A C-FIND the local archive refuses carries the reason in its Error Comment (0000,0902); `findscu -d` shows it. When the PACS behind the gateway fails only some sub-operations of a retrieve, the count is passed on: a DIMSE client gets warning status `0xB000` with those instances counted as failed, and a WADO-RS response ends without its closing boundary.
 
 ---
 
@@ -302,5 +303,7 @@ A DIMSE client sees a backend failure as a failed C-FIND, C-GET or C-MOVE (statu
 4. Start the gateway service.
 
 **Upgrading to the Clients page (plan 31).** `[auth] bind_identity` is on by default. An existing client whose calling AE title differs from the AE title its token was issued for is refused after the upgrade, and so is a client whose certificate CN differs from that AE title. Set `bind_identity = false` under `[auth]` to keep the old behaviour, or issue the client a new bundle.
+
+**Upgrading to instance-level queries on any attribute (plan 37).** On the first start, the archive reads Referring Physician's Name and the Performed Procedure Step start date and time from every file stored before the upgrade, once; the log reports how many files and how long it took. A large archive takes a while, and is queryable meanwhile. Clients that sent values on keys the archive cannot match at STUDY or SERIES level now get a refusal instead of every study: watch the logs for `cannot be matched`.
 
 No database migrations are required — the SQLite schema is created automatically on first start and extended non-destructively on upgrades.

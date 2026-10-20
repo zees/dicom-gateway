@@ -17,7 +17,17 @@
 //! command and identifier bytes are produced with zero ambiguity and no
 //! dependency on higher-level serialisation APIs.
 
-use std::io::{Cursor, Read};
+use std::io::{Cursor, Read, Write};
+
+use dicom_object::InMemDicomObject;
+use dicom_ul::{association::CloseSocket, ClientAssociation};
+use tracing::debug;
+
+use crate::dimse::{
+    scp::pdu::{decode_dataset, encode_dataset},
+    IMPLICIT_VR_LE,
+};
+use crate::error::{GatewayError, Result};
 
 // ─── Encoding ────────────────────────────────────────────────────────────────
 
@@ -77,6 +87,60 @@ pub fn encode_identifier_dataset(elements: &[(u16, u16, Vec<u8>)]) -> Vec<u8> {
         .collect()
 }
 
+/// Re-encode an identifier built by [`encode_identifier_dataset`] (Implicit
+/// VR LE) for the transfer syntax the PACS accepted on context `pc_id`. A
+/// PACS that accepted Explicit VR LE misreads Implicit bytes; some reset the
+/// connection.
+pub fn identifier_for_context<S: Read + Write + CloseSocket>(
+    assoc: &ClientAssociation<S>,
+    pc_id: u8,
+    identifier: Vec<u8>,
+) -> Result<Vec<u8>> {
+    let ts_uid = accepted_syntax(assoc, pc_id);
+    if ts_uid == IMPLICIT_VR_LE || identifier.is_empty() {
+        return Ok(identifier);
+    }
+    let obj = decode_dataset(&identifier, IMPLICIT_VR_LE)
+        .and_then(|obj| encode_dataset(&obj, ts_uid))
+        .map_err(|e| GatewayError::DicomParse(format!("{e:#}")))?;
+    debug!(ts_uid, len = obj.len(), "Re-encoded identifier for the accepted transfer syntax");
+    Ok(obj)
+}
+
+/// A request identifier, as its caller has it.
+pub enum Identifier<'a> {
+    /// Built as bytes by [`encode_identifier_dataset`] (Implicit VR LE).
+    Implicit(Vec<u8>),
+    /// A dataset not yet encoded — a QIDO search, translated.
+    Object(&'a InMemDicomObject),
+}
+
+/// Encode `identifier` once, in the transfer syntax the PACS accepted on
+/// context `pc_id`.
+pub fn encode_for_context<S: Read + Write + CloseSocket>(
+    assoc: &ClientAssociation<S>,
+    pc_id: u8,
+    identifier: Identifier<'_>,
+) -> Result<Vec<u8>> {
+    match identifier {
+        Identifier::Implicit(bytes) => identifier_for_context(assoc, pc_id, bytes),
+        Identifier::Object(obj) => {
+            let ts_uid = accepted_syntax(assoc, pc_id);
+            encode_dataset(obj, ts_uid).map_err(|e| GatewayError::DicomParse(format!("{e:#}")))
+        }
+    }
+}
+
+/// The transfer syntax the PACS accepted on context `pc_id`.
+fn accepted_syntax<S: Read + Write + CloseSocket>(assoc: &ClientAssociation<S>, pc_id: u8) -> &str {
+    assoc
+        .presentation_contexts()
+        .iter()
+        .find(|pc| pc.id == pc_id)
+        .map(|pc| pc.transfer_syntax.trim_end_matches(['\0', ' ']))
+        .unwrap_or(IMPLICIT_VR_LE)
+}
+
 // ─── Value helpers ────────────────────────────────────────────────────────────
 
 /// Encode a string VR (CS, LO, SH, PN, …). Space-padded to even length.
@@ -130,6 +194,24 @@ pub fn parse_failed_suboperations(cmd_bytes: &[u8]) -> std::io::Result<u16> {
         }
     }
     Ok(failed)
+}
+
+/// Error Comment (0000,0902) of a response command, trimmed; `None` when it is
+/// absent, empty, or the command does not parse.
+pub fn parse_error_comment(cmd_bytes: &[u8]) -> Option<String> {
+    let mut cursor = Cursor::new(cmd_bytes);
+    while (cursor.position() as usize) < cmd_bytes.len() {
+        let group  = read_u16_le(&mut cursor).ok()?;
+        let elem   = read_u16_le(&mut cursor).ok()?;
+        let length = read_u32_le(&mut cursor).ok()? as usize;
+        let mut value = vec![0u8; length];
+        cursor.read_exact(&mut value).ok()?;
+        if (group, elem) == (0x0000, 0x0902) {
+            let comment = String::from_utf8_lossy(&value).trim_matches([' ', '\0']).to_string();
+            return (!comment.is_empty()).then_some(comment);
+        }
+    }
+    None
 }
 
 pub fn parse_command_response(cmd_bytes: &[u8]) -> std::io::Result<(u16, bool)> {
@@ -188,6 +270,17 @@ pub fn build_c_get_rq(sop_class: &str, message_id: u16) -> Vec<u8> {
     ])
 }
 
+/// Build a C-CANCEL-RQ for the request `message_id` (PS3.7 §9.3.2.3): no data
+/// set, and no response of its own — the cancelled operation's final response
+/// answers it.
+pub fn build_c_cancel_rq(message_id: u16) -> Vec<u8> {
+    encode_command_dataset(&[
+        (0x0000, 0x0100, encode_us(crate::dimse::C_CANCEL_RQ)), // CommandField: C-CANCEL-RQ
+        (0x0000, 0x0120, encode_us(message_id)),                // MessageIDBeingRespondedTo
+        (0x0000, 0x0800, encode_us(0x0101)),                    // CommandDataSetType: no dataset
+    ])
+}
+
 /// Build a C-STORE-RQ command set encoded as Implicit VR LE bytes.
 ///
 /// `move_originator`: when this C-STORE is a C-MOVE sub-operation, supply
@@ -225,7 +318,7 @@ pub fn build_c_store_rsp(
     encode_command_dataset(&[
         (0x0000, 0x0002, encode_uid(sop_class)),    // AffectedSOPClassUID
         (0x0000, 0x0100, encode_us(0x8001)),         // CommandField: C-STORE-RSP
-        (0x0000, 0x0110, encode_us(message_id)),     // MessageIDBeingRespondedTo
+        (0x0000, 0x0120, encode_us(message_id)),     // MessageIDBeingRespondedTo
         (0x0000, 0x0800, encode_us(0x0101)),         // CommandDataSetType: no dataset
         (0x0000, 0x0900, encode_us(status)),         // Status
         (0x0000, 0x1000, encode_uid(sop_instance)),  // AffectedSOPInstanceUID
@@ -476,6 +569,23 @@ mod tests {
         let bytes = build_c_store_rsp("1.2.3", "4.5.6", 5, 0x0000);
         // C-STORE-RSP command field per DICOM PS3.7 = 0x8001
         assert_eq!(parse_command_field(&bytes).unwrap(), 0x8001);
+    }
+
+    #[test]
+    fn build_c_store_rsp_answers_with_message_id_being_responded_to() {
+        let bytes = build_c_store_rsp("1.2.3", "4.5.6", 5, 0x0000);
+        let cmd = crate::dimse::scp::pdu::decode_dataset(&bytes, IMPLICIT_VR_LE).unwrap();
+        let responded_to = cmd.element(dicom_core::Tag(0x0000, 0x0120)).unwrap();
+        assert_eq!(responded_to.to_int::<u16>().unwrap(), 5);
+        assert!(cmd.element(dicom_core::Tag(0x0000, 0x0110)).is_err(), "MessageID is the request's");
+    }
+
+    #[test]
+    fn parse_error_comment_reads_and_trims_the_comment() {
+        let bytes = crate::dimse::build_cfind_rsp_command_with_comment("1.2.3", 1, 0xC000, false, Some("no key"));
+        assert_eq!(parse_error_comment(&bytes).as_deref(), Some("no key"));
+        let bytes = crate::dimse::build_cfind_rsp_command("1.2.3", 1, 0xC000, false);
+        assert_eq!(parse_error_comment(&bytes), None);
     }
 
     // ── parse_command_field edge cases ────────────────────────────────────────

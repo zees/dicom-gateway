@@ -26,15 +26,18 @@ use std::io::{Read, Write};
 
 use dicom_ul::{
     association::CloseSocket,
-    pdu::{PDataValue, PDataValueType, Pdu},
+    pdu::{PDataValueType, Pdu},
     ClientAssociation,
 };
 use tracing::{debug, warn};
 
 use super::{
     client::STUDY_ROOT_MOVE,
-    cget::CGetResult,
-    encode::{build_c_move_rq, parse_command_field, parse_command_response, parse_failed_suboperations},
+    cget::{send_request, CGetResult},
+    encode::{
+        build_c_move_rq, identifier_for_context, parse_command_field, parse_command_response,
+        parse_failed_suboperations,
+    },
     move_listener::MoveTicket,
 };
 use crate::error::{GatewayError, Result};
@@ -95,7 +98,7 @@ where
 
 /// Send the C-MOVE-RQ and drain C-MOVE-RSP messages until a terminal status.
 /// Returns the failed sub-operations the PACS reports with a warning (0xB000).
-fn drive_cmove_rsp_loop<S: Read + Write + CloseSocket>(
+pub(super) fn drive_cmove_rsp_loop<S: Read + Write + CloseSocket>(
     assoc: &mut ClientAssociation<S>,
     pc_id: u8,
     message_id: u16,
@@ -103,32 +106,16 @@ fn drive_cmove_rsp_loop<S: Read + Write + CloseSocket>(
     move_aet: &str,
 ) -> Result<u16> {
     let mut failed: u16 = 0;
+    let identifier_bytes = identifier_for_context(assoc, pc_id, identifier_bytes)?;
     let cmd = build_c_move_rq(STUDY_ROOT_MOVE, move_aet, message_id);
-    debug!(pc_id, message_id, move_aet, len = cmd.len(), "Sending C-MOVE-RQ command");
-
-    assoc
-        .send(&Pdu::PData {
-            data: vec![
-                PDataValue {
-                    presentation_context_id: pc_id,
-                    value_type: PDataValueType::Command,
-                    is_last: true,
-                    data: cmd,
-                },
-                PDataValue {
-                    presentation_context_id: pc_id,
-                    value_type: PDataValueType::Data,
-                    is_last: true,
-                    data: identifier_bytes,
-                },
-            ],
-        })
+    debug!(message_id, move_aet, "C-MOVE-RQ");
+    send_request(assoc, pc_id, cmd, identifier_bytes)
         .map_err(|e| GatewayError::Dimse(format!("C-MOVE: send RQ: {e}")))?;
     crate::perf::dimse::requested();
 
     'recv: loop {
         let received = crate::perf::dimse::receiving(|| assoc.receive());
-        match received.map_err(|e| GatewayError::Dimse(e.to_string()))? {
+        match received.map_err(GatewayError::dimse)? {
             Pdu::PData { data } => {
                 // Find the command PDV.
                 let cmd_bytes = data
@@ -166,11 +153,19 @@ fn drive_cmove_rsp_loop<S: Read + Write + CloseSocket>(
                     }
                 }
             }
+            // Without a final C-MOVE-RSP the move is incomplete, however
+            // the association ended: instances may never have been sent.
             Pdu::ReleaseRQ => {
                 let _ = assoc.send(&Pdu::ReleaseRP);
-                break 'recv;
+                return Err(GatewayError::Dimse(
+                    "C-MOVE: PACS released the association before the final response".into(),
+                ));
             }
-            Pdu::ReleaseRP | Pdu::AbortRQ { .. } => break 'recv,
+            Pdu::ReleaseRP | Pdu::AbortRQ { .. } => {
+                return Err(GatewayError::Dimse(
+                    "C-MOVE: PACS ended the association before the final response".into(),
+                ));
+            }
             _ => {}
         }
     }

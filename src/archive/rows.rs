@@ -29,6 +29,7 @@ pub struct StudyRow {
     pub study_description: Option<String>,
     pub study_id: Option<String>,
     pub modalities_in_study: Option<String>,
+    pub referring_physician_name: Option<String>,
 }
 
 pub struct SeriesRow {
@@ -39,6 +40,8 @@ pub struct SeriesRow {
     pub series_number: Option<String>,
     pub series_date: Option<String>,
     pub series_time: Option<String>,
+    pub pps_start_date: Option<String>,
+    pub pps_start_time: Option<String>,
     pub number_of_series_related_instances: i64,
 }
 
@@ -47,12 +50,17 @@ pub struct InstanceRow {
     pub sop_class_uid: String,
     pub series_instance_uid: String,
     pub study_instance_uid: String,
+    pub patient_id: Option<String>,
     pub instance_number: Option<String>,
     pub content_date: Option<String>,
     pub content_time: Option<String>,
     pub image_position_patient: Option<String>,
     pub rows: Option<String>,
     pub cols: Option<String>,
+    /// Number of Frames and Bits Allocated: PS3.18 default return keys of a
+    /// QIDO-RS instance search.
+    pub number_of_frames: Option<String>,
+    pub bits_allocated: Option<String>,
     // RT Dose
     pub dose_type: Option<String>,
     pub dose_summation_type: Option<String>,
@@ -70,6 +78,10 @@ pub struct InstanceRow {
     pub rt_plan_geometry: Option<String>,
     pub plan_intent: Option<String>,
     pub treatment_site: Option<String>,
+    // Where the instance is, for attributes read from the file (plan 37).
+    pub file_path: String,
+    pub transfer_syntax: String,
+    pub file_size: Option<i64>,
 }
 
 pub struct StoredInstance {
@@ -97,10 +109,14 @@ pub struct InstanceMetadata {
     pub accession_number: Option<String>,
     pub study_description: Option<String>,
     pub study_id: Option<String>,
+    pub referring_physician_name: Option<String>,
     pub series_number: Option<String>,
     pub series_description: Option<String>,
     pub series_date: Option<String>,
     pub series_time: Option<String>,
+    /// Performed Procedure Step Start Date and Time `(0040,0244/0245)`.
+    pub pps_start_date: Option<String>,
+    pub pps_start_time: Option<String>,
     pub modality: Option<String>,
     pub instance_number: Option<String>,
     pub content_date: Option<String>,
@@ -108,6 +124,8 @@ pub struct InstanceMetadata {
     pub image_position_patient: Option<String>,
     pub rows: Option<String>,
     pub cols: Option<String>,
+    pub number_of_frames: Option<String>,
+    pub bits_allocated: Option<String>,
     // RT Dose
     pub dose_type: Option<String>,
     pub dose_summation_type: Option<String>,
@@ -139,6 +157,7 @@ pub struct CfindFilters {
     pub study_description: Option<String>,
     pub study_id: Option<String>,
     pub study_instance_uid: Option<String>,
+    pub referring_physician_name: Option<String>,
     pub modality: Option<String>,
     /// Study level: the study holds an instance of any listed modality.
     pub modalities_in_study: Option<String>,
@@ -147,6 +166,8 @@ pub struct CfindFilters {
     pub series_number: Option<String>,
     pub series_date: Option<String>,
     pub series_time: Option<String>,
+    pub pps_start_date: Option<String>,
+    pub pps_start_time: Option<String>,
     pub sop_class_uid: Option<String>,
     pub sop_instance_uid: Option<String>,
     pub instance_number: Option<String>,

@@ -189,6 +189,8 @@ paths:
         - $ref: "#/components/parameters/StudyInstanceUID"
         - $ref: "#/components/parameters/StudyID"
         - $ref: "#/components/parameters/StudyDescription"
+        - $ref: "#/components/parameters/IncludeField"
+        - $ref: "#/components/parameters/AnyAttribute"
       responses:
         "200":
           description: Matching studies (empty array if none found)
@@ -278,6 +280,9 @@ paths:
         - $ref: "#/components/parameters/SeriesNumber"
         - $ref: "#/components/parameters/SeriesDescription"
         - $ref: "#/components/parameters/PerformedProcedureStepStartDate"
+        - $ref: "#/components/parameters/PerformedProcedureStepStartTime"
+        - $ref: "#/components/parameters/IncludeField"
+        - $ref: "#/components/parameters/AnyAttribute"
       responses:
         "200":
           description: Matching series (empty array if none found)
@@ -445,6 +450,8 @@ paths:
         - $ref: "#/components/parameters/SOPClassUID"
         - $ref: "#/components/parameters/SOPInstanceUID"
         - $ref: "#/components/parameters/InstanceNumber"
+        - $ref: "#/components/parameters/IncludeField"
+        - $ref: "#/components/parameters/AnyAttribute"
       responses:
         "200":
           description: Matching instances (empty array if none found)
@@ -1034,6 +1041,39 @@ components:
       in: query
       schema:
         type: string
+
+    PerformedProcedureStepStartTime:
+      name: PerformedProcedureStepStartTime
+      in: query
+      schema:
+        type: string
+
+    IncludeField:
+      name: includefield
+      in: query
+      description: >
+        Comma-separated attributes to return, as keyword or eight hex digits,
+        dotted into sequences (`300C0060.00081155`). `all` adds nothing beyond
+        the defaults.
+      schema:
+        type: string
+
+    AnyAttribute:
+      name: attributes
+      in: query
+      style: form
+      explode: true
+      description: >
+        Any other attribute as a matching key: `Keyword=value` or
+        `ggggeeee=value`, dotted into sequences (`300C0060.00081155=1.2.3`).
+        An unknown keyword is answered 400. With the local archive, instance
+        searches match any attribute of the stored files; at study and series
+        level a value on an attribute the archive cannot match is answered
+        400 (plan 37).
+      schema:
+        type: object
+        additionalProperties:
+          type: string
 
     # --- QIDO instance-level query parameters ---
     SOPClassUID:

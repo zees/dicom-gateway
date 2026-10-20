@@ -116,7 +116,9 @@ The gateway accepts C-FIND-RQ with QueryRetrieveLevel = STUDY, SERIES, or IMAGE.
 
 The identifier dataset is decoded from the negotiated transfer syntax, query attributes are extracted, and the query is dispatched to the configured backend. Each match is returned as a C-FIND-RSP (Pending) with a dataset; when all matches are returned, a final C-FIND-RSP (Success) is sent.
 
-See 9 for the supported query and return attributes.
+A query the Local Archive cannot answer correctly — a matching key it has no index for at STUDY or SERIES level, or an IMAGE-level key outside the index without a single Series or SOP Instance UID — is refused with status C000H and an Error Comment (0000,0902) that names the attribute, never answered as if the key were absent. Any other failure is answered with C000H without a comment.
+
+See 9 for the supported query and return attributes, and 9.4 for the Local Archive's rules.
 
 ### 5.2.7.6 SCP of the Patient Root Q/R Information Model – FIND SOP Class
 

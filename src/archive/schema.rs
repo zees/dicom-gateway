@@ -12,7 +12,7 @@
  */
 //! SQLite schema DDL for the local archive: the `instances` table (one row per
 //! stored SOP Instance), the `fhir_subscriptions` table, the `changes` table
-//! backing the `/changes` feed, and the additive column migrations applied to
+//! backing the `/changes` feed, the `instance_attrs` cache, and the additive column migrations applied to
 //! pre-existing databases.
 
 pub(super) const CREATE_SCHEMA_SQL: &str = "
@@ -59,12 +59,32 @@ CREATE TABLE IF NOT EXISTS instances (
     rt_plan_geometry        TEXT,
     plan_intent             TEXT,
     treatment_site          TEXT,
-    file_size               INTEGER
+    file_size               INTEGER,
+    referring_physician_name TEXT,
+    pps_start_date          TEXT,
+    pps_start_time          TEXT,
+    number_of_frames        TEXT,
+    bits_allocated          TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_study_uid   ON instances(study_instance_uid);
 CREATE INDEX IF NOT EXISTS idx_series_uid  ON instances(series_instance_uid);
 CREATE INDEX IF NOT EXISTS idx_patient_id  ON instances(patient_id);
 CREATE INDEX IF NOT EXISTS idx_study_date  ON instances(study_date);
+";
+
+/// Attributes read from an instance's file for an IMAGE-level query (plan 37):
+/// one row per instance and top-level tag. `value` is the element alone as an
+/// Explicit VR Little Endian dataset in UTF-8, NULL when the instance has no
+/// such element. A row whose `file_size` is not the instance's counts as
+/// missing.
+pub(super) const CREATE_INSTANCE_ATTRS_SQL: &str = "
+CREATE TABLE IF NOT EXISTS instance_attrs (
+    sop_instance_uid TEXT    NOT NULL,
+    tag              INTEGER NOT NULL,
+    value            BLOB,
+    file_size        INTEGER NOT NULL,
+    PRIMARY KEY (sop_instance_uid, tag)
+);
 ";
 
 pub(super) const CREATE_SUBSCRIPTIONS_SQL: &str = "
@@ -153,4 +173,12 @@ pub(super) const MIGRATE_ADD_COLUMNS: &[&str] = &[
     // Bytes on disk; NULL on rows indexed before it existed, until the startup
     // reconcile or a size query fills it in.
     "ALTER TABLE instances ADD COLUMN file_size INTEGER",
+    // NULL on rows indexed before they existed, until the startup backfill
+    // reads them; '' when the file has no such attribute.
+    "ALTER TABLE instances ADD COLUMN referring_physician_name TEXT",
+    "ALTER TABLE instances ADD COLUMN pps_start_date TEXT",
+    "ALTER TABLE instances ADD COLUMN pps_start_time TEXT",
+    // The same: QIDO-RS default return keys of an instance search.
+    "ALTER TABLE instances ADD COLUMN number_of_frames TEXT",
+    "ALTER TABLE instances ADD COLUMN bits_allocated TEXT",
 ];

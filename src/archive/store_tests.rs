@@ -18,15 +18,7 @@ fn open_temp() -> (ArchiveStore, TempDir) {
 }
 
 fn no_filters() -> CfindFilters {
-    CfindFilters {
-        patient_name: None, patient_id: None, patient_birth_date: None,
-        patient_sex: None, study_date: None, study_time: None,
-        accession_number: None, study_description: None, study_id: None,
-        study_instance_uid: None, modality: None, modalities_in_study: None,
-        series_description: None, series_instance_uid: None, series_number: None,
-        series_date: None, series_time: None,
-        sop_class_uid: None, sop_instance_uid: None, instance_number: None,
-    }
+    CfindFilters::default()
 }
 
 fn minimal_meta(sop_uid: &str, sop_class: &str, study_uid: &str, series_uid: &str) -> InstanceMetadata {
@@ -39,11 +31,13 @@ fn minimal_meta(sop_uid: &str, sop_class: &str, study_uid: &str, series_uid: &st
         patient_birth_date: None, patient_sex: None,
         patient_age: None,
         study_date: None, study_time: None, accession_number: None,
-        study_description: None, study_id: None, series_number: None,
-        series_description: None, series_date: None, series_time: None,
+        study_description: None, study_id: None, referring_physician_name: None,
+        series_number: None, series_description: None, series_date: None, series_time: None,
+        pps_start_date: None, pps_start_time: None,
         modality: None, instance_number: None,
         content_date: None, content_time: None, image_position_patient: None,
-        rows: None, cols: None, dose_type: None, dose_summation_type: None,
+        rows: None, cols: None, number_of_frames: None, bits_allocated: None,
+        dose_type: None, dose_summation_type: None,
         dose_grid_scaling: None, structure_set_label: None, structure_set_name: None,
         structure_set_date: None, structure_set_time: None, rt_plan_label: None,
         rt_plan_name: None, rt_plan_date: None, rt_plan_time: None,
@@ -57,11 +51,13 @@ fn minimal_instance_row(sop_uid: &str, sop_class: &str, study_uid: &str, series_
         study_instance_uid: study_uid.into(), series_instance_uid: series_uid.into(),
         instance_number: None, content_date: None, content_time: None,
         image_position_patient: None, rows: None, cols: None,
+        number_of_frames: None, bits_allocated: None,
         dose_type: None, dose_summation_type: None, dose_grid_scaling: None,
         structure_set_label: None, structure_set_name: None,
         structure_set_date: None, structure_set_time: None,
         rt_plan_label: None, rt_plan_name: None, rt_plan_date: None,
         rt_plan_time: None, rt_plan_geometry: None, plan_intent: None, treatment_site: None,
+        patient_id: None, file_path: String::new(), transfer_syntax: String::new(), file_size: None,
     }
 }
 
@@ -630,6 +626,7 @@ fn study_row_to_cfind_dataset_includes_modalities() {
         patient_name: None, patient_id: None, patient_birth_date: None,
         patient_sex: None, patient_age: None, study_date: None, study_time: None,
         accession_number: None, study_description: None, study_id: None,
+        referring_physician_name: None,
     };
     let req: HashSet<_> = HashSet::from([TAG_MODALITIES_IN_STUDY]);
     let obj = study_row_to_cfind_dataset(&row, &req).unwrap();
@@ -647,6 +644,7 @@ fn series_row_to_cfind_dataset_includes_study_uid() {
         modality: Some("CT".into()),
         series_description: None, series_number: None,
         series_date: None, series_time: None,
+        pps_start_date: None, pps_start_time: None,
         number_of_series_related_instances: 0,
     };
     let obj = series_row_to_cfind_dataset(&row, &HashSet::new()).unwrap();
@@ -671,6 +669,7 @@ fn study_row_to_cfind_dataset_computes_patient_age() {
         modalities_in_study: None,
         patient_name: None, patient_id: None, patient_sex: None,
         study_time: None, accession_number: None, study_description: None, study_id: None,
+        referring_physician_name: None,
     };
     let req: HashSet<_> = HashSet::from([TAG_PATIENT_AGE]);
     let obj = study_row_to_cfind_dataset(&row, &req).unwrap();
@@ -689,6 +688,7 @@ fn study_row_to_cfind_dataset_prefers_stored_patient_age() {
         modalities_in_study: None,
         patient_name: None, patient_id: None, patient_sex: None,
         study_time: None, accession_number: None, study_description: None, study_id: None,
+        referring_physician_name: None,
     };
     let req: HashSet<_> = HashSet::from([TAG_PATIENT_AGE]);
     let obj = study_row_to_cfind_dataset(&row, &req).unwrap();

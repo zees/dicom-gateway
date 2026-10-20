@@ -893,6 +893,15 @@ pub struct DimseClientConfig {
     /// `parallel_retrieve_threshold` is `0`; clamped to at least 1.
     #[serde(default = "default_retrieve_associations")]
     pub retrieve_associations: usize,
+    /// Seconds a C-FIND or C-ECHO association stays open after its operation,
+    /// for the next one with the same credential to reuse instead of
+    /// negotiating a new one. At most two are kept per credential, none is
+    /// reused once a minute old, and they count against `max_connections`:
+    /// an operation that finds no association free closes an idle one. Kept
+    /// below the idle timeouts PACSes commonly use. `0` closes every
+    /// association after its operation. Default: 20.
+    #[serde(default = "default_idle_association_secs")]
+    pub idle_association_secs: u64,
     /// Largest PDU the gateway accepts on an association it opens, in bytes.
     ///
     /// On a C-GET this is what bounds the C-STORE PDUs the PACS sends back, so
@@ -1526,6 +1535,7 @@ fn default_port() -> u16 { 11112 }
 fn default_max_pdu() -> u32 { 262_144 }
 fn default_parallel_retrieve_threshold() -> usize { 50 }
 fn default_retrieve_associations() -> usize { 4 }
+fn default_idle_association_secs() -> u64 { 20 }
 fn default_max_associations() -> usize { 10 }
 fn default_cmove_associations() -> usize { 5 }
 fn default_scp_idle_timeout_secs() -> u64 { 300 }

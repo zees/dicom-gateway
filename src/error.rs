@@ -82,6 +82,12 @@ pub enum GatewayError {
     #[error("Not acceptable: {0}")]
     NotAcceptable(String),
 
+    /// The query asks for something the archive cannot answer correctly: a
+    /// key it cannot match on, or one that needs a narrower scope. Refused
+    /// rather than answered without the key (plan 37).
+    #[error("{0}")]
+    BadQuery(String),
+
     /// The PACS completed a retrieve but failed this many of its
     /// sub-operations: instances the requester will not receive.
     #[error("the PACS failed {0} sub-operation(s) of the retrieve")]
@@ -89,6 +95,19 @@ pub enum GatewayError {
 }
 
 impl GatewayError {
+    /// A DIMSE error with its whole source chain: dicom-ul's top-level
+    /// messages ("failed to receive pdu") leave the actual cause to the source.
+    pub fn dimse(error: impl std::error::Error) -> Self {
+        let mut message = error.to_string();
+        let mut source = error.source();
+        while let Some(cause) = source {
+            message.push_str(": ");
+            message.push_str(&cause.to_string());
+            source = cause.source();
+        }
+        GatewayError::Dimse(message)
+    }
+
     /// Classify a failure a backend reported, for a frontend to answer with.
     ///
     /// Busy and timeout are tagged where they happen and survive any context
@@ -103,11 +122,21 @@ impl GatewayError {
                 Some(GatewayError::ServiceDisabled(m)) => return GatewayError::ServiceDisabled(m.clone()),
                 Some(GatewayError::NotFound(m)) => return GatewayError::NotFound(m.clone()),
                 Some(GatewayError::NotAcceptable(m)) => return GatewayError::NotAcceptable(m.clone()),
+                Some(GatewayError::BadQuery(m)) => return GatewayError::BadQuery(m.clone()),
                 _ => {}
             }
         }
         let message = format!("{error:#}");
         if relay { GatewayError::Backend(message) } else { GatewayError::Internal(message) }
+    }
+
+    /// The message of a refused query anywhere in `error`'s chain: the Error
+    /// Comment of a C-FIND failure.
+    pub fn bad_query(error: &anyhow::Error) -> Option<&str> {
+        error.chain().find_map(|cause| match cause.downcast_ref::<GatewayError>() {
+            Some(GatewayError::BadQuery(m)) => Some(m.as_str()),
+            _ => None,
+        })
     }
 
     /// How many instances an error on a retrieve stream stands for: the
@@ -133,7 +162,7 @@ impl IntoResponse for GatewayError {
             // The gateway, as configured, cannot do this at all.
             GatewayError::ServiceDisabled(_) => StatusCode::NOT_IMPLEMENTED,
             GatewayError::Backend(_) => StatusCode::BAD_GATEWAY,
-            GatewayError::DicomParse(_) => StatusCode::BAD_REQUEST,
+            GatewayError::DicomParse(_) | GatewayError::BadQuery(_) => StatusCode::BAD_REQUEST,
             GatewayError::NotFound(_) => StatusCode::NOT_FOUND,
             GatewayError::NotAcceptable(_) => StatusCode::NOT_ACCEPTABLE,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
@@ -158,6 +187,7 @@ mod tests {
             (GatewayError::Backend("x".into()), StatusCode::BAD_GATEWAY),
             (GatewayError::Internal("x".into()), StatusCode::INTERNAL_SERVER_ERROR),
             (GatewayError::ServiceDisabled("x".into()), StatusCode::NOT_IMPLEMENTED),
+            (GatewayError::BadQuery("x".into()), StatusCode::BAD_REQUEST),
         ] {
             assert_eq!(error.into_response().status(), status);
         }
@@ -184,6 +214,24 @@ mod tests {
         let disabled = anyhow::Error::new(GatewayError::ServiceDisabled("C-FIND".into()))
             .context("C-FIND backend error");
         assert!(matches!(GatewayError::from_backend(disabled, true), GatewayError::ServiceDisabled(_)));
+    }
+
+    #[test]
+    fn a_refused_query_survives_added_context() {
+        let refused = anyhow::Error::new(GatewayError::BadQuery("(300C,0060) needs SeriesInstanceUID".into()))
+            .context("archive find");
+        assert!(matches!(
+            GatewayError::from_backend(refused, false),
+            GatewayError::BadQuery(m) if m.starts_with("(300C,0060)")
+        ));
+    }
+
+    /// The message of a refused query, if `error` is one.
+    #[test]
+    fn bad_query_message_is_found_in_the_chain() {
+        let refused = anyhow::Error::new(GatewayError::BadQuery("no".into())).context("C-FIND backend error");
+        assert_eq!(GatewayError::bad_query(&refused), Some("no"));
+        assert_eq!(GatewayError::bad_query(&anyhow::anyhow!("other")), None);
     }
 
     #[test]

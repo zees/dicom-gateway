@@ -104,6 +104,8 @@ impl ArchiveStore {
               dir = %self.dir.display(), "Archive reconcile complete");
         if let Err(e) = self.backfill_issuer() {
             warn!(error = %format!("{e:#}"), "Could not fill in Issuer of Patient ID for older rows");
+        } else if let Err(e) = self.backfill_columns() {
+            warn!(error = %format!("{e:#}"), "Could not fill in the plan 37 columns for older rows");
         }
         Ok(stats)
     }
@@ -138,6 +140,67 @@ impl ArchiveStore {
         Ok(())
     }
 
+    /// Once per database: read Referring Physician's Name, Performed
+    /// Procedure Step Start Date/Time, Number of Frames and Bits Allocated
+    /// for rows indexed before those columns existed (plan 37). Rows added
+    /// since carry them, `''` when absent, so NULL marks exactly the rows not
+    /// read yet. One pass for all five, so a database older than both sets
+    /// of columns reads each file once.
+    pub(super) fn backfill_columns(&self) -> Result<()> {
+        use crate::dimse::scp::mapping::{
+            TAG_BITS_ALLOCATED, TAG_NUMBER_OF_FRAMES, TAG_PPS_START_DATE, TAG_PPS_START_TIME,
+            TAG_REFERRING_PHYSICIAN_NAME,
+        };
+        let version: i64 = self.db.get()?.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version >= SCHEMA_VERSION_IMAGE_KEYS {
+            return Ok(());
+        }
+        let started = std::time::Instant::now();
+        let rows: Vec<(String, String, String)> = {
+            let conn = self.db.get()?;
+            let mut stmt = conn.prepare(
+                "SELECT sop_instance_uid, file_path, transfer_syntax FROM instances \
+                 WHERE referring_physician_name IS NULL OR bits_allocated IS NULL",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        let (mut filled, mut failed) = (0usize, 0usize);
+        for (sop, path, ts) in rows {
+            // The token-level read stops at the pixel data; private groups
+            // before these attributes can be larger than a fixed probe.
+            let meta = match crate::dicomweb::part10_read::read_metadata(Path::new(&path), &ts) {
+                Ok(meta) => meta,
+                Err(e) => {
+                    debug!(path = %path, error = %format!("{e:#}"), "Backfill could not read archive file");
+                    failed += 1;
+                    continue;
+                }
+            };
+            let get = |tag| {
+                meta.dataset
+                    .element(tag)
+                    .ok()
+                    .and_then(|e| e.to_str().ok())
+                    .map(|s| s.trim().trim_end_matches('\0').to_string())
+                    .unwrap_or_default()
+            };
+            self.db.get()?.execute(
+                "UPDATE instances SET referring_physician_name = ?2, pps_start_date = ?3, pps_start_time = ?4, \
+                 number_of_frames = ?5, bits_allocated = ?6 WHERE sop_instance_uid = ?1",
+                rusqlite::params![
+                    sop, get(TAG_REFERRING_PHYSICIAN_NAME), get(TAG_PPS_START_DATE), get(TAG_PPS_START_TIME),
+                    get(TAG_NUMBER_OF_FRAMES), get(TAG_BITS_ALLOCATED),
+                ],
+            )?;
+            filled += 1;
+        }
+        self.db.get()?.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION_IMAGE_KEYS}"))?;
+        info!(filled, failed, elapsed_ms = started.elapsed().as_millis() as u64,
+              "Referring Physician, PPS start, Number of Frames and Bits Allocated filled in for older rows");
+        Ok(())
+    }
+
     /// Read a stored `.dcm` file, determine its transfer syntax, extract its
     /// metadata, and insert a DB row pointing at the existing path (no rewrite).
     /// Handles both current Part-10 files (TS read from the File Meta group) and
@@ -155,6 +218,15 @@ impl ArchiveStore {
 
 /// `PRAGMA user_version` from which every row carries its issuer.
 pub(super) const SCHEMA_VERSION_ISSUER: i64 = 1;
+
+/// `PRAGMA user_version` from which every row carries Referring Physician's
+/// Name, the PPS start date and time, Number of Frames and Bits Allocated.
+/// Version 2 marked the first three alone; a database there is backfilled
+/// again for the other two.
+pub(super) const SCHEMA_VERSION_IMAGE_KEYS: i64 = 3;
+
+/// What a new database starts at: it has no older rows to fill in.
+pub(super) const SCHEMA_VERSION_LATEST: i64 = SCHEMA_VERSION_IMAGE_KEYS;
 
 /// Issuer of Patient ID of a stored file, from its first bytes.
 fn read_issuer(path: &Path, fallback_ts: &str) -> Option<String> {

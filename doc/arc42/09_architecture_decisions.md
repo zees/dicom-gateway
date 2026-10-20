@@ -25,6 +25,9 @@ The detailed reasoning for most decisions lives in the plan documents (`src/doc/
 | [19](#adr-19-no-desktop-config-editor) | No desktop config editor | Accepted |
 | [20](#adr-20-dicomweb--dicomweb-for-encoding-translation) | DICOMweb → DICOMweb for encoding translation | Accepted |
 | [21](#adr-21-a-gateway-ca-per-instance-kept-apart-from-the-admin-ui) | A gateway CA per instance, kept apart from the admin UI | Accepted |
+| [22](#adr-22-patient-corrections-rewrite-the-files-the-archive-keeps-the-first-copy) | Patient corrections rewrite the files; the archive keeps the first copy | Accepted |
+| [23](#adr-23-pipelines-are-scripts-run-by-a-hook-beside-the-backend-and-chosen-by-called-ae-title) | Pipelines are scripts, run by a hook beside the backend | Accepted |
+| [24](#adr-24-instance-attributes-read-from-the-files-on-demand-unanswerable-queries-refused) | Instance attributes read from the files on demand; unanswerable queries refused | Accepted |
 
 ---
 
@@ -332,3 +335,19 @@ The detailed reasoning for most decisions lives in the plan documents (`src/doc/
 - State kept by `collect` and `mark` is in memory; a restart loses it.
 - The API is alpha and may change. DIMSE frontend only; STOW-RS would need the same hooks in `store_stream`.
 
+## ADR-24: Instance attributes read from the files on demand; unanswerable queries refused
+
+**Context:** The archive answered C-FIND and QIDO-RS from the columns of its `instances` table and dropped every other key without notice. A query for the RT Doses referencing one structure set, through Referenced Structure Set Sequence `(300C,0060)`, returned every dose of the series as a successful answer, and the client could not tell. Instance-level queries are rare, so a table of every attribute of every instance would cost storage and ingest time for little use. Plan 37.
+
+**Decision:**
+- **On demand.** At IMAGE level, an attribute without a column is read from the instance's file (the token-level `read_metadata`, which stops before the pixel data) the first time a query needs it, and kept in `instance_attrs`: the whole top-level element per instance and tag, as a one-element Explicit VR Little Endian dataset in UTF-8, or a row without a value when the instance lacks it. Rows are checked against the instance's file size, dropped whenever the file or its index row changes (store, delete, reconcile, patient change), and written only while the instance still has the file they were read from. Matching on them — sequences included — is done in Rust, not SQL.
+- **Scope rule.** Such keys are only served when the query names one series or one instance, and that holds whatever is cached, so the same query always gets the same answer. It bounds a query's file reads to one series.
+- **Refuse, don't ignore.** A key the archive cannot answer correctly is refused: an IMAGE-level key outside the columns without the scope, a value on a binary VR, bulk data as a key, and at STUDY and SERIES level a value on a key the SQL cannot match. C-FIND answers `0xC000` with an Error Comment, QIDO-RS `400`. Empty return keys the level does not have are still left out, as PS3.4 allows; QIDO-RS requests some on every study search.
+- **A size cap that limits the cache, not the queries.** Elements over 64 KB (an ROI Contour Sequence, a VMAT Beam Sequence) are answered from the file on every query and not kept.
+- **Columns for the standard QIDO-RS matching keys** Referring Physician's Name and Performed Procedure Step Start Date/Time instead of refusing them, and for the default instance return keys Number of Frames and Bits Allocated, so that a viewer's plain instance search never takes the file path. Older rows are filled in by a one-off backfill at startup.
+
+**Consequences:**
+- Any attribute can be queried at instance level, and a query either gets a correct answer or a refusal naming the key.
+- A plain instance-level QIDO-RS search is answered from the index alone. The first build left Bits Allocated to the files, which made every viewer's instance search read every header of the series once and then look each instance up in the cache; the performance tab showed them as unusually slow, and the column followed.
+- Clients that sent values on keys the archive cannot match at STUDY or SERIES level now get a refusal instead of an over-broad answer.
+- Relay backends are unchanged: they pass the identifier on.

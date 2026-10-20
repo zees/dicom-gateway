@@ -75,7 +75,7 @@ graph TD
 | **BackendTrait / Backend** | The single contract to the backends (see Level 2) |
 | **DICOMweb backend** | Async QIDO/WADO/STOW clients, streaming multipart parser, parallel instance-level WADO above a threshold, retry on 503/429, per-phase timing; binary or JSON encoding; `/metadata` pass-through (JSON) or retrieve cache (binary behind a JSON frontend) |
 | **DIMSE backend** | Outbound associations on blocking threads; C-FIND, C-GET (parallel across associations) or C-MOVE with a shared move listener, C-STORE; capped presentation-context builder, learned SOP classes, retrieve cache for `/metadata` |
-| **Archive backend** | SQLite index + Part-10 files; C-FIND/QIDO matching, streaming retrieve, ingest, delete, change log, FHIR subscriptions, startup reconcile |
+| **Archive backend** | SQLite index + Part-10 files; C-FIND/QIDO matching (any attribute at IMAGE level, read from the files), streaming retrieve, ingest, delete, change log, FHIR subscriptions, startup reconcile |
 | **FHIR remote push** | Upserts Patient / ImagingStudy on a remote FHIR server after each archive store (`[fhir] mode = "remote"`), optionally with OAuth |
 | **GatewayState** | In-process state: SCP associations (open and recently closed), HTTP request log, activity counters, log ring, transfer rings, perf recorder, SOP-class counters, learned classes, subscription broadcast |
 | **TUI / Observe / Admin UI** | Three views of the same state (see Level 2) |
@@ -168,6 +168,7 @@ Supporting modules in `src/backend/` are `learned.rs` (per-PACS learned SOP clas
 | `pool.rs` | Blocking connection pool; WAL mode, concurrent readers, writers serialise in SQLite |
 | `ingest.rs`, `part10.rs` | Store: write Part-10 file, then index row |
 | `cfind.rs`, `response.rs`, `metadata.rs` | Query matching, response datasets, WADO metadata |
+| `extended.rs` | IMAGE-level keys without a column: read from the files on demand, cached per instance and tag in `instance_attrs`, matched in Rust; refuses what a level cannot answer (plan 37, ADR-24) |
 | `retrieve.rs` | Resolves a scope to stored rows (file path + transfer syntax) that are streamed back from disk |
 | `delete.rs` | Non-standard delete (`[archive] allow_delete`) |
 | `modify.rs` | Rewrites top-level attributes of a stored file in place: a byte splice that keeps every other element and the pixel data verbatim, and records the previous values in the Original Attributes Sequence |

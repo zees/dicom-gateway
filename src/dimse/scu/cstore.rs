@@ -96,7 +96,7 @@ pub fn execute_cstore<S: Read + Write + CloseSocket>(
                     },
                 ],
             })
-            .map_err(|e| GatewayError::Dimse(e.to_string()))?;
+            .map_err(GatewayError::dimse)?;
     } else {
         assoc
             .send(&Pdu::PData {
@@ -107,7 +107,7 @@ pub fn execute_cstore<S: Read + Write + CloseSocket>(
                     data: cmd,
                 }],
             })
-            .map_err(|e| GatewayError::Dimse(e.to_string()))?;
+            .map_err(GatewayError::dimse)?;
 
         let mut pdata = assoc.send_pdata(pc_id);
         pdata.write_all(&dataset_bytes)?;
@@ -116,7 +116,7 @@ pub fn execute_cstore<S: Read + Write + CloseSocket>(
 
     let rsp_pdu = assoc
         .receive()
-        .map_err(|e| GatewayError::Dimse(e.to_string()))?;
+        .map_err(GatewayError::dimse)?;
 
     let cmd_bytes = match rsp_pdu {
         Pdu::PData { data } => data

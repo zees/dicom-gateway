@@ -61,6 +61,15 @@ fn minimal_obj() -> InMemDicomObject {
     obj
 }
 
+/// A STUDY-level identifier for the study of `minimal_obj()`. The archive
+/// refuses values on keys it cannot match at a level (plan 37), so a whole
+/// instance is no identifier for it.
+fn study_query() -> FindQuery {
+    let mut identifier = InMemDicomObject::new_empty();
+    identifier.put(DataElement::new(Tag(0x0020, 0x000D), VR::UI, PrimitiveValue::from("1.2.3")));
+    FindQuery { level: "STUDY".to_string(), identifier, max_results: None }
+}
+
 /// Serialize `minimal_obj()` to IMPLICIT_VR_LE bytes, wrapped in InstanceData.
 fn minimal_instance() -> InstanceData {
     let ts = IMPLICIT_VR_LITTLE_ENDIAN.erased();
@@ -99,8 +108,7 @@ async fn local_archive_store_then_find_returns_study() {
 
     backend.store(&minimal_instance(), None).await.unwrap();
 
-    let query = FindQuery { level: "STUDY".to_string(), identifier: minimal_obj() };
-    let results = backend.find(&query, None).await.unwrap();
+    let results = backend.find(&study_query(), None).await.unwrap();
     assert_eq!(results.len(), 1);
 }
 
@@ -223,8 +231,7 @@ async fn local_archive_delete_removes_stored_study() {
     assert_eq!(backend.delete(&id, None).await.unwrap(), Some(1));
     // Second delete finds nothing, and the study is gone from find.
     assert_eq!(backend.delete(&id, None).await.unwrap(), Some(0));
-    let query = FindQuery { level: "STUDY".to_string(), identifier: minimal_obj() };
-    assert!(backend.find(&query, None).await.unwrap().is_empty());
+    assert!(backend.find(&study_query(), None).await.unwrap().is_empty());
 }
 
 // ── DicomWeb backend ──────────────────────────────────────────────────────
@@ -255,7 +262,7 @@ async fn dicomweb_backend_find_study_parses_qido_response() {
         .await;
 
     let backend = dicomweb_backend(&dw_cfg(server.uri()));
-    let query = FindQuery { level: "STUDY".to_string(), identifier: minimal_obj() };
+    let query = FindQuery { level: "STUDY".to_string(), identifier: minimal_obj(), max_results: None };
     let results = backend.find(&query, None).await.unwrap();
     assert_eq!(results.len(), 1);
 }
@@ -300,7 +307,7 @@ async fn configured_token_is_injected_for_a_client_that_sent_none() {
 
     let mut cfg = dw_cfg(server.uri());
     cfg.auth_token = Some("configured".to_string());
-    let query = FindQuery { level: "STUDY".to_string(), identifier: minimal_obj() };
+    let query = FindQuery { level: "STUDY".to_string(), identifier: minimal_obj(), max_results: None };
     // Unmatched requests get no mock response, so this only succeeds if the
     // Authorization header carried the configured token.
     dicomweb_backend(&cfg).find(&query, None).await.unwrap();
@@ -318,7 +325,7 @@ async fn configured_token_does_not_mask_a_client_that_authenticated() {
 
     let mut cfg = dw_cfg(server.uri());
     cfg.auth_token = Some("configured".to_string());
-    let query = FindQuery { level: "STUDY".to_string(), identifier: minimal_obj() };
+    let query = FindQuery { level: "STUDY".to_string(), identifier: minimal_obj(), max_results: None };
     dicomweb_backend(&cfg).find(&query, Some("client")).await.unwrap();
 }
 
@@ -430,9 +437,8 @@ async fn dimse_backend_retrieve_streams_during_cget() {
         let get_pc = ctxs.iter().find(|pc| pc.abstract_syntax == STUDY_ROOT_GET).unwrap().id;
         let ct_pc = ctxs.iter().find(|pc| pc.abstract_syntax == CT_STORAGE).unwrap().id;
 
-        // C-GET-RQ command + identifier
-        let _ = assoc.receive().expect("C-GET-RQ cmd");
-        let _ = assoc.receive().expect("C-GET-RQ identifier");
+        // C-GET-RQ command + identifier, in one PDU
+        let _ = assoc.receive().expect("C-GET-RQ");
 
         // Sub-op 1
         let cmd = build_cstore_rq_command(CT_STORAGE, 10, "1.2.3.0");
@@ -454,6 +460,8 @@ async fn dimse_backend_retrieve_streams_during_cget() {
         let _ = assoc.send(&Pdu::ReleaseRP);
     });
 
+    let pool = crate::limits::FairPool::new(1, None);
+
     let backend = Backend::Dimse {
         config: Arc::new(DimseClientConfig {
             host: "127.0.0.1".to_string(),
@@ -465,6 +473,7 @@ async fn dimse_backend_retrieve_streams_during_cget() {
             max_pdu_length: 262_144,
             parallel_retrieve_threshold: 0,
             retrieve_associations: 4,
+            idle_association_secs: 0,
             use_tls: Some(false),
             tls_server_name: None,
             tls_ca_cert: None,
@@ -478,7 +487,8 @@ async fn dimse_backend_retrieve_streams_during_cget() {
             disabled_services: Vec::new(),
             cache: crate::config::RetrieveCacheConfig::off(),
         }),
-        pool: crate::limits::FairPool::new(1, None),
+        idle: super::dimse_assoc::IdlePool::new(&pool, std::time::Duration::ZERO),
+        pool,
         learned: Arc::new(super::LearnedClasses::in_memory("TEST", 38)),
         assocs: Default::default(),
         cache: None,
@@ -571,6 +581,8 @@ async fn dimse_backend_store_batch_uses_one_association() {
         count
     });
 
+    let pool = crate::limits::FairPool::new(1, None);
+
     let backend = Backend::Dimse {
         config: Arc::new(DimseClientConfig {
             host: "127.0.0.1".to_string(),
@@ -582,6 +594,7 @@ async fn dimse_backend_store_batch_uses_one_association() {
             max_pdu_length: 262_144,
             parallel_retrieve_threshold: 0,
             retrieve_associations: 4,
+            idle_association_secs: 0,
             use_tls: Some(false),
             tls_server_name: None,
             tls_ca_cert: None,
@@ -595,7 +608,8 @@ async fn dimse_backend_store_batch_uses_one_association() {
             disabled_services: Vec::new(),
             cache: crate::config::RetrieveCacheConfig::off(),
         }),
-        pool: crate::limits::FairPool::new(1, None),
+        idle: super::dimse_assoc::IdlePool::new(&pool, std::time::Duration::ZERO),
+        pool,
         learned: Arc::new(super::LearnedClasses::in_memory("TEST", 38)),
         assocs: Default::default(),
         cache: None,
@@ -792,6 +806,8 @@ async fn dimse_backend_store_transcodes_to_the_accepted_syntax() {
         received
     });
 
+    let pool = crate::limits::FairPool::new(1, None);
+
     let backend = Backend::Dimse {
         config: Arc::new(DimseClientConfig {
             host: "127.0.0.1".to_string(),
@@ -803,6 +819,7 @@ async fn dimse_backend_store_transcodes_to_the_accepted_syntax() {
             max_pdu_length: 262_144,
             parallel_retrieve_threshold: 0,
             retrieve_associations: 4,
+            idle_association_secs: 0,
             use_tls: Some(false),
             tls_server_name: None,
             tls_ca_cert: None,
@@ -816,7 +833,8 @@ async fn dimse_backend_store_transcodes_to_the_accepted_syntax() {
             disabled_services: Vec::new(),
             cache: crate::config::RetrieveCacheConfig::off(),
         }),
-        pool: crate::limits::FairPool::new(1, None),
+        idle: super::dimse_assoc::IdlePool::new(&pool, std::time::Duration::ZERO),
+        pool,
         learned: Arc::new(super::LearnedClasses::in_memory("TEST", 38)),
         assocs: Default::default(),
         cache: None,
@@ -973,12 +991,20 @@ mod mock_pacs {
         assoc.presentation_contexts().iter().find(|pc| pc.abstract_syntax == abstract_syntax).unwrap().id
     }
 
-    /// Receive a request: command, then identifier.
+    /// Receive a request: its command and identifier, which the gateway sends
+    /// in one P-DATA-TF.
     pub fn request(assoc: &mut ServerAssociation<TcpStream>) -> (DimseCommand, InMemDicomObject) {
-        let Ok(Pdu::PData { data }) = assoc.receive() else { panic!("expected a command") };
-        let command = DimseCommand::parse(&data[0].data).unwrap();
-        let Ok(Pdu::PData { data }) = assoc.receive() else { panic!("expected an identifier") };
-        (command, decode_dataset(&data[0].data, "1.2.840.10008.1.2").unwrap())
+        let Ok(Pdu::PData { data }) = assoc.receive() else { panic!("expected a request") };
+        let [command, identifier] = &data[..] else { panic!("command and identifier in one PDU") };
+        assert_eq!(command.value_type, PDataValueType::Command);
+        let ts = assoc.presentation_contexts().iter()
+            .find(|pc| pc.id == identifier.presentation_context_id).unwrap().transfer_syntax.clone();
+        (DimseCommand::parse(&command.data).unwrap(), decode_dataset(&identifier.data, &ts).unwrap())
+    }
+
+    /// Whether the PACS was asked a C-FIND on this association: the inventory.
+    pub fn is_find(command: &DimseCommand) -> bool {
+        command.affected_sop_class == crate::dimse::STUDY_ROOT_FIND
     }
 
     pub fn command(assoc: &mut ServerAssociation<TcpStream>, pc_id: u8, bytes: Vec<u8>) {
@@ -1019,6 +1045,7 @@ fn relay_cfg(port: u16) -> crate::config::DimseClientConfig {
         max_pdu_length: 262_144,
         parallel_retrieve_threshold: 0,
         retrieve_associations: 4,
+        idle_association_secs: 0,
         use_tls: Some(false),
         tls_server_name: None,
         tls_ca_cert: None,
@@ -1100,14 +1127,15 @@ async fn a_c_get_for_a_dimse_requester_proposes_its_classes_and_never_recovers()
 async fn an_inventory_without_sop_classes_reports_the_failure_unrecovered() {
     use crate::dimse::{build_cfind_rsp_command, build_cget_rsp_command, STATUS_SUCCESS, STUDY_ROOT_FIND, STUDY_ROOT_GET};
 
+    // The recovery's inventory goes on the association that just finished the
+    // C-GET.
     let (port, pacs) = mock_pacs::start(128, vec![
         Box::new(|assoc| {
             let (command, _) = mock_pacs::request(assoc);
             let pc = mock_pacs::pc_of(assoc, STUDY_ROOT_GET);
             mock_pacs::command(assoc, pc, build_cget_rsp_command(STUDY_ROOT_GET, command.message_id, 0xC000, 0, 0, 1, 0));
-        }),
-        Box::new(|assoc| {
-            let _ = mock_pacs::request(assoc);
+            let (command, _) = mock_pacs::request(assoc);
+            assert!(mock_pacs::is_find(&command));
             let pc = mock_pacs::pc_of(assoc, STUDY_ROOT_FIND);
             mock_pacs::find_match(assoc, pc, &[(Tag(0x0008, 0x0018), "1.2.3.4.5"), (Tag(0x0020, 0x000E), "1.2.3.4")]);
             mock_pacs::command(assoc, pc, build_cfind_rsp_command(STUDY_ROOT_FIND, 1, STATUS_SUCCESS, false));
@@ -1117,7 +1145,8 @@ async fn an_inventory_without_sop_classes_reports_the_failure_unrecovered() {
     let relay = Backend::dimse(relay_cfg(port), None).expect("DIMSE backend");
     let (uids, errors) = drain(&relay, &series_scope(), &Default::default()).await;
 
-    let (_, listener) = pacs.join().unwrap();
+    let (proposals, listener) = pacs.join().unwrap();
+    assert_eq!(proposals.len(), 1, "the C-GET and the recovery's inventory on one association");
     assert!(uids.is_empty());
     assert_eq!(errors.len(), 1);
     assert_eq!(crate::error::GatewayError::failed_instances(&errors[0]), 1);
@@ -1137,8 +1166,6 @@ async fn a_refused_uid_list_is_asked_for_one_instance_at_a_time() {
             assert!(!assoc.presentation_contexts().iter().any(|pc| pc.abstract_syntax == PRIVATE_STORAGE));
             let pc = mock_pacs::pc_of(assoc, STUDY_ROOT_GET);
             mock_pacs::command(assoc, pc, build_cget_rsp_command(STUDY_ROOT_GET, command.message_id, 0xC000, 0, 0, 2, 0));
-        }),
-        Box::new(|assoc| {
             let _ = mock_pacs::request(assoc);
             let pc = mock_pacs::pc_of(assoc, STUDY_ROOT_FIND);
             for uid in ["1.2.3.4.5", "1.2.3.4.6"] {
@@ -1172,7 +1199,8 @@ async fn a_refused_uid_list_is_asked_for_one_instance_at_a_time() {
     let (proposals, listener) = pacs.join().unwrap();
     assert!(errors.is_empty(), "{errors:?}");
     assert_eq!(uids, ["1.2.3.4.5", "1.2.3.4.6"]);
-    assert_eq!(proposals[2], [crate::dimse::STUDY_ROOT_GET, PRIVATE_STORAGE], "the recovery proposes only the missing class");
+    assert_eq!(proposals.len(), 2, "the C-GET with the inventory, then the recovery");
+    assert_eq!(proposals[1], [crate::dimse::STUDY_ROOT_GET, PRIVATE_STORAGE], "the recovery proposes only the missing class");
     assert_eq!(relay.learned_sop_classes(), [PRIVATE_STORAGE]);
     let learned = match &relay { Backend::Dimse { learned, .. } => learned.entries(), _ => unreachable!() };
     assert_eq!((learned[0].recoveries, learned[0].instances), (1, 2));
@@ -1182,16 +1210,27 @@ async fn a_refused_uid_list_is_asked_for_one_instance_at_a_time() {
 // ── DIMSE backend: parallel retrieve ──────────────────────────────────────
 
 /// A PACS holding `series`, answering the inventory C-FIND and then one C-GET
-/// per share of the split.
+/// per share of the split: the first on the inventory's association, each
+/// further one on an association of its own.
 ///
 /// Each C-GET script answers exactly one request, so the shares a caller sets up
 /// must come out one request each: a series split over several shares, or one
 /// series per share.
 fn splitting_pacs(series: &[(&'static str, Vec<&'static str>)], gets: usize) -> (u16, mock_pacs::Finished) {
-    use crate::dimse::{
-        build_cfind_rsp_command, build_cget_rsp_command, STATUS_SUCCESS, STUDY_ROOT_FIND,
-        STUDY_ROOT_GET,
-    };
+    use crate::dimse::{build_cfind_rsp_command, build_cget_rsp_command, STATUS_SUCCESS, STUDY_ROOT_FIND};
+
+    fn serve_uid_list(assoc: &mut dicom_ul::ServerAssociation<std::net::TcpStream>) {
+        let pc = mock_pacs::pc_of(assoc, crate::dimse::STUDY_ROOT_GET);
+        let (command, identifier) = mock_pacs::request(assoc);
+        let list = identifier.element(Tag(0x0008, 0x0018)).unwrap().to_str().unwrap().to_string();
+        let asked: Vec<&str> = list.trim_end_matches('\0').split('\\').collect();
+        for uid in &asked {
+            mock_pacs::sub_operation(assoc, CT_STORAGE, uid);
+        }
+        mock_pacs::command(assoc, pc, build_cget_rsp_command(
+            crate::dimse::STUDY_ROOT_GET, command.message_id, STATUS_SUCCESS, 0, asked.len() as u16, 0, 0,
+        ));
+    }
 
     let owned: Vec<(String, Vec<String>)> = series
         .iter()
@@ -1199,7 +1238,8 @@ fn splitting_pacs(series: &[(&'static str, Vec<&'static str>)], gets: usize) -> 
         .collect();
     let mut scripts: Vec<mock_pacs::Script> = vec![Box::new(move |assoc| {
         // The inventory: one IMAGE-level query naming every instance it holds.
-        let _ = mock_pacs::request(assoc);
+        let (command, _) = mock_pacs::request(assoc);
+        assert!(mock_pacs::is_find(&command), "the inventory comes first");
         let pc = mock_pacs::pc_of(assoc, STUDY_ROOT_FIND);
         for (series_uid, uids) in &owned {
             for uid in uids {
@@ -1211,20 +1251,10 @@ fn splitting_pacs(series: &[(&'static str, Vec<&'static str>)], gets: usize) -> 
             }
         }
         mock_pacs::command(assoc, pc, build_cfind_rsp_command(STUDY_ROOT_FIND, 1, STATUS_SUCCESS, false));
+        serve_uid_list(assoc);
     })];
-    for _ in 0..gets {
-        scripts.push(Box::new(|assoc| {
-            let pc = mock_pacs::pc_of(assoc, STUDY_ROOT_GET);
-            let (command, identifier) = mock_pacs::request(assoc);
-            let list = identifier.element(Tag(0x0008, 0x0018)).unwrap().to_str().unwrap().to_string();
-            let asked: Vec<&str> = list.trim_end_matches('\0').split('\\').collect();
-            for uid in &asked {
-                mock_pacs::sub_operation(assoc, CT_STORAGE, uid);
-            }
-            mock_pacs::command(assoc, pc, build_cget_rsp_command(
-                STUDY_ROOT_GET, command.message_id, STATUS_SUCCESS, 0, asked.len() as u16, 0, 0,
-            ));
-        }));
+    for _ in 1..gets {
+        scripts.push(Box::new(serve_uid_list));
     }
     mock_pacs::start(128, scripts)
 }
@@ -1253,12 +1283,8 @@ async fn a_series_larger_than_a_share_is_split_into_uid_lists() {
     let (proposals, listener) = pacs.join().unwrap();
     assert!(errors.is_empty(), "{errors:?}");
     assert_eq!(uids, ["1.2.3.4.1", "1.2.3.4.2", "1.2.3.4.3", "1.2.3.4.4", "1.2.3.4.5", "1.2.3.4.6"]);
-    assert_eq!(proposals.len(), 4, "one inventory C-FIND and three C-GET associations");
-    assert_eq!(
-        proposals.iter().filter(|p| p.contains(&crate::dimse::STUDY_ROOT_FIND.to_string())).count(),
-        1,
-        "the inventory is taken once, not once per association",
-    );
+    // The mock answers exactly one inventory C-FIND, on the first.
+    assert_eq!(proposals.len(), 3, "three C-GET associations, the first also carrying the inventory");
     assert_no_further_association(listener);
 }
 
@@ -1284,12 +1310,14 @@ async fn several_series_are_shared_out_one_per_association() {
     let (proposals, listener) = pacs.join().unwrap();
     assert!(errors.is_empty(), "{errors:?}");
     assert_eq!(uids, ["1.2.3.4.1", "1.2.3.4.2", "1.2.3.5.1", "1.2.3.5.2", "1.2.3.6.1", "1.2.3.6.2"]);
-    assert_eq!(proposals.len(), 4, "one inventory C-FIND and three C-GET associations");
+    assert_eq!(proposals.len(), 3, "three C-GET associations, the first also carrying the inventory");
     assert_no_further_association(listener);
 }
 
 /// Below the threshold nothing is split: the inventory says the scope is small,
-/// and the one C-GET asks for the scope itself rather than a UID list.
+/// and the one C-GET asks for the scope itself rather than a UID list — on the
+/// association the inventory was taken on, so the retrieve costs one
+/// association setup, not two.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_scope_below_the_threshold_stays_on_one_association() {
     use crate::dimse::{
@@ -1299,7 +1327,8 @@ async fn a_scope_below_the_threshold_stays_on_one_association() {
 
     let (port, pacs) = mock_pacs::start(128, vec![
         Box::new(|assoc| {
-            let _ = mock_pacs::request(assoc);
+            let (command, _) = mock_pacs::request(assoc);
+            assert!(mock_pacs::is_find(&command), "the inventory comes first");
             let pc = mock_pacs::pc_of(assoc, STUDY_ROOT_FIND);
             for uid in ["1.2.3.4.1", "1.2.3.4.2"] {
                 mock_pacs::find_match(assoc, pc, &[
@@ -1309,8 +1338,7 @@ async fn a_scope_below_the_threshold_stays_on_one_association() {
                 ]);
             }
             mock_pacs::command(assoc, pc, build_cfind_rsp_command(STUDY_ROOT_FIND, 1, STATUS_SUCCESS, false));
-        }),
-        Box::new(|assoc| {
+
             let pc = mock_pacs::pc_of(assoc, STUDY_ROOT_GET);
             let (command, identifier) = mock_pacs::request(assoc);
             assert!(
@@ -1334,7 +1362,8 @@ async fn a_scope_below_the_threshold_stays_on_one_association() {
     let (proposals, listener) = pacs.join().unwrap();
     assert!(errors.is_empty(), "{errors:?}");
     assert_eq!(uids, ["1.2.3.4.1", "1.2.3.4.2"]);
-    assert_eq!(proposals.len(), 2, "the inventory, then one C-GET");
+    assert_eq!(proposals.len(), 1, "the inventory and the C-GET on one association");
+    assert!(proposals[0].contains(&STUDY_ROOT_FIND.to_string()));
     assert_no_further_association(listener);
 }
 
@@ -1409,6 +1438,28 @@ async fn a_split_retrieve_recovers_once_and_reuses_its_inventory() {
     const CT: [&str; 3] = ["1.2.3.4.1", "1.2.3.4.2", "1.2.3.4.3"];
     const PRIVATE: [&str; 3] = ["1.2.3.4.4", "1.2.3.4.5", "1.2.3.4.6"];
 
+    // One C-GET per share: it delivers what its list names of the proposed class
+    // and reports the rest as failed sub-operations, as a PACS does for a class
+    // the association never offered.
+    fn serve_share(assoc: &mut dicom_ul::ServerAssociation<std::net::TcpStream>) {
+        let pc = mock_pacs::pc_of(assoc, STUDY_ROOT_GET);
+        let (command, identifier) = mock_pacs::request(assoc);
+        let list = identifier.element(Tag(0x0008, 0x0018)).unwrap().to_str().unwrap().to_string();
+        let (mut done, mut failed) = (0u16, 0u16);
+        for uid in list.trim_end_matches('\0').split('\\') {
+            if CT.contains(&uid) {
+                mock_pacs::sub_operation(assoc, CT_STORAGE, uid);
+                done += 1;
+            } else {
+                failed += 1;
+            }
+        }
+        let status = if failed > 0 { 0xB000 } else { STATUS_SUCCESS };
+        mock_pacs::command(assoc, pc, build_cget_rsp_command(
+            STUDY_ROOT_GET, command.message_id, status, 0, done, failed, 0,
+        ));
+    }
+
     let mut scripts: Vec<mock_pacs::Script> = vec![Box::new(|assoc| {
         let _ = mock_pacs::request(assoc);
         let pc = mock_pacs::pc_of(assoc, STUDY_ROOT_FIND);
@@ -1422,29 +1473,10 @@ async fn a_split_retrieve_recovers_once_and_reuses_its_inventory() {
             }
         }
         mock_pacs::command(assoc, pc, build_cfind_rsp_command(STUDY_ROOT_FIND, 1, STATUS_SUCCESS, false));
+        serve_share(assoc);
     })];
-    // One C-GET per share: it delivers what its list names of the proposed class
-    // and reports the rest as failed sub-operations, as a PACS does for a class
-    // the association never offered.
-    for _ in 0..3 {
-        scripts.push(Box::new(|assoc| {
-            let pc = mock_pacs::pc_of(assoc, STUDY_ROOT_GET);
-            let (command, identifier) = mock_pacs::request(assoc);
-            let list = identifier.element(Tag(0x0008, 0x0018)).unwrap().to_str().unwrap().to_string();
-            let (mut done, mut failed) = (0u16, 0u16);
-            for uid in list.trim_end_matches('\0').split('\\') {
-                if CT.contains(&uid) {
-                    mock_pacs::sub_operation(assoc, CT_STORAGE, uid);
-                    done += 1;
-                } else {
-                    failed += 1;
-                }
-            }
-            let status = if failed > 0 { 0xB000 } else { STATUS_SUCCESS };
-            mock_pacs::command(assoc, pc, build_cget_rsp_command(
-                STUDY_ROOT_GET, command.message_id, status, 0, done, failed, 0,
-            ));
-        }));
+    for _ in 1..3 {
+        scripts.push(Box::new(serve_share));
     }
     // The recovery pass: one association proposing only the missing class.
     scripts.push(Box::new(|assoc| {
@@ -1474,15 +1506,287 @@ async fn a_split_retrieve_recovers_once_and_reuses_its_inventory() {
     let (proposals, listener) = pacs.join().unwrap();
     assert!(errors.is_empty(), "every instance was recovered: {errors:?}");
     assert_eq!(uids.len(), 6, "{uids:?}");
-    assert_eq!(proposals.len(), 5, "inventory, three shares, one recovery");
-    assert_eq!(
-        proposals.iter().filter(|p| p.contains(&STUDY_ROOT_FIND.to_string())).count(),
-        1,
-        "the recovery reuses the inventory the split already took",
-    );
-    assert_eq!(proposals[4], [STUDY_ROOT_GET, PRIVATE_STORAGE], "recovery proposes only the missing class");
+    // The mock answers one inventory C-FIND only: a second would fail the
+    // recovery script's request.
+    assert_eq!(proposals.len(), 4, "three shares, the first with the inventory, then one recovery");
+    assert_eq!(proposals[3], [STUDY_ROOT_GET, PRIVATE_STORAGE], "recovery proposes only the missing class");
     assert_eq!(relay.learned_sop_classes(), [PRIVATE_STORAGE]);
     assert_no_further_association(listener);
+}
+
+// ── DIMSE backend: association reuse (plan 38) ────────────────────────────
+
+mod pool_pacs {
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use dicom_core::{DataElement, PrimitiveValue, Tag, VR};
+    use dicom_object::InMemDicomObject;
+    use dicom_ul::association::server::{ServerAssociation, ServerAssociationOptions};
+    use dicom_ul::pdu::{PDataValue, PDataValueType, Pdu};
+
+    use crate::dimse::{scp::pdu::encode_dataset, DimseCommand, STATUS_PENDING, STATUS_SUCCESS};
+
+    /// What the PACS saw.
+    #[derive(Default)]
+    pub struct Seen {
+        pub associations: AtomicUsize,
+        pub requests: AtomicUsize,
+        pub releases: AtomicUsize,
+        open: AtomicUsize,
+        /// The most associations open at once.
+        pub most_open: AtomicUsize,
+    }
+
+    impl Seen {
+        pub fn get(counter: &AtomicUsize) -> usize {
+            counter.load(Ordering::SeqCst)
+        }
+    }
+
+    /// How the PACS treats an association between requests.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum Quirk {
+        None,
+        /// Closes the connection, without a word, right after its first answer.
+        HangUpAfterFirst,
+        /// Takes a second request and closes the connection without answering
+        /// it, as a PACS that dropped the association while it was idle.
+        DropSecondRequest,
+    }
+
+    /// A PACS answering any number of C-FIND (one match each), C-GET (nothing
+    /// to send) and C-ECHO requests per association, serving each association
+    /// on a thread of its own.
+    pub fn start(quirk: Quirk) -> (u16, Arc<Seen>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Seen::default());
+        let counts = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { return };
+                let seen = Arc::clone(&counts);
+                std::thread::spawn(move || serve(stream, quirk, &seen));
+            }
+        });
+        (port, seen)
+    }
+
+    fn serve(stream: TcpStream, quirk: Quirk, seen: &Seen) {
+        let Ok(mut assoc) = ServerAssociationOptions::new()
+            .accept_any()
+            .promiscuous(true)
+            .ae_title("PACS")
+            .establish(stream)
+        else {
+            return;
+        };
+        seen.associations.fetch_add(1, Ordering::SeqCst);
+        let open = seen.open.fetch_add(1, Ordering::SeqCst) + 1;
+        seen.most_open.fetch_max(open, Ordering::SeqCst);
+        let mut answered = 0;
+        loop {
+            match assoc.receive() {
+                Ok(Pdu::PData { data }) => {
+                    let Some(command) = data.iter().find(|v| v.value_type == PDataValueType::Command) else {
+                        continue;
+                    };
+                    seen.requests.fetch_add(1, Ordering::SeqCst);
+                    if quirk == Quirk::DropSecondRequest && answered == 1 {
+                        break;
+                    }
+                    let pc_id = command.presentation_context_id;
+                    let command = DimseCommand::parse(&command.data).unwrap();
+                    answer(&mut assoc, pc_id, &command);
+                    answered += 1;
+                    if quirk == Quirk::HangUpAfterFirst {
+                        break;
+                    }
+                }
+                Ok(Pdu::ReleaseRQ) => {
+                    seen.releases.fetch_add(1, Ordering::SeqCst);
+                    let _ = assoc.send(&Pdu::ReleaseRP);
+                    break;
+                }
+                _ => break,
+            }
+        }
+        // The PACS's own count drops before the socket closes, as a PACS that
+        // counts associations does on A-RELEASE.
+        seen.open.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    fn answer(assoc: &mut ServerAssociation<TcpStream>, pc_id: u8, command: &DimseCommand) {
+        let pdu = |value_type, data| Pdu::PData {
+            data: vec![PDataValue { presentation_context_id: pc_id, value_type, is_last: true, data }],
+        };
+        let id = command.message_id;
+        match command.affected_sop_class.as_str() {
+            crate::dimse::STUDY_ROOT_FIND => {
+                let mut found = InMemDicomObject::new_empty();
+                found.put(DataElement::new(Tag(0x0020, 0x000D), VR::UI, PrimitiveValue::from("1.2.3")));
+                let ts = assoc.presentation_contexts().iter().find(|pc| pc.id == pc_id).unwrap().transfer_syntax.clone();
+                let rsp = crate::dimse::build_cfind_rsp_command(&command.affected_sop_class, id, STATUS_PENDING, true);
+                assoc.send(&pdu(PDataValueType::Command, rsp)).unwrap();
+                assoc.send(&pdu(PDataValueType::Data, encode_dataset(&found, &ts).unwrap())).unwrap();
+                let rsp = crate::dimse::build_cfind_rsp_command(&command.affected_sop_class, id, STATUS_SUCCESS, false);
+                assoc.send(&pdu(PDataValueType::Command, rsp)).unwrap();
+            }
+            crate::dimse::STUDY_ROOT_GET => {
+                let rsp = crate::dimse::build_cget_rsp_command(&command.affected_sop_class, id, STATUS_SUCCESS, 0, 0, 0, 0);
+                assoc.send(&pdu(PDataValueType::Command, rsp)).unwrap();
+            }
+            _ => {
+                let rsp = crate::dimse::build_cecho_rsp_command(&command.affected_sop_class, id, STATUS_SUCCESS);
+                assoc.send(&pdu(PDataValueType::Command, rsp)).unwrap();
+            }
+        }
+    }
+}
+
+/// A relay to `port` keeping idle associations for `idle_secs`.
+fn pooling_relay(port: u16, idle_secs: u64) -> Backend {
+    let mut cfg = relay_cfg(port);
+    cfg.max_connections = 4;
+    cfg.idle_association_secs = idle_secs;
+    Backend::dimse(cfg, None).expect("DIMSE backend")
+}
+
+fn idle_associations(backend: &Backend) -> usize {
+    match backend {
+        Backend::Dimse { idle, .. } => idle.idle_count(),
+        _ => unreachable!(),
+    }
+}
+
+/// Wait up to a second for `done`; for what a background release does.
+async fn eventually(done: impl Fn() -> bool) -> bool {
+    for _ in 0..100 {
+        if done() {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    done()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sequential_searches_with_one_token_share_one_association() {
+    use pool_pacs::Seen;
+
+    let (port, seen) = pool_pacs::start(pool_pacs::Quirk::None);
+    let relay = pooling_relay(port, 20);
+    for _ in 0..3 {
+        let found = relay.find(&study_query(), Some("token-a")).await.expect("C-FIND");
+        assert_eq!(found.len(), 1);
+    }
+    relay.echo().await.expect("C-ECHO");
+
+    assert_eq!(Seen::get(&seen.requests), 4);
+    assert_eq!(Seen::get(&seen.associations), 2, "one for the searches, one for the echo");
+    assert_eq!(idle_associations(&relay), 2);
+    drop(relay);
+    assert!(eventually(|| Seen::get(&seen.releases) == 2).await, "idle associations are released, not dropped");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_token_gets_another_association() {
+    use pool_pacs::Seen;
+
+    let (port, seen) = pool_pacs::start(pool_pacs::Quirk::None);
+    let relay = pooling_relay(port, 20);
+    for token in ["token-a", "token-b", "token-a", "token-b"] {
+        relay.find(&study_query(), Some(token)).await.expect("C-FIND");
+    }
+    assert_eq!(Seen::get(&seen.associations), 2, "one per token, each reused");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_idle_association_past_its_time_is_released() {
+    use pool_pacs::Seen;
+
+    let (port, seen) = pool_pacs::start(pool_pacs::Quirk::None);
+    let relay = pooling_relay(port, 1);
+    relay.find(&study_query(), None).await.expect("C-FIND");
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    relay.find(&study_query(), None).await.expect("C-FIND");
+
+    assert_eq!(Seen::get(&seen.associations), 2, "the expired association is not reused");
+    assert!(eventually(|| Seen::get(&seen.releases) == 1).await, "and was released with A-RELEASE");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn with_pooling_off_every_search_opens_and_releases_its_own() {
+    use pool_pacs::Seen;
+
+    let (port, seen) = pool_pacs::start(pool_pacs::Quirk::None);
+    let relay = pooling_relay(port, 0);
+    relay.find(&study_query(), None).await.expect("C-FIND");
+    relay.find(&study_query(), None).await.expect("C-FIND");
+    assert_eq!(Seen::get(&seen.associations), 2);
+    assert!(eventually(|| Seen::get(&seen.releases) == 2).await);
+    assert_eq!(idle_associations(&relay), 0);
+}
+
+/// An association the PACS closed while it was idle is noticed before it is
+/// used, and replaced.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_association_the_pacs_closed_while_idle_is_not_reused() {
+    use pool_pacs::Seen;
+
+    let (port, seen) = pool_pacs::start(pool_pacs::Quirk::HangUpAfterFirst);
+    let relay = pooling_relay(port, 20);
+    relay.find(&study_query(), None).await.expect("C-FIND");
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    relay.find(&study_query(), None).await.expect("C-FIND on a new association");
+    assert_eq!(Seen::get(&seen.associations), 2);
+    assert_eq!(Seen::get(&seen.requests), 2, "nothing was sent on the closed one");
+}
+
+/// A PACS that drops an idle association without a word shows it only when
+/// the next request gets no answer: that request is sent once more, on a new
+/// association, and succeeds.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_search_on_a_dead_association_is_retried_once_on_a_new_one() {
+    use pool_pacs::Seen;
+
+    let (port, seen) = pool_pacs::start(pool_pacs::Quirk::DropSecondRequest);
+    let relay = pooling_relay(port, 20);
+    relay.find(&study_query(), None).await.expect("C-FIND");
+    let found = relay.find(&study_query(), None).await.expect("retried C-FIND");
+    assert_eq!(found.len(), 1);
+    assert_eq!(Seen::get(&seen.associations), 2);
+    assert_eq!(Seen::get(&seen.requests), 3, "first, lost, retried");
+}
+
+/// An idle C-FIND association holds a permit, but never one an operation
+/// needs: with a single connection a retrieve still gets it — once the idle
+/// association is released, so the PACS never sees two.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_idle_association_gives_way_to_a_retrieve_at_the_connection_limit() {
+    use pool_pacs::Seen;
+
+    let (port, seen) = pool_pacs::start(pool_pacs::Quirk::None);
+    let mut cfg = relay_cfg(port);
+    cfg.max_connections = 1;
+    cfg.acquire_timeout_secs = 5;
+    cfg.idle_association_secs = 20;
+    let relay = Backend::dimse(cfg, None).expect("DIMSE backend");
+
+    relay.find(&study_query(), None).await.expect("C-FIND");
+    assert_eq!(idle_associations(&relay), 1);
+    let (uids, errors) = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        drain(&relay, &series_scope(), &Default::default()),
+    )
+    .await
+    .expect("the retrieve is not left waiting for the idle association's permit");
+    assert!(uids.is_empty() && errors.is_empty(), "{errors:?}");
+    assert_eq!(idle_associations(&relay), 0);
+    assert_eq!(Seen::get(&seen.releases), 2, "the idle association, then the C-GET's");
+    assert_eq!(Seen::get(&seen.most_open), 1, "never two associations at once");
 }
 
 // ── Disabled services ─────────────────────────────────────────────────────
@@ -1506,7 +1810,7 @@ async fn a_dicomweb_backend_without_qido_asks_nothing_and_has_no_listing() {
     cfg.disabled_services = vec![DicomWebService::Qido];
     let backend = dicomweb_backend(&cfg);
 
-    let query = FindQuery { level: "STUDY".to_string(), identifier: minimal_obj() };
+    let query = FindQuery { level: "STUDY".to_string(), identifier: minimal_obj(), max_results: None };
     let err = backend.find(&query, None).await.unwrap_err();
     assert!(is_service_disabled(&err), "{err:#}");
 
@@ -1548,6 +1852,7 @@ async fn a_dimse_backend_refuses_its_disabled_services_before_connecting() {
         max_pdu_length: 262_144,
         parallel_retrieve_threshold: 0,
         retrieve_associations: 4,
+        idle_association_secs: 0,
         use_tls: Some(false),
         tls_server_name: None,
         tls_ca_cert: None,
@@ -1565,7 +1870,7 @@ async fn a_dimse_backend_refuses_its_disabled_services_before_connecting() {
 
     let err = backend.echo().await.unwrap_err();
     assert!(is_service_disabled(&err), "{err:#}");
-    let query = FindQuery { level: "STUDY".to_string(), identifier: minimal_obj() };
+    let query = FindQuery { level: "STUDY".to_string(), identifier: minimal_obj(), max_results: None };
     let err = backend.find(&query, None).await.unwrap_err();
     assert!(is_service_disabled(&err), "{err:#}");
     let err = backend.store(&minimal_instance(), None).await.unwrap_err();

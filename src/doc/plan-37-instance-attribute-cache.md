@@ -1,6 +1,8 @@
 # Plan 37 — Instance-level queries on any attribute, extracted on demand
 
-> *Status: written 2026-10-12, nothing built. Open points decided the same day: unsupported matching keys are refused at STUDY and SERIES level too; patient and study attributes at IMAGE level are read from the file; the size cap stays a constant and only limits what is cached (larger elements are read from the file on every query); ReferringPhysicianName and Performed Procedure Step Start Date/Time get columns instead of being refused.*
+> *Status: built 2026-10-12, all seven phases; unit tests and a live check on a scratch archive (findscu, curl: verification steps 1, 3, 8, 9, 10) pass. Open points decided the same day: unsupported matching keys are refused at STUDY and SERIES level too; patient and study attributes at IMAGE level are read from the file; the size cap stays a constant and only limits what is cached (larger elements are read from the file on every query); ReferringPhysicianName and Performed Procedure Step Start Date/Time get columns instead of being refused. The proposals below were built as written. Beyond the plan: query-model attributes (Instance Availability, Retrieve AE Title, the related counts) are never read from files; a sequence key with more than one item is refused; PatientID is also returned at IMAGE level from its column.*
+>
+> *Follow-up 2026-10-13: the Performance tab listed QIDO-RS instance searches as unusually slow. Bits Allocated sent every plain instance search through the extended path (§3, last paragraph), and `cached_attrs` looked the cache up once per instance rather than once per query as step 4 says. Number of Frames and Bits Allocated now have columns (§3c), and the cache lookup is one query per batch of 500 instances.*
 
 ## Motivation
 
@@ -91,7 +93,21 @@ What the response carries for an extended key:
 
 Two queries that miss on the same instance at the same moment both read the file. Their writes are identical and `INSERT OR REPLACE` makes that harmless.
 
-PS3.18 makes Bits Allocated (and Number of Frames, Instance Availability) default return attributes of a QIDO-RS instance search, and `instance_return_attrs` requests Bits Allocated. It has no column, so the first QIDO-RS instance search of a series reads the header of every instance in it; later searches are answered from the cache. A viewer such as OHIF fetches the series' metadata right after, which reads the same headers anyway. If the first search turns out slow on large series, a `bits_allocated` column filled at ingest and by the startup reconcile is the fix.
+PS3.18 makes Bits Allocated (and Number of Frames, Instance Availability) default return attributes of a QIDO-RS instance search, and `instance_return_attrs` requests Bits Allocated. It has no column, so the first QIDO-RS instance search of a series reads the header of every instance in it; later searches are answered from the cache. A viewer such as OHIF fetches the series' metadata right after, which reads the same headers anyway. If the first search turns out slow on large series, a `bits_allocated` column filled at ingest and by the startup reconcile is the fix. *(It did: see §3c.)*
+
+### 3c. Columns for the QIDO-RS default instance return keys (follow-up)
+
+Viewers send an instance search for every series they open, so the extended path was not rare: each one read the series' headers once, then looked every instance up in `instance_attrs`. The Performance tab showed these searches at more than twice the median QIDO-RS time.
+
+| Column | Attribute | Returned as |
+|---|---|---|
+| `number_of_frames` | (0028,0008) | IS |
+| `bits_allocated` | (0028,0100) | US |
+
+- Filled at ingest like `rows` and `cols`, `''` when absent. Both are in `IMAGE_COLUMN_RETURN_KEYS`, so as empty return keys they take neither the file path nor the scope rule. A value on Number of Frames is still matched from the file; one on Bits Allocated is still refused (binary VR).
+- `instance_return_attrs` also requests Number of Frames, the other PS3.18 default.
+- **Backfill:** `backfill_matching_keys` became `backfill_columns`, which fills all five plan 37 columns in one pass over the files (rows where `referring_physician_name` or `bits_allocated` is NULL) and raises `user_version` to 3. A database at version 2 reads its files once more, for the two new columns; one older than that reads them once, not twice.
+- `cached_attrs` loads the cache for the candidates in one query per 500 instances (`CACHE_LOOKUP_BATCH`, under SQLite's oldest parameter limit), as step 4 specified.
 
 ### 3a. STUDY and SERIES level
 
@@ -168,6 +184,7 @@ Synthetic data: one study with a CT series (100 images), one RTSTRUCT, one RTPLA
 ## Open points
 
 - **Other PS3.18 matching keys** without a column: at series level Request Attribute Sequence > Scheduled Procedure Step ID / Requested Procedure ID. They are refused under §3a until someone needs them.
-- **First QIDO-RS instance search per series** reads every header because of Bits Allocated (§3). Measure on a large CT series; add a column if it is slow.
+- ~~**First QIDO-RS instance search per series** reads every header because of Bits Allocated (§3). Measure on a large CT series; add a column if it is slow.~~ Done 2026-10-13 (§3c).
+- **The Performance tab** compares every QIDO-RS search with one median, whatever the level. Instance searches return more rows than study searches and can still stand out. Recording the query level on the operation and grouping by it would fix that.
 - **Clients that send generous identifiers** with values on keys the archive cannot match at STUDY/SERIES level now get a refusal instead of an over-broad answer. Watch the logs after rollout for clients that relied on that.
 - **Archive browser and FHIR** use `find_instances` directly and are unaffected.

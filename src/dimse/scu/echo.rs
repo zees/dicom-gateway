@@ -35,14 +35,14 @@ fn find_verification_pc<S: Read + Write + CloseSocket>(assoc: &ClientAssociation
 }
 
 fn send<S: Read + Write + CloseSocket>(assoc: &mut ClientAssociation<S>, pdu: Pdu) -> Result<()> {
-    assoc.send(&pdu).map_err(|e| GatewayError::Dimse(e.to_string()))
+    assoc.send(&pdu).map_err(GatewayError::dimse)
 }
 
 fn collect_command<S: Read + Write + CloseSocket>(assoc: &mut ClientAssociation<S>) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
     loop {
         let received = crate::perf::dimse::receiving(|| assoc.receive());
-        match received.map_err(|e| GatewayError::Dimse(e.to_string()))? {
+        match received.map_err(GatewayError::dimse)? {
             Pdu::PData { data } => {
                 for item in data {
                     if item.value_type == PDataValueType::Command {

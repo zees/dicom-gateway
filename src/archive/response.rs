@@ -22,12 +22,13 @@ use std::collections::HashSet;
 use super::metadata::compute_patient_age;
 use super::rows::{InstanceRow, SeriesRow, StudyRow};
 use crate::dimse::scp::mapping::{
-    TAG_ACCESSION_NUMBER, TAG_COLUMNS, TAG_CONTENT_DATE, TAG_CONTENT_TIME,
+    TAG_ACCESSION_NUMBER, TAG_BITS_ALLOCATED, TAG_COLUMNS, TAG_CONTENT_DATE, TAG_CONTENT_TIME,
     TAG_DOSE_GRID_SCALING, TAG_DOSE_SUMMATION_TYPE, TAG_DOSE_TYPE,
     TAG_IMAGE_POSITION_PATIENT, TAG_INSTANCE_NUMBER, TAG_MODALITIES_IN_STUDY, TAG_MODALITY,
-    TAG_NUM_SERIES_INSTANCES,
+    TAG_NUM_SERIES_INSTANCES, TAG_NUMBER_OF_FRAMES,
     TAG_PATIENT_AGE, TAG_PATIENT_BIRTH_DATE, TAG_PATIENT_ID, TAG_PATIENT_NAME, TAG_PATIENT_SEX,
-    TAG_PLAN_INTENT, TAG_QUERY_RETRIEVE_LEVEL, TAG_ROWS,
+    TAG_PLAN_INTENT, TAG_PPS_START_DATE, TAG_PPS_START_TIME, TAG_QUERY_RETRIEVE_LEVEL,
+    TAG_REFERRING_PHYSICIAN_NAME, TAG_ROWS,
     TAG_RT_PLAN_DATE, TAG_RT_PLAN_GEOMETRY, TAG_RT_PLAN_LABEL, TAG_RT_PLAN_NAME, TAG_RT_PLAN_TIME,
     TAG_SERIES_DATE, TAG_SERIES_DESCRIPTION, TAG_SERIES_INSTANCE_UID, TAG_SERIES_NUMBER, TAG_SERIES_TIME,
     TAG_SPECIFIC_CHAR_SET,
@@ -44,11 +45,17 @@ use crate::dimse::scp::mapping::{
 /// "Müller" or "山田". Pure-ASCII datasets are left in the default repertoire
 /// for maximum SCU compatibility. The element sorts to the front of the dataset,
 /// so the stateful encoder switches to UTF-8 before writing any PN/LO value.
-fn declare_charset_if_non_ascii(obj: &mut InMemDicomObject) {
-    let has_non_ascii = obj.iter().any(|e| {
-        e.value().to_str().map(|s| !s.is_ascii()).unwrap_or(false)
-    });
-    if has_non_ascii {
+///
+/// Text inside sequences counts too: attributes read from the files (plan 37)
+/// can be sequences.
+pub(super) fn declare_charset_if_non_ascii(obj: &mut InMemDicomObject) {
+    fn has_non_ascii(obj: &InMemDicomObject) -> bool {
+        obj.iter().any(|e| match e.items() {
+            Some(items) => items.iter().any(has_non_ascii),
+            None => e.value().to_str().map(|s| !s.is_ascii()).unwrap_or(false),
+        })
+    }
+    if has_non_ascii(obj) {
         obj.put(elem_str(TAG_SPECIFIC_CHAR_SET, VR::CS, "ISO_IR 192"));
     }
 }
@@ -74,6 +81,9 @@ pub fn study_row_to_cfind_dataset(row: &StudyRow, req: &HashSet<Tag>) -> Result<
     if req.contains(&TAG_ACCESSION_NUMBER)   { obj.put(elem_opt(TAG_ACCESSION_NUMBER,   VR::SH, row.accession_number.as_deref())); }
     if req.contains(&TAG_STUDY_DESCRIPTION)  { obj.put(elem_opt(TAG_STUDY_DESCRIPTION,  VR::LO, row.study_description.as_deref())); }
     if req.contains(&TAG_STUDY_ID)           { obj.put(elem_opt(TAG_STUDY_ID,           VR::SH, row.study_id.as_deref())); }
+    if req.contains(&TAG_REFERRING_PHYSICIAN_NAME) {
+        obj.put(elem_opt(TAG_REFERRING_PHYSICIAN_NAME, VR::PN, row.referring_physician_name.as_deref()));
+    }
     if req.contains(&TAG_MODALITIES_IN_STUDY) {
         let mods: Vec<String> = row.modalities_in_study
             .as_deref()
@@ -99,6 +109,8 @@ pub fn series_row_to_cfind_dataset(row: &SeriesRow, req: &HashSet<Tag>) -> Resul
     if req.contains(&TAG_SERIES_NUMBER)      { obj.put(elem_opt(TAG_SERIES_NUMBER,      VR::IS, row.series_number.as_deref())); }
     if req.contains(&TAG_SERIES_DATE)        { obj.put(elem_opt(TAG_SERIES_DATE,        VR::DA, row.series_date.as_deref())); }
     if req.contains(&TAG_SERIES_TIME)        { obj.put(elem_opt(TAG_SERIES_TIME,        VR::TM, row.series_time.as_deref())); }
+    if req.contains(&TAG_PPS_START_DATE)     { obj.put(elem_opt(TAG_PPS_START_DATE,     VR::DA, row.pps_start_date.as_deref())); }
+    if req.contains(&TAG_PPS_START_TIME)     { obj.put(elem_opt(TAG_PPS_START_TIME,     VR::TM, row.pps_start_time.as_deref())); }
     if req.contains(&TAG_NUM_SERIES_INSTANCES) {
         obj.put(elem_str(TAG_NUM_SERIES_INSTANCES, VR::IS, &row.number_of_series_related_instances.to_string()));
     }
@@ -114,12 +126,15 @@ pub fn instance_row_to_cfind_dataset(row: &InstanceRow, req: &HashSet<Tag>) -> R
     obj.put(elem_opt(TAG_SERIES_INSTANCE_UID,  VR::UI, Some(&row.series_instance_uid)));
     obj.put(elem_opt(TAG_STUDY_INSTANCE_UID,   VR::UI, Some(&row.study_instance_uid)));
 
+    if req.contains(&TAG_PATIENT_ID)             { obj.put(elem_opt(TAG_PATIENT_ID,             VR::LO, row.patient_id.as_deref())); }
     if req.contains(&TAG_INSTANCE_NUMBER)        { obj.put(elem_opt(TAG_INSTANCE_NUMBER,        VR::IS, row.instance_number.as_deref())); }
     if req.contains(&TAG_CONTENT_DATE)           { obj.put(elem_opt(TAG_CONTENT_DATE,           VR::DA, row.content_date.as_deref())); }
     if req.contains(&TAG_CONTENT_TIME)           { obj.put(elem_opt(TAG_CONTENT_TIME,           VR::TM, row.content_time.as_deref())); }
     if req.contains(&TAG_IMAGE_POSITION_PATIENT) { obj.put(elem_opt(TAG_IMAGE_POSITION_PATIENT, VR::DS, row.image_position_patient.as_deref())); }
     if req.contains(&TAG_ROWS)                   { obj.put(elem_us_opt(TAG_ROWS,    row.rows.as_deref())); }
     if req.contains(&TAG_COLUMNS)                { obj.put(elem_us_opt(TAG_COLUMNS, row.cols.as_deref())); }
+    if req.contains(&TAG_NUMBER_OF_FRAMES)       { obj.put(elem_opt(TAG_NUMBER_OF_FRAMES,       VR::IS, row.number_of_frames.as_deref())); }
+    if req.contains(&TAG_BITS_ALLOCATED)         { obj.put(elem_us_opt(TAG_BITS_ALLOCATED, row.bits_allocated.as_deref())); }
     if req.contains(&TAG_DOSE_TYPE)              { obj.put(elem_opt(TAG_DOSE_TYPE,              VR::CS, row.dose_type.as_deref())); }
     if req.contains(&TAG_DOSE_SUMMATION_TYPE)    { obj.put(elem_opt(TAG_DOSE_SUMMATION_TYPE,    VR::CS, row.dose_summation_type.as_deref())); }
     if req.contains(&TAG_DOSE_GRID_SCALING)      { obj.put(elem_opt(TAG_DOSE_GRID_SCALING,      VR::DS, row.dose_grid_scaling.as_deref())); }
