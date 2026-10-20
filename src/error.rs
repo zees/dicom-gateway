@@ -95,6 +95,19 @@ pub enum GatewayError {
 }
 
 impl GatewayError {
+    /// A DIMSE error with its whole source chain: dicom-ul's top-level
+    /// messages ("failed to receive pdu") leave the actual cause to the source.
+    pub fn dimse(error: impl std::error::Error) -> Self {
+        let mut message = error.to_string();
+        let mut source = error.source();
+        while let Some(cause) = source {
+            message.push_str(": ");
+            message.push_str(&cause.to_string());
+            source = cause.source();
+        }
+        GatewayError::Dimse(message)
+    }
+
     /// Classify a failure a backend reported, for a frontend to answer with.
     ///
     /// Busy and timeout are tagged where they happen and survive any context

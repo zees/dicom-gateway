@@ -268,7 +268,7 @@ pub fn establish_association_cget(
         .read_timeout(READ_TIMEOUT)
         .max_pdu_length(cfg.max_pdu_length)
         .with_presentation_context(STUDY_ROOT_GET, vec![IMPLICIT_VR_LE, EXPLICIT_VR_LE]);
-    options = storage.apply(options);
+    options = storage.apply_scp_roles(storage.apply(options));
 
     if let Some(tok) = token { options = options.jwt(tok); }
     establish_retrying(options, addr)
@@ -394,7 +394,7 @@ pub fn establish_association_cget_tls(
         .with_presentation_context(STUDY_ROOT_GET, vec![IMPLICIT_VR_LE, EXPLICIT_VR_LE])
         .tls_config(tls)
         .server_name(server_name);
-    options = storage.apply(options);
+    options = storage.apply_scp_roles(storage.apply(options));
     if let Some(tok) = token { options = options.jwt(tok); }
     establish_tls_retrying(options, addr)
 }

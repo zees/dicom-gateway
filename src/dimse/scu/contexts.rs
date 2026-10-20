@@ -180,6 +180,16 @@ impl StorageContexts {
         }
         opts
     }
+
+    /// Ask for the SCP role on every proposed class, for a C-GET association:
+    /// the PACS sends the instances back as C-STORE requests, and an SCP may
+    /// refuse to without the role selection (PS3.7 D.3.3.4; dcmqrscp does).
+    pub fn apply_scp_roles<'a>(&self, mut opts: ClientAssociationOptions<'a>) -> ClientAssociationOptions<'a> {
+        for entry in &self.entries {
+            opts = opts.with_role_selection(entry.sop_class.clone(), false, true);
+        }
+        opts
+    }
 }
 
 fn merge_syntaxes(into: &mut Vec<String>, syntaxes: &[&str]) {

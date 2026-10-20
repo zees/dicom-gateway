@@ -33,8 +33,8 @@ use tracing::{debug, warn};
 use super::{
     client::STUDY_ROOT_GET,
     encode::{
-        build_c_get_rq, build_c_store_rsp, parse_c_store_rq_command, parse_command_field,
-        parse_command_response, parse_failed_suboperations,
+        build_c_get_rq, build_c_store_rsp, identifier_for_context, parse_c_store_rq_command,
+        parse_command_field, parse_command_response, parse_failed_suboperations,
     },
 };
 use crate::error::{GatewayError, Result};
@@ -117,7 +117,7 @@ fn collect_pdata<S: Read + Write + CloseSocket>(
 
     loop {
         let received = crate::perf::dimse::receiving(|| assoc.receive());
-        match received.map_err(|e| GatewayError::Dimse(e.to_string()))? {
+        match received.map_err(GatewayError::dimse)? {
             Pdu::PData { data } => {
                 let mut done = false;
                 for item in data {
@@ -145,7 +145,7 @@ fn collect_pdata<S: Read + Write + CloseSocket>(
 }
 
 fn send<S: Read + Write + CloseSocket>(assoc: &mut ClientAssociation<S>, pdu: Pdu) -> Result<()> {
-    assoc.send(&pdu).map_err(|e| GatewayError::Dimse(e.to_string()))
+    assoc.send(&pdu).map_err(GatewayError::dimse)
 }
 
 // ─── Public API ───────────────────────────────────────────────────────────────
@@ -194,6 +194,7 @@ pub fn execute_cget_with<S: Read + Write + CloseSocket>(
     identifier_bytes: Vec<u8>,
     on_instance: &mut dyn FnMut(CGetResult) -> bool,
 ) -> Result<CGetOutcome> {
+    let identifier_bytes = identifier_for_context(assoc, pc_id, identifier_bytes)?;
     let cmd = build_c_get_rq(STUDY_ROOT_GET, message_id);
     debug!(pc_id, message_id, len = cmd.len(), "Sending C-GET-RQ command");
 

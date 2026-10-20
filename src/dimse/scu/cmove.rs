@@ -34,7 +34,10 @@ use tracing::{debug, warn};
 use super::{
     client::STUDY_ROOT_MOVE,
     cget::CGetResult,
-    encode::{build_c_move_rq, parse_command_field, parse_command_response, parse_failed_suboperations},
+    encode::{
+        build_c_move_rq, identifier_for_context, parse_command_field, parse_command_response,
+        parse_failed_suboperations,
+    },
     move_listener::MoveTicket,
 };
 use crate::error::{GatewayError, Result};
@@ -103,6 +106,7 @@ fn drive_cmove_rsp_loop<S: Read + Write + CloseSocket>(
     move_aet: &str,
 ) -> Result<u16> {
     let mut failed: u16 = 0;
+    let identifier_bytes = identifier_for_context(assoc, pc_id, identifier_bytes)?;
     let cmd = build_c_move_rq(STUDY_ROOT_MOVE, move_aet, message_id);
     debug!(pc_id, message_id, move_aet, len = cmd.len(), "Sending C-MOVE-RQ command");
 
@@ -128,7 +132,7 @@ fn drive_cmove_rsp_loop<S: Read + Write + CloseSocket>(
 
     'recv: loop {
         let received = crate::perf::dimse::receiving(|| assoc.receive());
-        match received.map_err(|e| GatewayError::Dimse(e.to_string()))? {
+        match received.map_err(GatewayError::dimse)? {
             Pdu::PData { data } => {
                 // Find the command PDV.
                 let cmd_bytes = data

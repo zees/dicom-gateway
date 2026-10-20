@@ -34,7 +34,10 @@ use tracing::{debug, warn};
 
 use super::{
     client::STUDY_ROOT_FIND,
-    encode::{encode_command_dataset, encode_empty, encode_uid, encode_us, parse_command_response},
+    encode::{
+        encode_command_dataset, encode_empty, encode_uid, encode_us, identifier_for_context,
+        parse_command_response,
+    },
 };
 use crate::error::{GatewayError, Result};
 
@@ -70,7 +73,7 @@ fn collect_pdata<S: Read + Write + CloseSocket>(assoc: &mut ClientAssociation<S>
     let mut buf = Vec::new();
     loop {
         let received = crate::perf::dimse::receiving(|| assoc.receive());
-        match received.map_err(|e| GatewayError::Dimse(e.to_string()))? {
+        match received.map_err(GatewayError::dimse)? {
             Pdu::PData { data } => {
                 for item in data {
                     if item.value_type == want {
@@ -90,7 +93,7 @@ fn collect_pdata<S: Read + Write + CloseSocket>(assoc: &mut ClientAssociation<S>
 }
 
 fn send<S: Read + Write + CloseSocket>(assoc: &mut ClientAssociation<S>, pdu: Pdu) -> Result<()> {
-    assoc.send(&pdu).map_err(|e| GatewayError::Dimse(e.to_string()))
+    assoc.send(&pdu).map_err(GatewayError::dimse)
 }
 
 // ─── Dataset parsing ──────────────────────────────────────────────────────────
@@ -108,7 +111,8 @@ fn parse_identifier(data: Vec<u8>, ts_uid: &str) -> Result<InMemDicomObject> {
 /// Execute a Study Root C-FIND and return all matching identifier datasets as
 /// `InMemDicomObject` instances.
 ///
-/// `identifier_bytes` must be a pre-encoded Implicit VR LE dataset; use
+/// `identifier_bytes` must be a pre-encoded Implicit VR LE dataset (it is
+/// re-encoded for the accepted transfer syntax); use
 /// [`crate::dicomweb::server::qido::params`] to build it from HTTP query params.
 ///
 /// **This function blocks** — run it inside `tokio::task::spawn_blocking`.
@@ -118,6 +122,7 @@ pub fn execute_cfind<S: Read + Write + CloseSocket>(
     message_id: u16,
     identifier_bytes: Vec<u8>,
 ) -> Result<Vec<InMemDicomObject>> {
+    let identifier_bytes = identifier_for_context(assoc, pc_id, identifier_bytes)?;
     let cmd_bytes = build_cfind_rq(STUDY_ROOT_FIND, message_id);
     debug!(pc_id, message_id, len = cmd_bytes.len(), "Sending C-FIND-RQ command");
 

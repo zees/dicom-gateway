@@ -17,7 +17,16 @@
 //! command and identifier bytes are produced with zero ambiguity and no
 //! dependency on higher-level serialisation APIs.
 
-use std::io::{Cursor, Read};
+use std::io::{Cursor, Read, Write};
+
+use dicom_ul::{association::CloseSocket, ClientAssociation};
+use tracing::debug;
+
+use crate::dimse::{
+    scp::pdu::{decode_dataset, encode_dataset},
+    IMPLICIT_VR_LE,
+};
+use crate::error::{GatewayError, Result};
 
 // ─── Encoding ────────────────────────────────────────────────────────────────
 
@@ -75,6 +84,31 @@ pub fn encode_identifier_dataset(elements: &[(u16, u16, Vec<u8>)]) -> Vec<u8> {
     sorted.iter()
         .flat_map(|(g, e, v)| encode_element(*g, *e, v))
         .collect()
+}
+
+/// Re-encode an identifier built by [`encode_identifier_dataset`] (Implicit
+/// VR LE) for the transfer syntax the PACS accepted on context `pc_id`. A
+/// PACS that accepted Explicit VR LE misreads Implicit bytes; some reset the
+/// connection.
+pub fn identifier_for_context<S: Read + Write + CloseSocket>(
+    assoc: &ClientAssociation<S>,
+    pc_id: u8,
+    identifier: Vec<u8>,
+) -> Result<Vec<u8>> {
+    let ts_uid = assoc
+        .presentation_contexts()
+        .iter()
+        .find(|pc| pc.id == pc_id)
+        .map(|pc| pc.transfer_syntax.trim_end_matches(['\0', ' ']))
+        .unwrap_or(IMPLICIT_VR_LE);
+    if ts_uid == IMPLICIT_VR_LE || identifier.is_empty() {
+        return Ok(identifier);
+    }
+    let obj = decode_dataset(&identifier, IMPLICIT_VR_LE)
+        .and_then(|obj| encode_dataset(&obj, ts_uid))
+        .map_err(|e| GatewayError::DicomParse(format!("{e:#}")))?;
+    debug!(ts_uid, len = obj.len(), "Re-encoded identifier for the accepted transfer syntax");
+    Ok(obj)
 }
 
 // ─── Value helpers ────────────────────────────────────────────────────────────
@@ -225,7 +259,7 @@ pub fn build_c_store_rsp(
     encode_command_dataset(&[
         (0x0000, 0x0002, encode_uid(sop_class)),    // AffectedSOPClassUID
         (0x0000, 0x0100, encode_us(0x8001)),         // CommandField: C-STORE-RSP
-        (0x0000, 0x0110, encode_us(message_id)),     // MessageIDBeingRespondedTo
+        (0x0000, 0x0120, encode_us(message_id)),     // MessageIDBeingRespondedTo
         (0x0000, 0x0800, encode_us(0x0101)),         // CommandDataSetType: no dataset
         (0x0000, 0x0900, encode_us(status)),         // Status
         (0x0000, 0x1000, encode_uid(sop_instance)),  // AffectedSOPInstanceUID
