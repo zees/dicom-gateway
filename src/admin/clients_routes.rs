@@ -460,6 +460,7 @@ dir = "archive"
                 session_ttl: Duration::from_secs(60),
                 config_path: config.to_path_buf(),
                 allow_config_write: true,
+                allow_token_api: false,
                 browse_roots: Vec::new(),
                 allow_patient_edit: false,
                 log_dir: None,

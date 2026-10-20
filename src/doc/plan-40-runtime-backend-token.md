@@ -1,6 +1,12 @@
 # Plan 40 — Runtime update of the backend token
 
-> *Status: **plan written 2026-10-20**, nothing built.*
+> *Status: **built 2026-10-20**, uncommitted. Unit and route tests pass; DICOMweb
+> rotation verified live on a scratch instance (DIMSE frontend → mock backend).
+> Deviations: the idle-pool purge releases associations keyed on the *retired
+> token's value* (via `FallbackToken::on_replace`) instead of a fallback flag in
+> `PoolKey`; there is no web-editor checkbox for `allow_token_api`, because the
+> editor has no `[admin]` tab — it is a `config.toml` switch only. Not run: the
+> DIMSE-backend rotation against a real PACS, and a client JWT relayed live.*
 
 ## Context
 

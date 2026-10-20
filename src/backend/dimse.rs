@@ -304,13 +304,14 @@ pub(super) async fn echo(
     pool: &Arc<FairPool>,
     idle: &Arc<IdlePool>,
     assocs: &OutboundAssocs,
+    token: Option<&str>,
 ) -> Result<()> {
     let phases = BackendPhases::dimse();
     let mut req = phases.request(RequestKind::CEcho);
-    // No client request stands behind an echo, so the configured token is the
+    // No client request stands behind an echo, so the fallback token is the
     // only credential available — a PACS that requires one would otherwise
     // reject the probe and look unreachable.
-    let key = PoolKey { service: Service::Echo, token: config.auth_token.clone() };
+    let key = PoolKey { service: Service::Echo, token: token.map(String::from) };
     let (slot, reused) = phases.permit(pooled_slot(config, pool, idle, &key)).await?;
     let cfg = Arc::clone(config);
     let idle = Arc::clone(idle);

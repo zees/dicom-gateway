@@ -157,3 +157,46 @@ Notes:
 - It is stored in plaintext in `config.toml`, like the other secrets there. Protect the file with filesystem permissions.
 - The connection test (both the admin UI's **Test connection** and the backend health check) presents the token too, so a backend requiring authentication reports a real result instead of appearing unreachable.
 - It does not apply to C-MOVE destinations or SEND-RS `destination` URLs — those are separate peers, not the configured backend, and continue to receive the client's own credential.
+
+### Rotating the token at runtime
+
+Some token issuers expire their tokens on a short schedule. Editing `auth_token` in `config.toml` restarts the instance, which drops every open association, transfer and admin session. Instead, an external rotator (a cron job, a sidecar, the issuer's own hook) can replace the token through the admin listener, without a restart:
+
+```toml
+[admin]
+enabled         = true
+allow_token_api = true   # off by default
+```
+
+```sh
+curl -sf -X PUT http://127.0.0.1:8090/api/backend/auth-token \
+     -H 'Content-Type: application/json' \
+     -d "{\"token\":\"$(issue-token)\"}"
+```
+
+| Method | Body | Effect |
+|---|---|---|
+| `GET /api/backend/auth-token` | — | Report what the backend currently falls back to |
+| `PUT /api/backend/auth-token` | `{"token": "<opaque>"}` | Replace the fallback token now |
+| `DELETE /api/backend/auth-token` | — | Drop the runtime token and go back to the `config.toml` value, if any |
+
+Each answers with a status object:
+
+```json
+{ "backend": "dicomweb", "source": "runtime", "fingerprint": "3f9a1c0e7b22",
+  "set_unix": 1792483200, "expires_unix": 1792486800 }
+```
+
+- `source` is `runtime` (set through this API), `config` (from `config.toml`) or `none`.
+- `fingerprint` is the first 12 hex characters of the token's SHA-256. The token itself is never echoed back, logged or shown in the browser UI.
+- `expires_unix` is the token's `exp` claim when it reads as a JWT. The gateway does not verify the token; this is for the rotator's information only.
+- `400` refuses an empty token, one with whitespace or control characters, or one longer than 65 535 bytes. `409` means the backend is the local archive, which presents no token. With `allow_token_api = false` all three routes answer `404`.
+
+What the runtime token changes and what it does not:
+
+- It replaces only the **fallback**. A client that presents its own credential is still relayed unchanged.
+- The next request uses it, including the backend health check. DIMSE associations that are idle in the pool under the old token are released; associations in use finish on the old token, which was checked when they were opened.
+- It is kept **in memory only**. After a restart the gateway uses the `config.toml` value again until the rotator next pushes one; `GET` then reports `source: "config"`. The **Bearer token** field in the configuration editor always shows the `config.toml` value.
+- The DICOMweb `/metadata` retrieve cache keeps its entries across a rotation: the fallback token stands for the gateway's own identity, whatever its current value. If you replace it with a token of a *different* identity at the backend, restart the instance (or wait for the entries to expire) so that nothing the old identity retrieved is served.
+
+> **The endpoint takes no login and no CSRF header**, so that a script can call it. It is protected only by the admin listener's own controls: its loopback default `bind_addr`, TLS, and `require_client_cert`. Any local process that can reach the listener can replace the token. Switch it on only where that is acceptable, and keep the admin listener on loopback or behind a client certificate.

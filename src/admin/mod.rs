@@ -37,6 +37,7 @@ pub mod passwd;
 mod server;
 mod assoc_routes;
 mod sop_class_routes;
+mod token_routes;
 
 pub use server::{spawn, AdminOptions};
 
@@ -92,6 +93,7 @@ pub fn prepare(config: &Config, config_path: &Path) -> Option<AdminOptions> {
         session_ttl: Duration::from_secs(config.admin.session_ttl_minutes.max(1) * 60),
         config_path: config_path.to_path_buf(),
         allow_config_write: config.admin.allow_config_write,
+        allow_token_api: config.admin.allow_token_api,
         browse_roots: browse_roots(config, config_path),
         allow_patient_edit: config.archive.as_ref().is_some_and(|a| a.allow_patient_edit),
         log_dir: config.log.dir.clone(),

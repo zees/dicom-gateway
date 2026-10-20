@@ -38,12 +38,14 @@ async fn probe(
     }
 }
 
-pub async fn echo_dicomweb(cfg: &DicomWebConfig, client: &reqwest::Client) -> Result<()> {
+/// `token` is the backend's fallback token as it is now, which may have been
+/// replaced at runtime since `cfg` was read.
+pub async fn echo_dicomweb(cfg: &DicomWebConfig, client: &reqwest::Client, token: Option<&str>) -> Result<()> {
     let base = cfg.base_url.trim_end_matches('/');
     // A backend that requires authentication would answer every probe below with
     // 401, which reads as "unreachable" rather than "unauthenticated" — so the
-    // configured token has to be presented here too.
-    let bearer = |req: reqwest::RequestBuilder| match cfg.auth_token.as_deref() {
+    // fallback token has to be presented here too.
+    let bearer = |req: reqwest::RequestBuilder| match token {
         Some(tok) => req.header(reqwest::header::AUTHORIZATION, format!("Bearer {tok}")),
         None => req,
     };
@@ -126,7 +128,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        echo_dicomweb(&test_cfg(server.uri()), &reqwest::Client::new()).await.unwrap();
+        echo_dicomweb(&test_cfg(server.uri()), &reqwest::Client::new(), None).await.unwrap();
     }
 
     #[tokio::test]
@@ -138,7 +140,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        echo_dicomweb(&test_cfg(server.uri()), &reqwest::Client::new()).await.unwrap();
+        echo_dicomweb(&test_cfg(server.uri()), &reqwest::Client::new(), None).await.unwrap();
     }
 
     #[tokio::test]
@@ -155,7 +157,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        echo_dicomweb(&test_cfg(server.uri()), &reqwest::Client::new()).await.unwrap();
+        echo_dicomweb(&test_cfg(server.uri()), &reqwest::Client::new(), None).await.unwrap();
     }
 
     #[tokio::test]
@@ -177,6 +179,6 @@ mod tests {
             .mount(&server)
             .await;
 
-        assert!(echo_dicomweb(&test_cfg(server.uri()), &reqwest::Client::new()).await.is_err());
+        assert!(echo_dicomweb(&test_cfg(server.uri()), &reqwest::Client::new(), None).await.is_err());
     }
 }

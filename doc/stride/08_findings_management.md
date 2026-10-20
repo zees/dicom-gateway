@@ -13,7 +13,7 @@ Each runs on its own address, apart from the DICOMweb router. That separation is
 | STRIDE | Dictionary refs | Manifestation in the gateway |
 |---|---|---|
 | Spoofing | `S2`, `S4`, `S15`, `S17` | Admin UI: argon2id password login with a per-address lockout, optional client certificate. Without accounts it has no login and relies on a loopback binding. On a loopback admin UI without TLS, nothing checks the `Host` header, so a DNS-rebinding page can reach it. Archive browser: no login at all, loopback by default, with a `Host` check. Observe: OS account only. |
-| Tampering | `T2`, `T7`, `T12`, `T16` | Admin UI can rewrite `config.toml` (switch off `[auth]`, repoint backends, add clients), write a backend's certificate as a trusted CA, and issue client certificates from the gateway CA the frontend trusts. Archive browser can delete from the archive when `allow_delete` is on. The Patients page rewrites patient identity in stored files when `allow_patient_edit` is on (recorded in the files and the journal, undoable). |
+| Tampering | `T2`, `T7`, `T12`, `T16` | Admin UI can rewrite `config.toml` (switch off `[auth]`, repoint backends, add clients), write a backend's certificate as a trusted CA, and issue client certificates from the gateway CA the frontend trusts. Archive browser can delete from the archive when `allow_delete` is on. With `allow_token_api` on, the backend token API replaces the backend's fallback credential with no login. The Patients page rewrites patient identity in stored files when `allow_patient_edit` is on (recorded in the files and the journal, undoable). |
 | Repudiation | `R4`, `R7` | Logins, failed logins, lockouts, configuration saves, certificate trust, and every client issue, revocation and removal (with AE title and serial) are logged with the user name. Archive-browser actions have no user to record. |
 | Information Disclosure | `I1`, `I4`, `I5`, `I11` | The admin UI and observe endpoint show AE titles, peer addresses, UIDs, request routes and timings. A client bundle carries a private key and a bearer token. The gateway CA key sits beside the configuration. The archive browser shows full study trees and can dump objects — full PHI. It can also send them to any address typed into the page. |
 | Denial of Service | `D1`, `D3` | The admin UI can restart the service. A misconfiguration in `[admin]` refuses only the admin listener. |
@@ -61,6 +61,23 @@ A logged-in operator can:
 - Delete FHIR subscriptions, reset performance data, and forget learned SOP classes.
 
 In effect a session is operator access. The two `allow_*` switches are the way to make the UI read-only where that is enough. The connection test makes the gateway open connections to addresses entered in the form. That is an SSRF primitive, but only for someone who can already rewrite the configuration.
+
+### Admin UI: the backend token API
+
+Plan 40 (arc42 ADR-25) adds `GET`/`PUT`/`DELETE /api/backend/auth-token` to the admin listener. It replaces a relaying backend's fallback `auth_token` in memory, so a rotator script can keep a short-lived token current without a restart. It is a **write endpoint without authentication**: it takes no session and no CSRF header (`is_machine_api` in `src/admin/server.rs`). What protects it:
+
+- **Off by default.** It is served only with `[admin] allow_token_api = true`; otherwise its routes answer `404`.
+- **The listener's own controls.** It inherits the loopback default `bind_addr`, TLS and `require_client_cert`, which work at the socket and TLS layers. A non-loopback admin UI still needs TLS and, unless waived, accounts — but the accounts do not protect this one endpoint.
+- **No cross-origin browser access.** `PUT` and `DELETE` with a JSON body are not CORS-simple requests, and the listener answers no preflight, so a web page in the operator's browser cannot send them. `GET` returns no secret.
+- **The token is never echoed.** Answers, log lines and the live feed carry only a 12-character SHA-256 fingerprint. Each change is logged with the caller's address (`R4`).
+
+Residual risks:
+
+- **Any local process** that can open a socket to the listener can replace the token (`T2`). It can point the gateway's anonymous traffic at another identity on the backend, or break it with an invalid token (`D1`). It cannot read the current token.
+- **DNS rebinding** (previous section) applies here too, and with accounts configured it is no longer stopped by the missing session: the endpoint needs none. TLS on the admin listener still stops it. Item 17's `Host` allow-list would close it.
+- **The retrieve cache** treats every fallback token as the same identity, so a token swapped for one of *another* backend identity serves cached data retrieved under the old one until the entries expire (`I1`). Only an operator with access to the endpoint can cause this.
+
+See [§9](09_recommendations.md), item 23.
 
 ### Admin UI: the Clients page and the gateway CA
 

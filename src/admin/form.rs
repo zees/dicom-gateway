@@ -628,7 +628,9 @@ pub fn sections(d: &ConfigDraft) -> Vec<Section> {
                  "dimse_client.retrieve_cache_idle_secs", "dimse_client.retrieve_cache_max_age_secs"],
                 &d.dimse_client.cache, DIMSE_BACKEND, DIMSE_BACKEND_CACHE,
             )).chain([
-                secret("dimse_client.auth_token", "Bearer token", &d.dimse_client.auth_token, ""),
+                secret("dimse_client.auth_token", "Bearer token", &d.dimse_client.auth_token,
+                    "presented when a client cannot authenticate itself; can be replaced at runtime via the admin API \
+                     ([admin] allow_token_api) — a runtime token is not shown here and is lost on restart"),
                 boolean("dimse_client.use_tls", "Use TLS", d.dimse_client.use_tls, ""),
                 text("dimse_client.tls_server_name", "Server name", &d.dimse_client.tls_server_name, "").when(DIMSE_BACKEND_TLS),
                 path("dimse_client.tls_ca_cert", "CA certificate", &d.dimse_client.tls_ca_cert, "").when(DIMSE_BACKEND_TLS),
@@ -654,7 +656,8 @@ pub fn sections(d: &ConfigDraft) -> Vec<Section> {
                 text("dw_backend.endpoint", "Endpoint", &d.dw_backend.endpoint, ""),
                 text("dw_backend.path", "Path", &d.dw_backend.path, ""),
                 secret("dw_backend.auth_token", "Bearer token", &d.dw_backend.auth_token,
-                    "presented when a client cannot authenticate itself"),
+                    "presented when a client cannot authenticate itself; can be replaced at runtime via the admin API \
+                     ([admin] allow_token_api) — a runtime token is not shown here and is lost on restart"),
                 boolean("dw_backend.use_tls", "Use TLS", d.dw_backend.use_tls, ""),
                 text("dw_backend.tls_server_name", "Server name", &d.dw_backend.tls_server_name, "").when(DICOMWEB_BACKEND_TLS),
                 path("dw_backend.tls_ca_cert", "CA certificate", &d.dw_backend.tls_ca_cert, "").when(DICOMWEB_BACKEND_TLS),

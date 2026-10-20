@@ -279,6 +279,20 @@ Returns `200 OK` with a JSON status object when the backend is reachable, or `50
 
 ---
 
+## Rotating the backend token
+
+Where the backend's `auth_token` comes from an issuer that expires it, have a rotator push each new token to `PUT /api/backend/auth-token` on the admin listener (`[admin] allow_token_api = true`). The token takes effect with the next request, with no restart. See [Rotating the token at runtime](04_authentication.md#rotating-the-token-at-runtime) for the API.
+
+Every replacement is logged at `info` level, with the caller's address and the new token's fingerprint, never the token itself:
+
+```
+INFO Backend fallback token replaced through the admin API peer=127.0.0.1:53122 backend=dicomweb fingerprint=3f9a1c0e7b22
+```
+
+The runtime token lives in memory only. After a restart (an upgrade, a configuration save, a reboot) `GET /api/backend/auth-token` reports `"source": "config"`: the instance is back on the `config.toml` value, which may have expired. A rotator should therefore push on a schedule shorter than the token's lifetime rather than only on expiry, or check `source` and push again when it reads `config`.
+
+---
+
 ## Error responses
 
 When the backend cannot serve a DICOMweb request (QIDO-RS, WADO-RS), the status says why, and the body carries the underlying error message:

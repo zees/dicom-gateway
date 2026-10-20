@@ -30,12 +30,14 @@ pub mod learned;
 mod payload;
 mod readahead;
 pub mod retrieve_cache;
+pub mod token;
 
 pub use learned::LearnedClasses;
 pub use payload::{FileSlice, Payload, FILE_CHUNK};
 pub(crate) use readahead::ReadAheadBudget;
 pub use dicomweb::BULKDATA_RELAY;
 pub use retrieve_cache::RetrieveCache;
+pub use token::{Credential, FallbackToken};
 
 use crate::{
     archive::ArchiveStore,
@@ -192,6 +194,9 @@ pub enum Backend {
         /// Part-10 (`encoding = "binary"`) and the frontend offers JSON (plan
         /// 30). `None` everywhere else.
         cache: Option<Arc<RetrieveCache>>,
+        /// What a request without a client token presents (plan 17),
+        /// replaceable at runtime (plan 40).
+        token: Arc<FallbackToken>,
     },
     /// Reach a PACS via DIMSE SCU (used by DICOMWeb HTTP frontend or DIMSE SCP proxy).
     Dimse {
@@ -218,6 +223,9 @@ pub enum Backend {
         /// requests that follow it. `None` when switched off or without an
         /// instance directory.
         cache: Option<Arc<RetrieveCache>>,
+        /// What an operation without a client token presents (plan 17),
+        /// replaceable at runtime (plan 40).
+        token: Arc<FallbackToken>,
     },
     /// Local file archive backed by SQLite (used by both frontends).
     LocalArchive(Arc<ArchiveStore>),
@@ -320,9 +328,18 @@ impl Backend {
             &pool,
             std::time::Duration::from_secs(config.idle_association_secs),
         );
+        let token = Arc::new(FallbackToken::new("dimse", config.auth_token.as_deref()));
+        // No operation asks for the replaced token's idle associations again.
+        let weak = Arc::downgrade(&idle);
+        token.on_replace(move |old| {
+            if let Some(idle) = weak.upgrade() {
+                idle.release_token(old);
+            }
+        });
         Ok(Backend::Dimse {
             pool,
             idle,
+            token,
             move_listener: dimse::bind_move_listener(&config)?,
             cache,
             config: Arc::new(config),
@@ -359,6 +376,7 @@ impl Backend {
             retrieve_pool: FairPool::new(config.max_parallel_connections, config.acquire_timeout()),
             listings: Default::default(),
             cache,
+            token: Arc::new(FallbackToken::new("dicomweb", config.auth_token.as_deref())),
             config: Arc::new(config),
         })
     }
@@ -422,11 +440,6 @@ impl Backend {
         }
     }
 
-    /// Credential to present to the backend for this operation.
-    ///
-    /// A client that authenticated for itself keeps its own identity: its token
-    /// is relayed unchanged. The configured `auth_token` is only a fallback, for
-    /// clients (typically legacy DIMSE SCUs) that cannot present one at all.
     /// Classes the DIMSE backend learned its PACS holds beyond the base list,
     /// most recently needed first; empty for every other backend.
     pub fn learned_sop_classes(&self) -> Vec<String> {
@@ -436,21 +449,31 @@ impl Backend {
         }
     }
 
-    /// A relaying backend with no `auth_token` to fall back on: work that
+    /// A relaying backend with no fallback token at the moment: work that
     /// has no client token behind it reaches the remote side without one.
     pub fn relays_without_fallback_token(&self) -> bool {
+        self.fallback_token().is_some_and(|token| token.current().is_none())
+    }
+
+    /// A relaying backend's fallback token, for the admin API to replace.
+    /// `None` for the archive, which presents no token.
+    pub fn fallback_token(&self) -> Option<&Arc<FallbackToken>> {
         match self {
-            Backend::DicomWeb { config, .. } => config.auth_token.is_none(),
-            Backend::Dimse { config, .. } => config.auth_token.is_none(),
-            _ => false,
+            Backend::DicomWeb { token, .. } | Backend::Dimse { token, .. } => Some(token),
+            _ => None,
         }
     }
 
-    fn effective_token<'a>(&'a self, client_token: Option<&'a str>) -> Option<&'a str> {
-        match self {
-            Backend::DicomWeb { config, .. } => client_token.or(config.auth_token.as_deref()),
-            Backend::Dimse { config, .. } => client_token.or(config.auth_token.as_deref()),
-            _ => client_token,
+    /// Credential to present to the backend for this operation.
+    ///
+    /// A client that authenticated for itself keeps its own identity: its token
+    /// is relayed unchanged. The fallback token is only for clients (typically
+    /// legacy DIMSE SCUs) that cannot present one at all.
+    fn effective_token<'a>(&self, client_token: Option<&'a str>) -> Credential<'a> {
+        match (client_token, self.fallback_token()) {
+            (Some(token), _) => Credential::Client(token),
+            (None, Some(fallback)) => fallback.current().map_or(Credential::None, Credential::Fallback),
+            (None, None) => Credential::None,
         }
     }
 }
@@ -482,10 +505,12 @@ fn dicomweb_allows(config: &DicomWebConfig, service: DicomWebService) -> Result<
 impl BackendTrait for Backend {
     async fn echo(&self) -> Result<()> {
         match self {
-            Backend::DicomWeb { config, http, .. } => dicomweb::echo(config, http).await,
-            Backend::Dimse { config, pool, idle, assocs, .. } => {
+            // No client request stands behind an echo: the fallback token is
+            // the only credential there is.
+            Backend::DicomWeb { config, http, token, .. } => dicomweb::echo(config, http, token.current().as_deref()).await,
+            Backend::Dimse { config, pool, idle, assocs, token, .. } => {
                 dimse_allows(config, DimseService::CEcho)?;
-                dimse::echo(config, pool, idle, assocs).await
+                dimse::echo(config, pool, idle, assocs, token.current().as_deref()).await
             }
             Backend::LocalArchive(store) => archive::echo(store).await,
             #[cfg(test)]
@@ -496,7 +521,8 @@ impl BackendTrait for Backend {
     }
 
     async fn find(&self, query: &FindQuery, token: Option<&str>) -> Result<Vec<InMemDicomObject>> {
-        let token = self.effective_token(token);
+        let cred = self.effective_token(token);
+        let token = cred.as_deref();
         match self {
             Backend::DicomWeb { config, qido, .. } => {
                 dicomweb_allows(config, DicomWebService::Qido)?;
@@ -524,18 +550,19 @@ impl BackendTrait for Backend {
         token: Option<&str>,
         options: &RetrieveOptions,
     ) -> Result<mpsc::Receiver<Result<InstanceData>>> {
-        let token = self.effective_token(token);
+        let cred = self.effective_token(token);
+        let token = cred.as_deref();
         match self {
             Backend::DicomWeb { config, qido, wado, retrieve_pool, listings, cache, .. } => {
                 dicomweb_allows(config, DicomWebService::Wado)?;
-                if let Some(rx) = complete_scope(cache.as_ref(), options, id, token) {
+                if let Some(rx) = complete_scope(cache.as_ref(), options, id, &cred) {
                     return Ok(rx);
                 }
                 dicomweb::retrieve(config, qido, wado, retrieve_pool, listings, id, token).await
             }
             // C-GET or C-MOVE, whichever is enabled; decided there.
             Backend::Dimse { config, pool, learned, assocs, move_listener, cache, .. } => {
-                if let Some(rx) = complete_scope(cache.as_ref(), options, id, token) {
+                if let Some(rx) = complete_scope(cache.as_ref(), options, id, &cred) {
                     return Ok(rx);
                 }
                 dimse::retrieve(
@@ -556,7 +583,8 @@ impl BackendTrait for Backend {
     }
 
     async fn store(&self, instance: &InstanceData, token: Option<&str>) -> Result<Stored> {
-        let token = self.effective_token(token);
+        let cred = self.effective_token(token);
+        let token = cred.as_deref();
         match self {
             Backend::DicomWeb { config, stow, .. } => {
                 dicomweb_allows(config, DicomWebService::Stow)?;
@@ -576,7 +604,8 @@ impl BackendTrait for Backend {
     }
 
     async fn list_sop_classes(&self, id: &InstanceId, token: Option<&str>) -> Result<Option<ScopeInventory>> {
-        let token = self.effective_token(token);
+        let cred = self.effective_token(token);
+        let token = cred.as_deref();
         match self {
             // Without QIDO-RS there is no cheap listing either.
             Backend::DicomWeb { config, .. } if !config.service_enabled(DicomWebService::Qido) => Ok(None),
@@ -593,7 +622,8 @@ impl BackendTrait for Backend {
     }
 
     async fn store_batch(&self, instances: &[InstanceData], token: Option<&str>) -> Vec<Result<Stored>> {
-        let token = self.effective_token(token);
+        let cred = self.effective_token(token);
+        let token = cred.as_deref();
         match self {
             Backend::Dimse { config, .. } if !config.service_enabled(DimseService::CStore) =>
                 instances.iter().map(|_| dimse_allows(config, DimseService::CStore).map(|()| Stored::New)).collect(),
@@ -619,7 +649,8 @@ impl BackendTrait for Backend {
         outcomes: mpsc::Sender<Result<Stored>>,
         token: Option<&str>,
     ) {
-        let token = self.effective_token(token);
+        let cred = self.effective_token(token);
+        let token = cred.as_deref();
         if let Backend::Dimse { config, pool, assocs, .. } = self
             && config.service_enabled(DimseService::CStore)
         {
@@ -672,18 +703,18 @@ impl Backend {
         token: Option<&str>,
         uris: &BulkUris,
     ) -> Result<mpsc::Receiver<Result<serde_json::Value>>> {
-        let token = self.effective_token(token);
+        let cred = self.effective_token(token);
         match self {
             Backend::LocalArchive(store) => archive::metadata(store, id, uris).await,
             Backend::DicomWeb { config, wado, .. } if config.encoding == BackendEncoding::Json => {
                 dicomweb_allows(config, DicomWebService::Wado)?;
-                dicomweb::metadata(wado, id, token, uris).await
+                dicomweb::metadata(wado, id, cred.as_deref(), uris).await
             }
             Backend::DicomWeb { .. } | Backend::Dimse { .. } => {
                 let cache = self.retrieve_cache().ok_or_else(|| self.no_retrieve_cache())?;
                 let options = RetrieveOptions::default();
                 let retrieve = || self.retrieve(id, token, &options);
-                cache.metadata(id, token, uris, retrieve).await
+                cache.metadata(id, &cred, uris, retrieve).await
             }
             #[cfg(test)]
             Backend::Test { .. } => Err(anyhow!("the test backend has no metadata")),
@@ -697,12 +728,12 @@ impl Backend {
         accept: Option<&str>,
         token: Option<&str>,
     ) -> Result<BulkResponse> {
-        let token = self.effective_token(token);
         match self {
             Backend::LocalArchive(store) => archive::bulkdata(store, id, path).await.map(BulkResponse::Parts),
             Backend::DicomWeb { config, wado, .. } if config.encoding == BackendEncoding::Json => {
                 dicomweb_allows(config, DicomWebService::Wado)?;
-                wado.bulkdata(id, path, accept, token).await.map(BulkResponse::Relayed)
+                let cred = self.effective_token(token);
+                wado.bulkdata(id, path, accept, cred.as_deref()).await.map(BulkResponse::Relayed)
             }
             Backend::DicomWeb { .. } | Backend::Dimse { .. } =>
                 self.cached_instance(id, token).await?.read_bulk(path).map(BulkResponse::Parts),
@@ -718,12 +749,12 @@ impl Backend {
         accept: Option<&str>,
         token: Option<&str>,
     ) -> Result<BulkResponse> {
-        let token = self.effective_token(token);
         match self {
             Backend::LocalArchive(store) => archive::frames(store, id, frames).await.map(BulkResponse::Parts),
             Backend::DicomWeb { config, wado, .. } if config.encoding == BackendEncoding::Json => {
                 dicomweb_allows(config, DicomWebService::Wado)?;
-                wado.frames(id, frames, accept, token).await.map(BulkResponse::Relayed)
+                let cred = self.effective_token(token);
+                wado.frames(id, frames, accept, cred.as_deref()).await.map(BulkResponse::Relayed)
             }
             Backend::DicomWeb { .. } | Backend::Dimse { .. } =>
                 self.cached_instance(id, token).await?.read_frames(frames).map(BulkResponse::Parts),
@@ -738,7 +769,7 @@ impl Backend {
         let cache = self.retrieve_cache().ok_or_else(|| self.no_retrieve_cache())?;
         let (scope, options) = (id.id(), RetrieveOptions::default());
         let retrieve = || self.retrieve(&scope, token, &options);
-        cache.instance(id, token, retrieve).await
+        cache.instance(id, &self.effective_token(token), retrieve).await
     }
 
     fn no_retrieve_cache(&self) -> anyhow::Error {
@@ -756,7 +787,8 @@ impl Backend {
     /// to point at the gateway: `rest` is what followed the backend's
     /// `base_url`. Every other backend has no such URIs.
     pub async fn relay_bulkdata(&self, rest: &str, accept: Option<&str>, token: Option<&str>) -> Result<reqwest::Response> {
-        let token = self.effective_token(token);
+        let cred = self.effective_token(token);
+        let token = cred.as_deref();
         match self {
             Backend::DicomWeb { config, wado, .. } => {
                 dicomweb_allows(config, DicomWebService::Wado)?;
@@ -778,12 +810,12 @@ fn complete_scope(
     cache: Option<&Arc<RetrieveCache>>,
     options: &RetrieveOptions,
     id: &InstanceId,
-    token: Option<&str>,
+    cred: &Credential<'_>,
 ) -> Option<mpsc::Receiver<Result<InstanceData>>> {
     if !options.from_cache {
         return None;
     }
-    cache?.complete_scope_instances(id, token)
+    cache?.complete_scope_instances(id, cred)
 }
 
 // ── Shared helpers ───────────────────────────────────────────────────────────────

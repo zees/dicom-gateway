@@ -273,6 +273,30 @@ impl IdlePool {
         retire(retired);
     }
 
+    /// Release the idle associations negotiated with `token`: the fallback
+    /// token was replaced, so no operation asks for them any more and they
+    /// would only hold their permits until they expire.
+    pub(super) fn release_token(&self, token: &str) {
+        let stale = {
+            let mut idle = self.lock();
+            let mut stale = Vec::new();
+            let mut at = 0;
+            while at < idle.len() {
+                if idle[at].key.token.as_deref() == Some(token) {
+                    let Idle { open, permit, .. } = idle.remove(at);
+                    stale.push((open, permit));
+                } else {
+                    at += 1;
+                }
+            }
+            stale
+        };
+        if !stale.is_empty() {
+            debug!(count = stale.len(), "Releasing idle DIMSE associations opened with the replaced fallback token");
+        }
+        retire(stale);
+    }
+
     /// Release the idle associations past their time.
     fn sweep(&self) {
         let expired = self.drain_expired(&mut self.lock());

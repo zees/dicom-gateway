@@ -389,7 +389,7 @@ pub async fn run_frontend(
                           "Backend: DIMSE SCU");
                     let backend = Backend::dimse(dimse_cfg, Some(&instance_dir))?
                         .recording_assocs(gateway.outbound_assocs());
-                    share_learned_sop_classes(&backend, &gateway);
+                    share_with_admin(&backend, &gateway);
                     backend
                 }
                 BackendMode::Archive => {
@@ -681,13 +681,17 @@ fn log_disabled_services(config: &config::Config) {
     }
 }
 
-/// Hand the admin UI a DIMSE backend's learned SOP classes, when it retrieves
-/// by C-GET — the only retrieve that learns them.
-fn share_learned_sop_classes(backend: &Backend, gateway: &GatewayState) {
+/// Hand the admin UI what it shows or changes of a relaying backend: a DIMSE
+/// backend's learned SOP classes, when it retrieves by C-GET — the only
+/// retrieve that learns them — and the fallback token the admin API replaces.
+fn share_with_admin(backend: &Backend, gateway: &GatewayState) {
     if let Backend::Dimse { config, learned, .. } = backend
         && matches!(config.effective_retrieve_method(), Some(config::RetrieveMethod::CGet))
     {
         gateway.set_learned_sop_classes(Arc::clone(learned));
+    }
+    if let Some(token) = backend.fallback_token() {
+        gateway.set_fallback_token(Arc::clone(token));
     }
 }
 
@@ -702,6 +706,7 @@ fn build_dicomweb_backend(
         .ok_or_else(|| anyhow!("[dicomweb] section missing"))?;
     let backend = Backend::dicomweb(dw.clone(), instance_dir)?
         .recording_assocs(gateway.outbound_assocs());
+    share_with_admin(&backend, gateway);
     info!(max_parallel_connections = dw.max_parallel_connections,
           acquire_timeout_secs = dw.acquire_timeout_secs,
           encoding = dw.encoding.id(),
@@ -744,7 +749,7 @@ fn build_scp_backend(
                   "Backend: DIMSE SCU");
             let backend = Backend::dimse(dmc.clone(), Some(instance_dir))?
                 .recording_assocs(gateway.outbound_assocs());
-            share_learned_sop_classes(&backend, gateway);
+            share_with_admin(&backend, gateway);
             Ok(backend)
         }
         BackendMode::Archive => {

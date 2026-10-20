@@ -1311,6 +1311,13 @@ pub struct AdminConfig {
     /// Permit the UI to ask the service to restart itself.
     #[serde(default = "default_true")]
     pub allow_restart: bool,
+    /// Serve `/api/backend/auth-token`, which replaces the relaying backend's
+    /// fallback `auth_token` at runtime, without a restart (plan 40). The
+    /// endpoint takes no session and no CSRF header, so a rotator script can
+    /// call it; it relies on the listener's binding, TLS and client
+    /// certificate alone. Off by default.
+    #[serde(default)]
+    pub allow_token_api: bool,
     /// Waive the account requirement for a non-loopback `bind_addr`, so the
     /// UI can be served across the network without a login. Meant for closed
     /// test networks; TLS is still required. Configured accounts still demand
@@ -1339,6 +1346,7 @@ impl Default for AdminConfig {
             session_ttl_minutes: default_session_ttl_minutes(),
             allow_config_write: true,
             allow_restart: true,
+            allow_token_api: false,
             allow_network_without_login: false,
             allow_network_without_tls: false,
             users: Vec::new(),

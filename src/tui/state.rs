@@ -19,7 +19,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use crate::{archive::ArchiveStore, backend::LearnedClasses, perf::PerfRecorder};
+use crate::{archive::ArchiveStore, backend::{FallbackToken, LearnedClasses}, perf::PerfRecorder};
 
 use super::{http_requests::HttpRequestLog, sop_classes::SopClassCounters};
 
@@ -274,6 +274,9 @@ pub struct GatewayState {
     pub sop_classes:       SopClassCounters,
     /// Set once at startup when the backend is DIMSE retrieving by C-GET.
     pub learned_sop_classes: OnceLock<Arc<LearnedClasses>>,
+    /// Set once at startup when the backend relays to another server: the
+    /// token it falls back on, for the admin API to replace (plan 40).
+    pub fallback_token: OnceLock<Arc<FallbackToken>>,
 }
 
 impl GatewayState {
@@ -297,6 +300,7 @@ impl GatewayState {
             perf:              Arc::new(PerfRecorder::new()),
             sop_classes:       SopClassCounters::default(),
             learned_sop_classes: OnceLock::new(),
+            fallback_token: OnceLock::new(),
         })
     }
 
@@ -308,6 +312,11 @@ impl GatewayState {
     /// Register the DIMSE backend's learned SOP classes. No-op on second call.
     pub fn set_learned_sop_classes(&self, learned: Arc<LearnedClasses>) {
         let _ = self.learned_sop_classes.set(learned);
+    }
+
+    /// Register the relaying backend's fallback token. No-op on second call.
+    pub fn set_fallback_token(&self, token: Arc<FallbackToken>) {
+        let _ = self.fallback_token.set(token);
     }
 
     /// Send a subscription event to all registered listeners.

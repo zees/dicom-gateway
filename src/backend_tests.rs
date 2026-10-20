@@ -44,6 +44,7 @@ fn dicomweb_backend(cfg: &DicomWebConfig) -> Backend {
         retrieve_pool: FairPool::new(cfg.max_parallel_connections, cfg.acquire_timeout()),
         listings: Default::default(),
         cache: None,
+        token: Arc::new(crate::backend::FallbackToken::new("dicomweb", cfg.auth_token.as_deref())),
     }
 }
 
@@ -277,7 +278,7 @@ fn client_token_wins_over_configured_fallback() {
     let mut cfg = dw_cfg("http://localhost".to_string());
     cfg.auth_token = Some("configured".to_string());
     let backend = dicomweb_backend(&cfg);
-    assert_eq!(backend.effective_token(Some("client")), Some("client"));
+    assert_eq!(backend.effective_token(Some("client")).as_deref(), Some("client"));
 }
 
 #[test]
@@ -285,14 +286,36 @@ fn configured_fallback_used_when_client_sent_none() {
     let mut cfg = dw_cfg("http://localhost".to_string());
     cfg.auth_token = Some("configured".to_string());
     let backend = dicomweb_backend(&cfg);
-    assert_eq!(backend.effective_token(None), Some("configured"));
+    assert_eq!(backend.effective_token(None).as_deref(), Some("configured"));
 }
 
 #[test]
 fn client_token_relayed_when_nothing_configured() {
     let backend = dicomweb_backend(&dw_cfg("http://localhost".to_string()));
-    assert_eq!(backend.effective_token(Some("client")), Some("client"));
-    assert_eq!(backend.effective_token(None), None);
+    assert_eq!(backend.effective_token(Some("client")).as_deref(), Some("client"));
+    assert_eq!(backend.effective_token(None).as_deref(), None);
+}
+
+#[test]
+fn a_runtime_token_replaces_the_configured_fallback_but_not_the_client() {
+    let mut cfg = dw_cfg("http://localhost".to_string());
+    cfg.auth_token = Some("configured".to_string());
+    let backend = dicomweb_backend(&cfg);
+    let fallback = backend.fallback_token().expect("a relay has a fallback token");
+    fallback.set("runtime").unwrap();
+    assert_eq!(backend.effective_token(Some("client")).as_deref(), Some("client"));
+    assert_eq!(backend.effective_token(None).as_deref(), Some("runtime"));
+    assert!(matches!(backend.effective_token(None), crate::backend::Credential::Fallback(_)));
+    fallback.clear();
+    assert_eq!(backend.effective_token(None).as_deref(), Some("configured"));
+}
+
+#[test]
+fn a_runtime_token_ends_relaying_without_a_fallback() {
+    let backend = dicomweb_backend(&dw_cfg("http://localhost".to_string()));
+    assert!(backend.relays_without_fallback_token());
+    backend.fallback_token().unwrap().set("runtime").unwrap();
+    assert!(!backend.relays_without_fallback_token());
 }
 
 #[tokio::test]
@@ -311,6 +334,31 @@ async fn configured_token_is_injected_for_a_client_that_sent_none() {
     // Unmatched requests get no mock response, so this only succeeds if the
     // Authorization header carried the configured token.
     dicomweb_backend(&cfg).find(&query, None).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_replaced_fallback_token_is_presented_from_the_next_request_on() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/studies"))
+        .and(header_regex("authorization", "^Bearer rotated$"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+        .mount(&server)
+        .await;
+    Mock::given(method("OPTIONS"))
+        .and(header_regex("authorization", "^Bearer rotated$"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+
+    let mut cfg = dw_cfg(server.uri());
+    cfg.auth_token = Some("expired".to_string());
+    let backend = dicomweb_backend(&cfg);
+    let query = FindQuery { level: "STUDY".to_string(), identifier: minimal_obj(), max_results: None };
+    assert!(backend.find(&query, None).await.is_err(), "the configured token is refused");
+    backend.fallback_token().unwrap().set("rotated").unwrap();
+    backend.find(&query, None).await.unwrap();
+    backend.echo().await.expect("the echo presents the new token too");
 }
 
 #[tokio::test]
@@ -463,6 +511,7 @@ async fn dimse_backend_retrieve_streams_during_cget() {
     let pool = crate::limits::FairPool::new(1, None);
 
     let backend = Backend::Dimse {
+        token: Arc::new(crate::backend::FallbackToken::new("dimse", None)),
         config: Arc::new(DimseClientConfig {
             host: "127.0.0.1".to_string(),
             port,
@@ -584,6 +633,7 @@ async fn dimse_backend_store_batch_uses_one_association() {
     let pool = crate::limits::FairPool::new(1, None);
 
     let backend = Backend::Dimse {
+        token: Arc::new(crate::backend::FallbackToken::new("dimse", None)),
         config: Arc::new(DimseClientConfig {
             host: "127.0.0.1".to_string(),
             port,
@@ -809,6 +859,7 @@ async fn dimse_backend_store_transcodes_to_the_accepted_syntax() {
     let pool = crate::limits::FairPool::new(1, None);
 
     let backend = Backend::Dimse {
+        token: Arc::new(crate::backend::FallbackToken::new("dimse", None)),
         config: Arc::new(DimseClientConfig {
             host: "127.0.0.1".to_string(),
             port,
@@ -1701,6 +1752,31 @@ async fn another_token_gets_another_association() {
         relay.find(&study_query(), Some(token)).await.expect("C-FIND");
     }
     assert_eq!(Seen::get(&seen.associations), 2, "one per token, each reused");
+}
+
+/// Replacing the fallback token releases the idle associations opened with
+/// it, and only those: a client's own token keeps its association.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replaced_fallback_token_releases_its_idle_associations() {
+    use pool_pacs::Seen;
+
+    let (port, seen) = pool_pacs::start(pool_pacs::Quirk::None);
+    let mut cfg = relay_cfg(port);
+    cfg.max_connections = 4;
+    cfg.idle_association_secs = 20;
+    cfg.auth_token = Some("token-a".to_string());
+    let relay = Backend::dimse(cfg, None).expect("DIMSE backend");
+    relay.find(&study_query(), None).await.expect("C-FIND on the fallback token");
+    relay.find(&study_query(), Some("client")).await.expect("C-FIND on a client token");
+    assert_eq!(idle_associations(&relay), 2);
+
+    relay.fallback_token().unwrap().set("token-b").unwrap();
+    assert_eq!(idle_associations(&relay), 1, "only the client's association is kept");
+    assert!(eventually(|| Seen::get(&seen.releases) == 1).await, "the stale one is released with A-RELEASE");
+
+    relay.find(&study_query(), None).await.expect("C-FIND on the new token");
+    relay.find(&study_query(), Some("client")).await.expect("C-FIND on the client token again");
+    assert_eq!(Seen::get(&seen.associations), 3, "a new one for token-b, the client's reused");
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -1340,6 +1340,7 @@ mod tests {
             retrieve_pool: crate::limits::FairPool::new(4, cfg.acquire_timeout()),
             listings: Default::default(),
             cache: None,
+            token: Arc::new(crate::backend::FallbackToken::new("dicomweb", None)),
         };
 
         let (dest_port, _, dest_handle) = start_cstore_dest(1);
@@ -1813,6 +1814,7 @@ mod tests {
             retrieve_pool: crate::limits::FairPool::new(cfg.max_parallel_connections, cfg.acquire_timeout()),
             listings: Default::default(),
             cache: None,
+            token: Arc::new(crate::backend::FallbackToken::new("dicomweb", None)),
             config: Arc::new(cfg),
         };
 

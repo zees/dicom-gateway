@@ -321,6 +321,7 @@ Each instance can serve its own live dashboard over HTTP. Several gateways in on
 | `session_ttl_minutes` | integer | `60` | How long a login stays valid |
 | `allow_config_write` | bool | `true` | Permit the UI to write the configuration file. `false` serves the form read-only |
 | `allow_restart` | bool | `true` | Permit the UI to ask the service to restart itself |
+| `allow_token_api` | bool | `false` | Serve `/api/backend/auth-token`, which replaces the backend's fallback `auth_token` at runtime without a restart. Takes no login and no CSRF header — see [Rotating the token at runtime](04_authentication.md#rotating-the-token-at-runtime). Not shown in the web configuration editor |
 | `allow_network_without_login` | bool | `false` | Waive the account requirement for a non-loopback `bind_addr`, so the UI is served across the network without a login. For closed test networks only. See [Reaching it across the network](#reaching-it-across-the-network) |
 | `allow_network_without_tls` | bool | `false` | Waive the TLS requirement for a non-loopback `bind_addr`, so the UI is served as plain HTTP across the network. For closed test networks only |
 
