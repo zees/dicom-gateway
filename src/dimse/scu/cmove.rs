@@ -98,7 +98,7 @@ where
 
 /// Send the C-MOVE-RQ and drain C-MOVE-RSP messages until a terminal status.
 /// Returns the failed sub-operations the PACS reports with a warning (0xB000).
-fn drive_cmove_rsp_loop<S: Read + Write + CloseSocket>(
+pub(super) fn drive_cmove_rsp_loop<S: Read + Write + CloseSocket>(
     assoc: &mut ClientAssociation<S>,
     pc_id: u8,
     message_id: u16,
@@ -170,11 +170,19 @@ fn drive_cmove_rsp_loop<S: Read + Write + CloseSocket>(
                     }
                 }
             }
+            // Without a final C-MOVE-RSP the move is incomplete, however
+            // the association ended: instances may never have been sent.
             Pdu::ReleaseRQ => {
                 let _ = assoc.send(&Pdu::ReleaseRP);
-                break 'recv;
+                return Err(GatewayError::Dimse(
+                    "C-MOVE: PACS released the association before the final response".into(),
+                ));
             }
-            Pdu::ReleaseRP | Pdu::AbortRQ { .. } => break 'recv,
+            Pdu::ReleaseRP | Pdu::AbortRQ { .. } => {
+                return Err(GatewayError::Dimse(
+                    "C-MOVE: PACS ended the association before the final response".into(),
+                ));
+            }
             _ => {}
         }
     }

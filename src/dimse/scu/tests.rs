@@ -228,8 +228,8 @@ fn cfind_returns_two_pending_datasets() {
         };
         let _ = assoc.receive().expect("C-FIND-RQ identifier");
 
-        // Two PENDING responses — command and data MUST be in separate PDUs
-        // because collect_pdata() returns on the first matching item and drops the rest.
+        // Two PENDING responses, command and data in separate PDUs (packed:
+        // cfind_reads_packed_responses_on_an_explicit_context).
         for _ in 0..2 {
             let cmd = build_cfind_rsp_command(STUDY_ROOT_FIND, 1, STATUS_PENDING, true);
             assoc.send(&cmd_pdu(pc_id, cmd)).expect("PENDING cmd");
@@ -285,6 +285,157 @@ fn cfind_failure_propagated_as_error() {
     assert!(execute_cfind(&mut assoc, pc_id, 1, vec![]).is_err());
     let _ = assoc.release();
     scp.join().expect("SCP panic");
+}
+
+fn pdv(pc_id: u8, value_type: PDataValueType, data: Vec<u8>) -> PDataValue {
+    PDataValue { presentation_context_id: pc_id, value_type, is_last: true, data }
+}
+
+/// An SCP that accepts Study Root FIND with Explicit VR LE only, as a PACS
+/// preferring it does: reads the C-FIND-RQ and returns the identifier as the
+/// SCP decodes it, plus the context to answer on.
+fn accept_explicit_cfind(
+    stream: TcpStream,
+) -> (dicom_ul::ServerAssociation<TcpStream>, u8, dicom_object::InMemDicomObject) {
+    let mut assoc = ServerAssociationOptions::new()
+        .accept_called_ae_title()
+        .ae_title("TEST-SCP")
+        .with_abstract_syntax(STUDY_ROOT_FIND)
+        .with_transfer_syntax(EXPLICIT_VR_LE)
+        .establish(stream)
+        .expect("SCP establish");
+    let mut pc_id = 0;
+    let mut identifier = Vec::new();
+    while identifier.is_empty() {
+        let Pdu::PData { data } = assoc.receive().expect("C-FIND-RQ") else { panic!("expected PData") };
+        for item in data {
+            pc_id = item.presentation_context_id;
+            if item.value_type == PDataValueType::Data {
+                identifier = item.data;
+            }
+        }
+    }
+    let decoded = crate::dimse::scp::pdu::decode_dataset(&identifier, EXPLICIT_VR_LE)
+        .expect("identifier must be Explicit VR LE on an Explicit context");
+    (assoc, pc_id, decoded)
+}
+
+fn query_level(obj: &dicom_object::InMemDicomObject) -> String {
+    obj.element(dicom_core::Tag(0x0008, 0x0052)).unwrap().to_str().unwrap().trim().to_string()
+}
+
+#[test]
+fn cfind_reads_packed_responses_on_an_explicit_context() {
+    use dicom_core::{DataElement, PrimitiveValue, Tag, VR};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let scp = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let (mut assoc, pc_id, query) = accept_explicit_cfind(stream);
+
+        // Command and identifier in one P-DATA-TF, as dcm4che sends them.
+        for name in ["DOE^JOHN", "ROE^JANE"] {
+            let mut found = dicom_object::InMemDicomObject::new_empty();
+            found.put(DataElement::new(Tag(0x0010, 0x0010), VR::PN, PrimitiveValue::from(name)));
+            let id = crate::dimse::scp::pdu::encode_dataset(&found, EXPLICIT_VR_LE).unwrap();
+            let cmd = build_cfind_rsp_command(STUDY_ROOT_FIND, 1, STATUS_PENDING, true);
+            assoc.send(&Pdu::PData { data: vec![
+                pdv(pc_id, PDataValueType::Command, cmd),
+                pdv(pc_id, PDataValueType::Data, id),
+            ] }).expect("PENDING");
+        }
+        let cmd = build_cfind_rsp_command(STUDY_ROOT_FIND, 1, STATUS_SUCCESS, false);
+        assoc.send(&cmd_pdu(pc_id, cmd)).expect("SUCCESS cmd");
+
+        let _ = assoc.receive(); // ReleaseRQ
+        let _ = assoc.send(&Pdu::ReleaseRP);
+        query
+    });
+
+    let mut assoc = establish_association(&mock_cfg(addr.port()), None).expect("SCU cfind assoc");
+    let pc_id = find_study_root_pc(&assoc).expect("C-FIND PC");
+    let identifier = super::encode::encode_identifier_dataset(&[
+        (0x0008, 0x0052, super::encode::encode_str("STUDY")),
+        (0x0010, 0x0010, super::encode::encode_empty()),
+    ]);
+    let results = execute_cfind(&mut assoc, pc_id, 1, identifier).expect("C-FIND");
+    assoc.release().expect("release");
+    let query = scp.join().expect("SCP panic");
+
+    assert_eq!(query_level(&query), "STUDY");
+    let names: Vec<String> = results
+        .iter()
+        .map(|r| r.element(Tag(0x0010, 0x0010)).unwrap().to_str().unwrap().trim().to_string())
+        .collect();
+    assert_eq!(names, ["DOE^JOHN", "ROE^JANE"]);
+}
+
+#[test]
+fn a_refused_cfind_carries_the_error_comment_as_a_bad_query() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let scp = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let (mut assoc, pc_id, _) = accept_explicit_cfind(stream);
+        let cmd = crate::dimse::build_cfind_rsp_command_with_comment(
+            STUDY_ROOT_FIND, 1, STATUS_FAILURE_CANNOT_UNDERSTAND, false,
+            Some("(300C,0060) needs SeriesInstanceUID"),
+        );
+        assoc.send(&cmd_pdu(pc_id, cmd)).expect("FAILURE cmd");
+        let _ = assoc.receive(); // ReleaseRQ
+        let _ = assoc.send(&Pdu::ReleaseRP);
+    });
+
+    let mut assoc = establish_association(&mock_cfg(addr.port()), None).expect("SCU cfind assoc");
+    let pc_id = find_study_root_pc(&assoc).expect("C-FIND PC");
+    let identifier = super::encode::encode_identifier_dataset(&[
+        (0x0008, 0x0052, super::encode::encode_str("IMAGE")),
+    ]);
+    let err = execute_cfind(&mut assoc, pc_id, 1, identifier).expect_err("refused");
+    let _ = assoc.release();
+    scp.join().expect("SCP panic");
+    assert!(
+        matches!(&err, crate::error::GatewayError::BadQuery(m) if m == "(300C,0060) needs SeriesInstanceUID"),
+        "{err:?}"
+    );
+}
+
+// ── C-MOVE ───────────────────────────────────────────────────────────────────
+
+#[test]
+fn a_cmove_aborted_before_its_final_response_fails() {
+    use super::client::{establish_association_cmove, STUDY_ROOT_MOVE};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let scp = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut assoc = ServerAssociationOptions::new()
+            .accept_called_ae_title()
+            .ae_title("TEST-SCP")
+            .with_abstract_syntax(STUDY_ROOT_MOVE)
+            .establish(stream)
+            .expect("SCP establish");
+        let Pdu::PData { data } = assoc.receive().expect("C-MOVE-RQ") else { panic!("expected PData") };
+        let pc_id = data[0].presentation_context_id;
+        let pending = crate::dimse::build_cmove_rsp_command(STUDY_ROOT_MOVE, 1, STATUS_PENDING, 1, 1, 0, 0);
+        assoc.send(&cmd_pdu(pc_id, pending)).expect("PENDING");
+        let _ = assoc.abort();
+    });
+
+    let mut assoc = establish_association_cmove(&mock_cfg(addr.port()), None).expect("SCU cmove assoc");
+    let pc_id = super::cmove::find_study_root_move_pc(&assoc).expect("C-MOVE PC");
+    let identifier = super::encode::encode_identifier_dataset(&[
+        (0x0008, 0x0052, super::encode::encode_str("STUDY")),
+        (0x0020, 0x000D, super::encode::encode_uid("1.2.3")),
+    ]);
+    let outcome = super::cmove::drive_cmove_rsp_loop(&mut assoc, pc_id, 1, identifier, "DEST");
+    scp.join().expect("SCP panic");
+    assert!(outcome.is_err(), "an aborted move must not pass for a complete one: {outcome:?}");
 }
 
 // ── C-GET ────────────────────────────────────────────────────────────────────

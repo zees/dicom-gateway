@@ -166,6 +166,24 @@ pub fn parse_failed_suboperations(cmd_bytes: &[u8]) -> std::io::Result<u16> {
     Ok(failed)
 }
 
+/// Error Comment (0000,0902) of a response command, trimmed; `None` when it is
+/// absent, empty, or the command does not parse.
+pub fn parse_error_comment(cmd_bytes: &[u8]) -> Option<String> {
+    let mut cursor = Cursor::new(cmd_bytes);
+    while (cursor.position() as usize) < cmd_bytes.len() {
+        let group  = read_u16_le(&mut cursor).ok()?;
+        let elem   = read_u16_le(&mut cursor).ok()?;
+        let length = read_u32_le(&mut cursor).ok()? as usize;
+        let mut value = vec![0u8; length];
+        cursor.read_exact(&mut value).ok()?;
+        if (group, elem) == (0x0000, 0x0902) {
+            let comment = String::from_utf8_lossy(&value).trim_matches([' ', '\0']).to_string();
+            return (!comment.is_empty()).then_some(comment);
+        }
+    }
+    None
+}
+
 pub fn parse_command_response(cmd_bytes: &[u8]) -> std::io::Result<(u16, bool)> {
     let mut cursor = Cursor::new(cmd_bytes);
     let mut status: u16 = 0xFFFF;
@@ -510,6 +528,23 @@ mod tests {
         let bytes = build_c_store_rsp("1.2.3", "4.5.6", 5, 0x0000);
         // C-STORE-RSP command field per DICOM PS3.7 = 0x8001
         assert_eq!(parse_command_field(&bytes).unwrap(), 0x8001);
+    }
+
+    #[test]
+    fn build_c_store_rsp_answers_with_message_id_being_responded_to() {
+        let bytes = build_c_store_rsp("1.2.3", "4.5.6", 5, 0x0000);
+        let cmd = crate::dimse::scp::pdu::decode_dataset(&bytes, IMPLICIT_VR_LE).unwrap();
+        let responded_to = cmd.element(dicom_core::Tag(0x0000, 0x0120)).unwrap();
+        assert_eq!(responded_to.to_int::<u16>().unwrap(), 5);
+        assert!(cmd.element(dicom_core::Tag(0x0000, 0x0110)).is_err(), "MessageID is the request's");
+    }
+
+    #[test]
+    fn parse_error_comment_reads_and_trims_the_comment() {
+        let bytes = crate::dimse::build_cfind_rsp_command_with_comment("1.2.3", 1, 0xC000, false, Some("no key"));
+        assert_eq!(parse_error_comment(&bytes).as_deref(), Some("no key"));
+        let bytes = crate::dimse::build_cfind_rsp_command("1.2.3", 1, 0xC000, false);
+        assert_eq!(parse_error_comment(&bytes), None);
     }
 
     // ── parse_command_field edge cases ────────────────────────────────────────

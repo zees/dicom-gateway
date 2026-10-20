@@ -37,6 +37,9 @@ use super::contexts::StorageContexts;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// A PACS that stops reading would otherwise block a send, and the worker and
+/// pool slot with it, for good.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 
 // ─── Transfer syntax UIDs ─────────────────────────────────────────────────────
@@ -235,6 +238,7 @@ pub fn establish_association(
         .called_ae_title(&cfg.called_ae_title)
         .connection_timeout(CONNECT_TIMEOUT)
         .read_timeout(READ_TIMEOUT)
+        .write_timeout(WRITE_TIMEOUT)
         .max_pdu_length(cfg.max_pdu_length)
         .with_presentation_context(STUDY_ROOT_FIND, vec![IMPLICIT_VR_LE, EXPLICIT_VR_LE]);
     if let Some(tok) = token { opts = opts.jwt(tok); }
@@ -266,6 +270,7 @@ pub fn establish_association_cget(
         .called_ae_title(&cfg.called_ae_title)
         .connection_timeout(CONNECT_TIMEOUT)
         .read_timeout(READ_TIMEOUT)
+        .write_timeout(WRITE_TIMEOUT)
         .max_pdu_length(cfg.max_pdu_length)
         .with_presentation_context(STUDY_ROOT_GET, vec![IMPLICIT_VR_LE, EXPLICIT_VR_LE]);
     options = storage.apply_scp_roles(storage.apply(options));
@@ -297,6 +302,7 @@ pub fn establish_association_tls(
         .called_ae_title(&cfg.called_ae_title)
         .connection_timeout(CONNECT_TIMEOUT)
         .read_timeout(READ_TIMEOUT)
+        .write_timeout(WRITE_TIMEOUT)
         .max_pdu_length(cfg.max_pdu_length)
         .with_presentation_context(STUDY_ROOT_FIND, vec![IMPLICIT_VR_LE, EXPLICIT_VR_LE])
         .tls_config(tls)
@@ -324,6 +330,7 @@ pub fn establish_association_cmove(
         .called_ae_title(&cfg.called_ae_title)
         .connection_timeout(CONNECT_TIMEOUT)
         .read_timeout(READ_TIMEOUT)
+        .write_timeout(WRITE_TIMEOUT)
         .max_pdu_length(cfg.max_pdu_length)
         .with_presentation_context(
             STUDY_ROOT_MOVE,
@@ -355,6 +362,7 @@ pub fn establish_association_cmove_tls(
         .called_ae_title(&cfg.called_ae_title)
         .connection_timeout(CONNECT_TIMEOUT)
         .read_timeout(READ_TIMEOUT)
+        .write_timeout(WRITE_TIMEOUT)
         .max_pdu_length(cfg.max_pdu_length)
         .with_presentation_context(
             STUDY_ROOT_MOVE,
@@ -390,6 +398,7 @@ pub fn establish_association_cget_tls(
         .called_ae_title(&cfg.called_ae_title)
         .connection_timeout(CONNECT_TIMEOUT)
         .read_timeout(READ_TIMEOUT)
+        .write_timeout(WRITE_TIMEOUT)
         .max_pdu_length(cfg.max_pdu_length)
         .with_presentation_context(STUDY_ROOT_GET, vec![IMPLICIT_VR_LE, EXPLICIT_VR_LE])
         .tls_config(tls)
@@ -423,6 +432,7 @@ pub fn establish_association_cstore_tls(
         .called_ae_title(&cfg.called_ae_title)
         .connection_timeout(CONNECT_TIMEOUT)
         .read_timeout(READ_TIMEOUT)
+        .write_timeout(WRITE_TIMEOUT)
         .max_pdu_length(cfg.max_pdu_length)
         .tls_config(tls)
         .server_name(server_name);
@@ -459,6 +469,7 @@ pub fn establish_association_echo(
         .called_ae_title(&cfg.called_ae_title)
         .connection_timeout(CONNECT_TIMEOUT)
         .read_timeout(READ_TIMEOUT)
+        .write_timeout(WRITE_TIMEOUT)
         .max_pdu_length(cfg.max_pdu_length)
         .with_presentation_context(VERIFICATION_SOP_CLASS, vec![IMPLICIT_VR_LE, EXPLICIT_VR_LE]);
     if let Some(tok) = token { opts = opts.jwt(tok); }
@@ -489,6 +500,7 @@ pub fn establish_association_echo_tls(
         .called_ae_title(&cfg.called_ae_title)
         .connection_timeout(CONNECT_TIMEOUT)
         .read_timeout(READ_TIMEOUT)
+        .write_timeout(WRITE_TIMEOUT)
         .max_pdu_length(cfg.max_pdu_length)
         .with_presentation_context(VERIFICATION_SOP_CLASS, vec![IMPLICIT_VR_LE, EXPLICIT_VR_LE])
         .tls_config(tls)
@@ -523,6 +535,7 @@ pub fn establish_association_cstore(
         .called_ae_title(&cfg.called_ae_title)
         .connection_timeout(CONNECT_TIMEOUT)
         .read_timeout(READ_TIMEOUT)
+        .write_timeout(WRITE_TIMEOUT)
         .max_pdu_length(cfg.max_pdu_length);
     options = cstore_contexts(sop_classes).apply(options);
 

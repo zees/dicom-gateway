@@ -33,10 +33,11 @@ use dicom_ul::{
 use tracing::{debug, warn};
 
 use super::{
+    cget::collect_pdata,
     client::STUDY_ROOT_FIND,
     encode::{
         encode_command_dataset, encode_empty, encode_uid, encode_us, identifier_for_context,
-        parse_command_response,
+        parse_command_response, parse_error_comment,
     },
 };
 use crate::error::{GatewayError, Result};
@@ -68,29 +69,6 @@ fn build_cfind_rq(sop_class: &str, message_id: u16) -> Vec<u8> {
 }
 
 // ─── PDU-level helpers ────────────────────────────────────────────────────────
-
-fn collect_pdata<S: Read + Write + CloseSocket>(assoc: &mut ClientAssociation<S>, want: PDataValueType) -> Result<Vec<u8>> {
-    let mut buf = Vec::new();
-    loop {
-        let received = crate::perf::dimse::receiving(|| assoc.receive());
-        match received.map_err(GatewayError::dimse)? {
-            Pdu::PData { data } => {
-                for item in data {
-                    if item.value_type == want {
-                        buf.extend_from_slice(&item.data);
-                        if item.is_last {
-                            return Ok(buf);
-                        }
-                    }
-                }
-            }
-            other => {
-                warn!(pdu = ?other, "Unexpected PDU while collecting P-DATA");
-                return Err(GatewayError::UnexpectedPdu);
-            }
-        }
-    }
-}
 
 fn send<S: Read + Write + CloseSocket>(assoc: &mut ClientAssociation<S>, pdu: Pdu) -> Result<()> {
     assoc.send(&pdu).map_err(GatewayError::dimse)
@@ -155,16 +133,18 @@ pub fn execute_cfind<S: Read + Write + CloseSocket>(
     debug!(ts_uid, "Using transfer syntax for response datasets");
 
     let mut results: Vec<InMemDicomObject> = Vec::new();
+    // A PACS may pack a response's command and identifier into one P-DATA-TF.
+    let mut spillover: Vec<PDataValue> = Vec::new();
 
     loop {
-        let cmd_bytes = collect_pdata(assoc, PDataValueType::Command)?;
+        let (_, cmd_bytes) = collect_pdata(assoc, PDataValueType::Command, &mut spillover)?;
         let (status, has_dataset) =
             parse_command_response(&cmd_bytes).map_err(|e| GatewayError::DicomParse(e.to_string()))?;
 
         debug!(status = format!("0x{status:04X}"), has_dataset, "C-FIND-RSP");
 
         if has_dataset {
-            let data_bytes = collect_pdata(assoc, PDataValueType::Data)?;
+            let (_, data_bytes) = collect_pdata(assoc, PDataValueType::Data, &mut spillover)?;
             let obj = parse_identifier(data_bytes, &ts_uid)?;
             results.push(obj);
         }
@@ -174,14 +154,27 @@ pub fn execute_cfind<S: Read + Write + CloseSocket>(
             0x0000 => break,
             0xFE00 => { debug!("C-FIND cancelled by PACS"); break; }
             _ => {
-                warn!(status = format!("0x{status:04X}"), "C-FIND returned non-success status");
-                return Err(GatewayError::DimseStatus(status));
+                let comment = parse_error_comment(&cmd_bytes);
+                warn!(status = format!("0x{status:04X}"), comment = comment.as_deref(), "C-FIND returned non-success status");
+                return Err(find_failure(status, comment));
             }
         }
     }
 
     debug!(count = results.len(), "C-FIND complete");
     Ok(results)
+}
+
+/// The error for a C-FIND failure status. A query the PACS refused with an
+/// Error Comment (0000,0902) is a bad query, as the archive's own refusals
+/// are: the comment is the only place it says which key it would not match.
+fn find_failure(status: u16, comment: Option<String>) -> GatewayError {
+    match comment {
+        Some(comment) if status == 0xA900 || (0xC000..=0xCFFF).contains(&status) => {
+            GatewayError::BadQuery(comment)
+        }
+        _ => GatewayError::DimseStatus(status),
+    }
 }
 
 // ─── Placeholder return attributes ───────────────────────────────────────────
