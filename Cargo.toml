@@ -160,3 +160,8 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+# Full debug info made every test binary 400–500 MB and filled the disk within
+# days; line tables keep file:line in backtraces at a fraction of the size.
+[profile.dev]
+debug = "line-tables-only"
