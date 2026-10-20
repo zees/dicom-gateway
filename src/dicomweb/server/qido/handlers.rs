@@ -71,6 +71,7 @@ pub(crate) fn dicom_json_response(mut objects: Vec<InMemDicomObject>, page: Page
 // ─── Core dispatch ────────────────────────────────────────────────────────────
 
 /// Run the C-FIND a QIDO-RS search was translated into against `backend`.
+/// `page` is the one the response will show: a backend may stop at its end.
 ///
 /// Shared with the archive browser, which answers the same searches on a
 /// listener of its own.
@@ -79,12 +80,13 @@ pub(crate) async fn run_cfind(
     identifier_bytes: Vec<u8>,
     token: Option<&str>,
     meter: &OpMeter,
+    page: Option<Page>,
 ) -> Result<Vec<InMemDicomObject>> {
     let ts = IMPLICIT_VR_LITTLE_ENDIAN.erased();
     let identifier = InMemDicomObject::read_dataset_with_ts(Cursor::new(&identifier_bytes), &ts)
         .map_err(|e| GatewayError::DicomParse(e.to_string()))?;
     let level = query_level(&identifier).unwrap_or_else(|| "STUDY".to_string());
-    let query = FindQuery { level, identifier };
+    let query = FindQuery { level, identifier, max_results: page.and_then(Page::max_results) };
     let objects = meter
         .backend(backend.find(&query, token))
         .await
@@ -108,7 +110,7 @@ pub async fn search_studies(
         Ok(identifier) => identifier,
         Err(e) => return e.into_response(),
     };
-    match run_cfind(&state.backend, identifier, token.as_deref(), &meter_of(meter)).await {
+    match run_cfind(&state.backend, identifier, token.as_deref(), &meter_of(meter), Some(params.page())).await {
         Ok(objects) => {
             info!(count = objects.len(), "QIDO study search: {} results", objects.len());
             dicom_json_response(objects, params.page())
@@ -133,7 +135,7 @@ pub async fn search_series(
     };
     let meter = meter_of(meter);
     meter.scope(Some(&study_uid), None, None);
-    match run_cfind(&state.backend, identifier, token.as_deref(), &meter).await {
+    match run_cfind(&state.backend, identifier, token.as_deref(), &meter, Some(params.page())).await {
         Ok(objects) => {
             info!(count = objects.len(), "QIDO series search: {} results", objects.len());
             dicom_json_response(objects, params.page())
@@ -159,7 +161,7 @@ pub async fn search_instances(
     };
     let meter = meter_of(meter);
     meter.scope(Some(&study_uid), Some(&series_uid), None);
-    match run_cfind(&state.backend, identifier, token.as_deref(), &meter).await {
+    match run_cfind(&state.backend, identifier, token.as_deref(), &meter, Some(params.page())).await {
         Ok(objects) => {
             info!(count = objects.len(), "QIDO instance search: {} results", objects.len());
             dicom_json_response(objects, params.page())

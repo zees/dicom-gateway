@@ -148,6 +148,37 @@ fn send<S: Read + Write + CloseSocket>(assoc: &mut ClientAssociation<S>, pdu: Pd
     assoc.send(&pdu).map_err(GatewayError::dimse)
 }
 
+/// What one PDV item adds to its value inside a P-DATA-TF: the item length
+/// (4 bytes), the presentation context ID and the message control header.
+const PDV_ITEM_OVERHEAD: usize = 6;
+
+/// Send a request's command and identifier as two PDVs of one P-DATA-TF, so
+/// the request costs one write and one packet. When the two together exceed
+/// the acceptor's maximum PDU length — only a very large identifier, such as
+/// a long UID list — the identifier follows in PDUs of its own, fragmented
+/// to fit.
+pub(super) fn send_request<S: Read + Write + CloseSocket>(
+    assoc: &mut ClientAssociation<S>,
+    pc_id: u8,
+    command: Vec<u8>,
+    identifier: Vec<u8>,
+) -> Result<()> {
+    let pdv = |value_type, data| PDataValue { presentation_context_id: pc_id, value_type, is_last: true, data };
+    let packed = command.len() + identifier.len() + 2 * PDV_ITEM_OVERHEAD;
+    debug!(pc_id, command = command.len(), identifier = identifier.len(), "Sending request");
+    if packed <= assoc.acceptor_max_pdu_length() as usize {
+        send(assoc, Pdu::PData {
+            data: vec![pdv(PDataValueType::Command, command), pdv(PDataValueType::Data, identifier)],
+        })
+    } else {
+        send(assoc, Pdu::PData { data: vec![pdv(PDataValueType::Command, command)] })?;
+        let mut pdata = assoc.send_pdata(pc_id);
+        pdata.write_all(&identifier)?;
+        pdata.finish()?;
+        Ok(())
+    }
+}
+
 // ─── Public API ───────────────────────────────────────────────────────────────
 
 /// Execute a Study Root C-GET and return all received DICOM instances.
@@ -195,27 +226,8 @@ pub fn execute_cget_with<S: Read + Write + CloseSocket>(
     on_instance: &mut dyn FnMut(CGetResult) -> bool,
 ) -> Result<CGetOutcome> {
     let identifier_bytes = identifier_for_context(assoc, pc_id, identifier_bytes)?;
-    let cmd = build_c_get_rq(STUDY_ROOT_GET, message_id);
-    debug!(pc_id, message_id, len = cmd.len(), "Sending C-GET-RQ command");
-
-    send(assoc, Pdu::PData {
-        data: vec![PDataValue {
-            presentation_context_id: pc_id,
-            value_type: PDataValueType::Command,
-            is_last: true,
-            data: cmd,
-        }],
-    })?;
-
-    debug!(len = identifier_bytes.len(), "Sending C-GET-RQ identifier");
-    send(assoc, Pdu::PData {
-        data: vec![PDataValue {
-            presentation_context_id: pc_id,
-            value_type: PDataValueType::Data,
-            is_last: true,
-            data: identifier_bytes,
-        }],
-    })?;
+    debug!(message_id, "C-GET-RQ");
+    send_request(assoc, pc_id, build_c_get_rq(STUDY_ROOT_GET, message_id), identifier_bytes)?;
     crate::perf::dimse::requested();
 
     let mut count = 0usize;

@@ -870,6 +870,7 @@ mod tests {
             max_pdu_length: 262_144,
             parallel_retrieve_threshold: 0,
             retrieve_associations: 4,
+            idle_association_secs: 0,
             use_tls: Some(false),
             tls_server_name: None,
             tls_ca_cert: None,
@@ -2170,12 +2171,12 @@ mod tests {
         let (uids, errors) = retrieve_series(&relay).await;
         assert_eq!(uids, ["1.2.3.4.1", "1.2.3.4.5"], "{errors:?}");
         assert!(errors.is_empty(), "{errors:?}");
-        assert_eq!(connections.load(Ordering::SeqCst), 3, "C-GET, inventory C-FIND, recovery C-GET");
+        assert_eq!(connections.load(Ordering::SeqCst), 2, "C-GET with the inventory C-FIND on it, recovery C-GET");
         assert_eq!(relay.learned_sop_classes(), [PRIVATE_STORAGE]);
 
         let (uids, errors) = retrieve_series(&relay).await;
         assert_eq!(uids, ["1.2.3.4.1", "1.2.3.4.5"], "{errors:?}");
-        assert_eq!(connections.load(Ordering::SeqCst), 4, "the learned class is proposed up front");
+        assert_eq!(connections.load(Ordering::SeqCst), 3, "the learned class is proposed up front");
     }
 
     /// A split retrieve asks for instances by UID lists; the gateway's own
@@ -2233,7 +2234,7 @@ mod tests {
         assert_eq!(uids, ["1.2.3.4.1"]);
         assert_eq!(errors.len(), 1);
         assert!(errors[0].contains("failed 1 sub-operation"), "{errors:?}");
-        assert_eq!(connections.load(Ordering::SeqCst), 2, "C-GET and inventory only");
+        assert_eq!(connections.load(Ordering::SeqCst), 1, "C-GET and its inventory, on one association");
         assert!(relay.learned_sop_classes().is_empty());
     }
 

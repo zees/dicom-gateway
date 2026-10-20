@@ -25,6 +25,7 @@ pub mod tls;
 mod archive;
 mod dicomweb;
 mod dimse;
+mod dimse_assoc;
 pub mod learned;
 mod payload;
 mod readahead;
@@ -56,6 +57,10 @@ pub const STREAM_BATCH: usize = 16;
 pub struct FindQuery {
     pub level: String,
     pub identifier: InMemDicomObject,
+    /// Results the caller will use at most: a QIDO page's `offset + limit`,
+    /// plus one that proves more exist. The DIMSE backend asks the PACS to
+    /// stop there (C-CANCEL); the others may return more. `None` wants all.
+    pub max_results: Option<usize>,
 }
 
 /// Hierarchical scope for a retrieve operation.
@@ -203,6 +208,9 @@ pub enum Backend {
         /// Storage classes a C-GET recovered that the base list lacks; see
         /// [`LearnedClasses`].
         learned: Arc<LearnedClasses>,
+        /// C-FIND and C-ECHO associations kept open between operations, on
+        /// permits of `pool`.
+        idle: Arc<dimse_assoc::IdlePool>,
         /// Where the associations this backend opens are filed — see
         /// [`Backend::recording_assocs`]. Records nothing until set.
         assocs: crate::perf::OutboundAssocs,
@@ -307,8 +315,14 @@ impl Backend {
             }
             _ => None,
         };
+        let pool = FairPool::new(config.max_connections, config.acquire_timeout());
+        let idle = dimse_assoc::IdlePool::new(
+            &pool,
+            std::time::Duration::from_secs(config.idle_association_secs),
+        );
         Ok(Backend::Dimse {
-            pool: FairPool::new(config.max_connections, config.acquire_timeout()),
+            pool,
+            idle,
             move_listener: dimse::bind_move_listener(&config)?,
             cache,
             config: Arc::new(config),
@@ -469,9 +483,9 @@ impl BackendTrait for Backend {
     async fn echo(&self) -> Result<()> {
         match self {
             Backend::DicomWeb { config, http, .. } => dicomweb::echo(config, http).await,
-            Backend::Dimse { config, pool, assocs, .. } => {
+            Backend::Dimse { config, pool, idle, assocs, .. } => {
                 dimse_allows(config, DimseService::CEcho)?;
-                dimse::echo(config, pool, assocs).await
+                dimse::echo(config, pool, idle, assocs).await
             }
             Backend::LocalArchive(store) => archive::echo(store).await,
             #[cfg(test)]
@@ -488,9 +502,9 @@ impl BackendTrait for Backend {
                 dicomweb_allows(config, DicomWebService::Qido)?;
                 dicomweb::find(qido, query, token).await
             }
-            Backend::Dimse { config, pool, assocs, .. } => {
+            Backend::Dimse { config, pool, idle, assocs, .. } => {
                 dimse_allows(config, DimseService::CFind)?;
-                dimse::find(config, pool, assocs, query, token).await
+                dimse::find(config, pool, idle, assocs, query, token).await
             }
             Backend::LocalArchive(store) => archive::find(store, query).await,
             #[cfg(test)]
@@ -520,7 +534,7 @@ impl BackendTrait for Backend {
                 dicomweb::retrieve(config, qido, wado, retrieve_pool, listings, id, token).await
             }
             // C-GET or C-MOVE, whichever is enabled; decided there.
-            Backend::Dimse { config, pool, learned, assocs, move_listener, cache } => {
+            Backend::Dimse { config, pool, learned, assocs, move_listener, cache, .. } => {
                 if let Some(rx) = complete_scope(cache.as_ref(), options, id, token) {
                     return Ok(rx);
                 }

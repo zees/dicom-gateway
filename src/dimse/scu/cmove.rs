@@ -26,14 +26,14 @@ use std::io::{Read, Write};
 
 use dicom_ul::{
     association::CloseSocket,
-    pdu::{PDataValue, PDataValueType, Pdu},
+    pdu::{PDataValueType, Pdu},
     ClientAssociation,
 };
 use tracing::{debug, warn};
 
 use super::{
     client::STUDY_ROOT_MOVE,
-    cget::CGetResult,
+    cget::{send_request, CGetResult},
     encode::{
         build_c_move_rq, identifier_for_context, parse_command_field, parse_command_response,
         parse_failed_suboperations,
@@ -108,25 +108,8 @@ pub(super) fn drive_cmove_rsp_loop<S: Read + Write + CloseSocket>(
     let mut failed: u16 = 0;
     let identifier_bytes = identifier_for_context(assoc, pc_id, identifier_bytes)?;
     let cmd = build_c_move_rq(STUDY_ROOT_MOVE, move_aet, message_id);
-    debug!(pc_id, message_id, move_aet, len = cmd.len(), "Sending C-MOVE-RQ command");
-
-    assoc
-        .send(&Pdu::PData {
-            data: vec![
-                PDataValue {
-                    presentation_context_id: pc_id,
-                    value_type: PDataValueType::Command,
-                    is_last: true,
-                    data: cmd,
-                },
-                PDataValue {
-                    presentation_context_id: pc_id,
-                    value_type: PDataValueType::Data,
-                    is_last: true,
-                    data: identifier_bytes,
-                },
-            ],
-        })
+    debug!(message_id, move_aet, "C-MOVE-RQ");
+    send_request(assoc, pc_id, cmd, identifier_bytes)
         .map_err(|e| GatewayError::Dimse(format!("C-MOVE: send RQ: {e}")))?;
     crate::perf::dimse::requested();
 

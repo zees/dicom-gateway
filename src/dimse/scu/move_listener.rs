@@ -532,6 +532,7 @@ mod tests {
             max_pdu_length: 262_144,
             parallel_retrieve_threshold: 0,
             retrieve_associations: 4,
+            idle_association_secs: 0,
             use_tls: Some(false),
             tls_server_name: None,
             tls_ca_cert: None,

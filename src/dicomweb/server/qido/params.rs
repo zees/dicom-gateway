@@ -123,6 +123,12 @@ impl Page {
         Self { limit, offset: offset.unwrap_or(0) }
     }
 
+    /// Results needed to answer this page: through its end, plus one that
+    /// proves more exist (the Warning header). `None` without a `limit`.
+    pub fn max_results(self) -> Option<usize> {
+        self.limit.map(|limit| self.offset.saturating_add(limit).saturating_add(1))
+    }
+
     /// Cut `items` to this page. `true` when matches beyond the page were
     /// dropped — the case PS3.18 answers with a Warning header.
     pub fn apply<T>(self, items: &mut Vec<T>) -> bool {
@@ -571,6 +577,23 @@ mod tests {
         let mut items = vec![1, 2, 3];
         assert!(!Page::new(None, Some(5)).apply(&mut items));
         assert!(items.is_empty());
+    }
+
+    /// A backend stopped at `max_results` still returns one result beyond the
+    /// page, which is what keeps the Warning header.
+    #[test]
+    fn a_backend_cut_at_max_results_still_shows_the_truncation() {
+        let page = Page::new(Some(2), Some(1));
+        assert_eq!(page.max_results(), Some(4));
+        assert_eq!(Page::new(None, Some(5)).max_results(), None);
+
+        let all: Vec<u32> = (1..=10).collect();
+        let mut cut: Vec<u32> = all.iter().copied().take(page.max_results().unwrap()).collect();
+        assert!(page.apply(&mut cut), "the result beyond the page proves more exist");
+        assert_eq!(cut, vec![2, 3]);
+
+        let mut exact = vec![1, 2, 3];
+        assert!(!page.apply(&mut exact), "no result beyond the page, no warning");
     }
 
     fn with_keys(identifier: Vec<u8>, query: &str) -> Result<InMemDicomObject, GatewayError> {

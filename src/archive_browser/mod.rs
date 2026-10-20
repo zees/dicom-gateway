@@ -446,7 +446,7 @@ async fn search(state: &BrowserState, identifier: Result<Vec<u8>, GatewayError>,
     let page = capped(page);
     // A meter of its own that nothing records: see the module comment.
     let started = std::time::Instant::now();
-    match run_cfind(&backend, identifier, None, &OpMeter::start()).await {
+    match run_cfind(&backend, identifier, None, &OpMeter::start(), None).await {
         Ok(objects) => {
             debug!(
                 matches = objects.len(),

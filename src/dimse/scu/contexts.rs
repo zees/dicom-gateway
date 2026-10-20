@@ -56,13 +56,32 @@ pub struct StorageContexts {
     entries: Vec<Entry>,
     /// Classes refused for lack of room, in the order they were offered.
     left_out: Vec<String>,
+    /// Whether a C-GET association also proposes Study Root FIND.
+    find: bool,
 }
 
 impl StorageContexts {
     /// Room left once the association's own service contexts are counted
     /// (Study Root GET, or none for C-STORE).
     pub fn new(service_contexts: usize) -> Self {
-        Self { service_contexts, entries: Vec::new(), left_out: Vec::new() }
+        Self { service_contexts, entries: Vec::new(), left_out: Vec::new(), find: false }
+    }
+
+    /// Also propose Study Root FIND, if a context is left for it, so a
+    /// retrieve's inventory C-FIND can run on its C-GET association instead
+    /// of one of its own. Called before the storage classes are added, it
+    /// takes its place from them.
+    pub fn with_find(mut self) -> Self {
+        if !self.find && self.remaining() > 0 {
+            self.service_contexts += 1;
+            self.find = true;
+        }
+        self
+    }
+
+    /// Whether Study Root FIND is proposed beside the storage classes.
+    pub fn proposes_find(&self) -> bool {
+        self.find
     }
 
     /// Propose `sop_class` with `transfer_syntaxes`. A class already proposed

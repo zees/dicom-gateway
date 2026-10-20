@@ -1,6 +1,8 @@
 # Plan 38 — DIMSE backend latency
 
-> *Status: **planned 2026-10-20**, nothing built. Decisions 1–4 below are open.*
+> *Status: **built 2026-10-20**, uncommitted on `instance-leve-find`. All five
+> steps, with the recommended answer to each decision. Verified against a local
+> `dcmqrscp`; see [Results](#results). Not tried against a real PACS.*
 >
 > *Written after the DICOMweb frontend with the DIMSE backend failed against a
 > PACS that accepts Explicit VR LE for Study Root FIND (fixed the same day,
@@ -246,6 +248,40 @@ measurements:
 
 The real PACS only with Christof's say-so, and not with experimental builds:
 a malformed query today took it down for about half an hour.
+
+## Results
+
+Measured 2026-10-20 against a local `dcmqrscp` (dcmtk 3.6.9, prefers Explicit
+VR LE) on loopback: release builds of the commit before this plan (`8ecd824`)
+and of this plan, the defaults otherwise (`parallel_retrieve_threshold = 50`,
+`retrieve_associations = 4`). Associations are counted on the PACS side.
+Two runs each, which agreed to within a few milliseconds.
+
+| Scenario | Before | After |
+|---|---|---|
+| A viewer opening a study: studies, series, instances ×2, plus a first `/studies` | 5 associations, 200 ms | 1 association, 155 ms |
+| Series retrieve, 18 instances (under the threshold) | 2 associations | 1 association |
+| Series retrieve, 1200 instances (split over 4) | 5 associations, 24.9 s | 4 associations, 24.9 s |
+| `…/instances?limit=25` of 1200, first | 76 ms | 46 ms |
+| the same, repeated | 76 ms, a new association each | 43 ms, no new association |
+
+- **Association setup** costs ~2 ms on loopback, so the time saved locally is
+  small; the counts are what carries over. Against `PROXY`, at 383 ms a
+  setup, the viewer's burst saves four setups, about 1.5 s.
+- **C-CANCEL:** dcmqrscp honours it (0xFE00). Between the cancel and its
+  confirmation 1–220 more matches were already on their way; they are read and
+  dropped undecoded. The association then goes back to the pool.
+- **The split retrieve** takes the same time before and after: ~83 ms per
+  instance per association, close to two ~41 ms delayed-ACK stalls per C-STORE
+  sub-operation, which points at dcmqrscp's side. Not something this plan
+  touches; not investigated further.
+- In the very first run after the laptop resumed, one association of the split
+  got no answer from dcmqrscp within the 30 s read timeout, and 300 instances
+  were reported missing (dcmqrscp returns no SOPClassUID, so recovery could not
+  help). It did not happen again in six further runs, before or after.
+- dcmqrscp keeps at most 500 studies per storage area; loading more crashed it
+  (a dcmtk bug in its quota eviction). The `limit` test therefore uses one
+  series of 1200 instances rather than 1000 studies.
 
 ## Out of scope
 

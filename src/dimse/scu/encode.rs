@@ -19,6 +19,7 @@
 
 use std::io::{Cursor, Read, Write};
 
+use dicom_object::InMemDicomObject;
 use dicom_ul::{association::CloseSocket, ClientAssociation};
 use tracing::debug;
 
@@ -95,12 +96,7 @@ pub fn identifier_for_context<S: Read + Write + CloseSocket>(
     pc_id: u8,
     identifier: Vec<u8>,
 ) -> Result<Vec<u8>> {
-    let ts_uid = assoc
-        .presentation_contexts()
-        .iter()
-        .find(|pc| pc.id == pc_id)
-        .map(|pc| pc.transfer_syntax.trim_end_matches(['\0', ' ']))
-        .unwrap_or(IMPLICIT_VR_LE);
+    let ts_uid = accepted_syntax(assoc, pc_id);
     if ts_uid == IMPLICIT_VR_LE || identifier.is_empty() {
         return Ok(identifier);
     }
@@ -109,6 +105,40 @@ pub fn identifier_for_context<S: Read + Write + CloseSocket>(
         .map_err(|e| GatewayError::DicomParse(format!("{e:#}")))?;
     debug!(ts_uid, len = obj.len(), "Re-encoded identifier for the accepted transfer syntax");
     Ok(obj)
+}
+
+/// A request identifier, as its caller has it.
+pub enum Identifier<'a> {
+    /// Built as bytes by [`encode_identifier_dataset`] (Implicit VR LE).
+    Implicit(Vec<u8>),
+    /// A dataset not yet encoded — a QIDO search, translated.
+    Object(&'a InMemDicomObject),
+}
+
+/// Encode `identifier` once, in the transfer syntax the PACS accepted on
+/// context `pc_id`.
+pub fn encode_for_context<S: Read + Write + CloseSocket>(
+    assoc: &ClientAssociation<S>,
+    pc_id: u8,
+    identifier: Identifier<'_>,
+) -> Result<Vec<u8>> {
+    match identifier {
+        Identifier::Implicit(bytes) => identifier_for_context(assoc, pc_id, bytes),
+        Identifier::Object(obj) => {
+            let ts_uid = accepted_syntax(assoc, pc_id);
+            encode_dataset(obj, ts_uid).map_err(|e| GatewayError::DicomParse(format!("{e:#}")))
+        }
+    }
+}
+
+/// The transfer syntax the PACS accepted on context `pc_id`.
+fn accepted_syntax<S: Read + Write + CloseSocket>(assoc: &ClientAssociation<S>, pc_id: u8) -> &str {
+    assoc
+        .presentation_contexts()
+        .iter()
+        .find(|pc| pc.id == pc_id)
+        .map(|pc| pc.transfer_syntax.trim_end_matches(['\0', ' ']))
+        .unwrap_or(IMPLICIT_VR_LE)
 }
 
 // ─── Value helpers ────────────────────────────────────────────────────────────
@@ -237,6 +267,17 @@ pub fn build_c_get_rq(sop_class: &str, message_id: u16) -> Vec<u8> {
         (0x0000, 0x0110, encode_us(message_id)),   // MessageID
         (0x0000, 0x0700, encode_us(0x0000)),       // Priority: medium
         (0x0000, 0x0800, encode_us(0x0000)),       // CommandDataSetType: dataset follows
+    ])
+}
+
+/// Build a C-CANCEL-RQ for the request `message_id` (PS3.7 §9.3.2.3): no data
+/// set, and no response of its own — the cancelled operation's final response
+/// answers it.
+pub fn build_c_cancel_rq(message_id: u16) -> Vec<u8> {
+    encode_command_dataset(&[
+        (0x0000, 0x0100, encode_us(crate::dimse::C_CANCEL_RQ)), // CommandField: C-CANCEL-RQ
+        (0x0000, 0x0120, encode_us(message_id)),                // MessageIDBeingRespondedTo
+        (0x0000, 0x0800, encode_us(0x0101)),                    // CommandDataSetType: no dataset
     ])
 }
 

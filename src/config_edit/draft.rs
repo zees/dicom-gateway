@@ -211,6 +211,8 @@ pub struct DimseClientEdit {
     pub parallel_retrieve_threshold: String,
     /// C-GET associations one split retrieve may use.
     pub retrieve_associations: String,
+    /// Seconds a C-FIND/C-ECHO association is kept for reuse; `0` keeps none.
+    pub idle_association_secs: String,
     pub retrieve_method: usize, // 0=c_get 1=c_move
     pub move_aet: String,
     pub move_port: String,
@@ -532,6 +534,7 @@ impl ConfigDraft {
                 max_pdu: "262144".into(),
                 parallel_retrieve_threshold: "50".into(),
                 retrieve_associations: "4".into(),
+                idle_association_secs: "20".into(),
                 ..Default::default()
             },
             log: LogEdit { level: 2, ..Default::default() },
@@ -779,6 +782,7 @@ impl ConfigDraft {
             self.dimse_client.parallel_retrieve_threshold =
                 dc.parallel_retrieve_threshold.to_string();
             self.dimse_client.retrieve_associations = dc.retrieve_associations.to_string();
+            self.dimse_client.idle_association_secs = dc.idle_association_secs.to_string();
             self.dimse_client.retrieve_method = match dc.retrieve_method {
                 RetrieveMethod::CGet => 0,
                 RetrieveMethod::CMove => 1,
@@ -1106,6 +1110,9 @@ impl ConfigDraft {
                 }
                 if let Ok(n) = self.dimse_client.retrieve_associations.trim().parse::<i64>() {
                     set_value(t, "retrieve_associations", n);
+                }
+                if let Ok(n) = self.dimse_client.idle_association_secs.trim().parse::<i64>() {
+                    set_value(t, "idle_association_secs", n);
                 }
                 set_value(t, "retrieve_method", RETRIEVE_METHODS[self.dimse_client.retrieve_method]);
                 set_value(t, "use_tls", self.dimse_client.use_tls);

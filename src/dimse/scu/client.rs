@@ -245,10 +245,25 @@ pub fn establish_association(
     establish_retrying(opts, addr)
 }
 
+/// The service contexts of a C-GET association: Study Root GET, and Study
+/// Root FIND when `storage` makes room for it (see
+/// [`StorageContexts::with_find`]).
+fn cget_service_contexts<'a>(
+    mut options: ClientAssociationOptions<'a>,
+    storage: &StorageContexts,
+) -> ClientAssociationOptions<'a> {
+    options = options.with_presentation_context(STUDY_ROOT_GET, vec![IMPLICIT_VR_LE, EXPLICIT_VR_LE]);
+    if storage.proposes_find() {
+        options = options.with_presentation_context(STUDY_ROOT_FIND, vec![IMPLICIT_VR_LE, EXPLICIT_VR_LE]);
+    }
+    options
+}
+
 /// Open a DIMSE association negotiating Study Root C-GET plus `storage`, the
 /// classes the PACS may send C-STORE sub-operations back for on the same
 /// association (PS3.4 §C.4.3). `storage` must have been built with room for
-/// the one Study Root GET context.
+/// the one Study Root GET context, and proposes Study Root FIND as well when
+/// it was built [with room for it](StorageContexts::with_find).
 ///
 /// **This function blocks.**
 pub fn establish_association_cget(
@@ -271,8 +286,8 @@ pub fn establish_association_cget(
         .connection_timeout(CONNECT_TIMEOUT)
         .read_timeout(READ_TIMEOUT)
         .write_timeout(WRITE_TIMEOUT)
-        .max_pdu_length(cfg.max_pdu_length)
-        .with_presentation_context(STUDY_ROOT_GET, vec![IMPLICIT_VR_LE, EXPLICIT_VR_LE]);
+        .max_pdu_length(cfg.max_pdu_length);
+    options = cget_service_contexts(options, storage);
     options = storage.apply_scp_roles(storage.apply(options));
 
     if let Some(tok) = token { options = options.jwt(tok); }
@@ -400,9 +415,9 @@ pub fn establish_association_cget_tls(
         .read_timeout(READ_TIMEOUT)
         .write_timeout(WRITE_TIMEOUT)
         .max_pdu_length(cfg.max_pdu_length)
-        .with_presentation_context(STUDY_ROOT_GET, vec![IMPLICIT_VR_LE, EXPLICIT_VR_LE])
         .tls_config(tls)
         .server_name(server_name);
+    options = cget_service_contexts(options, storage);
     options = storage.apply_scp_roles(storage.apply(options));
     if let Some(tok) = token { options = options.jwt(tok); }
     establish_tls_retrying(options, addr)
