@@ -496,7 +496,16 @@ fn unauthenticated(path: &str) -> Response {
         )
             .into_response()
     } else {
-        Redirect::to("/login").into_response()
+        Redirect::to(&format!("{}login", to_root(path))).into_response()
+    }
+}
+
+/// The relative way from `path` back to the UI's root, so redirects still land
+/// when a reverse proxy serves the UI under a prefix it strips.
+fn to_root(path: &str) -> String {
+    match path.matches('/').count() {
+        0 | 1 => String::new(),
+        depth => "../".repeat(depth - 1),
     }
 }
 
@@ -524,7 +533,7 @@ fn login_html(opts: &AdminOptions, message: &str) -> Html<String> {
 
 async fn login_page(State(state): State<AdminState>, headers: HeaderMap) -> Response {
     if !state.opts.login_required() {
-        return Redirect::to("/").into_response();
+        return Redirect::to("./").into_response();
     }
 
     let signed_in = headers
@@ -535,7 +544,7 @@ async fn login_page(State(state): State<AdminState>, headers: HeaderMap) -> Resp
         .is_some();
 
     if signed_in {
-        return Redirect::to("/").into_response();
+        return Redirect::to("./").into_response();
     }
 
     login_html(&state.opts, "").into_response()
@@ -547,7 +556,7 @@ async fn login_submit(
     Form(form): Form<LoginForm>,
 ) -> Response {
     if !state.opts.login_required() {
-        return Redirect::to("/").into_response();
+        return Redirect::to("./").into_response();
     }
 
     let ip = peer.ip();
@@ -580,7 +589,7 @@ async fn login_submit(
     (
         StatusCode::SEE_OTHER,
         [
-            (header::LOCATION, "/".to_string()),
+            (header::LOCATION, "./".to_string()),
             (
                 header::SET_COOKIE,
                 auth::session_cookie(
@@ -605,7 +614,7 @@ async fn logout(State(state): State<AdminState>, req: Request) -> Response {
     (
         StatusCode::SEE_OTHER,
         [
-            (header::LOCATION, "/login".to_string()),
+            (header::LOCATION, "login".to_string()),
             (
                 header::SET_COOKIE,
                 auth::clearing_cookie(state.opts.secure_cookies()),
@@ -1054,6 +1063,16 @@ impl IntoResponse for ApiError {
 mod tests {
     use super::super::sop_class_routes::tests::{gateway, request, serve, OPEN_CSRF};
     use crate::perf::{BackendRequest, OpDone, OpKind, OpMeter, Outcome, RequestKind};
+
+    #[test]
+    fn a_redirect_to_the_login_climbs_back_to_the_root() {
+        // Relative, so a reverse proxy may serve the UI under a prefix; an
+        // unknown deeper path must not land on `/x/login`, itself a redirect.
+        assert_eq!(super::to_root("/"), "");
+        assert_eq!(super::to_root("/config"), "");
+        assert_eq!(super::to_root("/x/y"), "../");
+        assert_eq!(super::to_root("/x/y/z"), "../../");
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn an_operations_backend_requests_are_served_until_a_reset() {

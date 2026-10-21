@@ -96,7 +96,7 @@ function orDash(value) {
 
 /** Send the browser to the login page; the session is gone or never existed. */
 function toLogin() {
-  window.location.href = '/login';
+  window.location.href = 'login';
 }
 
 /**
@@ -126,7 +126,7 @@ function setStatus(kind, text) {
 function connect() {
   if (state.source) state.source.close();
 
-  const url = `/api/events?since_log_seq=${state.logSeq}&since_xfer_seq=${state.xferSeq}`;
+  const url = `api/events?since_log_seq=${state.logSeq}&since_xfer_seq=${state.xferSeq}`;
   const source = new EventSource(url);
   state.source = source;
 
@@ -151,7 +151,7 @@ function connect() {
     source.close();
 
     try {
-      const res = await fetch('/api/hello');
+      const res = await fetch('api/hello');
       if (res.status === 401) {
         toLogin();
         return;
@@ -579,7 +579,7 @@ async function showAssocDetail(id) {
   let a = null;
   if (!record || record.direction === 'in') {
     try {
-      const res = await api(`/api/assocs/${encodeURIComponent(id)}`);
+      const res = await api(`api/assocs/${encodeURIComponent(id)}`);
       if (!res) return;
       if (res.ok) a = await res.json();
     } catch (_) {
@@ -759,7 +759,7 @@ async function loadHttpRequests() {
   if (httpRequests.loading || document.hidden || !httpRequestsShown()) return;
   httpRequests.loading = true;
   try {
-    const res = await api('/api/http-requests');
+    const res = await api('api/http-requests');
     if (!res || !res.ok) return;
     renderHttpRequests(await res.json());
   } catch (_) {
@@ -828,7 +828,7 @@ const EXPLICIT_VR_LE = '1.2.840.10008.1.2.1';
 async function showHttpRequestDetail(id) {
   let r;
   try {
-    const res = await api(`/api/http-requests/${encodeURIComponent(id)}`);
+    const res = await api(`api/http-requests/${encodeURIComponent(id)}`);
     if (!res) return;
     if (!res.ok) {
       showDetailMessage('HTTP request', 'This request is no longer listed.');
@@ -1037,7 +1037,7 @@ async function showDetail(key) {
   // of it that could fall out of step with the gateway's own.
   if (entry.sop_class_uid) {
     try {
-      const res = await api(`/api/sop-class?uid=${encodeURIComponent(entry.sop_class_uid)}`);
+      const res = await api(`api/sop-class?uid=${encodeURIComponent(entry.sop_class_uid)}`);
       if (!res || !res.ok) return;
       const answer = await res.json();
       if (!answer.name) return;
@@ -1130,7 +1130,7 @@ async function loadLogFiles() {
   const note = document.getElementById('logfile-note');
   let listing;
   try {
-    const res = await api('/api/log-files');
+    const res = await api('api/log-files');
     if (!res) return;
     if (!res.ok) {
       note.textContent = `unavailable (${res.status})`;
@@ -1192,7 +1192,7 @@ async function fetchLogPage(params) {
   const status = document.getElementById('logfile-status');
   status.textContent = 'loading…';
   try {
-    const res = await api(`/api/log-files/${encodeURIComponent(logFile.name)}?${query}`);
+    const res = await api(`api/log-files/${encodeURIComponent(logFile.name)}?${query}`);
     if (!res || req !== logFile.req) return null;
     if (!res.ok) {
       const body = await res.json().catch(() => ({}));
@@ -1239,7 +1239,7 @@ async function openLogFile(name, fromStart = false) {
 
   showLogFile(true);
   const download = document.getElementById('logfile-download');
-  download.href = `/api/log-files/${encodeURIComponent(logFile.name)}/download`;
+  download.href = `api/log-files/${encodeURIComponent(logFile.name)}/download`;
 
   const page = await fetchLogPage(fromStart ? { after: 0 } : {});
   if (!page) return;
@@ -1319,7 +1319,7 @@ async function loadSubscriptions() {
   const table = document.getElementById('subs-table');
   let items;
   try {
-    const res = await api('/api/subscriptions');
+    const res = await api('api/subscriptions');
     if (!res) return;
     if (!res.ok) {
       emptyRow(table, 5, 'unavailable');
@@ -1362,7 +1362,7 @@ async function deleteSubscription(id) {
   try {
     // api() attaches the CSRF token: a header no cross-origin form can set,
     // on a server that answers no preflight.
-    const res = await api(`/api/subscriptions/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    const res = await api(`api/subscriptions/${encodeURIComponent(id)}`, { method: 'DELETE' });
     if (!res) return;
     if (!res.ok && res.status !== 204) {
       const body = await res.json().catch(() => ({}));
@@ -1791,7 +1791,7 @@ async function fetchPerf() {
 
   let report;
   try {
-    const res = await api(`/api/perf?${params}`);
+    const res = await api(`api/perf?${params}`);
     if (!res || !res.ok) return;
     report = await res.json();
   } catch (_) {
@@ -2133,7 +2133,7 @@ async function setKindRecorded(box) {
   const recorded = box.checked;
   box.disabled = true;
   try {
-    const res = await api('/api/perf/recording', {
+    const res = await api('api/perf/recording', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ kind: box.dataset.kind, recorded }),
@@ -2924,7 +2924,7 @@ async function loadOpRequests(op, requestsField) {
   const box = document.getElementById('detail-requests');
   let data;
   try {
-    const res = await api(`/api/perf/ops/${op.seq}/requests?generation=${perf.report.generation}`);
+    const res = await api(`api/perf/ops/${op.seq}/requests?generation=${perf.report.generation}`);
     if (perf.detailSeq !== op.seq) return;
     if (!res || !res.ok) {
       box.appendChild(el('p', 'perf-note', res && res.status === 404
@@ -3168,7 +3168,7 @@ function renderBreakdown(op) {
 async function resetPerf() {
   if (!window.confirm('Discard all performance measurements of this instance?')) return;
   try {
-    const res = await api('/api/perf/reset', { method: 'POST' });
+    const res = await api('api/perf/reset', { method: 'POST' });
     if (!res) return;
     if (!res.ok) {
       const body = await res.json().catch(() => ({}));
@@ -3206,7 +3206,7 @@ async function loadSopClasses() {
   sopClasses.loading = true;
   const note = document.getElementById('sop-note');
   try {
-    const res = await api('/api/sop-classes');
+    const res = await api('api/sop-classes');
     if (!res) return;
     if (!res.ok) {
       note.textContent = `unavailable (${res.status})`;
@@ -3322,7 +3322,7 @@ function renderSopClasses(report) {
 async function forgetSopClass(uid) {
   if (!window.confirm(`Forget ${uid}? The next retrieve that needs it recovers it again.`)) return;
   try {
-    const res = await api('/api/sop-classes/forget', {
+    const res = await api('api/sop-classes/forget', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ uid }),
@@ -3492,7 +3492,7 @@ function init() {
     logout.hidden = false;
     logout.textContent = `Sign out ${session.user}`;
     logout.addEventListener('click', async () => {
-      await api('/logout', { method: 'POST' });
+      await api('logout', { method: 'POST' });
       toLogin();
     });
   }

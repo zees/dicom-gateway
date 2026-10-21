@@ -90,8 +90,8 @@ for (const button of document.querySelectorAll('button[data-confirm]')) {
 const logout = document.getElementById('logout');
 if (logout) {
   logout.addEventListener('click', async () => {
-    await fetch('/logout', { method: 'POST', headers: { 'X-CSRF-Token': csrf } });
-    window.location.href = '/login';
+    await fetch('logout', { method: 'POST', headers: { 'X-CSRF-Token': csrf } });
+    window.location.href = 'login';
   });
 }
 
@@ -107,7 +107,7 @@ function sleep(ms) {
 
 async function runningId() {
   try {
-    const res = await fetch('/health', { cache: 'no-store' });
+    const res = await fetch('health', { cache: 'no-store' });
     if (!res.ok) return null;
     return res.headers.get('x-instance-run') || 'unknown';
   } catch (e) {
@@ -140,7 +140,7 @@ if (params.has('saved')) {
   const manual = document.getElementById('restart-now');
   if (box) {
     box.hidden = false;
-    const reconnect = () => window.location.replace('/clients');
+    const reconnect = () => window.location.replace('clients');
     manual.addEventListener('click', reconnect);
     restarted(params.get('saved'), () => {
       state.textContent = 'The instance is starting again…';
