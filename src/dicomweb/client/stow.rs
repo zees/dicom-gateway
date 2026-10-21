@@ -17,6 +17,8 @@
 //! File Meta group is synthesized from the instance identifiers, and the
 //! dataset bytes are streamed into the request body without copying.
 
+use std::sync::Arc;
+
 use anyhow::{anyhow, Result};
 use bytes::Bytes;
 use reqwest::Client;
@@ -36,6 +38,45 @@ const BOUNDARY: &str = "dicom-gateway-stow-boundary-7f3a9c52e81b4d6a";
 pub struct StowClient {
     base_url: String,
     client: Client,
+    /// Shared by the clones, so one backend's uploads take turns.
+    gate: Arc<StoreGate>,
+}
+
+/// Payload size at or above which an upload has the backend to itself.
+///
+/// From dicom-browser, measured against a real transfer: objects from 12 MB
+/// up kept the bottleneck queue full, 7.5 MB objects went through alongside
+/// everything else without trouble.
+const LARGE_PAYLOAD: u64 = 8 * 1024 * 1024;
+
+/// Lets a large STOW-RS upload run alone.
+///
+/// A sustained large upload keeps the bottleneck queue on the way to the
+/// server — a switch port, a NIC ring, the receiver's socket buffer — near
+/// full. A short request arriving into it can lose its whole burst, and with
+/// no packets behind it to trigger fast retransmit, TCP falls back to its
+/// retransmission timer: dicom-browser measured a 20 KB POST taking 63 s next
+/// to two ~100 MB uploads. So an upload of [`LARGE_PAYLOAD`] or more waits
+/// until no other upload of this backend is running, and the others wait for
+/// it; smaller ones run side by side. The lock is fair, so a large upload
+/// waiting is not starved by a stream of small ones.
+#[derive(Default)]
+pub(super) struct StoreGate(tokio::sync::RwLock<()>);
+
+/// Held while an upload is on the wire.
+pub(super) enum StorePass<'a> {
+    Shared(#[allow(dead_code)] tokio::sync::RwLockReadGuard<'a, ()>),
+    Alone(#[allow(dead_code)] tokio::sync::RwLockWriteGuard<'a, ()>),
+}
+
+impl StoreGate {
+    pub(super) async fn admit(&self, payload_len: u64) -> StorePass<'_> {
+        if payload_len >= LARGE_PAYLOAD {
+            StorePass::Alone(self.0.write().await)
+        } else {
+            StorePass::Shared(self.0.read().await)
+        }
+    }
 }
 
 impl StowClient {
@@ -50,6 +91,7 @@ impl StowClient {
         Self {
             base_url: cfg.base_url.trim_end_matches('/').to_string(),
             client,
+            gate: Arc::default(),
         }
     }
 
@@ -57,15 +99,36 @@ impl StowClient {
     /// the OS trust store for TLS.  Used by the SEND-RS origin-server role to
     /// deliver instances to a caller-supplied destination URL.
     pub fn new_with_base_url(base_url: &str) -> Result<Self> {
-        let client = tls::build_reqwest_client(OutboundTlsPaths {
+        let client = super::with_timeouts(tls::reqwest_builder(OutboundTlsPaths {
             ca_cert: None,
             client_cert: None,
             client_key: None,
-        })?;
+        })?)?;
         Ok(Self {
             base_url: base_url.trim_end_matches('/').to_string(),
             client,
+            gate: Arc::default(),
         })
+    }
+
+    /// A POST of `body` to `{base}/studies`, built afresh for every attempt.
+    fn post(
+        &self,
+        url: &str,
+        content_type: &str,
+        token: Option<&str>,
+        body: impl futures_util::Stream<Item = std::io::Result<Bytes>> + Send + 'static,
+        request: &mut BackendRequest,
+    ) -> reqwest::RequestBuilder {
+        let req = self
+            .client
+            .post(url)
+            .header(reqwest::header::CONTENT_TYPE, content_type)
+            .body(reqwest::Body::wrap_stream(request.upload(body)));
+        match token {
+            Some(tok) => req.header(reqwest::header::AUTHORIZATION, format!("Bearer {tok}")),
+            None => req,
+        }
     }
 
     /// Store a DICOM instance via STOW-RS.
@@ -79,32 +142,22 @@ impl StowClient {
         let mut prologue =
             format!("--{BOUNDARY}\r\nContent-Type: application/dicom\r\n\r\n").into_bytes();
         prologue.extend_from_slice(&instance_part10_header(instance)?);
-        let epilogue = format!("\r\n--{BOUNDARY}--\r\n").into_bytes();
+        let prologue = Bytes::from(prologue);
+        let epilogue = Bytes::from(format!("\r\n--{BOUNDARY}--\r\n"));
+        let content_type = format!("multipart/related; type=\"application/dicom\"; boundary={BOUNDARY}");
 
         // Stream the part: an in-memory dataset shares its buffer with the
         // caller, a file-backed one is read as it is sent — no copy either way.
         use futures_util::StreamExt as _;
-        let chunks = futures_util::stream::iter([Ok::<Bytes, std::io::Error>(prologue.into())])
-            .chain(instance.payload.stream())
-            .chain(futures_util::stream::iter([Ok(Bytes::from(epilogue))]));
-        let body = reqwest::Body::wrap_stream(request.upload(chunks));
-
-        let mut req = self
-            .client
-            .post(&url)
-            .header(
-                "Content-Type",
-                format!("multipart/related; type=\"application/dicom\"; boundary={BOUNDARY}"),
-            )
-            .body(body);
-        if let Some(tok) = token {
-            req = req.header(reqwest::header::AUTHORIZATION, format!("Bearer {tok}"));
-        }
-        let resp = request.uploading(req.send()).await.map_err(|e| {
-            request.failed(super::describe(&e));
-            anyhow!("STOW-RS request failed: {}", e)
-        })?;
-        request.responded(resp.status().as_u16());
+        let make = |request: &mut BackendRequest| {
+            let chunks = futures_util::stream::iter([Ok::<Bytes, std::io::Error>(prologue.clone())])
+                .chain(instance.payload.stream())
+                .chain(futures_util::stream::iter([Ok(epilogue.clone())]));
+            self.post(&url, &content_type, token, chunks, request)
+        };
+        let resp = super::retry::post_retrying(make, &self.gate, instance.payload.len(), &mut request)
+            .await
+            .map_err(|e| super::request_failed("STOW-RS", e))?;
         if !resp.status().is_success() {
             return Err(anyhow!("STOW-RS failed: HTTP {}", resp.status()));
         }
@@ -132,24 +185,15 @@ impl StowClient {
             .map_err(|e| anyhow!("JSON STOW-RS encoding task failed: {e}"))??;
         info!(method = "POST", url = %url, bytes = body.len(), "JSON STOW-RS request");
 
-        use futures_util::StreamExt as _;
-        let chunks = futures_util::stream::iter([Ok::<Bytes, std::io::Error>(Bytes::from(body))]).boxed();
-        let mut req = self
-            .client
-            .post(&url)
-            .header(
-                "Content-Type",
-                format!("multipart/related; type=\"application/dicom+json\"; boundary={BOUNDARY}"),
-            )
-            .body(reqwest::Body::wrap_stream(request.upload(chunks)));
-        if let Some(tok) = token {
-            req = req.header(reqwest::header::AUTHORIZATION, format!("Bearer {tok}"));
-        }
-        let resp = request.uploading(req.send()).await.map_err(|e| {
-            request.failed(super::describe(&e));
-            anyhow!("JSON STOW-RS request failed: {}", e)
-        })?;
-        request.responded(resp.status().as_u16());
+        let body = Bytes::from(body);
+        let content_type = format!("multipart/related; type=\"application/dicom+json\"; boundary={BOUNDARY}");
+        let make = |request: &mut BackendRequest| {
+            let chunks = futures_util::stream::iter([Ok::<Bytes, std::io::Error>(body.clone())]);
+            self.post(&url, &content_type, token, chunks, request)
+        };
+        let resp = super::retry::post_retrying(make, &self.gate, body.len() as u64, &mut request)
+            .await
+            .map_err(|e| super::request_failed("JSON STOW-RS", e))?;
         // One instance per request: anything but 200 means it was not stored.
         if resp.status() != reqwest::StatusCode::OK {
             let status = resp.status();
@@ -268,6 +312,90 @@ mod tests {
 
         let dataset = &part[128 + cursor.position() as usize..];
         assert_eq!(dataset, b"fake_dataset_bytes", "dataset must pass through verbatim");
+    }
+
+    /// A busy answer is retried, with the whole body sent again.
+    #[tokio::test]
+    async fn a_busy_server_gets_the_instance_again() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(503).insert_header("Retry-After", "0"))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST")).respond_with(ResponseTemplate::new(200)).with_priority(2).mount(&server).await;
+
+        let client = StowClient::new(&test_cfg(server.uri()));
+        client.store_instance(&test_instance(), None).await.unwrap();
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].body, requests[1].body, "the retry carries the same body");
+        assert!(requests[1].body.windows(18).any(|w| w == b"fake_dataset_bytes"));
+    }
+
+    /// A connection closed without an answer — a stale keep-alive connection,
+    /// say — is retried on a new one.
+    #[tokio::test]
+    async fn a_connection_closed_without_an_answer_is_retried() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for answer in [false, true] {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut head = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = sock.read(&mut buf).await.unwrap();
+                    head.extend_from_slice(&buf[..n]);
+                }
+                if answer {
+                    // Drain the small body, then answer.
+                    let _ = tokio::time::timeout(std::time::Duration::from_millis(200), sock.read(&mut buf)).await;
+                    sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+                }
+                // First connection: dropped unanswered.
+            }
+        });
+
+        let client = StowClient::new(&test_cfg(format!("http://{addr}")));
+        client.store_instance(&test_instance(), None).await.unwrap();
+    }
+
+    /// A refusal is the server's answer; it is not sent again.
+    #[tokio::test]
+    async fn a_refused_instance_is_sent_once() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST")).respond_with(ResponseTemplate::new(409)).mount(&server).await;
+        let client = StowClient::new(&test_cfg(server.uri()));
+        assert!(client.store_instance(&test_instance(), None).await.is_err());
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    /// Small uploads run side by side; a large one waits for them, and they
+    /// for it.
+    #[tokio::test]
+    async fn a_large_upload_runs_alone() {
+        use std::time::Duration;
+        let gate = StoreGate::default();
+        let small_a = gate.admit(1).await;
+        let _small_b = tokio::time::timeout(Duration::from_millis(50), gate.admit(1))
+            .await
+            .expect("small uploads share the gate");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), gate.admit(LARGE_PAYLOAD)).await.is_err(),
+            "a large upload waits while others run"
+        );
+        drop(small_a);
+        drop(_small_b);
+        let large = gate.admit(LARGE_PAYLOAD).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), gate.admit(1)).await.is_err(),
+            "nothing runs beside a large upload"
+        );
+        drop(large);
+        let _small = gate.admit(1).await;
     }
 
     #[tokio::test]

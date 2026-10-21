@@ -188,6 +188,11 @@ impl QidoClient {
         request.received(body.len());
         request.complete();
 
+        // PS3.18 lets a server answer "no matches" with 204 No Content, and
+        // some answer 200 with an empty body: both are an empty result.
+        if body.trim_ascii().is_empty() {
+            return Ok(Vec::new());
+        }
         let decoded = request.decode(|| -> Result<Vec<InMemDicomObject>> {
             let payload: Vec<serde_json::Value> = serde_json::from_slice(&body)
                 .map_err(|e| anyhow!("Invalid QIDO-RS JSON response: {}", e))?;
@@ -364,6 +369,29 @@ mod tests {
             (Tag(0x0020, 0x000E), "4.5.6".to_string()),
         ];
         client.query_instances(&filters, &[], None).await.unwrap();
+    }
+
+    /// "No matches" as 204 No Content, or as 200 with nothing in the body.
+    #[tokio::test]
+    async fn an_empty_answer_is_no_matches() {
+        for answer in [ResponseTemplate::new(204), ResponseTemplate::new(200).set_body_string(" \r\n")] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET")).and(path("/studies")).respond_with(answer).mount(&server).await;
+            let client = QidoClient::new(&test_cfg(server.uri()));
+            assert!(client.query_studies(&[], &[], None).await.unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_json_is_still_an_error() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/studies"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("<html>"))
+            .mount(&server)
+            .await;
+        let client = QidoClient::new(&test_cfg(server.uri()));
+        assert!(client.query_studies(&[], &[], None).await.is_err());
     }
 
     #[tokio::test]

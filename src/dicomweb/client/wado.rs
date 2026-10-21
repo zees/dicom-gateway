@@ -18,8 +18,14 @@
 //! Instances are streamed over a channel: each one is sent as soon as its
 //! multipart boundary arrives, without waiting for the full response. Only the
 //! File Meta group of each Part-10 part is parsed; the dataset bytes are
-//! forwarded verbatim in their original transfer syntax. Any transcoding to
-//! match a negotiated DIMSE context happens at the sub-op send site.
+//! forwarded verbatim in the transfer syntax the server sent. Any transcoding
+//! to match a negotiated DIMSE context happens at the sub-op send site.
+//!
+//! The `Accept` names no `transfer-syntax`, so a compliant server sends
+//! Explicit VR Little Endian and decompresses pixel data to get there. That
+//! is deliberate: the gateway cannot decompress pixel data itself
+//! (`transcode_dataset`), so asking for `transfer-syntax=*` would hand a DIMSE
+//! SCU that accepts only uncompressed syntaxes images it cannot be sent.
 
 use anyhow::{anyhow, Result};
 use bytes::{Buf, Bytes, BytesMut};
@@ -127,7 +133,8 @@ impl WadoClient {
     }
 
     /// The backend's WADO-RS `/metadata` of a scope: one JSON object per
-    /// instance, as it answered them.
+    /// instance, as it answered them, except that a relative `BulkDataURI`
+    /// is made absolute against the URL that answered.
     pub async fn metadata(&self, id: &InstanceId, token: Option<&str>) -> Result<Vec<serde_json::Value>> {
         let url = match id {
             InstanceId::Study { study_uid } => format!("{}/studies/{study_uid}/metadata", self.base_url),
@@ -144,15 +151,20 @@ impl WadoClient {
             request.complete();
             return Ok(Vec::new());
         }
+        // After any redirect: the URL a relative reference is relative to.
+        let answered = resp.url().clone();
         let body = request.download(resp.bytes()).await.map_err(|e| {
             request.failed(super::describe(&e));
             anyhow!("WADO-RS metadata body failed: {}", e.without_url())
         })?;
         request.received(body.len());
         request.complete();
-        let items: Vec<serde_json::Value> = request
+        let mut items: Vec<serde_json::Value> = request
             .decode(|| serde_json::from_slice(&body))
             .map_err(|e| anyhow!("WADO-RS metadata is not a JSON array: {e}"))?;
+        for item in &mut items {
+            absolutize_bulk_uris(item, &answered);
+        }
         Ok(items)
     }
 
@@ -346,15 +358,22 @@ impl WadoClient {
             .unwrap_or("")
             .to_string();
 
-        let boundary = extract_boundary(&content_type).ok_or_else(|| {
-            let e = anyhow!("No multipart boundary in WADO-RS Content-Type: {}", content_type);
-            request.failed(&e);
-            e
-        })?;
+        // Some servers answer a single instance as a bare `application/dicom`
+        // body although multipart was asked for: that is the one part.
+        let body = if is_bare_dicom(&content_type) {
+            PartBody::Single(BytesMut::new())
+        } else {
+            let boundary = extract_boundary(&content_type).ok_or_else(|| {
+                let e = anyhow!("No multipart boundary in WADO-RS Content-Type: {}", content_type);
+                request.failed(&e);
+                e
+            })?;
+            PartBody::Multipart(Box::new(IncrementalMultipartParser::new(boundary)))
+        };
 
         Ok(PartReader {
             stream: Box::pin(resp.bytes_stream()),
-            parser: IncrementalMultipartParser::new(boundary),
+            body,
             ended: false,
         })
     }
@@ -400,11 +419,17 @@ impl WadoClient {
     }
 }
 
-/// A multipart WADO-RS response body, read one part at a time.
+/// A WADO-RS response body, read one part at a time.
 struct PartReader {
     stream: std::pin::Pin<Box<dyn Stream<Item = reqwest::Result<Bytes>> + Send>>,
-    parser: IncrementalMultipartParser,
+    body: PartBody,
     ended: bool,
+}
+
+enum PartBody {
+    Multipart(Box<IncrementalMultipartParser>),
+    /// A bare `application/dicom` body, collected whole: one part.
+    Single(BytesMut),
 }
 
 impl PartReader {
@@ -415,19 +440,24 @@ impl PartReader {
             if self.ended {
                 return None;
             }
-            match self.parser.try_extract() {
-                PartResult::Part(data) => return Some(Ok(data)),
-                PartResult::End => {
-                    self.ended = true;
-                    request.complete();
-                    return None;
+            if let PartBody::Multipart(parser) = &mut self.body {
+                match parser.try_extract() {
+                    PartResult::Part(data) => return Some(Ok(data)),
+                    PartResult::End => {
+                        self.ended = true;
+                        request.complete();
+                        return None;
+                    }
+                    PartResult::Incomplete => {}
                 }
-                PartResult::Incomplete => {}
             }
             match request.download(self.stream.next()).await {
                 Some(Ok(chunk)) => {
                     request.received(chunk.len());
-                    self.parser.feed(&chunk);
+                    match &mut self.body {
+                        PartBody::Multipart(parser) => parser.feed(&chunk),
+                        PartBody::Single(buf) => buf.extend_from_slice(&chunk),
+                    }
                 }
                 Some(Err(e)) => {
                     self.ended = true;
@@ -438,7 +468,10 @@ impl PartReader {
                 None => {
                     self.ended = true;
                     request.complete();
-                    return None;
+                    return match &mut self.body {
+                        PartBody::Single(buf) if !buf.is_empty() => Some(Ok(std::mem::take(buf).freeze())),
+                        _ => None,
+                    };
                 }
             }
         }
@@ -612,12 +645,51 @@ fn content_length(headers: &[u8]) -> Option<usize> {
     })
 }
 
+/// Resolve every relative `BulkDataURI` in `value` against `base`, the URL
+/// of the metadata request (RFC 3986 §5). Absolute ones stay as they are.
+/// Without this, fetching one would resolve it against the configured base
+/// instead, and a client of the gateway's own `/metadata` would resolve it
+/// against the gateway, where it names nothing.
+fn absolutize_bulk_uris(value: &mut serde_json::Value, base: &reqwest::Url) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, v) in map.iter_mut() {
+                if key == "BulkDataURI"
+                    && let serde_json::Value::String(uri) = v
+                {
+                    if reqwest::Url::parse(uri).is_err()
+                        && let Ok(absolute) = base.join(uri)
+                    {
+                        *uri = absolute.into();
+                    }
+                } else {
+                    absolutize_bulk_uris(v, base);
+                }
+            }
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(|item| absolutize_bulk_uris(item, base)),
+        _ => {}
+    }
+}
+
+/// The `boundary` parameter of a Content-Type; parameter names are
+/// case-insensitive (RFC 2045).
 fn extract_boundary(content_type: &str) -> Option<&str> {
-    content_type.split(';').find_map(|part| {
-        part.trim()
-            .strip_prefix("boundary=")
-            .map(|b| b.trim_matches('"'))
+    content_type.split(';').skip(1).find_map(|param| {
+        let (name, value) = param.split_once('=')?;
+        name.trim()
+            .eq_ignore_ascii_case("boundary")
+            .then(|| value.trim().trim_matches('"'))
+            .filter(|b| !b.is_empty())
     })
+}
+
+/// Whether a Content-Type is a bare `application/dicom`, not multipart.
+fn is_bare_dicom(content_type: &str) -> bool {
+    content_type
+        .split(';')
+        .next()
+        .is_some_and(|t| t.trim().eq_ignore_ascii_case("application/dicom"))
 }
 
 #[cfg(test)]
@@ -724,6 +796,63 @@ mod tests {
             count += 1;
         }
         assert_eq!(count, 3);
+    }
+
+    /// A server answering a single instance as bare `application/dicom`, on
+    /// both the streamed and the parallel-fetch path.
+    #[tokio::test]
+    async fn a_bare_application_dicom_answer_is_one_instance() {
+        let server = MockServer::start().await;
+        let sop_uid = "1.2.840.99999.7";
+        Mock::given(method("GET"))
+            .and(path("/studies/S1/series/SE1/instances/I1"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_raw(make_dicom_part("1.2.840.10008.5.1.4.1.1.2", sop_uid), "application/dicom"),
+            )
+            .mount(&server)
+            .await;
+
+        let client = WadoClient::new(&test_cfg(server.uri()));
+        let mut rx = client.retrieve_instance("S1", "SE1", "I1", None).await.unwrap();
+        assert_eq!(rx.recv().await.unwrap().unwrap().sop_instance_uid, sop_uid);
+        assert!(rx.recv().await.is_none());
+
+        let request = BackendRequest::current(RequestKind::Wado);
+        let instance = client.fetch_instance("S1", "SE1", "I1", None, request).await.unwrap();
+        assert_eq!(instance.sop_instance_uid, sop_uid);
+    }
+
+    #[test]
+    fn relative_bulk_data_uris_resolve_against_the_metadata_url() {
+        let base = reqwest::Url::parse("https://pacs.example.org/dw/studies/1/series/2/metadata").unwrap();
+        let mut item = serde_json::json!({
+            "7FE00010": {"vr": "OW", "BulkDataURI": "instances/3/bulk/7FE00010"},
+            "00091010": {"vr": "OB", "BulkDataURI": "/blobs/42"},
+            "00091011": {"vr": "OB", "BulkDataURI": "https://storage.example.com/blob/9"},
+            "00400275": {"vr": "SQ", "Value": [{"00091012": {"vr": "OB", "BulkDataURI": "../x"}}]}
+        });
+        absolutize_bulk_uris(&mut item, &base);
+        assert_eq!(item["7FE00010"]["BulkDataURI"], "https://pacs.example.org/dw/studies/1/series/2/instances/3/bulk/7FE00010");
+        assert_eq!(item["00091010"]["BulkDataURI"], "https://pacs.example.org/blobs/42");
+        assert_eq!(item["00091011"]["BulkDataURI"], "https://storage.example.com/blob/9", "absolute stays");
+        assert_eq!(item["00400275"]["Value"][0]["00091012"]["BulkDataURI"], "https://pacs.example.org/dw/studies/1/series/x");
+    }
+
+    #[test]
+    fn boundary_parameter_is_found_however_it_is_written() {
+        for ct in [
+            "multipart/related; type=\"application/dicom\"; boundary=abc",
+            "multipart/related; type=\"application/dicom\"; boundary=\"abc\"",
+            "multipart/related;BOUNDARY=abc;type=\"application/dicom\"",
+            "multipart/related; boundary = abc",
+        ] {
+            assert_eq!(extract_boundary(ct), Some("abc"), "{ct}");
+        }
+        assert_eq!(extract_boundary("multipart/related; type=\"application/dicom\""), None);
+        assert_eq!(extract_boundary("multipart/related; boundary=\"\""), None);
+        assert!(is_bare_dicom("Application/DICOM; transfer-syntax=1.2.840.10008.1.2.1"));
+        assert!(!is_bare_dicom("multipart/related; type=\"application/dicom\""));
     }
 
     // ── Incremental parser unit tests ─────────────────────────────────────────

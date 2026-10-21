@@ -10,7 +10,8 @@
  * but WITHOUT ANY WARRANTY. See the GNU Affero General Public License
  * for more details (https://www.gnu.org/licenses/).
  */
-//! Retrying a DICOMweb GET the server asked to be sent again later.
+//! Retrying a DICOMweb GET the server asked to be sent again later, and a
+//! STOW-RS POST that was refused as busy or got no answer.
 //!
 //! Behind a DIMSE frontend nothing else can: the SCU sees a failed C-GET
 //! sub-operation, not an HTTP status it could back off on, so an image the
@@ -74,6 +75,79 @@ pub(super) async fn send_retrying(req: RequestBuilder, request: &mut BackendRequ
             }
         }
     }
+}
+
+/// Send a STOW-RS POST, building it afresh with `make` for every attempt —
+/// its body is a stream, which cannot be cloned.
+///
+/// Besides the busy answers [`send_retrying`] retries, a POST is also sent
+/// again when it got no answer at all but did not time out: a refused or
+/// reset connection, most often a pooled keep-alive connection the server had
+/// already closed. Re-sending a store is safe; a server that did take the
+/// first copy sees the second as a duplicate of the same SOP Instance UID.
+/// A timeout is not retried — the DIMSE client waiting on its C-STORE-RSP
+/// has waited long enough by then.
+///
+/// `gate` is passed through once per attempt, never held across a pause.
+pub(super) async fn post_retrying(
+    mut make: impl FnMut(&mut BackendRequest) -> RequestBuilder,
+    gate: &super::stow::StoreGate,
+    payload_len: u64,
+    request: &mut BackendRequest,
+) -> reqwest::Result<Response> {
+    let mut retries = 0;
+    loop {
+        let pass = request.pool_wait(gate.admit(payload_len)).await;
+        let req = make(request);
+        let sent = request.uploading(req.send()).await;
+        drop(pass);
+        let pause = match &sent {
+            Ok(resp) => {
+                request.responded(resp.status().as_u16());
+                retry_pause(resp.status(), resp.headers(), retries)
+            }
+            Err(e) if is_unanswered(e) => Some(Duration::from_millis(FALLBACK_PAUSES_MS[retries.min(MAX_RETRIES - 1)])),
+            Err(_) => None,
+        };
+        match (sent, pause) {
+            (Err(e), Some(_)) if retries == MAX_RETRIES => {
+                warn!(retries, error = %e, "STOW-RS still unanswered, giving up");
+                request.failed(super::describe(&e));
+                return Err(e);
+            }
+            (Err(e), None) => {
+                request.failed(super::describe(&e));
+                return Err(e);
+            }
+            (Ok(resp), None) => {
+                if retries > 0 {
+                    info!(retries, status = %resp.status(), url = %resp.url(), "STOW-RS answered after retrying");
+                }
+                return Ok(resp);
+            }
+            (Ok(resp), Some(_)) if retries == MAX_RETRIES => {
+                warn!(retries, status = %resp.status(), url = %resp.url(), "DICOMweb server still busy, giving up");
+                return Ok(resp);
+            }
+            (sent, Some(pause)) => {
+                retries += 1;
+                match &sent {
+                    Ok(resp) => debug!(retry = retries, pause_ms = pause.as_millis() as u64, status = %resp.status(),
+                                       "STOW-RS server busy, retrying"),
+                    Err(e) => debug!(retry = retries, pause_ms = pause.as_millis() as u64, error = %super::describe(e),
+                                     "STOW-RS got no answer, retrying"),
+                }
+                drop(sent);
+                request.retry_pause(tokio::time::sleep(pause)).await;
+            }
+        }
+    }
+}
+
+/// A request that got no answer, quickly: worth sending again. A timeout is
+/// excluded — it already took the full read timeout.
+fn is_unanswered(e: &reqwest::Error) -> bool {
+    !e.is_timeout() && (e.is_connect() || e.is_request())
 }
 
 /// One attempt, timed on `request`.

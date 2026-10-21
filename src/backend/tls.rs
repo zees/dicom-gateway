@@ -50,19 +50,6 @@ pub fn build_rustls_client_config(paths: OutboundTlsPaths<'_>) -> Result<Arc<Cli
     Ok(Arc::new(config))
 }
 
-/// reqwest `Client` whose TLS backend is the pinning verifier. TLS 1.2 + 1.3.
-pub fn build_reqwest_client(paths: OutboundTlsPaths<'_>) -> Result<reqwest::Client> {
-    let buf: [&Path; 1];
-    let ca_certs: &[&Path] = match paths.ca_cert {
-        Some(p) => {
-            buf = [p];
-            &buf
-        }
-        None => &[],
-    };
-    build_reqwest_client_multi_pin(ca_certs, paths.client_cert, paths.client_key)
-}
-
 /// reqwest `Client` pinned against any of `ca_certs`. Use when a single client
 /// needs to reach multiple servers (e.g. FHIR endpoint + OAuth token endpoint)
 /// behind different self-signed certs.
@@ -71,16 +58,30 @@ pub fn build_reqwest_client_multi_pin(
     client_cert: Option<&Path>,
     client_key: Option<&Path>,
 ) -> Result<reqwest::Client> {
+    reqwest_builder_multi_pin(ca_certs, client_cert, client_key)?
+        .build()
+        .context("Failed to build TLS-enabled HTTP client")
+}
+
+/// reqwest client builder whose TLS backend is the pinning verifier, for the
+/// caller to finish. TLS 1.2 + 1.3.
+pub fn reqwest_builder(paths: OutboundTlsPaths<'_>) -> Result<reqwest::ClientBuilder> {
+    let ca_certs: Vec<&Path> = paths.ca_cert.into_iter().collect();
+    reqwest_builder_multi_pin(&ca_certs, paths.client_cert, paths.client_key)
+}
+
+fn reqwest_builder_multi_pin(
+    ca_certs: &[&Path],
+    client_cert: Option<&Path>,
+    client_key: Option<&Path>,
+) -> Result<reqwest::ClientBuilder> {
     let tls_config = build_pinned_rustls_client_config(
         ca_certs,
         client_cert,
         client_key,
         &[&rustls::version::TLS13, &rustls::version::TLS12],
     )?;
-    reqwest::ClientBuilder::new()
-        .use_preconfigured_tls(tls_config)
-        .build()
-        .context("Failed to build TLS-enabled HTTP client")
+    Ok(reqwest::ClientBuilder::new().use_preconfigured_tls(tls_config))
 }
 
 /// Build a rustls `ClientConfig` whose verifier pins the SHA-256 fingerprint

@@ -393,7 +393,9 @@ async fn a_dicomweb_backends_metadata_is_passed_through_via_the_gateway() {
     let metadata = serde_json::json!([{
         "00080018": {"vr": "UI", "Value": ["1.1"]},
         "7FE00010": {"vr": "OW", "BulkDataURI": format!("{pacs_base}/studies/1/series/2/instances/1.1/bulk/7fe00010")},
-        "00091010": {"vr": "OB", "BulkDataURI": "https://storage.example.com/blob/42"}
+        "00091010": {"vr": "OB", "BulkDataURI": "https://storage.example.com/blob/42"},
+        // Relative to the metadata URL.
+        "00091011": {"vr": "OB", "BulkDataURI": "instances/1.1/bulk/00091011"}
     }]);
     Mock::given(method("GET"))
         .and(path("/dw/studies/1/series/2/metadata"))
@@ -426,6 +428,11 @@ async fn a_dicomweb_backends_metadata_is_passed_through_via_the_gateway() {
     let relayed = json[0]["7FE00010"]["BulkDataURI"].as_str().unwrap();
     assert_eq!(relayed, format!("{base}/dicomweb/bulkdata-relay/studies/1/series/2/instances/1.1/bulk/7fe00010"));
     assert_eq!(json[0]["00091010"]["BulkDataURI"], "https://storage.example.com/blob/42", "other origins untouched");
+    assert_eq!(
+        json[0]["00091011"]["BulkDataURI"],
+        format!("{base}/dicomweb/bulkdata-relay/studies/1/series/2/instances/1.1/bulk/00091011"),
+        "a relative URI is resolved against the backend's metadata URL, then relayed"
+    );
 
     let resp = client().get(relayed).bearer_auth("tok").send().await.unwrap();
     assert_eq!(resp.status(), 200);

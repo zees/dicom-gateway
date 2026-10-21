@@ -279,10 +279,10 @@ pub(super) async fn retrieve(
 
     // Serial path: single WADO-RS request returning a multipart stream. The
     // WADO client emits `InstanceData` as each multipart boundary arrives, with
-    // the dataset bytes in their original transfer syntax (no re-encoding —
-    // some objects, e.g. RT Dose with a DVH Data element > 64 KiB, are only
-    // representable in Implicit VR; transcoding to a negotiated DIMSE context
-    // happens at the sub-op send site). Returning its receiver directly lets
+    // the dataset bytes as the server sent them (no re-encoding here;
+    // transcoding to a negotiated DIMSE context happens at the sub-op send
+    // site, and the `wado` module says which transfer syntax is asked for).
+    // Returning its receiver directly lets
     // the consumer start sending after the first instance instead of after the
     // full download.
     match id {
