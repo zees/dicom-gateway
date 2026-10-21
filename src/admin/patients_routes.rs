@@ -382,7 +382,7 @@ mod tests {
 
         let (status, body) = request(addr, "GET", "/patients", None, "").await;
         assert_eq!(status, 200);
-        assert!(body.contains("/assets/patients.js"));
+        assert!(body.contains("assets/patients.js"));
         let (status, body) = request(addr, "GET", "/api/patients", None, "").await;
         assert_eq!(status, 200, "{body}");
         let list: serde_json::Value = serde_json::from_str(&body).unwrap();

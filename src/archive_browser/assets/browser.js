@@ -10,7 +10,7 @@
 'use strict';
 
 (() => {
-  const BASE = '/dicomweb';
+  const BASE = 'dicomweb';
   /** Matches one study search returns; the server caps it again. */
   const STUDY_LIMIT = 500;
   /** Series or instances fetched per page; a bigger series offers "load more". */
@@ -183,7 +183,7 @@
     if (!sopClassNames.has(uid)) {
       sopClassNames.set(
         uid,
-        fetch(`/api/sop-class?uid=${encodeURIComponent(uid)}`)
+        fetch(`api/sop-class?uid=${encodeURIComponent(uid)}`)
           .then((res) => (res.ok ? res.json() : { name: '' }))
           .then((answer) => answer.name || '')
           .catch(() => ''),
@@ -461,7 +461,7 @@
     const kind = nodes[0].kind;
     let sizes;
     try {
-      const res = await fetch('/api/sizes', {
+      const res = await fetch('api/sizes', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
         body: JSON.stringify({ level: kind, uids: nodes.map((n) => first(n.data, UID_TAG[kind])) }),
@@ -857,7 +857,7 @@
 
     let dump;
     try {
-      const res = await fetch(`/api/instances/${encodeURIComponent(sop)}/dump`, {
+      const res = await fetch(`api/instances/${encodeURIComponent(sop)}/dump`, {
         headers: { Accept: 'application/json' },
       });
       dump = await res.json().catch(() => ({}));
@@ -990,7 +990,7 @@
     const line = addSendLine(target, what, 'starting…', '');
     let answer;
     try {
-      const res = await fetch('/api/send', {
+      const res = await fetch('api/send', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
         body: JSON.stringify({ target, items }),
@@ -1026,7 +1026,7 @@
     for (;;) {
       let job;
       try {
-        const res = await fetch(`/api/send/${id}`, { headers: { Accept: 'application/json' } });
+        const res = await fetch(`api/send/${id}`, { headers: { Accept: 'application/json' } });
         if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
         job = await res.json();
       } catch (err) {
@@ -1108,7 +1108,7 @@
     setStatus(el('span', { class: 'spinner' }), ` Deleting ${what}…`);
     let answer;
     try {
-      const res = await fetch('/api/delete', {
+      const res = await fetch('api/delete', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
         body: JSON.stringify({ items }),

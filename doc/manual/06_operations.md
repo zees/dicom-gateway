@@ -61,6 +61,14 @@ Two limits are worth knowing before relying on it:
 - **A stopped instance serves no page.** The UI lives inside the gateway process, so first-time setup and repairing an instance that will not start happen in the tray: **Edit** opens the `.toml` in a text editor, and **Certificate** creates the admin UI's own certificate (see [Certificates from the tray](#certificates-from-the-tray)). The log files say why an instance did not start.
 - **Leaving loopback has requirements.** A non-loopback `bind_addr` needs `admin.tls_cert`/`admin.tls_key` and at least one `[[admin.users]]` account, or the listener refuses to start; see `[admin]` in the configuration reference. On a closed test network, `allow_network_without_login = true` waives the account and `allow_network_without_tls = true` waives TLS.
 
+### Behind a reverse proxy
+
+The admin UI and the archive browser refer to their own pages, scripts and API by relative URLs, so a reverse proxy may serve them under a path prefix it strips — `https://ops.example.org/archive/` forwarded to `http://127.0.0.1:8443/` — without rewriting anything. Redirects are relative too, and the session cookie is scoped to the prefix it was set under, so several instances behind one host keep separate sessions.
+
+The prefix must end in a slash. At `/archive` without one, the browser resolves `assets/style.css` to `/assets/style.css`; have the proxy redirect `/archive` to `/archive/`.
+
+A proxy on the same host reaches the UI over loopback, so the gateway cannot tell its traffic from a local user's. Configure `[[admin.users]]` accounts whenever the proxy is reachable from elsewhere. If the proxy terminates TLS in front of a plain-HTTP listener, the session cookie is sent without `Secure`.
+
 ### Finding an instance's UI
 
 Because each instance serves its own page on its own port, something has to keep track of which is which. That is the tray application, which is the only component that sees every configuration in a deployment folder at once.

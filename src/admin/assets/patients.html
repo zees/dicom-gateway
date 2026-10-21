@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Patients — {{name}} — DICOM Gateway</title>
 <meta name="application-name" content="{{name}}">
-<link rel="stylesheet" href="/assets/style.css">
+<link rel="stylesheet" href="assets/style.css">
 <link rel="icon" href="data:,">
 </head>
 <body>
@@ -15,9 +15,9 @@
     <span class="meta">{{identity}}</span>
   </div>
   <div class="status">
-    <a href="/" class="link">← Dashboard</a>
-    <a href="/clients" class="link">Clients</a>
-    <a href="/config" class="link">Configuration →</a>
+    <a href="./" class="link">← Dashboard</a>
+    <a href="clients" class="link">Clients</a>
+    <a href="config" class="link">Configuration →</a>
     <button type="button" id="logout" data-user="{{user}}" hidden></button>
   </div>
 </header>
@@ -29,7 +29,7 @@
   <p class="banner" id="notice" hidden></p>
   <p class="banner" id="read-only" hidden>Patient editing is switched off. Turn on
     <em>Allow patient editing</em> in the archive settings of the
-    <a href="/config">configuration</a> (<code>[archive] allow_patient_edit</code>) to correct, merge and move patients.</p>
+    <a href="config">configuration</a> (<code>[archive] allow_patient_edit</code>) to correct, merge and move patients.</p>
 
   <section class="panel">
     <h2>Patients <span class="count" id="patient-count"></span>
@@ -106,6 +106,6 @@
   </div>
 </div>
 
-<script src="/assets/patients.js"></script>
+<script src="assets/patients.js"></script>
 </body>
 </html>

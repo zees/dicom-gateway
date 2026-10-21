@@ -220,7 +220,7 @@ fn saved_url(tab: Option<&str>, run: &str) -> String {
     if let Some(tab) = tab.filter(|tab| !tab.is_empty()) {
         query.append_pair("tab", tab);
     }
-    format!("/config?{}", query.finish())
+    format!("config?{}", query.finish())
 }
 
 /// Whether the submitted form carries this session's CSRF token.
@@ -839,11 +839,11 @@ mod tests {
     fn a_save_redirects_to_a_reloadable_url() {
         // The run that wrote the file travels with it: the page waits for
         // `/health` to stop naming it.
-        assert_eq!(saved_url(None, "abc123"), "/config?saved=abc123");
-        assert_eq!(saved_url(Some(""), "abc123"), "/config?saved=abc123");
+        assert_eq!(saved_url(None, "abc123"), "config?saved=abc123");
+        assert_eq!(saved_url(Some(""), "abc123"), "config?saved=abc123");
         assert_eq!(
             saved_url(Some("backend.archive"), "abc123"),
-            "/config?saved=abc123&tab=backend.archive"
+            "config?saved=abc123&tab=backend.archive"
         );
     }
 
@@ -851,6 +851,6 @@ mod tests {
     fn a_tab_name_cannot_escape_the_query() {
         // The tab comes back from the form, so it reaches the URL as a value
         // rather than as more query of its own.
-        assert_eq!(saved_url(Some("a&b=c"), "r"), "/config?saved=r&tab=a%26b%3Dc");
+        assert_eq!(saved_url(Some("a&b=c"), "r"), "config?saved=r&tab=a%26b%3Dc");
     }
 }

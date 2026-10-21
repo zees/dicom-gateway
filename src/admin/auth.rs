@@ -265,10 +265,15 @@ pub fn cookie_value<'a>(header: &'a str, name: &str) -> Option<&'a str> {
 }
 
 /// `Set-Cookie` value opening a session.
+///
+/// It names no `Path`: the browser then scopes it to the directory of the
+/// `/login` it was set by — `/` directly, the prefix behind a reverse proxy —
+/// so two instances under different prefixes of one host keep their sessions
+/// apart. `/login` and `/logout` sit at the same depth, so both agree on it.
 pub fn session_cookie(token: &str, ttl: Duration, secure: bool) -> String {
     let secure = if secure { "; Secure" } else { "" };
     format!(
-        "{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}{secure}",
+        "{SESSION_COOKIE}={token}; HttpOnly; SameSite=Strict; Max-Age={}{secure}",
         ttl.as_secs()
     )
 }
@@ -276,7 +281,7 @@ pub fn session_cookie(token: &str, ttl: Duration, secure: bool) -> String {
 /// `Set-Cookie` value closing a session.
 pub fn clearing_cookie(secure: bool) -> String {
     let secure = if secure { "; Secure" } else { "" };
-    format!("{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0{secure}")
+    format!("{SESSION_COOKIE}=; HttpOnly; SameSite=Strict; Max-Age=0{secure}")
 }
 
 #[cfg(test)]

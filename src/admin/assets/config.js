@@ -32,7 +32,7 @@ for (const button of document.querySelectorAll('.probe-run')) {
     out.textContent = 'testing…';
 
     try {
-      const res = await fetch(`/api/probe/${encodeURIComponent(kind)}`, {
+      const res = await fetch(`api/probe/${encodeURIComponent(kind)}`, {
         method: 'POST',
         headers: {
           'X-CSRF-Token': csrf,
@@ -42,7 +42,7 @@ for (const button of document.querySelectorAll('.probe-run')) {
       });
 
       if (res.status === 401) {
-        window.location.href = '/login';
+        window.location.href = 'login';
         return;
       }
 
@@ -114,7 +114,7 @@ function certOffer(kind, cert, probeButton) {
     try {
       const body = formBody();
       body.set('trust_sha256', cert.sha256);
-      const res = await fetch(`/api/probe/${encodeURIComponent(kind)}/trust`, {
+      const res = await fetch(`api/probe/${encodeURIComponent(kind)}/trust`, {
         method: 'POST',
         headers: {
           'X-CSRF-Token': csrf,
@@ -123,7 +123,7 @@ function certOffer(kind, cert, probeButton) {
         body,
       });
       if (res.status === 401) {
-        window.location.href = '/login';
+        window.location.href = 'login';
         return;
       }
       const answer = await res.json();
@@ -180,9 +180,9 @@ pickerChoose.addEventListener('click', () => choose(pickerDir));
 async function browse(dir) {
   let listing;
   try {
-    const res = await fetch(`/api/paths?dir=${encodeURIComponent(dir || '')}`);
+    const res = await fetch(`api/paths?dir=${encodeURIComponent(dir || '')}`);
     if (res.status === 401) {
-      window.location.href = '/login';
+      window.location.href = 'login';
       return;
     }
     listing = await res.json();
@@ -280,8 +280,8 @@ document.addEventListener('keydown', (ev) => {
 const logout = document.getElementById('logout');
 if (logout) {
   logout.addEventListener('click', async () => {
-    await fetch('/logout', { method: 'POST', headers: { 'X-CSRF-Token': csrf } });
-    window.location.href = '/login';
+    await fetch('logout', { method: 'POST', headers: { 'X-CSRF-Token': csrf } });
+    window.location.href = 'login';
   });
 }
 
@@ -320,7 +320,7 @@ function sleep(ms) {
  */
 async function runningId() {
   try {
-    const res = await fetch('/health', { cache: 'no-store' });
+    const res = await fetch('health', { cache: 'no-store' });
     if (!res.ok) return null;
     return res.headers.get('x-instance-run') || 'unknown';
   } catch (e) {
@@ -337,7 +337,7 @@ async function waitForRestart(was, tab) {
 
   // `replace`, not `assign`: going Back to the `?saved=` URL would only start
   // this wait over against an instance that is long since up.
-  const target = tab ? `/config?tab=${encodeURIComponent(tab)}` : '/config';
+  const target = tab ? `config?tab=${encodeURIComponent(tab)}` : 'config';
   const reconnect = () => window.location.replace(target);
 
   box.hidden = false;

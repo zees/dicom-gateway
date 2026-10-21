@@ -103,7 +103,7 @@ pub fn render(
     <span class="meta">{named}{path}</span>
   </div>
   <div class="status">
-    <a href="/" class="link">← Dashboard</a>{signout}
+    <a href="./" class="link">← Dashboard</a>{signout}
   </div>
 </header>
 <main>"#,
@@ -190,7 +190,7 @@ pub fn render(
 
     let _ = write!(
         body,
-        r#"<form method="post" action="/config" id="config-form">
+        r#"<form method="post" action="config" id="config-form">
         <input type="hidden" name="csrf" value="{csrf}">
         <input type="hidden" name="tab" id="active-tab" value="{active}">"#,
         csrf = escape(csrf),
@@ -343,7 +343,7 @@ pub fn render(
         <div class="restart-bar"></div>
         <button type="button" id="restart-now" hidden>Reload now</button>
     </div></div>"#);
-    body.push_str(r#"<script src="/assets/config.js"></script>"#);
+    body.push_str(r#"<script src="assets/config.js"></script>"#);
 
     let instance = crate::config::instance_name(config_path);
     page(&body, name.unwrap_or(&instance))
@@ -441,7 +441,7 @@ fn render_field(
 fn render_clients(body: &mut String, draft: &ConfigDraft, _read_only: bool) {
     body.push_str(
         r#"<div class="clients"><h3>Clients</h3>
-        <p class="note">Clients are managed on the <a href="/clients">Clients page</a>:
+        <p class="note">Clients are managed on the <a href="clients">Clients page</a>:
         it issues the token, the certificate and the move destination of one
         client together, and revokes them together.</p>"#,
     );
@@ -862,7 +862,7 @@ fn page(body: &str, title_name: &str) -> String {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Configuration — {title_name} — DICOM Gateway</title>
 <meta name="application-name" content="{title_name}">
-<link rel="stylesheet" href="/assets/style.css">
+<link rel="stylesheet" href="assets/style.css">
 <link rel="icon" href="data:,">
 </head>
 <body>
@@ -1046,7 +1046,7 @@ mod tests {
         });
         let html = page(&draft, None);
         assert!(!html.contains("auth.client."), "no client inputs or marker");
-        assert!(html.contains(r#"href="/clients""#));
+        assert!(html.contains(r#"href="clients""#));
         assert!(html.contains("CT&lt;1&gt;"));
         assert!(html.contains("serial 0a0b"));
     }

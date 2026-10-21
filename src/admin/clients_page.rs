@@ -97,7 +97,7 @@ pub fn render(draft: &ConfigDraft, ctx: &ClientsContext, banner: Option<&Banner>
 
     body.push_str("</main>");
     restart_modal(&mut body);
-    body.push_str(r#"<script src="/assets/clients.js"></script>"#);
+    body.push_str(r#"<script src="assets/clients.js"></script>"#);
     page(&body, ctx.title_name, "Clients")
 }
 
@@ -144,8 +144,8 @@ pub fn render_issued(bundle: &Bundle, ctx: &ClientsContext, run: &str, what: &st
         <code>connection.txt</code> in it says how to connect.</p>
         <p class="note" id="issued-restart" data-was="{run}">The instance restarts to apply the
         change; this page stays usable meanwhile.</p>
-        <p><a href="/clients" class="link">← Back to clients</a></p>
-        </div></main><script src="/assets/clients.js"></script>"#,
+        <p><a href="clients" class="link">← Back to clients</a></p>
+        </div></main><script src="assets/clients.js"></script>"#,
         run = escape(run),
         help = help("bundle"),
     );
@@ -170,9 +170,9 @@ fn topbar(body: &mut String, ctx: &ClientsContext) {
     <span class="meta">{identity}</span>
   </div>
   <div class="status">
-    <a href="/" class="link">← Dashboard</a>
-    <a href="/patients" class="link">Patients</a>
-    <a href="/config" class="link">Configuration →</a>{signout}
+    <a href="./" class="link">← Dashboard</a>
+    <a href="patients" class="link">Patients</a>
+    <a href="config" class="link">Configuration →</a>{signout}
     <details class="help-menu"><summary title="What the settings mean" aria-label="Help">☰</summary>
     <aside class="help-panel">{help}</aside></details>
   </div>
@@ -193,7 +193,7 @@ fn topbar(body: &mut String, ctx: &ClientsContext) {
 fn form_open(body: &mut String, ctx: &ClientsContext, class: &str) {
     let _ = write!(
         body,
-        r#"<form method="post" action="/clients" class="{class}"><input type="hidden" name="csrf" value="{csrf}">"#,
+        r#"<form method="post" action="clients" class="{class}"><input type="hidden" name="csrf" value="{csrf}">"#,
         csrf = escape(ctx.csrf)
     );
 }
@@ -577,7 +577,7 @@ fn page(body: &str, title_name: &str, heading: &str) -> String {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{heading} — {title_name} — DICOM Gateway</title>
 <meta name="application-name" content="{title_name}">
-<link rel="stylesheet" href="/assets/style.css">
+<link rel="stylesheet" href="assets/style.css">
 <link rel="icon" href="data:,">
 </head>
 <body>
@@ -625,7 +625,7 @@ mod tests {
     #[test]
     fn every_form_carries_the_csrf_token_and_values_are_escaped() {
         let html = render(&draft(), &ctx(), None);
-        let forms = html.matches(r#"<form method="post" action="/clients""#).count();
+        let forms = html.matches(r#"<form method="post" action="clients""#).count();
         assert!(forms >= 3, "{forms}");
         assert_eq!(html.matches(r#"name="csrf" value="tok&quot;en""#).count(), forms);
         assert!(html.contains("CT&lt;1&gt;") && !html.contains("CT<1>"));

@@ -74,7 +74,7 @@ el('search').addEventListener('input', () => {
 async function loadPatients() {
   try {
     const q = el('search').value.trim();
-    const data = await api(`/api/patients${q ? `?q=${encodeURIComponent(q)}` : ''}`);
+    const data = await api(`api/patients${q ? `?q=${encodeURIComponent(q)}` : ''}`);
     editable = data.editable;
     patients = data.patients;
     for (const id of [...selected]) if (!patients.some((p) => p.patient_id === id)) selected.delete(id);
@@ -143,7 +143,7 @@ async function toggleStudies(p) {
   expanded.add(p.patient_id);
   if (!studyCache.has(p.patient_id)) {
     try {
-      const data = await api(`/api/patients/studies?id=${encodeURIComponent(p.patient_id)}`);
+      const data = await api(`api/patients/studies?id=${encodeURIComponent(p.patient_id)}`);
       studyCache.set(p.patient_id, data.studies);
     } catch (e) {
       showNotice(`Cannot list the studies: ${e.message}`, 'error');
@@ -294,7 +294,7 @@ let previewData = null;
 
 async function loadPreview() {
   try {
-    previewData = await api('/api/patients/preview', { method: 'POST', body: pending.scope });
+    previewData = await api('api/patients/preview', { method: 'POST', body: pending.scope });
     renderTarget();
   } catch (e) {
     el('dialog-preview').replaceChildren(node('p', { class: 'banner error', text: e.message }));
@@ -330,7 +330,7 @@ el('dialog-apply').addEventListener('click', async () => {
   if (!pending) return;
   const body = { kind: pending.kind, ...pending.scope, values: values(), add_other_id: el('f-other').checked };
   try {
-    const { id } = await api('/api/patients/ops', { method: 'POST', body });
+    const { id } = await api('api/patients/ops', { method: 'POST', body });
     el('dialog').hidden = true;
     pending = null;
     selected.clear();
@@ -351,7 +351,7 @@ async function follow(id) {
   let op = null;
   for (;;) {
     try {
-      op = await api(`/api/patients/ops/${id}`);
+      op = await api(`api/patients/ops/${id}`);
     } catch (e) {
       el('progress-state').textContent = `Cannot read the progress: ${e.message}`;
     }
@@ -377,7 +377,7 @@ const KIND = { correct: 'Edit', merge: 'Merge', move: 'Move', undo: 'Undo' };
 
 async function loadHistory() {
   try {
-    const data = await api('/api/patients/ops');
+    const data = await api('api/patients/ops');
     editable = data.editable;
     renderHistory(data.ops);
     applyEditable();
@@ -436,7 +436,7 @@ function renderHistory(ops) {
 async function undo(op) {
   if (!confirm(`Undo change #${op.id}? The ${op.changed} instances it changed get their previous values back.`)) return;
   try {
-    const { id } = await api(`/api/patients/ops/${op.id}/undo`, { method: 'POST' });
+    const { id } = await api(`api/patients/ops/${op.id}/undo`, { method: 'POST' });
     await follow(id);
   } catch (e) {
     showNotice(`Cannot undo #${op.id}: ${e.message}`, 'error');
@@ -445,7 +445,7 @@ async function undo(op) {
 
 async function resume(op) {
   try {
-    const { id } = await api(`/api/patients/ops/${op.id}/resume`, { method: 'POST' });
+    const { id } = await api(`api/patients/ops/${op.id}/resume`, { method: 'POST' });
     await follow(id);
   } catch (e) {
     showNotice(`Cannot resume #${op.id}: ${e.message}`, 'error');
@@ -459,8 +459,8 @@ if (logout.dataset.user) {
   logout.hidden = false;
   logout.textContent = `Sign out ${logout.dataset.user}`;
   logout.addEventListener('click', async () => {
-    await fetch('/logout', { method: 'POST', headers: { 'X-CSRF-Token': csrf } });
-    location.href = '/login';
+    await fetch('logout', { method: 'POST', headers: { 'X-CSRF-Token': csrf } });
+    location.href = 'login';
   });
 }
 

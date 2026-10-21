@@ -207,7 +207,7 @@ pub async fn post_clients(
                 return error_page(&state, &draft_again(&state), &csrf, &user, &format!("Not saved — {e}"));
             }
             info!(user = %user, client = %ae_title, action = %action, "Clients page change saved");
-            Redirect::to(&format!("/clients?saved={}", urlencode(&state.run))).into_response()
+            Redirect::to(&format!("clients?saved={}", urlencode(&state.run))).into_response()
         }
 
         other => error_page(&state, &draft, &csrf, &user, &format!("Unknown action: {other}")),
@@ -563,7 +563,7 @@ dir = "archive"
         let serial = auth.clients[0].cert_serial.clone().unwrap();
         let (status, response) = post(addr, &[("csrf", OPEN_CSRF), ("action", "remove"), ("ae_title", "RET4006")]).await;
         assert_eq!(status, 303, "{response}");
-        assert!(response.contains("location: /clients?saved=test-run"), "{response}");
+        assert!(response.contains("location: clients?saved=test-run"), "{response}");
         let cfg = crate::config::load(&config).unwrap();
         assert!(cfg.auth.unwrap().clients.is_empty());
         assert!(cfg.move_destinations.is_empty());
