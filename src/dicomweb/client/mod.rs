@@ -88,11 +88,43 @@ const READ_TIMEOUT: Duration = Duration::from_secs(120);
 /// e.g. a QIDO pre-fetch and the WADO GETs that follow it, and HTTP/2 can
 /// multiplex parallel instance GETs over one connection.
 pub fn build_http_client(cfg: &DicomWebConfig) -> anyhow::Result<reqwest::Client> {
-    with_timeouts(tls::reqwest_builder(OutboundTlsPaths {
+    let mut builder = tls::reqwest_builder(OutboundTlsPaths {
         ca_cert: cfg.tls_ca_cert.as_deref(),
         client_cert: cfg.tls_client_cert.as_deref(),
         client_key: cfg.tls_client_key.as_deref(),
-    })?)
+    })?;
+    if cfg.tls_client_cert.is_some() {
+        builder = builder.redirect(same_host_redirects());
+    }
+    with_timeouts(builder)
+}
+
+/// Redirect policy for a client that carries a client certificate.
+///
+/// reqwest drops the `Authorization` header when a redirect leaves the host,
+/// but the TLS client certificate would still be presented to whatever host
+/// the redirect names. Redirects within the backend's host are followed; one
+/// that leaves it is not, and its 3xx reaches the caller as a failed request.
+fn same_host_redirects() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if !redirect_stays_on_host(attempt.previous().last(), attempt.url()) {
+            attempt.stop()
+        } else if attempt.previous().len() > 10 {
+            attempt.error("too many redirects")
+        } else {
+            attempt.follow()
+        }
+    })
+}
+
+/// Whether a redirect to `next` stays on the host of the request it came
+/// from. Port and scheme may change; the host may not, not even to a
+/// subdomain. Split out because reqwest's `Attempt` cannot be built in a test.
+fn redirect_stays_on_host(previous: Option<&reqwest::Url>, next: &reqwest::Url) -> bool {
+    previous
+        .and_then(|u| u.host_str())
+        .zip(next.host_str())
+        .is_some_and(|(prev, next)| prev.eq_ignore_ascii_case(next))
 }
 
 /// Finish a DICOMweb client with [`CONNECT_TIMEOUT`] and [`READ_TIMEOUT`].
@@ -152,6 +184,47 @@ mod tests {
     fn short_client() -> reqwest::Client {
         let builder = tls::reqwest_builder(OutboundTlsPaths { ca_cert: None, client_cert: None, client_key: None }).unwrap();
         with_read_timeout(builder, Duration::from_millis(300)).unwrap()
+    }
+
+    #[test]
+    fn redirects_stay_on_the_host() {
+        let url = |s: &str| s.parse::<reqwest::Url>().unwrap();
+        let from = url("https://pacs.example.org/dicom-web/studies");
+        for same in ["https://pacs.example.org/other", "http://pacs.example.org:8443/x", "https://PACS.example.org/x"] {
+            assert!(redirect_stays_on_host(Some(&from), &url(same)), "{same}");
+        }
+        for other in ["https://elsewhere.example.net/x", "https://evil.pacs.example.org/x"] {
+            assert!(!redirect_stays_on_host(Some(&from), &url(other)), "{other}");
+        }
+        assert!(!redirect_stays_on_host(None, &from));
+    }
+
+    /// The policy end to end: a redirect to another host comes back as the
+    /// 3xx, one on the same host is followed.
+    #[tokio::test]
+    async fn a_redirect_off_the_host_is_not_followed() {
+        use wiremock::matchers::path;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let target = MockServer::start().await;
+        Mock::given(path("/landed")).respond_with(ResponseTemplate::new(200)).mount(&target).await;
+        let port = target.address().port();
+        let server = MockServer::start().await;
+        // 127.0.0.1 and localhost are different hosts to the policy.
+        Mock::given(path("/away"))
+            .respond_with(ResponseTemplate::new(302).insert_header("Location", format!("http://localhost:{port}/landed")))
+            .mount(&server)
+            .await;
+        Mock::given(path("/near"))
+            .respond_with(ResponseTemplate::new(302).insert_header("Location", format!("http://127.0.0.1:{port}/landed")))
+            .mount(&server)
+            .await;
+
+        let client = reqwest::Client::builder().redirect(same_host_redirects()).build().unwrap();
+        let away = client.get(format!("{}/away", server.uri())).send().await.unwrap();
+        assert_eq!(away.status(), 302);
+        let near = client.get(format!("{}/near", server.uri())).send().await.unwrap();
+        assert_eq!(near.status(), 200);
     }
 
     /// A silent server fails the query as a backend timeout instead of holding
