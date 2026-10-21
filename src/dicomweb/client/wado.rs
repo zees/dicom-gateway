@@ -346,15 +346,22 @@ impl WadoClient {
             .unwrap_or("")
             .to_string();
 
-        let boundary = extract_boundary(&content_type).ok_or_else(|| {
-            let e = anyhow!("No multipart boundary in WADO-RS Content-Type: {}", content_type);
-            request.failed(&e);
-            e
-        })?;
+        // Some servers answer a single instance as a bare `application/dicom`
+        // body although multipart was asked for: that is the one part.
+        let body = if is_bare_dicom(&content_type) {
+            PartBody::Single(BytesMut::new())
+        } else {
+            let boundary = extract_boundary(&content_type).ok_or_else(|| {
+                let e = anyhow!("No multipart boundary in WADO-RS Content-Type: {}", content_type);
+                request.failed(&e);
+                e
+            })?;
+            PartBody::Multipart(Box::new(IncrementalMultipartParser::new(boundary)))
+        };
 
         Ok(PartReader {
             stream: Box::pin(resp.bytes_stream()),
-            parser: IncrementalMultipartParser::new(boundary),
+            body,
             ended: false,
         })
     }
@@ -400,11 +407,17 @@ impl WadoClient {
     }
 }
 
-/// A multipart WADO-RS response body, read one part at a time.
+/// A WADO-RS response body, read one part at a time.
 struct PartReader {
     stream: std::pin::Pin<Box<dyn Stream<Item = reqwest::Result<Bytes>> + Send>>,
-    parser: IncrementalMultipartParser,
+    body: PartBody,
     ended: bool,
+}
+
+enum PartBody {
+    Multipart(Box<IncrementalMultipartParser>),
+    /// A bare `application/dicom` body, collected whole: one part.
+    Single(BytesMut),
 }
 
 impl PartReader {
@@ -415,19 +428,24 @@ impl PartReader {
             if self.ended {
                 return None;
             }
-            match self.parser.try_extract() {
-                PartResult::Part(data) => return Some(Ok(data)),
-                PartResult::End => {
-                    self.ended = true;
-                    request.complete();
-                    return None;
+            if let PartBody::Multipart(parser) = &mut self.body {
+                match parser.try_extract() {
+                    PartResult::Part(data) => return Some(Ok(data)),
+                    PartResult::End => {
+                        self.ended = true;
+                        request.complete();
+                        return None;
+                    }
+                    PartResult::Incomplete => {}
                 }
-                PartResult::Incomplete => {}
             }
             match request.download(self.stream.next()).await {
                 Some(Ok(chunk)) => {
                     request.received(chunk.len());
-                    self.parser.feed(&chunk);
+                    match &mut self.body {
+                        PartBody::Multipart(parser) => parser.feed(&chunk),
+                        PartBody::Single(buf) => buf.extend_from_slice(&chunk),
+                    }
                 }
                 Some(Err(e)) => {
                     self.ended = true;
@@ -438,7 +456,10 @@ impl PartReader {
                 None => {
                     self.ended = true;
                     request.complete();
-                    return None;
+                    return match &mut self.body {
+                        PartBody::Single(buf) if !buf.is_empty() => Some(Ok(std::mem::take(buf).freeze())),
+                        _ => None,
+                    };
                 }
             }
         }
@@ -612,12 +633,24 @@ fn content_length(headers: &[u8]) -> Option<usize> {
     })
 }
 
+/// The `boundary` parameter of a Content-Type; parameter names are
+/// case-insensitive (RFC 2045).
 fn extract_boundary(content_type: &str) -> Option<&str> {
-    content_type.split(';').find_map(|part| {
-        part.trim()
-            .strip_prefix("boundary=")
-            .map(|b| b.trim_matches('"'))
+    content_type.split(';').skip(1).find_map(|param| {
+        let (name, value) = param.split_once('=')?;
+        name.trim()
+            .eq_ignore_ascii_case("boundary")
+            .then(|| value.trim().trim_matches('"'))
+            .filter(|b| !b.is_empty())
     })
+}
+
+/// Whether a Content-Type is a bare `application/dicom`, not multipart.
+fn is_bare_dicom(content_type: &str) -> bool {
+    content_type
+        .split(';')
+        .next()
+        .is_some_and(|t| t.trim().eq_ignore_ascii_case("application/dicom"))
 }
 
 #[cfg(test)]
@@ -724,6 +757,47 @@ mod tests {
             count += 1;
         }
         assert_eq!(count, 3);
+    }
+
+    /// A server answering a single instance as bare `application/dicom`, on
+    /// both the streamed and the parallel-fetch path.
+    #[tokio::test]
+    async fn a_bare_application_dicom_answer_is_one_instance() {
+        let server = MockServer::start().await;
+        let sop_uid = "1.2.840.99999.7";
+        Mock::given(method("GET"))
+            .and(path("/studies/S1/series/SE1/instances/I1"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_raw(make_dicom_part("1.2.840.10008.5.1.4.1.1.2", sop_uid), "application/dicom"),
+            )
+            .mount(&server)
+            .await;
+
+        let client = WadoClient::new(&test_cfg(server.uri()));
+        let mut rx = client.retrieve_instance("S1", "SE1", "I1", None).await.unwrap();
+        assert_eq!(rx.recv().await.unwrap().unwrap().sop_instance_uid, sop_uid);
+        assert!(rx.recv().await.is_none());
+
+        let request = BackendRequest::current(RequestKind::Wado);
+        let instance = client.fetch_instance("S1", "SE1", "I1", None, request).await.unwrap();
+        assert_eq!(instance.sop_instance_uid, sop_uid);
+    }
+
+    #[test]
+    fn boundary_parameter_is_found_however_it_is_written() {
+        for ct in [
+            "multipart/related; type=\"application/dicom\"; boundary=abc",
+            "multipart/related; type=\"application/dicom\"; boundary=\"abc\"",
+            "multipart/related;BOUNDARY=abc;type=\"application/dicom\"",
+            "multipart/related; boundary = abc",
+        ] {
+            assert_eq!(extract_boundary(ct), Some("abc"), "{ct}");
+        }
+        assert_eq!(extract_boundary("multipart/related; type=\"application/dicom\""), None);
+        assert_eq!(extract_boundary("multipart/related; boundary=\"\""), None);
+        assert!(is_bare_dicom("Application/DICOM; transfer-syntax=1.2.840.10008.1.2.1"));
+        assert!(!is_bare_dicom("multipart/related; type=\"application/dicom\""));
     }
 
     // ── Incremental parser unit tests ─────────────────────────────────────────
