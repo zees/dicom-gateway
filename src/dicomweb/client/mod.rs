@@ -16,6 +16,8 @@ mod retry;
 pub mod stow;
 pub mod wado;
 
+use std::time::Duration;
+
 use anyhow::anyhow;
 use reqwest::StatusCode;
 
@@ -66,6 +68,18 @@ fn check_status(what: &str, resp: &reqwest::Response) -> anyhow::Result<()> {
     Err(anyhow!("{what} returned status {status}"))
 }
 
+/// Longest wait for a TCP + TLS connection to a DICOMweb server.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Longest a DICOMweb server may stay silent: until it answers a request with
+/// its headers, then between any two pieces of the body. A stall limit rather
+/// than a deadline, so a large retrieve runs as long as data keeps flowing,
+/// while a server that accepted the connection and went quiet no longer holds
+/// the operation — and its pool slot — forever. Until the headers are in it
+/// also covers sending the request, so a STOW-RS upload has to be through
+/// within it (an RT Dose of 100 MB at under 1 MB/s would not be).
+const READ_TIMEOUT: Duration = Duration::from_secs(120);
+
 /// Build the HTTP client for a DICOMweb backend.
 ///
 /// Construct this **once** per backend and share it (via `Client::clone`,
@@ -74,9 +88,114 @@ fn check_status(what: &str, resp: &reqwest::Response) -> anyhow::Result<()> {
 /// e.g. a QIDO pre-fetch and the WADO GETs that follow it, and HTTP/2 can
 /// multiplex parallel instance GETs over one connection.
 pub fn build_http_client(cfg: &DicomWebConfig) -> anyhow::Result<reqwest::Client> {
-    tls::build_reqwest_client(OutboundTlsPaths {
+    with_timeouts(tls::reqwest_builder(OutboundTlsPaths {
         ca_cert: cfg.tls_ca_cert.as_deref(),
         client_cert: cfg.tls_client_cert.as_deref(),
         client_key: cfg.tls_client_key.as_deref(),
-    })
+    })?)
+}
+
+/// Finish a DICOMweb client with [`CONNECT_TIMEOUT`] and [`READ_TIMEOUT`].
+fn with_timeouts(builder: reqwest::ClientBuilder) -> anyhow::Result<reqwest::Client> {
+    with_read_timeout(builder, READ_TIMEOUT)
+}
+
+fn with_read_timeout(builder: reqwest::ClientBuilder, read: Duration) -> anyhow::Result<reqwest::Client> {
+    builder
+        .connect_timeout(CONNECT_TIMEOUT)
+        .read_timeout(read)
+        .build()
+        .map_err(|e| anyhow!("Failed to build DICOMweb HTTP client: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+
+    use super::*;
+    use crate::dicomweb::client::{qido::QidoClient, wado::WadoClient};
+
+    /// A server that takes the request and then never answers.
+    async fn silent_server() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+        format!("http://{addr}")
+    }
+
+    fn cfg(base_url: String) -> DicomWebConfig {
+        DicomWebConfig {
+            base_url,
+            use_tls: Some(false),
+            tls_server_name: None,
+            tls_ca_cert: None,
+            tls_client_cert: None,
+            tls_client_key: None,
+            auth_token: None,
+            parallel_retrieve_threshold: None,
+            max_parallel_connections: 4,
+            acquire_timeout_secs: 300,
+            disabled_services: Vec::new(),
+            encoding: Default::default(),
+            cache: crate::config::RetrieveCacheConfig::off(),
+        }
+    }
+
+    fn short_client() -> reqwest::Client {
+        let builder = tls::reqwest_builder(OutboundTlsPaths { ca_cert: None, client_cert: None, client_key: None }).unwrap();
+        with_read_timeout(builder, Duration::from_millis(300)).unwrap()
+    }
+
+    /// A silent server fails the query as a backend timeout instead of holding
+    /// it forever.
+    #[tokio::test]
+    async fn a_silent_server_times_the_query_out() {
+        let cfg = cfg(silent_server().await);
+        let qido = QidoClient::with_client(&cfg, short_client());
+        let err = tokio::time::timeout(Duration::from_secs(5), qido.query_studies(&[], &[], None))
+            .await
+            .expect("the query must give up on its own")
+            .unwrap_err();
+        assert!(
+            matches!(err.downcast_ref::<GatewayError>(), Some(GatewayError::BackendTimeout(_))),
+            "{err:#}"
+        );
+    }
+
+    /// A body that stops halfway fails the retrieve the same way.
+    #[tokio::test]
+    async fn a_body_that_stalls_times_the_retrieve_out() {
+        use tokio::io::AsyncWriteExt;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\n\
+                      Content-Type: multipart/related; type=\"application/dicom\"; boundary=B\r\n\
+                      Content-Length: 100000\r\n\r\n--B\r\nContent-Type: application/dicom\r\n\r\nDI",
+                )
+                .await;
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+        let cfg = cfg(format!("http://{addr}"));
+        let wado = WadoClient::with_client(&cfg, short_client());
+        let mut rx = wado.retrieve_series("S1", "SE1", None).await.unwrap();
+        let item = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("the retrieve must give up on its own")
+            .expect("the failure is reported");
+        assert!(item.is_err());
+    }
 }

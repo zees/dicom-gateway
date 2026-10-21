@@ -57,11 +57,11 @@ impl StowClient {
     /// the OS trust store for TLS.  Used by the SEND-RS origin-server role to
     /// deliver instances to a caller-supplied destination URL.
     pub fn new_with_base_url(base_url: &str) -> Result<Self> {
-        let client = tls::build_reqwest_client(OutboundTlsPaths {
+        let client = super::with_timeouts(tls::reqwest_builder(OutboundTlsPaths {
             ca_cert: None,
             client_cert: None,
             client_key: None,
-        })?;
+        })?)?;
         Ok(Self {
             base_url: base_url.trim_end_matches('/').to_string(),
             client,
