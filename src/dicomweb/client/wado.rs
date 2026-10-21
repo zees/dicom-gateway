@@ -18,8 +18,14 @@
 //! Instances are streamed over a channel: each one is sent as soon as its
 //! multipart boundary arrives, without waiting for the full response. Only the
 //! File Meta group of each Part-10 part is parsed; the dataset bytes are
-//! forwarded verbatim in their original transfer syntax. Any transcoding to
-//! match a negotiated DIMSE context happens at the sub-op send site.
+//! forwarded verbatim in the transfer syntax the server sent. Any transcoding
+//! to match a negotiated DIMSE context happens at the sub-op send site.
+//!
+//! The `Accept` names no `transfer-syntax`, so a compliant server sends
+//! Explicit VR Little Endian and decompresses pixel data to get there. That
+//! is deliberate: the gateway cannot decompress pixel data itself
+//! (`transcode_dataset`), so asking for `transfer-syntax=*` would hand a DIMSE
+//! SCU that accepts only uncompressed syntaxes images it cannot be sent.
 
 use anyhow::{anyhow, Result};
 use bytes::{Buf, Bytes, BytesMut};
