@@ -133,7 +133,8 @@ impl WadoClient {
     }
 
     /// The backend's WADO-RS `/metadata` of a scope: one JSON object per
-    /// instance, as it answered them.
+    /// instance, as it answered them, except that a relative `BulkDataURI`
+    /// is made absolute against the URL that answered.
     pub async fn metadata(&self, id: &InstanceId, token: Option<&str>) -> Result<Vec<serde_json::Value>> {
         let url = match id {
             InstanceId::Study { study_uid } => format!("{}/studies/{study_uid}/metadata", self.base_url),
@@ -150,15 +151,20 @@ impl WadoClient {
             request.complete();
             return Ok(Vec::new());
         }
+        // After any redirect: the URL a relative reference is relative to.
+        let answered = resp.url().clone();
         let body = request.download(resp.bytes()).await.map_err(|e| {
             request.failed(super::describe(&e));
             anyhow!("WADO-RS metadata body failed: {}", e.without_url())
         })?;
         request.received(body.len());
         request.complete();
-        let items: Vec<serde_json::Value> = request
+        let mut items: Vec<serde_json::Value> = request
             .decode(|| serde_json::from_slice(&body))
             .map_err(|e| anyhow!("WADO-RS metadata is not a JSON array: {e}"))?;
+        for item in &mut items {
+            absolutize_bulk_uris(item, &answered);
+        }
         Ok(items)
     }
 
@@ -639,6 +645,33 @@ fn content_length(headers: &[u8]) -> Option<usize> {
     })
 }
 
+/// Resolve every relative `BulkDataURI` in `value` against `base`, the URL
+/// of the metadata request (RFC 3986 §5). Absolute ones stay as they are.
+/// Without this, fetching one would resolve it against the configured base
+/// instead, and a client of the gateway's own `/metadata` would resolve it
+/// against the gateway, where it names nothing.
+fn absolutize_bulk_uris(value: &mut serde_json::Value, base: &reqwest::Url) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, v) in map.iter_mut() {
+                if key == "BulkDataURI"
+                    && let serde_json::Value::String(uri) = v
+                {
+                    if reqwest::Url::parse(uri).is_err()
+                        && let Ok(absolute) = base.join(uri)
+                    {
+                        *uri = absolute.into();
+                    }
+                } else {
+                    absolutize_bulk_uris(v, base);
+                }
+            }
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(|item| absolutize_bulk_uris(item, base)),
+        _ => {}
+    }
+}
+
 /// The `boundary` parameter of a Content-Type; parameter names are
 /// case-insensitive (RFC 2045).
 fn extract_boundary(content_type: &str) -> Option<&str> {
@@ -788,6 +821,22 @@ mod tests {
         let request = BackendRequest::current(RequestKind::Wado);
         let instance = client.fetch_instance("S1", "SE1", "I1", None, request).await.unwrap();
         assert_eq!(instance.sop_instance_uid, sop_uid);
+    }
+
+    #[test]
+    fn relative_bulk_data_uris_resolve_against_the_metadata_url() {
+        let base = reqwest::Url::parse("https://pacs.example.org/dw/studies/1/series/2/metadata").unwrap();
+        let mut item = serde_json::json!({
+            "7FE00010": {"vr": "OW", "BulkDataURI": "instances/3/bulk/7FE00010"},
+            "00091010": {"vr": "OB", "BulkDataURI": "/blobs/42"},
+            "00091011": {"vr": "OB", "BulkDataURI": "https://storage.example.com/blob/9"},
+            "00400275": {"vr": "SQ", "Value": [{"00091012": {"vr": "OB", "BulkDataURI": "../x"}}]}
+        });
+        absolutize_bulk_uris(&mut item, &base);
+        assert_eq!(item["7FE00010"]["BulkDataURI"], "https://pacs.example.org/dw/studies/1/series/2/instances/3/bulk/7FE00010");
+        assert_eq!(item["00091010"]["BulkDataURI"], "https://pacs.example.org/blobs/42");
+        assert_eq!(item["00091011"]["BulkDataURI"], "https://storage.example.com/blob/9", "absolute stays");
+        assert_eq!(item["00400275"]["Value"][0]["00091012"]["BulkDataURI"], "https://pacs.example.org/dw/studies/1/series/x");
     }
 
     #[test]
