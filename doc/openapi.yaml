@@ -40,6 +40,12 @@ tags:
       log a client polls with a cursor instead of re-running QIDO. Local
       archive backend only, gated by `[archive] changes`.
   - name: Health
+  - name: Admin
+    description: >
+      Served on the admin listener (`[admin] bind_addr`), not under the
+      DICOMweb mount path. Machine API for a token rotator script: takes no
+      session login and no CSRF header, and relies on the listener's binding,
+      TLS and `require_client_cert` alone.
 
 security:
   - BearerAuth: []
@@ -160,6 +166,76 @@ paths:
             application/dicom+json:
               schema:
                 $ref: "#/components/schemas/HealthError"
+
+  /api/backend/auth-token:
+    servers:
+      - url: /
+        description: Admin listener (`[admin] bind_addr`, default 127.0.0.1:8090)
+    description: >
+      The relaying backend's fallback Bearer token — the one presented when a
+      client brings no credential of its own (`auth_token` in
+      `[dicomweb_client]` or `[dimse_client]`). A runtime token replaces it
+      without a restart, is kept in memory only, and is never echoed back:
+      answers carry a fingerprint instead. Served only with
+      `[admin] allow_token_api = true`; otherwise every method answers `404`.
+    get:
+      summary: Report the current fallback token
+      operationId: getBackendAuthToken
+      tags: [Admin]
+      security: []
+      responses:
+        "200":
+          $ref: "#/components/responses/TokenStatus"
+        "404":
+          $ref: "#/components/responses/TokenApiDisabled"
+        "409":
+          $ref: "#/components/responses/NoRelayingBackend"
+    put:
+      summary: Replace the fallback token
+      description: >
+        Takes effect on the next request, including the backend health check.
+        Idle pooled DIMSE associations opened with the old token are released;
+        operations under way finish on it. A client presenting its own
+        credential is still relayed unchanged.
+      operationId: putBackendAuthToken
+      tags: [Admin]
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TokenUpdate"
+      responses:
+        "200":
+          $ref: "#/components/responses/TokenStatus"
+        "400":
+          description: >
+            Empty token, one containing whitespace or control characters, or
+            one longer than 65 535 bytes. The previous token stays in use.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminError"
+        "404":
+          $ref: "#/components/responses/TokenApiDisabled"
+        "409":
+          $ref: "#/components/responses/NoRelayingBackend"
+    delete:
+      summary: Drop the runtime token
+      description: >
+        The `config.toml` value, if any, applies again (`source` becomes
+        `config`, or `none` when no `auth_token` is configured).
+      operationId: deleteBackendAuthToken
+      tags: [Admin]
+      security: []
+      responses:
+        "200":
+          $ref: "#/components/responses/TokenStatus"
+        "404":
+          $ref: "#/components/responses/TokenApiDisabled"
+        "409":
+          $ref: "#/components/responses/NoRelayingBackend"
 
   /studies:
     options:
@@ -1381,6 +1457,53 @@ components:
           type: string
       required: [status, detail]
 
+    TokenUpdate:
+      type: object
+      properties:
+        token:
+          type: string
+          description: Opaque Bearer token; not verified by the gateway.
+          minLength: 1
+          maxLength: 65535
+      required: [token]
+
+    TokenStatus:
+      type: object
+      properties:
+        backend:
+          type: string
+          enum: [dicomweb, dimse]
+        source:
+          type: string
+          enum: [runtime, config, none]
+          description: >
+            `runtime` = set through this API, `config` = `auth_token` from
+            `config.toml`, `none` = no fallback token.
+        fingerprint:
+          type: string
+          description: First 12 hex characters of the token's SHA-256. Absent when `source` is `none`.
+          example: "3f9a1c0e7b22"
+        set_unix:
+          type: integer
+          format: int64
+          description: When the runtime token was set (Unix seconds). Only with `source` = `runtime`.
+          example: 1792483200
+        expires_unix:
+          type: integer
+          format: int64
+          description: >
+            The token's `exp` claim when it reads as a JWT. Not verified; for
+            the rotator's information only.
+          example: 1792486800
+      required: [backend, source]
+
+    AdminError:
+      type: object
+      properties:
+        error:
+          type: string
+      required: [error]
+
   securitySchemes:
     BearerAuth:
       type: http
@@ -1398,6 +1521,9 @@ components:
         (IdentityType = 5, JWT) for a DIMSE backend — and that backend decides
         whether to trust it. Relaying is unconditional; the `[auth]` section is
         not required and has no effect in that mode.
+        A client that presents no token is relayed with the backend's fallback
+        `auth_token`, if configured; that fallback can be replaced at runtime
+        through `PUT /api/backend/auth-token` on the admin listener.
 
   responses:
     Metadata:
@@ -1469,6 +1595,25 @@ components:
       description: >
         Transaction existed but has exceeded the configured TTL
         (`send_request_ttl_secs`); the result is no longer available.
+
+    TokenStatus:
+      description: What the backend now falls back to. The token itself is never included.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/TokenStatus"
+
+    TokenApiDisabled:
+      description: "`[admin] allow_token_api` is off; the route is not served."
+
+    NoRelayingBackend:
+      description: >
+        The backend is the local archive, which presents no token: this
+        instance is not a DICOMweb or DIMSE relay.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/AdminError"
 
     ServiceUnavailable:
       description: DICOM backend unreachable or no suitable presentation context
