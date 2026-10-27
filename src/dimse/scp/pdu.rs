@@ -500,6 +500,19 @@ pub(crate) fn audit_ids(data: &[u8], ts: &str) -> crate::audit::context::Instanc
         .unwrap_or_default()
 }
 
+/// How much of a dataset [`instance_ids`] reads: patient and study sit near
+/// its start, and a file-backed instance should not cost a megabyte per audit
+/// record.
+const AUDIT_PROBE: usize = 64 * 1024;
+
+/// [`audit_ids`] of a retrieved instance, from the start of its payload.
+pub(crate) fn instance_ids(data: &crate::backend::InstanceData) -> crate::audit::context::InstanceIds {
+    data.payload
+        .head(AUDIT_PROBE)
+        .map(|head| audit_ids(&head, &data.transfer_syntax))
+        .unwrap_or_default()
+}
+
 /// Read only `wanted` top-level elements from a dataset.
 ///
 /// Built on the lazy token reader: every other value — including sequence

@@ -79,6 +79,11 @@ fn text(obj: &InMemDicomObject, tag: Tag) -> Option<String> {
 }
 
 impl InstanceIds {
+    /// Only the study, as a request path names it.
+    pub fn study(study_uid: &str) -> Self {
+        InstanceIds { study_uid: study_uid.to_string(), ..Default::default() }
+    }
+
     pub fn from_object(obj: &InMemDicomObject) -> Self {
         InstanceIds {
             study_uid: text(obj, STUDY_INSTANCE_UID).unwrap_or_default(),

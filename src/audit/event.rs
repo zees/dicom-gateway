@@ -327,6 +327,8 @@ struct StudyTally {
     study: Option<StudyRef>,
     succeeded: u32,
     failed: u32,
+    /// Begin Transferring was emitted for it.
+    begun: bool,
 }
 
 /// Collects the instances of one association or request and emits one
@@ -364,7 +366,8 @@ impl AuditScope {
     }
 
     /// Count one instance. A failed instance is not counted under its SOP
-    /// class, only in the study's outcome.
+    /// class, only in the study's outcome; neither is one whose class is not
+    /// known (`""`, bulk data and frames fetched by UID).
     pub fn add(
         &mut self,
         study_uid: &str,
@@ -377,7 +380,6 @@ impl AuditScope {
             return;
         }
         let tally = self.studies.entry(study_uid.to_string()).or_default();
-        let first = tally.study.is_none();
         let study = tally.study.get_or_insert_with(|| StudyRef::new(study_uid));
         if study.patient.is_none() {
             study.patient = patient.cloned();
@@ -385,15 +387,20 @@ impl AuditScope {
         if study.accession.is_none() {
             study.accession = accession.filter(|a| !a.is_empty()).map(str::to_string);
         }
-        if first
+        // Begun by the first instance that actually went out.
+        if ok
+            && !tally.begun
             && self.announce
             && let ScopeTemplate::Transferred { leg, .. } = &self.template
         {
+            tally.begun = true;
             let begun = StudyRef { sop_classes: BTreeMap::new(), ..study.clone() };
             self.sink.emit(AuditEvent::now(EventKind::BeginTransferring { leg: (**leg).clone(), studies: vec![begun] }));
         }
         if ok {
-            *study.sop_classes.entry(sop_class.to_string()).or_insert(0) += 1;
+            if !sop_class.is_empty() {
+                *study.sop_classes.entry(sop_class.to_string()).or_insert(0) += 1;
+            }
             tally.succeeded += 1;
         } else {
             tally.failed += 1;
@@ -597,7 +604,9 @@ mod tests {
             AuditScope::new(&sink, ScopeTemplate::Transferred { leg: Box::new(leg()), action: DataAction::Read }).announcing();
         scope.add("1.2.3", "1.2.840.10008.5.1.4.1.1.2", None, None, true);
         scope.add("1.2.3", "1.2.840.10008.5.1.4.1.1.2", None, None, true);
+        scope.add("1.2.4", "1.2.840.10008.5.1.4.1.1.2", None, None, false);
         scope.add("1.2.4", "1.2.840.10008.5.1.4.1.1.2", None, None, true);
+        scope.add("1.2.5", "1.2.840.10008.5.1.4.1.1.2", None, None, false);
         scope.finish();
         let kinds: Vec<&str> = drain(&mut rx)
             .iter()
@@ -607,7 +616,8 @@ mod tests {
                 _ => "other",
             })
             .collect();
-        assert_eq!(kinds, ["begin", "begin", "transferred", "transferred"]);
+        // 1.2.5 never sent anything, so it has no Begin.
+        assert_eq!(kinds, ["begin", "begin", "transferred", "transferred", "transferred"]);
     }
 
     #[test]

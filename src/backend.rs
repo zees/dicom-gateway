@@ -507,6 +507,43 @@ impl Backend {
     }
 }
 
+tokio::task_local! {
+    /// Set when an operation reached the relayed server rather than being
+    /// answered from the gateway's retrieve cache.
+    static RELAYED: std::cell::Cell<bool>;
+}
+
+/// Run `operation` and tell whether it reached the relayed server, for the
+/// backend leg of its audit record (plan 43): a retrieve cache hit has none.
+/// The cache fills on a miss in the caller's task, so the miss is seen here.
+pub async fn track_relay<F: std::future::Future>(operation: F) -> (F::Output, bool) {
+    RELAYED
+        .scope(std::cell::Cell::new(false), async {
+            let output = operation.await;
+            (output, RELAYED.with(std::cell::Cell::get))
+        })
+        .await
+}
+
+/// Note that the current operation contacted the relayed server.
+fn note_relayed() {
+    let _ = RELAYED.try_with(|r| r.set(true));
+}
+
+#[cfg(test)]
+mod relay_tracking_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn only_an_operation_that_contacted_the_server_is_relayed() {
+        assert_eq!(track_relay(async { 7 }).await, (7, false));
+        assert_eq!(track_relay(async { note_relayed() }).await, ((), true));
+        // Outside a tracked operation nothing is noted, and nothing breaks.
+        note_relayed();
+        assert!(!track_relay(async {}).await.1, "tracking starts fresh each time");
+    }
+}
+
 /// The error for an operation whose backend service is switched off in
 /// `disabled_services`.
 pub(crate) fn service_disabled(backend: &str, service: &str) -> anyhow::Error {
@@ -587,6 +624,7 @@ impl BackendTrait for Backend {
                 if let Some(rx) = complete_scope(cache.as_ref(), options, id, &cred) {
                     return Ok(rx);
                 }
+                note_relayed();
                 dicomweb::retrieve(config, qido, wado, retrieve_pool, listings, id, token).await
             }
             // C-GET or C-MOVE, whichever is enabled; decided there.
@@ -594,6 +632,7 @@ impl BackendTrait for Backend {
                 if let Some(rx) = complete_scope(cache.as_ref(), options, id, &cred) {
                     return Ok(rx);
                 }
+                note_relayed();
                 dimse::retrieve(
                     config, pool, learned, assocs, move_listener.as_ref(), id, token, options,
                 )
@@ -737,6 +776,7 @@ impl Backend {
             Backend::LocalArchive(store) => archive::metadata(store, id, uris).await,
             Backend::DicomWeb { config, wado, .. } if config.encoding == BackendEncoding::Json => {
                 dicomweb_allows(config, DicomWebService::Wado)?;
+                note_relayed();
                 dicomweb::metadata(wado, id, cred.as_deref(), uris).await
             }
             Backend::DicomWeb { .. } | Backend::Dimse { .. } => {
@@ -762,6 +802,7 @@ impl Backend {
             Backend::DicomWeb { config, wado, .. } if config.encoding == BackendEncoding::Json => {
                 dicomweb_allows(config, DicomWebService::Wado)?;
                 let cred = self.effective_token(token);
+                note_relayed();
                 wado.bulkdata(id, path, accept, cred.as_deref()).await.map(BulkResponse::Relayed)
             }
             Backend::DicomWeb { .. } | Backend::Dimse { .. } =>
@@ -783,6 +824,7 @@ impl Backend {
             Backend::DicomWeb { config, wado, .. } if config.encoding == BackendEncoding::Json => {
                 dicomweb_allows(config, DicomWebService::Wado)?;
                 let cred = self.effective_token(token);
+                note_relayed();
                 wado.frames(id, frames, accept, cred.as_deref()).await.map(BulkResponse::Relayed)
             }
             Backend::DicomWeb { .. } | Backend::Dimse { .. } =>
@@ -821,6 +863,7 @@ impl Backend {
         match self {
             Backend::DicomWeb { config, wado, .. } => {
                 dicomweb_allows(config, DicomWebService::Wado)?;
+                note_relayed();
                 wado.relay(rest, accept, token).await
             }
             _ => Err(GatewayError::NotFound("no relayed bulk data on this backend".into()).into()),

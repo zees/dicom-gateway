@@ -38,12 +38,12 @@ use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
 use crate::{
-    audit::context::{InstanceIds, TransferAudit},
+    audit::context::TransferAudit,
     backend::{Backend, BackendTrait, InstanceData, InstanceId, RetrieveOptions, ScopeInventory, SendResult, SendStatus},
     config::DimseClientConfig,
     dicomweb::client::stow::StowClient,
     error::GatewayError,
-    dimse::scp::pdu::{audit_ids, extract_transfer_uids, transcode_dataset},
+    dimse::scp::pdu::{extract_transfer_uids, instance_ids, transcode_dataset},
     dimse::scu::{
         client::{establish_association_cstore, establish_association_cstore_tls},
         cstore::execute_cstore,
@@ -982,15 +982,6 @@ fn store_and_release<S: Read + Write + CloseSocket>(
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
-
-/// The patient, study and accession of a retrieved instance, for its audit
-/// record; read from the header, as for the transfer log.
-fn instance_ids(data: &InstanceData) -> InstanceIds {
-    data.payload
-        .head(crate::dimse::scp::pdu::TRANSFER_UID_PROBE)
-        .map(|head| audit_ids(&head, &data.transfer_syntax))
-        .unwrap_or_default()
-}
 
 pub(crate) fn extract_scope(obj: &InMemDicomObject, level: &str) -> Option<InstanceId> {
     let study_uid = extract_uid(obj, STUDY_UID_TAG)?;

@@ -1247,6 +1247,73 @@ async fn qido_search_is_audited_with_its_query_and_patient() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn wado_retrieve_is_audited_as_a_transfer_to_the_caller() {
+    use crate::audit::{DataAction, EventKind, Outcome, Requestor};
+    use dicom_core::{DataElement, PrimitiveValue, Tag, VR};
+
+    let mut header = InMemDicomObject::new_empty();
+    header.put(DataElement::new(Tag(0x0010, 0x0020), VR::LO, PrimitiveValue::from("P1")));
+    header.put(DataElement::new(Tag(0x0020, 0x000D), VR::UI, PrimitiveValue::from("1.2.3")));
+    let dataset = crate::dimse::scp::pdu::encode_dataset(&header, IMPLICIT_VR_LE).unwrap();
+    let instances = ["1.2.3.4.5", "1.2.3.4.6"]
+        .map(|sop| InstanceData {
+            sop_class_uid: CT_STORAGE.to_string(),
+            sop_instance_uid: sop.to_string(),
+            transfer_syntax: IMPLICIT_VR_LE.to_string(),
+            payload: bytes::Bytes::from(dataset.clone()).into(),
+        })
+        .to_vec();
+    let gateway = test_gateway();
+    let mut rx = audited(&gateway);
+    let backend = Backend::Test {
+        echo_ok: true,
+        find_result: Arc::new(Mutex::new(vec![])),
+        find_fail: false,
+        retrieve_result: Arc::new(Mutex::new(instances)),
+        store_calls: Arc::new(Mutex::new(vec![])),
+        retrieve_stream: Arc::new(Mutex::new(None)),
+        retrieve_options: Default::default(),
+        inventory: None,
+    };
+    let (base, handle) = start_server_for(gateway, backend, vec![]).await;
+    let resp = client().get(format!("{base}/dicomweb/studies/1.2.3")).send().await.unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    resp.bytes().await.unwrap(); // the records complete with the body
+
+    let begin = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv()).await.unwrap().unwrap();
+    assert!(matches!(begin.kind, EventKind::BeginTransferring { .. }), "{:?}", begin.kind);
+    let done = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv()).await.unwrap().unwrap();
+    let EventKind::InstancesTransferred { leg, action, outcome, studies } = done.kind else { panic!("{:?}", done.kind) };
+    assert_eq!((action, outcome), (DataAction::Read, Outcome::Success));
+    assert_eq!(leg.requestor, Requestor::Destination);
+    assert_eq!(leg.destination.address.as_deref(), Some("127.0.0.1"));
+    assert_eq!(studies[0].patient.as_ref().map(|p| p.id.as_str()), Some("P1"));
+    assert_eq!(studies[0].sop_classes[CT_STORAGE], 2);
+    handle.abort();
+}
+
+#[tokio::test]
+async fn failed_wado_metadata_is_audited_against_the_requested_study() {
+    use crate::audit::{EventKind, Outcome};
+    let gateway = test_gateway();
+    let mut rx = audited(&gateway);
+    let (base, handle) = start_server_for(gateway, failing_backend(None), vec![]).await;
+    let resp = client()
+        .get(format!("{base}/dicomweb/studies/1.2.3/metadata"))
+        .header("Accept", "application/dicom+json")
+        .send()
+        .await
+        .unwrap();
+    assert!(!resp.status().is_success());
+    let event = rx.try_recv().expect("a failure record");
+    let EventKind::InstancesTransferred { outcome, studies, .. } = event.kind else { panic!("{:?}", event.kind) };
+    assert_eq!(outcome, Outcome::SeriousFailure);
+    assert_eq!(studies[0].study_uid, "1.2.3");
+    assert!(studies[0].sop_classes.is_empty(), "the class is not known");
+    handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn fhir_reads_are_audited_and_other_routes_are_not() {
     let gateway = fhir_gateway("/fhir");
     let mut rx = audited(&gateway);

@@ -9,7 +9,14 @@
 > the leg the gateway sends) built. Stores are recorded with action C,
 > retrieves with action R, on every leg. SEND-RS retrieves and re-sends
 > through the gateway (`execute_push`), so the "backend pushes directly"
-> case of *Gateway mode* does not occur. QIDO-RS
+> case of *Gateway mode* does not occur. WADO-RS built: retrieve and
+> `/metadata` per instance, complete only with the full body (a truncated or
+> abandoned response is a serious failure); bulk data, frames and the bulk
+> data relay one record per request, named by the study in the path, SOP
+> class unknown. A viewer fetching frame by frame therefore produces one
+> record per request (open decision 7). Retrieve cache hits have no backend
+> leg: `backend::track_relay` tells whether an operation reached the relayed
+> server. QIDO-RS
 > and FHIR queries are recorded under the Study Root C-FIND SOP class with
 > the request's path and query string as the query; FHIR through one
 > middleware. Not covered: the archive browser's searches (loopback admin
@@ -428,6 +435,10 @@ open decision 4.
 5. **Query content.** C-FIND identifiers and QIDO-RS query strings carry
    patient names and IDs into the ARR. Always include them (the profile
    expects it), or make it configurable?
+7. **Frame-by-frame retrieves.** Each WADO-RS frames or bulk data request
+   is a record of its own; a viewer scrolling a large multi-frame instance
+   makes hundreds. Aggregate them per caller, study and minute, or keep one
+   record per request as RAD-107 auditing reads?
 6. **Audit Log Used.** Not required of a Secure Application. Needed only if
    the admin UI ever displays audit records, which this plan does not do.
 
