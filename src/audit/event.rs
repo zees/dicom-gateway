@@ -104,6 +104,17 @@ impl Actor {
         }
     }
 
+    /// A process inside the gateway acting on its own, such as a pipeline
+    /// script.
+    pub fn process(name: String) -> Self {
+        Actor { user_id: name, ae_title: None, user_name: None, address: None }
+    }
+
+    /// The scripted pipeline of `ae_title` (plan 33).
+    pub fn pipeline(ae_title: &str) -> Self {
+        Actor::process(format!("pipeline {ae_title}"))
+    }
+
     /// A logged-in (or would-be) admin UI user.
     pub fn person(name: &str, address: Option<String>) -> Self {
         Actor { user_id: name.to_string(), ae_title: None, user_name: Some(name.to_string()), address }

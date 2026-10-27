@@ -958,27 +958,23 @@ async fn start_archive_server(
     tempfile::TempDir,
     Arc<crate::archive::ArchiveStore>,
 ) {
+    start_archive_server_for(test_gateway(), allow_delete, changes).await
+}
+
+async fn start_archive_server_for(
+    gateway: Arc<GatewayState>,
+    allow_delete: bool,
+    changes: bool,
+) -> (
+    String,
+    tokio::task::JoinHandle<()>,
+    tempfile::TempDir,
+    Arc<crate::archive::ArchiveStore>,
+) {
     let dir = tempfile::TempDir::new().unwrap();
     let store = Arc::new(crate::archive::ArchiveStore::open(dir.path().to_path_buf()).unwrap());
     store.set_changes_enabled(changes);
     let backend = Backend::LocalArchive(Arc::clone(&store));
-    let gateway = GatewayState::new(GatewayConfig {
-        config_name: "test".to_string(),
-        dimse_scp: None,
-        dicomweb_frontend: None,
-        dicomweb_frontend_path: None,
-        dimse_tls: false,
-        dicomweb_tls: false,
-        frontend_tls_cert: None,
-        dimse_scu: None,
-        dicomweb_backend: None,
-        archive: None,
-        auth_enabled: false,
-        fhir_frontend_path: None,
-        fhir_remote_endpoint: None,
-        sop_classes_learned: false,
-        sop_classes_negotiation: false,
-    });
     if changes {
         let (tx, rx) = tokio::sync::broadcast::channel(256);
         gateway.subscription_tx.set(tx).ok();
@@ -1070,6 +1066,30 @@ async fn stow_instance(
         .await
         .unwrap();
     assert_eq!(resp.status().as_u16(), 200, "STOW failed");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn delete_is_audited_with_the_patient_it_removed() {
+    use crate::audit::{DataAction, EventKind, Outcome};
+    let gateway = test_gateway();
+    let mut rx = audited(&gateway);
+    let (base, handle, _dir, _store) = start_archive_server_for(gateway, true, false).await;
+    stow_instance(&base, "1.2.3", "1.2.3.4", "1.2.3.4.5", Some("P9")).await;
+    while rx.try_recv().is_ok() {} // the STOW-RS's own records
+
+    let resp = client().delete(format!("{base}/dicomweb/studies/1.2.3")).send().await.unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    let event = rx.try_recv().expect("one Instances Accessed record");
+    let EventKind::InstancesAccessed { action, outcome, actor, studies } = event.kind else { panic!("{:?}", event.kind) };
+    assert_eq!((action, outcome), (DataAction::Delete, Outcome::Success));
+    assert_eq!(actor.address.as_deref(), Some("127.0.0.1"));
+    assert_eq!(studies[0].study_uid, "1.2.3");
+    assert_eq!(studies[0].patient.as_ref().map(|p| p.id.as_str()), Some("P9"), "named before it was deleted");
+
+    // Nothing left to delete: nothing recorded.
+    client().delete(format!("{base}/dicomweb/studies/1.2.3")).send().await.unwrap();
+    assert!(rx.try_recv().is_err());
+    handle.abort();
 }
 
 #[tokio::test(flavor = "multi_thread")]

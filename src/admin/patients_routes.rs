@@ -34,6 +34,10 @@ use tracing::{info, warn};
 use crate::archive::{
     ArchiveStore, PatientOpBusy, PatientOpJob, PatientOpKind, PatientOpRequest, PatientValues,
 };
+use crate::audit::{
+    context::{archived_study, AuditContext},
+    Actor, DataAction, Outcome, PatientRef,
+};
 use crate::tui::state::SubscriptionEvent;
 
 use super::auth::SessionInfo;
@@ -278,6 +282,53 @@ pub async fn api_resume(
     Ok(Json(serde_json::json!({ "id": spawn_job(&state, job, &user) })))
 }
 
+/// Record a finished patient operation (plan 43): Patient Record (update)
+/// naming every patient it moved studies from and to, and DICOM Instances
+/// Accessed (update) for the studies it changed, as they are now.
+fn audit_patient_op(audit: &AuditContext, store: &ArchiveStore, op_id: i64, studies: &[String], user: &str) {
+    let Ok(Some(op)) = store.patient_op(op_id) else { return };
+    let outcome = match (op.state.as_str(), op.changed) {
+        ("done", _) => Outcome::Success,
+        ("failed", changed) if changed > 0 => Outcome::MinorFailure,
+        _ => Outcome::SeriousFailure,
+    };
+    let actor = Actor::person(user, None);
+    audit.patient_record(actor.clone(), DataAction::Update, outcome, patients_of(&op.summary));
+    let changed = studies.iter().map(|uid| archived_study(store, uid)).collect();
+    audit.accessed(actor, DataAction::Update, outcome, changed);
+}
+
+/// The patient IDs a history summary names: `from` and `to`, and for an
+/// undo those of the operation it undid (`of`).
+fn patients_of(summary: &serde_json::Value) -> Vec<PatientRef> {
+    let mut ids: BTreeSet<String> = BTreeSet::new();
+    for part in [summary, &summary["of"]] {
+        if let Some(from) = part["from"].as_array() {
+            ids.extend(from.iter().filter_map(|v| v.as_str()).map(str::to_string));
+        }
+        if let Some(to) = part["to"].as_str() {
+            ids.insert(to.to_string());
+        }
+    }
+    ids.into_iter()
+        .filter(|id| !id.is_empty())
+        .map(|id| PatientRef { id, issuer: None, name: None })
+        .collect()
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::patients_of;
+
+    #[test]
+    fn patients_come_from_the_summary_and_an_undone_ones() {
+        let ids = |v: serde_json::Value| patients_of(&v).into_iter().map(|p| p.id).collect::<Vec<_>>();
+        assert_eq!(ids(serde_json::json!({"from": ["OLD", "OLD2"], "to": "NEW"})), ["NEW", "OLD", "OLD2"]);
+        assert_eq!(ids(serde_json::json!({"undoes": 4, "of": {"from": ["A"], "to": "B"}})), ["A", "B"]);
+        assert_eq!(ids(serde_json::json!({"from": [""], "to": null})), Vec::<String>::new());
+    }
+}
+
 /// Run a started job in the background; once it is done, tell FHIR
 /// subscribers which studies changed.
 fn spawn_job(state: &AdminState, job: PatientOpJob, user: &str) -> i64 {
@@ -288,6 +339,10 @@ fn spawn_job(state: &AdminState, job: PatientOpJob, user: &str) -> i64 {
     tokio::spawn(async move {
         match tokio::task::spawn_blocking(move || job.run()).await {
             Ok(outcome) => {
+                if let (Some(audit), Some(store)) = (gateway.audit().cloned(), gateway.archive_store.get().cloned()) {
+                    let (studies, user) = (outcome.studies.clone(), user.clone());
+                    let _ = tokio::task::spawn_blocking(move || audit_patient_op(&audit, &store, id, &studies, &user)).await;
+                }
                 for study in outcome.studies {
                     gateway.emit_subscription_event(SubscriptionEvent {
                         study_uid: study,

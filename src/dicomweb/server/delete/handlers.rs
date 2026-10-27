@@ -25,8 +25,9 @@ use axum::{
 use tracing::{error, info};
 
 use crate::{
-    backend::{BackendTrait, InstanceId},
-    dicomweb::server::auth::AuthToken,
+    audit::{context::{archived_study, Parties}, DataAction, Outcome},
+    backend::{Backend, BackendTrait, InstanceId},
+    dicomweb::server::auth::{audit_parties, AuthToken, VerifiedIdentity},
     dicomweb::server::perf::meter_of,
     error::GatewayError,
     perf::OpMeter,
@@ -41,22 +42,45 @@ async fn delete_response(
     token: Option<&str>,
     id: InstanceId,
     meter: OpMeter,
+    audit: Option<Parties>,
 ) -> Response {
     if !state.allow_delete {
         return method_not_allowed(&state);
     }
     meter.scope_id(&id);
+    // Named before it goes: afterwards the index no longer knows the patient.
+    let study = match (&audit, state.backend.as_ref()) {
+        (Some(_), Backend::LocalArchive(store)) => {
+            Some(tokio::task::block_in_place(|| archived_study(store, study_of(&id))))
+        }
+        _ => None,
+    };
+    let record = |outcome| {
+        if let (Some(parties), Some(ctx), Some(study)) = (&audit, state.gateway.audit(), &study) {
+            ctx.accessed(parties.caller().clone(), DataAction::Delete, outcome, vec![study.clone()]);
+        }
+    };
     match meter.backend(state.backend.delete(&id, token)).await {
         Ok(Some(0)) => (StatusCode::NOT_FOUND, "No matching instances").into_response(),
         Ok(Some(deleted)) => {
             meter.instances(deleted as u64);
             info!(peer = %peer_addr, deleted, "DELETE: instances removed from archive");
+            record(Outcome::Success);
             Json(serde_json::json!({ "deleted": deleted })).into_response()
         }
         Ok(None) => method_not_allowed(&state),
         Err(e) => {
             error!(peer = %peer_addr, error = %e, "DELETE failed");
+            record(Outcome::SeriousFailure);
             GatewayError::Config(e.to_string()).into_response()
+        }
+    }
+}
+
+fn study_of(id: &InstanceId) -> &str {
+    match id {
+        InstanceId::Study { study_uid } | InstanceId::Series { study_uid, .. } | InstanceId::Instance { study_uid, .. } => {
+            study_uid
         }
     }
 }
@@ -81,38 +105,44 @@ pub async fn delete_study(
     State(state): State<Arc<AppState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Extension(auth): Extension<Option<AuthToken>>,
+    identity: Option<Extension<VerifiedIdentity>>,
     meter: Option<Extension<OpMeter>>,
     Path(study_uid): Path<String>,
 ) -> Response {
     info!(study_uid = %study_uid, "DELETE (non-standard): delete study");
     let token = auth.as_ref().map(|t| t.0.as_str());
+    let audit = audit_parties(&state, &addr, identity, token);
     let id = InstanceId::Study { study_uid };
-    delete_response(state, addr.to_string(), token, id, meter_of(meter)).await
+    delete_response(state, addr.to_string(), token, id, meter_of(meter), audit).await
 }
 
 pub async fn delete_series(
     State(state): State<Arc<AppState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Extension(auth): Extension<Option<AuthToken>>,
+    identity: Option<Extension<VerifiedIdentity>>,
     meter: Option<Extension<OpMeter>>,
     Path((study_uid, series_uid)): Path<(String, String)>,
 ) -> Response {
     info!(study_uid = %study_uid, series_uid = %series_uid, "DELETE (non-standard): delete series");
     let token = auth.as_ref().map(|t| t.0.as_str());
+    let audit = audit_parties(&state, &addr, identity, token);
     let id = InstanceId::Series { study_uid, series_uid };
-    delete_response(state, addr.to_string(), token, id, meter_of(meter)).await
+    delete_response(state, addr.to_string(), token, id, meter_of(meter), audit).await
 }
 
 pub async fn delete_instance(
     State(state): State<Arc<AppState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Extension(auth): Extension<Option<AuthToken>>,
+    identity: Option<Extension<VerifiedIdentity>>,
     meter: Option<Extension<OpMeter>>,
     Path((study_uid, series_uid, sop_uid)): Path<(String, String, String)>,
 ) -> Response {
     info!(study_uid = %study_uid, series_uid = %series_uid, sop_uid = %sop_uid,
           "DELETE (non-standard): delete instance");
     let token = auth.as_ref().map(|t| t.0.as_str());
+    let audit = audit_parties(&state, &addr, identity, token);
     let id = InstanceId::Instance { study_uid, series_uid, sop_uid };
-    delete_response(state, addr.to_string(), token, id, meter_of(meter)).await
+    delete_response(state, addr.to_string(), token, id, meter_of(meter), audit).await
 }

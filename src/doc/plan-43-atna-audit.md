@@ -16,7 +16,13 @@
 > class unknown. A viewer fetching frame by frame therefore produces one
 > record per request (open decision 7). Retrieve cache hits have no backend
 > leg: `backend::track_relay` tells whether an operation reached the relayed
-> server. QIDO-RS
+> server. Data changes built: DICOMweb DELETE (Instances Accessed D, the
+> patient looked up before the delete), admin UI patient operations
+> (Patient Record U naming old and new patients, Instances Accessed U for
+> the studies as they are afterwards), pipeline rewrites (Instances Accessed
+> U, actor `pipeline <AE>`) and pipeline-emitted instances (Instances
+> Accessed C, plus the backend leg). The archive never overwrites a valid
+> file (ADR-22), so there is no overwrite event. QIDO-RS
 > and FHIR queries are recorded under the Study Root C-FIND SOP class with
 > the request's path and query string as the query; FHIR through one
 > middleware. Not covered: the archive browser's searches (loopback admin

@@ -63,7 +63,8 @@ use super::cmove::handle_cmove;
 use super::cstore::handle_cstore;
 use super::echo::handle_cecho;
 use super::pdu::{AssocMessage, audit_ids, extract_transfer_uids, receive_message, send_command};
-use crate::audit::{context::Parties, Actor};
+use crate::audit::{context::Parties, Actor, AuditScope, DataAction, ScopeTemplate};
+use crate::audit::event::SharedScope;
 
 // ── Entry point ───────────────────────────────────────────────────────────────
 
@@ -367,6 +368,14 @@ where
         Parties::new(ctx, caller, backend.audit_node(), backend.audit_credential(token.as_deref()))
     });
     let transfer_audit = parties.as_ref().map(Parties::inbound);
+    // What the pipeline's on_receive rewrote, with the pipeline as the actor.
+    let pipeline_audit = match (&pipeline, guard.gateway_state().audit()) {
+        (Some(p), Some(ctx)) if p.has_on_receive() => {
+            let template = ScopeTemplate::Accessed { actor: Actor::pipeline(&p.ae_title), action: DataAction::Update };
+            Some(SharedScope::new(AuditScope::new(&ctx.sink, template)))
+        }
+        _ => None,
+    };
 
     // ── Main receive loop ─────────────────────────────────────────────────────
     loop {
@@ -570,6 +579,7 @@ where
                     _ => Ok(None),
                 };
                 let reached_backend = received.is_ok();
+                let rewritten = matches!(received, Ok(Some(_)));
                 let (data_bytes, store_result) = match received {
                     Ok(changed) => {
                         let data_bytes = changed.unwrap_or(data_bytes);
@@ -614,8 +624,13 @@ where
                 if let Some(audit) = transfer_audit.clone() {
                     let (data, ts, class, ok) =
                         (data_bytes.clone(), ts_uid.clone(), cmd.affected_sop_class.clone(), store_result.is_ok());
+                    let rewrite = pipeline_audit.clone().filter(|_| rewritten);
                     tokio::spawn(async move {
-                        audit.add(&audit_ids(&data, &ts), &class, Some(ok), reached_backend.then_some(ok));
+                        let ids = audit_ids(&data, &ts);
+                        audit.add(&ids, &class, Some(ok), reached_backend.then_some(ok));
+                        if let Some(rewrite) = rewrite.filter(|_| !ids.study_uid.is_empty()) {
+                            rewrite.add(&ids.study_uid, &class, ids.patient.as_ref(), ids.accession.as_deref(), true);
+                        }
                     });
                 }
                 // Fire-and-forget: record transfer after response is sent.
@@ -689,6 +704,9 @@ where
 
     if let Some(audit) = &transfer_audit {
         audit.complete();
+    }
+    if let Some(audit) = &pipeline_audit {
+        audit.mark_complete();
     }
     Ok(())
 }
@@ -2614,6 +2632,7 @@ mod pipeline_tests {
             let ds = new_dataset();
             ds.set("SOPClassUID", "1.2.840.10008.5.1.4.1.1.7");
             ds.set("SOPInstanceUID", uid);
+            ds.set("StudyInstanceUID", "1.2.3");
             ds.set("SeriesDescription", text);
             ds
         }
@@ -2654,6 +2673,11 @@ mod pipeline_tests {
 
     /// Send one CT to `called_aet`; what reached the backend 2 s later.
     async fn send_to(called_aet: &'static str) -> Vec<InstanceData> {
+        send_audited_to(called_aet, None).await
+    }
+
+    /// [`send_to`], recording audit events into `audit` when given.
+    async fn send_audited_to(called_aet: &'static str, audit: Option<crate::audit::AuditSink>) -> Vec<InstanceData> {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("hooks.rhai"), SCRIPT).unwrap();
         let mut cfg: Config = toml::from_str("").unwrap();
@@ -2688,6 +2712,10 @@ mod pipeline_tests {
             inventory: None,
         });
         let gateway = crate::pipeline::test_support::gateway();
+        if let Some(sink) = audit {
+            let gateway_actor = crate::audit::Actor::dicom_node("GATEWAY", None, None);
+            gateway.set_audit(Arc::new(crate::audit::context::AuditContext { sink, gateway: gateway_actor }));
+        }
         let pipelines = PipelineRegistry::build(&cfg.frontend.scp, Arc::clone(&backend), Arc::clone(&gateway)).unwrap();
         let stream = tokio::task::spawn_blocking(move || listener.accept().unwrap().0).await.unwrap();
         let guard = gateway.register_scp_assoc("127.0.0.1:0".to_string());
@@ -2711,5 +2739,29 @@ mod pipeline_tests {
         let plain = send_to("GATEWAY").await;
         assert_eq!(plain.len(), 1, "forwarded only");
         assert_eq!(series_description(&plain[0]), "CHEST", "unchanged");
+    }
+
+    /// What the script rewrote is an update by the pipeline; what it emitted
+    /// is created by the pipeline.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pipelines_rewrites_and_new_instances_are_audited() {
+        use crate::audit::{AuditEvent, DataAction, EventKind};
+        let (sink, mut rx) = crate::audit::AuditSink::channel(64);
+        send_audited_to("SCRIPTED", Some(sink)).await;
+        let events: Vec<AuditEvent> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        let accessed: Vec<(DataAction, String, u32)> = events
+            .iter()
+            .filter_map(|e| match &e.kind {
+                EventKind::InstancesAccessed { action, actor, studies, .. } => {
+                    Some((*action, actor.user_id.clone(), studies[0].sop_classes.values().sum()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(accessed.contains(&(DataAction::Update, "pipeline SCRIPTED".to_string(), 1)), "{accessed:?}");
+        assert!(
+            accessed.iter().any(|(action, who, _)| *action == DataAction::Create && who == "pipeline SCRIPTED"),
+            "{accessed:?}"
+        );
     }
 }

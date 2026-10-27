@@ -23,7 +23,7 @@ use dicom_object::InMemDicomObject;
 
 use super::event::{
     Actor, AuditEvent, AuditScope, AuditSink, DataAction, EventKind, Leg, Outcome, PatientRef, QueryPayload,
-    Requestor, ScopeTemplate, SharedScope,
+    Requestor, ScopeTemplate, SharedScope, StudyRef,
 };
 
 /// A server known by its URL, as an audit participant: the URL is its
@@ -46,6 +46,43 @@ pub struct AuditContext {
     pub sink: AuditSink,
     /// The gateway as a node: its process ID and SCP AE title.
     pub gateway: Actor,
+}
+
+impl AuditContext {
+    /// Instances of `studies` read, changed or deleted by `actor` in the
+    /// archive itself, not moved anywhere (DICOM Instances Accessed).
+    pub fn accessed(&self, actor: Actor, action: DataAction, outcome: Outcome, studies: Vec<StudyRef>) {
+        if studies.is_empty() {
+            return;
+        }
+        self.sink.emit(AuditEvent::now(EventKind::InstancesAccessed { action, outcome, actor, studies }));
+    }
+
+    /// Patient records changed by `actor`: one patient, or the old and the
+    /// new one of a merge or move.
+    pub fn patient_record(&self, actor: Actor, action: DataAction, outcome: Outcome, patients: Vec<PatientRef>) {
+        if patients.is_empty() {
+            return;
+        }
+        self.sink.emit(AuditEvent::now(EventKind::PatientRecord { action, outcome, actor, patients }));
+    }
+}
+
+/// A study as the archive index knows it, for naming in an audit record what
+/// is about to change; just the UID when it is not (or no longer) indexed.
+pub fn archived_study(store: &crate::archive::ArchiveStore, study_uid: &str) -> StudyRef {
+    let filters = crate::archive::CfindFilters { study_instance_uid: Some(study_uid.to_string()), ..Default::default() };
+    let row = store.find_studies(&filters).ok().and_then(|rows| rows.into_iter().next());
+    let mut study = StudyRef::new(study_uid);
+    if let Some(row) = row {
+        study.patient = row.patient_id.filter(|id| !id.is_empty()).map(|id| PatientRef {
+            id,
+            issuer: None,
+            name: row.patient_name.filter(|n| !n.is_empty()),
+        });
+        study.accession = row.accession_number.filter(|a| !a.is_empty());
+    }
+    study
 }
 
 /// The identifying attributes of an instance an audit record names.
@@ -151,6 +188,10 @@ impl Parties {
             credential: self.credential.clone(),
         });
         (front, back)
+    }
+
+    pub fn caller(&self) -> &Actor {
+        &self.caller
     }
 
     /// Instances coming in from the caller and, for a relay, going on.

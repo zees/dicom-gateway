@@ -38,6 +38,7 @@ use rhai::{Array, ImmutableString};
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
+use crate::audit::{context::Parties, Actor, AuditScope, DataAction, ScopeTemplate};
 use crate::backend::{Backend, BackendTrait, InstanceData, ReadAheadBudget, Stored};
 use crate::config::{PipelineConfig, ScpConfig};
 use crate::tui::GatewayState;
@@ -321,9 +322,27 @@ impl Emitter {
 
 /// Store one batch. A failure is logged and never touches the status of the
 /// C-STOREs that led to it.
+///
+/// Audited (plan 43) as instances the pipeline created (DICOM Instances
+/// Accessed, create) and, for a relaying backend, their transfer to it with
+/// the pipeline as requestor.
 async fn store(ae_title: &str, backend: &Backend, gateway: &GatewayState, batch: Batch) {
     let outcomes = backend.store_batch(&batch.instances, batch.token.as_deref()).await;
+    let mut audit = gateway.audit().map(|ctx| {
+        let actor = Actor::pipeline(ae_title);
+        let token = batch.token.as_deref();
+        let created = AuditScope::new(&ctx.sink, ScopeTemplate::Accessed { actor: actor.clone(), action: DataAction::Create });
+        (Parties::new(ctx, actor, backend.audit_node(), backend.audit_credential(token)).inbound(), created)
+    });
     for (instance, outcome) in batch.instances.into_iter().zip(outcomes) {
+        if let Some((transfer, created)) = audit.as_mut() {
+            let ids = crate::dimse::scp::pdu::instance_ids(&instance);
+            transfer.add(&ids, &instance.sop_class_uid, None, Some(outcome.is_ok()));
+            if !ids.study_uid.is_empty() {
+                let (patient, accession) = (ids.patient.as_ref(), ids.accession.as_deref());
+                created.add(&ids.study_uid, &instance.sop_class_uid, patient, accession, outcome.is_ok());
+            }
+        }
         let sop = instance.sop_instance_uid.clone();
         match outcome {
             Ok(stored) => {
@@ -355,6 +374,10 @@ async fn store(ae_title: &str, backend: &Backend, gateway: &GatewayState, batch:
             Err(e) => warn!(pipeline = %ae_title, trigger = %batch.trigger, sop = %sop, error = %e,
                             "Pipeline instance could not be stored"),
         }
+    }
+    if let Some((transfer, created)) = audit {
+        transfer.complete();
+        created.finish();
     }
 }
 
