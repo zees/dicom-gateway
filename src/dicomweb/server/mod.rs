@@ -282,6 +282,7 @@ pub fn build_router(
     if let Some(raw_path) = fhir_path {
         let fhir_mount = normalize_fhir_path(raw_path);
         let fhir_routes = crate::fhir::build_fhir_router()
+            .route_layer(middleware::from_fn_with_state(Arc::clone(&state), crate::fhir::audit_reads))
             .layer(middleware::from_fn_with_state(Arc::clone(&state), auth::require_auth));
         router = router.nest(&fhir_mount, fhir_routes);
         tracing::info!(path = %fhir_mount, "FHIR frontend mounted");

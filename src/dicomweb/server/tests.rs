@@ -1153,10 +1153,11 @@ async fn delete_on_non_archive_backend_returns_405() {
 async fn start_fhir_test_server(
     fhir_mount: &str,
 ) -> (String, tokio::task::JoinHandle<()>, tempfile::TempDir) {
-    let dir = tempfile::TempDir::new().unwrap();
-    let store = crate::archive::ArchiveStore::open(dir.path().to_path_buf()).unwrap();
-    let backend = Backend::LocalArchive(Arc::new(store));
-    let gateway = GatewayState::new(GatewayConfig {
+    start_fhir_test_server_for(fhir_gateway(fhir_mount), fhir_mount).await
+}
+
+fn fhir_gateway(fhir_mount: &str) -> Arc<GatewayState> {
+    GatewayState::new(GatewayConfig {
         config_name: "test".to_string(),
         dimse_scp: None,
         dicomweb_frontend: None,
@@ -1172,7 +1173,16 @@ async fn start_fhir_test_server(
         fhir_remote_endpoint: None,
         sop_classes_learned: false,
         sop_classes_negotiation: false,
-    });
+    })
+}
+
+async fn start_fhir_test_server_for(
+    gateway: Arc<GatewayState>,
+    fhir_mount: &str,
+) -> (String, tokio::task::JoinHandle<()>, tempfile::TempDir) {
+    let dir = tempfile::TempDir::new().unwrap();
+    let store = crate::archive::ArchiveStore::open(dir.path().to_path_buf()).unwrap();
+    let backend = Backend::LocalArchive(Arc::new(store));
     let state = Arc::new(AppState::new(backend, gateway, None, 3600));
     let router = build_router(state, "/dicomweb", Some(fhir_mount), None);
 
@@ -1190,6 +1200,67 @@ async fn start_fhir_test_server(
     });
 
     (base_url, handle, dir)
+}
+
+/// A gateway state recording into `rx`, as with `[atna.repository]` on.
+fn audited(gateway: &Arc<GatewayState>) -> tokio::sync::mpsc::Receiver<crate::audit::AuditEvent> {
+    use crate::audit::{context::AuditContext, Actor, AuditSink};
+    let (sink, rx) = AuditSink::channel(16);
+    gateway.set_audit(Arc::new(AuditContext { sink, gateway: Actor::dicom_node("GATEWAY", None, None) }));
+    rx
+}
+
+fn query_of(event: crate::audit::AuditEvent) -> (crate::audit::Leg, crate::audit::Outcome, String, Option<crate::audit::PatientRef>) {
+    match event.kind {
+        crate::audit::EventKind::Query { leg, outcome, query, patient, .. } => {
+            (leg, outcome, String::from_utf8(query.bytes).unwrap(), patient)
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn qido_search_is_audited_with_its_query_and_patient() {
+    let gateway = test_gateway();
+    let mut rx = audited(&gateway);
+    let backend = Backend::Test {
+        echo_ok: true,
+        find_result: Arc::new(Mutex::new(vec![InMemDicomObject::new_empty()])),
+        find_fail: false,
+        retrieve_result: Arc::new(Mutex::new(vec![])),
+        store_calls: Arc::new(Mutex::new(vec![])),
+        retrieve_stream: Arc::new(Mutex::new(None)),
+        retrieve_options: Default::default(),
+        inventory: None,
+    };
+    let (base, handle) = start_server_for(gateway, backend, vec![]).await;
+    let resp = client().get(format!("{base}/dicomweb/studies?PatientID=P1")).send().await.unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+
+    let (leg, outcome, query, patient) = query_of(rx.try_recv().expect("one Query record"));
+    assert_eq!(outcome, crate::audit::Outcome::Success);
+    assert_eq!(query, "/dicomweb/studies?PatientID=P1");
+    assert_eq!(patient.map(|p| p.id), Some("P1".to_string()));
+    assert_eq!(leg.source.address.as_deref(), Some("127.0.0.1"));
+    assert!(rx.try_recv().is_err());
+    handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fhir_reads_are_audited_and_other_routes_are_not() {
+    let gateway = fhir_gateway("/fhir");
+    let mut rx = audited(&gateway);
+    let (base, handle, _dir) = start_fhir_test_server_for(gateway, "/fhir").await;
+    for path in ["/fhir/metadata", "/fhir/Subscription", "/fhir/ImagingStudy?patient=P1"] {
+        let resp = client().get(format!("{base}{path}")).send().await.unwrap();
+        assert_eq!(resp.status().as_u16(), 200, "{path}");
+    }
+    let (leg, outcome, query, _) = query_of(rx.try_recv().expect("one Query record"));
+    assert_eq!(outcome, crate::audit::Outcome::Success);
+    assert_eq!(query, "/fhir/ImagingStudy?patient=P1");
+    assert_eq!(leg.requestor, crate::audit::Requestor::Source);
+    assert!(rx.try_recv().is_err(), "metadata and subscriptions are not patient data");
+    handle.abort();
 }
 
 fn subscription_json(payload: bool) -> serde_json::Value {

@@ -63,7 +63,7 @@ use super::cmove::handle_cmove;
 use super::cstore::handle_cstore;
 use super::echo::handle_cecho;
 use super::pdu::{AssocMessage, audit_ids, extract_transfer_uids, receive_message, send_command};
-use crate::audit::{context::TransferAudit, Actor};
+use crate::audit::{context::Parties, Actor};
 
 // ── Entry point ───────────────────────────────────────────────────────────────
 
@@ -360,11 +360,13 @@ where
         token: token.clone(),
     };
 
-    // ── Audit (plan 43): one record per study and leg for the association ─────
-    let transfer_audit = guard.gateway_state().audit().map(|ctx| {
+    // ── Audit (plan 43): who takes part; transfers get one record per study
+    // and leg for the whole association, queries one each ─────────────────
+    let parties = guard.gateway_state().audit().map(|ctx| {
         let caller = Actor::dicom_node(&calling_aet, Some(peer_ip.clone()), verified.clone());
-        TransferAudit::inbound(ctx, caller, backend.audit_node(), backend.audit_credential(token.as_deref()))
+        Parties::new(ctx, caller, backend.audit_node(), backend.audit_credential(token.as_deref()))
     });
+    let transfer_audit = parties.as_ref().map(Parties::inbound);
 
     // ── Main receive loop ─────────────────────────────────────────────────────
     loop {
@@ -415,6 +417,7 @@ where
                 guard.set_op(ScpOp::CFind);
                 let status = match handle_cfind(
                     &mut assoc, &cmd, &id_bytes, ctx_id, &ts_uid, backend, token.as_deref(), &meter,
+                    parties.as_ref(),
                 ).await {
                     Ok(()) => STATUS_SUCCESS,
                     Err(e) => {
@@ -1033,6 +1036,40 @@ mod tests {
         let guard = gateway.register_scp_assoc("127.0.0.1:0".to_string());
         handle_connection(stream, &test_config(), &backend, None, &PipelineRegistry::default(), guard, Admission::default()).await.unwrap();
         scu.join().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cfind_is_audited_with_its_identifier() {
+        use crate::audit::{context::AuditContext, Actor, AuditSink, EventKind, Outcome};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let scu = std::thread::spawn(move || {
+            let mut assoc = establish_association(&scu_cfg(addr.port()), None).unwrap();
+            let pc_id = find_study_root_pc(&assoc).unwrap();
+            execute_cfind(&mut assoc, pc_id, 1, vec![]).unwrap();
+            assoc.release().unwrap();
+        });
+
+        let stream = tokio::task::spawn_blocking(move || listener.accept().unwrap().0)
+            .await.unwrap();
+        let (backend, _) = test_backend(true, vec![InMemDicomObject::new_empty()], false, vec![]);
+        let gateway = test_gateway();
+        let (sink, mut rx) = AuditSink::channel(16);
+        gateway.set_audit(Arc::new(AuditContext { sink, gateway: Actor::dicom_node("GATEWAY", None, None) }));
+        let guard = gateway.register_scp_assoc("127.0.0.1:0".to_string());
+        handle_connection(stream, &test_config(), &backend, None, &PipelineRegistry::default(), guard, Admission::default()).await.unwrap();
+        scu.join().unwrap();
+
+        let event = rx.try_recv().expect("one Query record");
+        let EventKind::Query { leg, outcome, sop_class, query, .. } = event.kind else {
+            panic!("unexpected {:?}", event.kind)
+        };
+        assert_eq!(outcome, Outcome::Success);
+        assert_eq!(sop_class, STUDY_ROOT_FIND);
+        assert_eq!(leg.source.ae_title.as_deref(), Some("TEST-SCU"));
+        assert!(query.transfer_syntax.is_some(), "a DIMSE query records its transfer syntax");
+        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test(flavor = "multi_thread")]

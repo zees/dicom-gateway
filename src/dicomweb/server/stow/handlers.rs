@@ -29,11 +29,11 @@ use std::sync::{Mutex, PoisonError};
 use tokio::sync::mpsc;
 
 use crate::{
-    audit::context::{InstanceIds, TransferAudit},
+    audit::context::InstanceIds,
     backend::{BackendTrait, InstanceData, ReadAheadBudget, Stored, STREAM_BATCH},
     dicomweb::part10::parse_part,
     dicomweb::server::{
-        auth::{verified_identity, AuthToken, VerifiedIdentity},
+        auth::{audit_parties, AuthToken, VerifiedIdentity},
         perf::meter_of,
         wado::bulk::{bulk_uris, ListenerScheme, MountPath},
     },
@@ -395,7 +395,6 @@ pub async fn store_instances(
 ) -> Response {
     info!("STOW-RS: store instances");
     let meter = meter_of(meter);
-    let caller = verified_identity(identity).caller(&addr);
 
     let peer_addr = addr.to_string();
     let token = auth.as_ref().map(|t| t.0.as_str());
@@ -447,9 +446,7 @@ pub async fn store_instances(
     let metas: Mutex<Vec<StowMeta>> = Mutex::new(Vec::new());
     let rejected: Mutex<Vec<Rejected>> = Mutex::new(Vec::new());
 
-    let transfer_audit = state.gateway.audit().map(|ctx| {
-        TransferAudit::inbound(ctx, caller, state.backend.audit_node(), state.backend.audit_credential(token))
-    });
+    let transfer_audit = audit_parties(&state, &addr, identity, token).map(|p| p.inbound());
     let receive = async {
         let started = Instant::now();
         let parsed = if json {

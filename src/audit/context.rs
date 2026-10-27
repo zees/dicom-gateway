@@ -21,7 +21,14 @@
 use dicom_core::Tag;
 use dicom_object::InMemDicomObject;
 
-use super::event::{Actor, AuditSink, DataAction, Leg, PatientRef, Requestor, ScopeTemplate, SharedScope};
+use super::event::{
+    Actor, AuditEvent, AuditSink, DataAction, EventKind, Leg, Outcome, PatientRef, QueryPayload, Requestor,
+    ScopeTemplate, SharedScope,
+};
+
+/// The SOP class a QIDO-RS or FHIR query is recorded under: Study Root
+/// Query/Retrieve – FIND, the C-FIND a QIDO-RS search stands for (PS3.18).
+pub const QUERY_SOP_CLASS: &str = "1.2.840.10008.5.1.4.1.2.2.1";
 
 /// Audit handle shared by every call site of an instance.
 pub struct AuditContext {
@@ -95,6 +102,78 @@ impl InstanceIds {
     }
 }
 
+/// Who takes part in the operations of one association or request: the
+/// caller, the gateway, and for a relay the backend with the credential the
+/// gateway presents to it when that is not the caller's own.
+#[derive(Clone)]
+pub struct Parties {
+    sink: AuditSink,
+    gateway: Actor,
+    caller: Actor,
+    backend: Option<Actor>,
+    credential: Option<Actor>,
+}
+
+impl Parties {
+    pub fn new(ctx: &AuditContext, caller: Actor, backend: Option<Actor>, credential: Option<Actor>) -> Self {
+        Parties { sink: ctx.sink.clone(), gateway: ctx.gateway.clone(), caller, backend, credential }
+    }
+
+    /// The caller's leg (caller → gateway) and, for a relay, the backend leg
+    /// (gateway → backend, asked for by the caller).
+    fn legs(&self) -> (Leg, Option<Leg>) {
+        let front = Leg {
+            source: self.caller.clone(),
+            destination: self.gateway.clone(),
+            requestor: Requestor::Source,
+            credential: None,
+        };
+        let back = self.backend.clone().map(|backend| Leg {
+            source: self.gateway.clone(),
+            destination: backend,
+            requestor: Requestor::Other(self.caller.clone()),
+            credential: self.credential.clone(),
+        });
+        (front, back)
+    }
+
+    /// Instances coming in from the caller and, for a relay, going on.
+    pub fn inbound(&self) -> TransferAudit {
+        let (front, back) = self.legs();
+        let scope = |leg: Leg| {
+            SharedScope::new(&self.sink, ScopeTemplate::Transferred { leg: Box::new(leg), action: DataAction::Create })
+        };
+        TransferAudit { front: scope(front), back: back.map(scope) }
+    }
+
+    /// One query, on the caller's leg and, when it went to a relaying
+    /// backend, on the backend leg. `reached_backend` is false when it was
+    /// refused before the backend was asked.
+    pub fn query(
+        &self,
+        sop_class: &str,
+        query: QueryPayload,
+        patient: Option<PatientRef>,
+        outcome: Outcome,
+        reached_backend: bool,
+    ) {
+        let (front, back) = self.legs();
+        let event = |leg| {
+            AuditEvent::now(EventKind::Query {
+                leg,
+                outcome,
+                sop_class: sop_class.to_string(),
+                query: query.clone(),
+                patient: patient.clone(),
+            })
+        };
+        self.sink.emit(event(front));
+        if let (Some(back), true) = (back, reached_backend) {
+            self.sink.emit(event(back));
+        }
+    }
+}
+
 /// The audit records of one association or request that moves instances.
 #[derive(Clone)]
 pub struct TransferAudit {
@@ -103,24 +182,6 @@ pub struct TransferAudit {
 }
 
 impl TransferAudit {
-    /// Instances coming in from `caller`, and for a relay `backend` going on
-    /// to it, presented with `credential` when that is not the caller's own.
-    pub fn inbound(ctx: &AuditContext, caller: Actor, backend: Option<Actor>, credential: Option<Actor>) -> Self {
-        let back = backend.map(|backend| {
-            let leg = Leg {
-                source: ctx.gateway.clone(),
-                destination: backend,
-                requestor: Requestor::Other(caller.clone()),
-                credential,
-            };
-            SharedScope::new(&ctx.sink, ScopeTemplate::Transferred { leg: Box::new(leg), action: DataAction::Create })
-        });
-        let leg = Leg { source: caller, destination: ctx.gateway.clone(), requestor: Requestor::Source, credential: None };
-        TransferAudit {
-            front: SharedScope::new(&ctx.sink, ScopeTemplate::Transferred { leg: Box::new(leg), action: DataAction::Create }),
-            back,
-        }
-    }
 
     /// Count one instance. `reached_backend` is false when it failed before
     /// the backend was asked (a refused part, a pipeline error): it then
@@ -176,7 +237,7 @@ mod tests {
         let caller = Actor::dicom_node("CT01", Some("10.0.0.5".into()), None);
         let backend = Actor::dicom_node("PACS", Some("10.0.0.9".into()), None);
         let fallback = Actor { user_id: "fallback-token".into(), ae_title: None, user_name: None, address: None };
-        let audit = TransferAudit::inbound(&ctx, caller.clone(), Some(backend.clone()), Some(fallback.clone()));
+        let audit = Parties::new(&ctx, caller.clone(), Some(backend.clone()), Some(fallback.clone())).inbound();
         audit.add(&ids("1.2.3"), "1.2.840.10008.5.1.4.1.1.2", true, true);
         audit.add(&ids("1.2.3"), "1.2.840.10008.5.1.4.1.1.2", false, false);
         audit.complete();
@@ -206,7 +267,7 @@ mod tests {
     #[test]
     fn archive_records_the_callers_leg_only() {
         let (ctx, mut rx) = ctx();
-        let audit = TransferAudit::inbound(&ctx, Actor::dicom_node("CT01", None, None), None, None);
+        let audit = Parties::new(&ctx, Actor::dicom_node("CT01", None, None), None, None).inbound();
         audit.add(&ids("1.2.3"), "1.2.840.10008.5.1.4.1.1.2", true, true);
         audit.complete();
         drop(audit);
@@ -214,9 +275,33 @@ mod tests {
     }
 
     #[test]
+    fn query_is_recorded_on_each_leg_it_reached() {
+        let (ctx, mut rx) = ctx();
+        let caller = Actor::dicom_node("CT01", None, None);
+        let backend = Actor::dicom_node("PACS", None, None);
+        let parties = Parties::new(&ctx, caller.clone(), Some(backend.clone()), None);
+        let payload = QueryPayload { bytes: b"PatientID=P1".to_vec(), transfer_syntax: None };
+        parties.query(QUERY_SOP_CLASS, payload.clone(), None, Outcome::Success, true);
+        parties.query(QUERY_SOP_CLASS, payload, None, Outcome::SeriousFailure, false);
+
+        let legs: Vec<(Leg, Outcome)> = drain(&mut rx)
+            .into_iter()
+            .map(|e| match e.kind {
+                EventKind::Query { leg, outcome, .. } => (leg, outcome),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(legs.len(), 3, "the refused query never reached the backend");
+        assert_eq!(legs[0].0.source, caller);
+        assert_eq!(legs[1].0.destination, backend);
+        assert_eq!(legs[1].0.requestor, Requestor::Other(caller.clone()));
+        assert_eq!((legs[2].0.source.clone(), legs[2].1), (caller, Outcome::SeriousFailure));
+    }
+
+    #[test]
     fn instance_without_study_is_skipped() {
         let (ctx, mut rx) = ctx();
-        let audit = TransferAudit::inbound(&ctx, Actor::dicom_node("CT01", None, None), None, None);
+        let audit = Parties::new(&ctx, Actor::dicom_node("CT01", None, None), None, None).inbound();
         audit.add(&InstanceIds::default(), "1.2", false, false);
         audit.complete();
         drop(audit);

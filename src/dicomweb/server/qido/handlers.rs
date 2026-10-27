@@ -13,11 +13,12 @@
 //! Axum route handlers for QIDO-RS (PS3.18 §6.7).
 
 use std::io::Cursor;
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::{
-    extract::{Extension, Path, Query, RawQuery, State},
-    http::{header, HeaderValue, StatusCode},
+    extract::{ConnectInfo, Extension, OriginalUri, Path, Query, RawQuery, State},
+    http::{header, HeaderValue, StatusCode, Uri},
     response::{IntoResponse, Response},
     Json,
 };
@@ -27,9 +28,10 @@ use dicom_transfer_syntax_registry::entries::IMPLICIT_VR_LITTLE_ENDIAN;
 use tracing::{error, info};
 
 use crate::{
+    audit::{context::{Parties, QUERY_SOP_CLASS}, Outcome, QueryPayload},
     backend::{Backend, BackendTrait, FindQuery},
-    dicomweb::server::auth::AuthToken,
-    dimse::scp::mapping::query_level,
+    dicomweb::server::auth::{audit_parties, AuthToken, VerifiedIdentity},
+    dimse::scp::{mapping::query_level, pdu::audit_ids},
     dicomweb::server::perf::meter_of,
     error::{GatewayError, Result},
     perf::OpMeter,
@@ -95,22 +97,57 @@ pub(crate) async fn run_cfind(
     Ok(objects)
 }
 
+/// [`run_cfind`] for a QIDO-RS request, recorded as a Query: the request's
+/// path and query string are the query, the patient comes from the
+/// identifier it was translated into. A query that could not be translated
+/// is recorded as failed, on the caller's leg only.
+async fn audited_search(
+    backend: &Backend,
+    identifier: Result<Vec<u8>>,
+    token: Option<&str>,
+    meter: &OpMeter,
+    page: Page,
+    audit: Option<Parties>,
+    uri: &Uri,
+) -> Result<Vec<InMemDicomObject>> {
+    let record = |patient, outcome, reached_backend| {
+        if let Some(parties) = &audit {
+            let request = uri.path_and_query().map_or_else(|| uri.path().to_string(), |pq| pq.to_string());
+            let query = QueryPayload { bytes: request.into_bytes(), transfer_syntax: None };
+            parties.query(QUERY_SOP_CLASS, query, patient, outcome, reached_backend);
+        }
+    };
+    let identifier = match identifier {
+        Ok(identifier) => identifier,
+        Err(e) => {
+            record(None, Outcome::SeriousFailure, false);
+            return Err(e);
+        }
+    };
+    let patient = audit.as_ref().and_then(|_| audit_ids(&identifier, IMPLICIT_VR_LITTLE_ENDIAN.uid()).patient);
+    let found = run_cfind(backend, identifier, token, meter, Some(page)).await;
+    record(patient, if found.is_ok() { Outcome::Success } else { Outcome::SeriousFailure }, true);
+    found
+}
+
 // ─── Route handlers ───────────────────────────────────────────────────────────
 
+#[allow(clippy::too_many_arguments)]
 pub async fn search_studies(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Extension(auth): Extension<Option<AuthToken>>,
+    identity: Option<Extension<VerifiedIdentity>>,
     meter: Option<Extension<OpMeter>>,
+    OriginalUri(uri): OriginalUri,
     Query(params): Query<StudyQueryParams>,
     RawQuery(raw): RawQuery,
 ) -> Response {
     info!(params = ?params, "QIDO-RS: search studies");
     let token = auth.map(|t| t.0);
-    let identifier = match add_query_keys(build_study_identifier(&params), raw.as_deref()) {
-        Ok(identifier) => identifier,
-        Err(e) => return e.into_response(),
-    };
-    match run_cfind(&state.backend, identifier, token.as_deref(), &meter_of(meter), Some(params.page())).await {
+    let parties = audit_parties(&state, &addr, identity, token.as_deref());
+    let identifier = add_query_keys(build_study_identifier(&params), raw.as_deref());
+    match audited_search(&state.backend, identifier, token.as_deref(), &meter_of(meter), params.page(), parties, &uri).await {
         Ok(objects) => {
             info!(count = objects.len(), "QIDO study search: {} results", objects.len());
             dicom_json_response(objects, params.page())
@@ -119,23 +156,25 @@ pub async fn search_studies(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn search_series(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Extension(auth): Extension<Option<AuthToken>>,
+    identity: Option<Extension<VerifiedIdentity>>,
     meter: Option<Extension<OpMeter>>,
+    OriginalUri(uri): OriginalUri,
     Path(study_uid): Path<String>,
     Query(params): Query<SeriesQueryParams>,
     RawQuery(raw): RawQuery,
 ) -> Response {
     info!(study_uid = %study_uid, params = ?params, "QIDO-RS: search series");
     let token = auth.map(|t| t.0);
-    let identifier = match add_query_keys(build_series_identifier(&study_uid, &params), raw.as_deref()) {
-        Ok(identifier) => identifier,
-        Err(e) => return e.into_response(),
-    };
+    let parties = audit_parties(&state, &addr, identity, token.as_deref());
+    let identifier = add_query_keys(build_series_identifier(&study_uid, &params), raw.as_deref());
     let meter = meter_of(meter);
     meter.scope(Some(&study_uid), None, None);
-    match run_cfind(&state.backend, identifier, token.as_deref(), &meter, Some(params.page())).await {
+    match audited_search(&state.backend, identifier, token.as_deref(), &meter, params.page(), parties, &uri).await {
         Ok(objects) => {
             info!(count = objects.len(), "QIDO series search: {} results", objects.len());
             dicom_json_response(objects, params.page())
@@ -144,24 +183,26 @@ pub async fn search_series(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn search_instances(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Extension(auth): Extension<Option<AuthToken>>,
+    identity: Option<Extension<VerifiedIdentity>>,
     meter: Option<Extension<OpMeter>>,
+    OriginalUri(uri): OriginalUri,
     Path((study_uid, series_uid)): Path<(String, String)>,
     Query(params): Query<InstanceQueryParams>,
     RawQuery(raw): RawQuery,
 ) -> Response {
     info!(study_uid = %study_uid, series_uid = %series_uid, query = ?raw, "QIDO-RS: search instances");
     let token = auth.map(|t| t.0);
+    let parties = audit_parties(&state, &addr, identity, token.as_deref());
     let built = build_instance_identifier(&study_uid, &series_uid, &params);
-    let identifier = match add_query_keys(built, raw.as_deref()) {
-        Ok(identifier) => identifier,
-        Err(e) => return e.into_response(),
-    };
+    let identifier = add_query_keys(built, raw.as_deref());
     let meter = meter_of(meter);
     meter.scope(Some(&study_uid), Some(&series_uid), None);
-    match run_cfind(&state.backend, identifier, token.as_deref(), &meter, Some(params.page())).await {
+    match audited_search(&state.backend, identifier, token.as_deref(), &meter, params.page(), parties, &uri).await {
         Ok(objects) => {
             info!(count = objects.len(), "QIDO instance search: {} results", objects.len());
             dicom_json_response(objects, params.page())

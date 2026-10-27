@@ -53,6 +53,24 @@ pub fn verified_identity(identity: Option<axum::Extension<VerifiedIdentity>>) ->
     identity.map(|axum::Extension(id)| id).unwrap_or_default()
 }
 
+/// Who takes part in a request, for its audit records; `None` when nothing
+/// is audited.
+pub fn audit_parties(
+    state: &AppState,
+    addr: &std::net::SocketAddr,
+    identity: Option<axum::Extension<VerifiedIdentity>>,
+    token: Option<&str>,
+) -> Option<crate::audit::context::Parties> {
+    let ctx = state.gateway.audit()?;
+    let caller = verified_identity(identity).caller(addr);
+    Some(crate::audit::context::Parties::new(
+        ctx,
+        caller,
+        state.backend.audit_node(),
+        state.backend.audit_credential(token),
+    ))
+}
+
 /// Archive backend: validate the Bearer token against the registered client list
 /// and reject unrecognized ones. Gateway backends: never reject — the token is a
 /// credential for the backend target, not for this gateway, so it is extracted

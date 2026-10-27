@@ -39,11 +39,46 @@ pub mod mapping;
 pub mod subscription;
 pub mod types;
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 
-use axum::{routing::get, Router};
+use axum::{
+    extract::{ConnectInfo, OriginalUri, Request, State},
+    http::Method,
+    middleware::Next,
+    response::Response,
+    routing::get,
+    Router,
+};
 
 use crate::app_state::AppState;
+use crate::audit::{context::QUERY_SOP_CLASS, Outcome, QueryPayload};
+use crate::dicomweb::server::auth::{audit_parties, VerifiedIdentity};
+
+/// Records every read and search of Patient and ImagingStudy as a Query
+/// (plan 43): the request URL is the query, the response status the outcome.
+/// They all read the local archive, so there is no backend leg. Subscription
+/// routes are not patient data and are not recorded. Layered inside
+/// `require_auth`, so the caller's verified identity is known.
+pub async fn audit_reads(State(state): State<Arc<AppState>>, request: Request, next: Next) -> Response {
+    let path = request.uri().path();
+    let is_resource = path.starts_with("/Patient") || path.starts_with("/ImagingStudy");
+    let parties = (request.method() == Method::GET && is_resource)
+        .then(|| request.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0))
+        .flatten()
+        .and_then(|addr| {
+            let identity = request.extensions().get::<VerifiedIdentity>().cloned().map(axum::Extension);
+            audit_parties(&state, &addr, identity, None)
+        });
+    let Some(parties) = parties else { return next.run(request).await };
+    let uri = request.extensions().get::<OriginalUri>().map_or_else(|| request.uri().clone(), |u| u.0.clone());
+    let query = uri.path_and_query().map_or_else(|| uri.path().to_string(), |pq| pq.to_string());
+
+    let response = next.run(request).await;
+    let outcome = if response.status().is_success() { Outcome::Success } else { Outcome::SeriousFailure };
+    parties.query(QUERY_SOP_CLASS, QueryPayload { bytes: query.into_bytes(), transfer_syntax: None }, None, outcome, false);
+    response
+}
 
 /// Build the FHIR sub-router with `Arc<AppState>` as its state type.
 ///

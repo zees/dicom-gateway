@@ -3,7 +3,12 @@
 > *Status: **steps 1–2 built 2026-10-27**, uncommitted on branch
 > `atna-audit`: `src/audit/` (event model, `AuditScope`, `AuditSink`,
 > A.5 XML encoder, RFC 5424 / 5425 framing), 17 unit tests, clippy clean.
-> Step 3 in progress: C-STORE and STOW-RS (both legs) built. Deviations:
+> Step 3 in progress: C-STORE and STOW-RS (both legs), C-FIND and QIDO-RS
+> (both legs), FHIR Patient / ImagingStudy reads and searches built. QIDO-RS
+> and FHIR queries are recorded under the Study Root C-FIND SOP class with
+> the request's path and query string as the query; FHIR through one
+> middleware. Not covered: the archive browser's searches (loopback admin
+> tool; open with the admin events). Deviations:
 > `ScopeTemplate` boxes its `Leg` (clippy `large_enum_variant`); an
 > `AuditLogUsed` event is already in the model for plan 44; the backend leg
 > comes from the frontend handler (see *Gateway mode*); the DICOMweb auth

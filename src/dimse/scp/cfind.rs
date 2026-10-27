@@ -18,6 +18,7 @@ use anyhow::Result;
 use dicom_ul::association::{server::ServerAssociation, CloseSocket, SyncAssociation};
 use tracing::{debug, info};
 
+use crate::audit::{context::{InstanceIds, Parties}, Outcome, QueryPayload};
 use crate::backend::{Backend, BackendTrait, FindQuery};
 use crate::perf::OpMeter;
 use crate::dimse::{build_cfind_rsp_command, DimseCommand, STATUS_PENDING, STATUS_SUCCESS};
@@ -35,12 +36,27 @@ pub(super) async fn handle_cfind<S>(
     backend: &Backend,
     token: Option<&str>,
     meter: &OpMeter,
+    audit: Option<&Parties>,
 ) -> Result<()>
 where
     S: Read + Write + CloseSocket,
     ServerAssociation<S>: SyncAssociation<S>,
 {
-    let identifier = tokio::task::block_in_place(|| decode_dataset(id_bytes, ts_uid))?;
+    // The identifier as it came, which is what the audit record carries.
+    let record = |patient, outcome, reached_backend| {
+        if let Some(parties) = audit {
+            let query = QueryPayload { bytes: id_bytes.to_vec(), transfer_syntax: Some(ts_uid.to_string()) };
+            parties.query(&cmd.affected_sop_class, query, patient, outcome, reached_backend);
+        }
+    };
+    let identifier = match tokio::task::block_in_place(|| decode_dataset(id_bytes, ts_uid)) {
+        Ok(identifier) => identifier,
+        Err(e) => {
+            record(None, Outcome::SeriousFailure, false);
+            return Err(e);
+        }
+    };
+    let patient = audit.and_then(|_| InstanceIds::from_object(&identifier).patient);
     let level = query_level(&identifier).unwrap_or_else(|| "STUDY".to_string());
     info!(msg_id = cmd.message_id, level = %level, "Processing C-FIND-RQ");
 
@@ -60,8 +76,9 @@ where
 
     let query = FindQuery { level: level.clone(), identifier, max_results: None };
     // Context, not a new error: a refused query must reach the caller as one.
-    let matches = meter.backend(backend.find(&query, token)).await
-        .map_err(|e| e.context("C-FIND backend error"))?;
+    let found = meter.backend(backend.find(&query, token)).await;
+    record(patient, if found.is_ok() { Outcome::Success } else { Outcome::SeriousFailure }, true);
+    let matches = found.map_err(|e| e.context("C-FIND backend error"))?;
 
     let total = matches.len();
     meter.instances(total as u64);
