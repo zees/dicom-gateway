@@ -155,7 +155,7 @@ async fn metadata_response(
     let audit = audit.map(|parties| parties.outbound(None));
     let failed = |audit: &Option<TransferAudit>| {
         if let Some(audit) = audit {
-            audit.add(&InstanceIds::study(study_of(&id)), "", Some(false), relayed.then_some(false));
+            audit.add(&InstanceIds::study(id.study_uid()), "", Some(false), relayed.then_some(false));
             audit.complete();
         }
     };
@@ -218,14 +218,6 @@ async fn metadata_response(
 
 fn token_of(auth: &Option<AuthToken>) -> Option<String> {
     auth.as_ref().map(|t| t.0.clone())
-}
-
-fn study_of(id: &InstanceId) -> &str {
-    match id {
-        InstanceId::Study { study_uid } | InstanceId::Series { study_uid, .. } | InstanceId::Instance { study_uid, .. } => {
-            study_uid
-        }
-    }
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -1,50 +1,60 @@
 # Plan 43 — IHE ATNA: node authentication and audit trail
 
-> *Status: **steps 1–2 built 2026-10-27**, uncommitted on branch
-> `atna-audit`: `src/audit/` (event model, `AuditScope`, `AuditSink`,
-> A.5 XML encoder, RFC 5424 / 5425 framing), 17 unit tests, clippy clean.
-> Step 3 in progress: C-STORE and STOW-RS (both legs), C-FIND and QIDO-RS
-> (both legs), FHIR Patient / ImagingStudy reads and searches, C-GET,
-> C-MOVE and SEND-RS (backend leg and delivery leg, Begin Transferring on
-> the leg the gateway sends) built. Stores are recorded with action C,
-> retrieves with action R, on every leg. SEND-RS retrieves and re-sends
-> through the gateway (`execute_push`), so the "backend pushes directly"
-> case of *Gateway mode* does not occur. WADO-RS built: retrieve and
-> `/metadata` per instance, complete only with the full body (a truncated or
-> abandoned response is a serious failure); bulk data, frames and the bulk
-> data relay one record per request, named by the study in the path, SOP
-> class unknown. A viewer fetching frame by frame therefore produces one
-> record per request (open decision 7). Retrieve cache hits have no backend
-> leg: `backend::track_relay` tells whether an operation reached the relayed
-> server. Data changes built: DICOMweb DELETE (Instances Accessed D, the
-> patient looked up before the delete), admin UI patient operations
-> (Patient Record U naming old and new patients, Instances Accessed U for
-> the studies as they are afterwards), pipeline rewrites (Instances Accessed
-> U, actor `pipeline <AE>`) and pipeline-emitted instances (Instances
-> Accessed C, plus the backend leg). The archive never overwrites a valid
-> file (ADR-22), so there is no overwrite event. Security alerts built:
-> refused TLS handshakes on both frontends and a certificate that does not
-> match the token (Node Authentication); refused tokens and AE titles,
-> `allowed_callers` refusals and DICOMweb 401s (Use of Restricted
-> Function), all rate-limited to one per kind and peer per minute;
-> configuration saves (Software Configuration); client onboarding, trusted
-> backend certificates and the runtime token API (Security Configuration).
-> Association limits (`max_associations*`) are capacity, not a security
-> decision, and are logged only. A handshake that just closes (probe,
-> health check) is no authentication attempt and is not recorded. QIDO-RS
-> and FHIR queries are recorded under the Study Root C-FIND SOP class with
-> the request's path and query string as the query; FHIR through one
-> middleware. Not covered: the archive browser's searches (loopback admin
-> tool; open with the admin events). Deviations:
-> `ScopeTemplate` boxes its `Leg` (clippy `large_enum_variant`); an
-> `AuditLogUsed` event is already in the model for plan 44; the backend leg
-> comes from the frontend handler (see *Gateway mode*); the DICOMweb auth
-> layer records what it verified as a `VerifiedIdentity` extension. Based on IHE ITI TF-1
-> §9 (ATNA), ITI TF-2 §3.19 (Authenticate Node [ITI-19]) and §3.20 (Record
-> Audit Event [ITI-20]), and DICOM PS3.15 Annex A.5 (Audit Trail Message
-> Format Profile). The plan was written from those documents as known; the
-> current revision's cipher-suite table and the A.5 schema have to be
-> re-checked before building steps 2 and 4 (open decision 1).*
+> *Status: **steps 1–3 built 2026-10-27** on branch `atna-audit`
+> (build order steps 1, 2 and 5); steps 4 and 5 open. Every DIMSE,
+> DICOMweb, FHIR, archive and admin operation that touches patient data or
+> security now emits its audit event; see *What step 3 records* below for
+> what was built and how it differs from the design. Not run: an end-to-end
+> start of the binary against a real ARR or PACS. Based on IHE ITI TF-1 §9
+> (ATNA), ITI TF-2 §3.19 (Authenticate Node [ITI-19]) and §3.20 (Record Audit
+> Event [ITI-20]), and DICOM PS3.15 Annex A.5 (Audit Trail Message Format
+> Profile). The plan was written from those documents as known; the current
+> revision's cipher-suite table and the A.5 schema have to be re-checked
+> before building step 4 (open decision 1).*
+
+### What step 3 records
+
+- **Stores** (C-STORE, STOW-RS): Instances Transferred, action C, one record
+  per study per association or request, for the caller's leg and, with a
+  relaying backend, the gateway → backend leg (requestor: the caller).
+- **Queries** (C-FIND, QIDO-RS, FHIR Patient / ImagingStudy): Query, both
+  legs. QIDO-RS and FHIR are recorded under the Study Root C-FIND SOP class
+  with the request's path and query string as the query; FHIR through one
+  middleware.
+- **Retrieves** (C-GET, C-MOVE, SEND-RS, WADO-RS retrieve and `/metadata`):
+  Instances Transferred, action R, backend → gateway and gateway →
+  recipient, with Begin Transferring on the leg the gateway sends once
+  something of a study went out. SEND-RS retrieves and re-sends through the
+  gateway (`execute_push`), so the "backend pushes directly" case of
+  *Gateway mode* does not occur. A WADO-RS response is complete only with
+  its full body. Bulk data, frames and the bulk data relay: one record per
+  request, named by the study in the path, SOP class unknown (open decision
+  7). Retrieve cache hits have no backend leg (`backend::track_relay`).
+- **Data changes**: DICOMweb and archive-browser DELETE (Instances Accessed
+  D, the patient looked up before the delete); admin UI patient operations
+  (Patient Record U for old and new patients, Instances Accessed U for the
+  studies afterwards); pipeline rewrites (Instances Accessed U, actor
+  `pipeline <AE>`) and pipeline-emitted instances (Instances Accessed C,
+  plus the backend leg). The archive never overwrites a valid file
+  (ADR-22), so there is no overwrite event.
+- **Security alerts**: refused TLS handshakes on both frontends and a
+  certificate that does not match the token (Node Authentication); refused
+  tokens and AE titles, `allowed_callers` refusals and DICOMweb 401s (Use of
+  Restricted Function), rate-limited to one per kind and peer per minute;
+  configuration saves (Software Configuration); client onboarding, trusted
+  backend certificates and the runtime token API (Security Configuration).
+  Association limits are capacity, not a security decision, and are logged
+  only; a connection that just closes is no authentication attempt.
+- **Admin UI and archive browser**: logins (success and failure) and
+  logouts (User Authentication); the browser's searches (Query), instance
+  views (Instances Accessed R), deletes and sends, with the actor `archive
+  browser` (it has no login, and its listener gives no client address).
+
+Deviations from the design below: `ScopeTemplate` boxes its `Leg` (clippy
+`large_enum_variant`); `AuditLogUsed` is already in the model for plan 44;
+the backend leg comes from the frontend handler, not from `Backend`; the
+DICOMweb auth layer records what it verified as a `VerifiedIdentity`
+extension; the DIMSE access check records why it refused.
 
 ## Build order (plans 43 and 44 together)
 

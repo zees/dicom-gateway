@@ -574,6 +574,7 @@ async fn login_submit(
     if !auth::verify(&state.opts.accounts, form.username.trim(), &form.password) {
         state.throttle.record_failure(ip);
         warn!(peer = %ip, user = %form.username.trim(), "Admin login failed");
+        audit_login(&state, form.username.trim(), ip, false, crate::audit::Outcome::MinorFailure);
         return (
             StatusCode::UNAUTHORIZED,
             login_html(&state.opts, "Wrong user name or password."),
@@ -585,6 +586,7 @@ async fn login_submit(
     let user = form.username.trim().to_string();
     let (token, _csrf) = state.sessions.create(&user);
     info!(peer = %ip, user = %user, "Admin login");
+    audit_login(&state, &user, ip, false, crate::audit::Outcome::Success);
 
     (
         StatusCode::SEE_OTHER,
@@ -603,12 +605,23 @@ async fn login_submit(
         .into_response()
 }
 
+/// Record an admin UI login or logout (plan 43). A refused attempt names the
+/// user it claimed to be.
+fn audit_login(state: &AdminState, user: &str, ip: std::net::IpAddr, logout: bool, outcome: crate::audit::Outcome) {
+    if let Some(audit) = state.gateway.audit() {
+        audit.user_authentication(crate::audit::Actor::person(user, Some(ip.to_string())), logout, outcome);
+    }
+}
+
 async fn logout(State(state): State<AdminState>, req: Request) -> Response {
     if let Some(SessionToken(token)) = req.extensions().get::<SessionToken>() {
         state.sessions.remove(token);
     }
     if let Some(session) = req.extensions().get::<SessionInfo>() {
         info!(user = %session.user, "Admin logout");
+        if let Some(ConnectInfo(peer)) = req.extensions().get::<ConnectInfo<SocketAddr>>() {
+            audit_login(&state, &session.user, peer.ip(), true, crate::audit::Outcome::Success);
+        }
     }
 
     (
@@ -1033,6 +1046,52 @@ async fn api_delete_subscription(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("cannot delete subscription: {e}"),
         )),
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use std::sync::Arc;
+
+    use super::super::auth::{hash_password, Account};
+    use super::super::sop_class_routes::tests::{gateway, serve};
+    use crate::audit::{context::AuditContext, Actor, AuditSink, EventKind, Outcome};
+
+    /// A wrong password and a right one: two User Authentication records,
+    /// each naming the user claimed and the address it came from.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn logins_are_audited_with_their_outcome() {
+        let gateway = gateway();
+        let (sink, mut rx) = AuditSink::channel(16);
+        gateway.set_audit(Arc::new(AuditContext::new(sink, Actor::dicom_node("GATEWAY", None, None))));
+        let accounts = vec![Account { name: "op".to_string(), hash: hash_password("right").unwrap() }];
+        let addr = serve(gateway, accounts).await;
+
+        let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+        for password in ["wrong", "right"] {
+            client
+                .post(format!("http://{addr}/login"))
+                .header("Content-Type", "application/x-www-form-urlencoded")
+                .body(format!("username=op&password={password}"))
+                .send()
+                .await
+                .unwrap();
+        }
+
+        let outcomes: Vec<(Outcome, bool, String, Option<String>)> = std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|e| match e.kind {
+                EventKind::UserAuthentication { outcome, logout, user, .. } => (outcome, logout, user.user_id, user.address),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        let local = Some("127.0.0.1".to_string());
+        assert_eq!(
+            outcomes,
+            [
+                (Outcome::MinorFailure, false, "op".to_string(), local.clone()),
+                (Outcome::Success, false, "op".to_string(), local),
+            ]
+        );
     }
 }
 

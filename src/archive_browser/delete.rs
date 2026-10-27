@@ -26,7 +26,10 @@ use axum::{
 use serde::Deserialize;
 use tracing::{error, info};
 
-use crate::backend::BackendTrait;
+use std::sync::Arc;
+
+use crate::audit::{context::archived_study, DataAction, Outcome};
+use crate::backend::{Backend, BackendTrait};
 
 use super::{send::ScopeItem, BrowserState};
 
@@ -74,11 +77,29 @@ pub(super) async fn post_delete(
 
     let mut deleted = 0usize;
     let mut not_found = Vec::new();
+    let audit = state.gateway.audit().cloned();
     for (item, id) in scopes {
+        // Named before it goes: afterwards the index no longer knows the patient.
+        let study = match (&audit, &backend) {
+            (Some(_), Backend::LocalArchive(store)) => {
+                let (store, uid) = (Arc::clone(store), id.study_uid().to_string());
+                tokio::task::spawn_blocking(move || archived_study(&store, &uid)).await.ok()
+            }
+            _ => None,
+        };
+        let record = |outcome| {
+            if let (Some(audit), Some(study)) = (&audit, &study) {
+                audit.accessed(super::browser_actor(), DataAction::Delete, outcome, vec![study.clone()]);
+            }
+        };
         match backend.delete(&id, None).await {
             Ok(Some(0)) | Ok(None) => not_found.push(item.describe()),
-            Ok(Some(n)) => deleted += n,
+            Ok(Some(n)) => {
+                deleted += n;
+                record(Outcome::Success);
+            }
             Err(e) => {
+                record(Outcome::SeriousFailure);
                 error!(error = %format!("{e:#}"), scope = %item.describe(), "Archive browser: delete failed");
                 return (
                     StatusCode::INTERNAL_SERVER_ERROR,

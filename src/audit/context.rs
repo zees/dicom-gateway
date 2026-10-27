@@ -131,6 +131,12 @@ impl AuditContext {
         self.sink.emit(AuditEvent::now(EventKind::InstancesAccessed { action, outcome, actor, studies }));
     }
 
+    /// A login to, or logout from, the admin UI, checked by the gateway.
+    pub fn user_authentication(&self, user: Actor, logout: bool, outcome: Outcome) {
+        let authenticator = self.gateway.clone();
+        self.sink.emit(AuditEvent::now(EventKind::UserAuthentication { logout, outcome, user, authenticator }));
+    }
+
     /// Patient records changed by `actor`: one patient, or the old and the
     /// new one of a merge or move.
     pub fn patient_record(&self, actor: Actor, action: DataAction, outcome: Outcome, patients: Vec<PatientRef>) {

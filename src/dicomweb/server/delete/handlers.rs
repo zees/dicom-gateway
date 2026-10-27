@@ -51,7 +51,7 @@ async fn delete_response(
     // Named before it goes: afterwards the index no longer knows the patient.
     let study = match (&audit, state.backend.as_ref()) {
         (Some(_), Backend::LocalArchive(store)) => {
-            Some(tokio::task::block_in_place(|| archived_study(store, study_of(&id))))
+            Some(tokio::task::block_in_place(|| archived_study(store, id.study_uid())))
         }
         _ => None,
     };
@@ -77,13 +77,6 @@ async fn delete_response(
     }
 }
 
-fn study_of(id: &InstanceId) -> &str {
-    match id {
-        InstanceId::Study { study_uid } | InstanceId::Series { study_uid, .. } | InstanceId::Instance { study_uid, .. } => {
-            study_uid
-        }
-    }
-}
 
 fn method_not_allowed(state: &AppState) -> Response {
     // WADO-RS may be switched off too, leaving OPTIONS alone.

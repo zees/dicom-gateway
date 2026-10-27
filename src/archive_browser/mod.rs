@@ -270,12 +270,59 @@ fn router(state: BrowserState) -> Router {
         .route("/api/delete", post(delete::post_delete))
         .route("/api/send", post(send::post_send))
         .route("/api/send/{id}", get(send::get_send))
+        .route_layer(middleware::from_fn_with_state(state.clone(), audit_views))
         .layer(middleware::from_fn_with_state(state.clone(), check_host))
         .layer(middleware::from_fn(security_headers))
         .with_state(state)
 }
 
 // ── Middleware ────────────────────────────────────────────────────────────────
+
+/// Who the archive browser's records name: it has no login and is
+/// loopback-only, so it is known as itself.
+fn browser_actor() -> crate::audit::Actor {
+    crate::audit::Actor::process("archive browser".to_string())
+}
+
+/// The SOP Instance UID a view route (`/api/instances/{sop}/dump|image|rendered`)
+/// shows.
+fn viewed_instance(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix("/api/instances/")?;
+    let (sop, view) = rest.split_once('/')?;
+    matches!(view, "dump" | "image" | "rendered").then_some(sop).filter(|s| !s.is_empty())
+}
+
+/// Record what the page looks at (plan 43): searches as Query, an instance's
+/// dump or image as DICOM Instances Accessed (read). Deletes and sends are
+/// recorded by their handlers.
+async fn audit_views(State(state): State<BrowserState>, req: Request, next: Next) -> Response {
+    use crate::audit::{context, DataAction, Outcome, QueryPayload};
+    let (Some(audit), Some(store)) = (state.gateway.audit().cloned(), state.gateway.archive_store.get().cloned()) else {
+        return next.run(req).await;
+    };
+    let path = req.uri().path().to_string();
+    let query = req.uri().path_and_query().map_or_else(|| path.clone(), |pq| pq.to_string());
+    let response = next.run(req).await;
+    let outcome = if response.status().is_success() { Outcome::Success } else { Outcome::SeriousFailure };
+
+    if path.starts_with("/dicomweb/") {
+        let parties = context::Parties::new(&audit, browser_actor(), None, None);
+        let payload = QueryPayload { bytes: query.into_bytes(), transfer_syntax: None };
+        parties.query(context::QUERY_SOP_CLASS, payload, None, outcome, false);
+    } else if let Some(sop) = viewed_instance(&path) {
+        let filters = crate::archive::CfindFilters { sop_instance_uid: Some(sop.to_string()), ..Default::default() };
+        let found = tokio::task::spawn_blocking(move || {
+            let row = store.find_instances(&filters).ok()?.into_iter().next()?;
+            let mut study = context::archived_study(&store, &row.study_instance_uid);
+            study.sop_classes.insert(row.sop_class_uid, 1);
+            Some(study)
+        });
+        if let Ok(Some(study)) = found.await {
+            audit.accessed(browser_actor(), DataAction::Read, outcome, vec![study]);
+        }
+    }
+    response
+}
 
 /// Every name a browser on this machine may use for a loopback listener.
 fn loopback_hosts(port: u16) -> Vec<String> {
@@ -473,6 +520,15 @@ fn capped(page: Page) -> Page {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_view_routes_name_an_instance() {
+        assert_eq!(viewed_instance("/api/instances/1.2.3/dump"), Some("1.2.3"));
+        assert_eq!(viewed_instance("/api/instances/1.2.3/rendered"), Some("1.2.3"));
+        assert_eq!(viewed_instance("/api/instances/1.2.3/other"), None);
+        assert_eq!(viewed_instance("/api/instances//image"), None);
+        assert_eq!(viewed_instance("/api/send/4"), None);
+    }
 
     #[test]
     fn an_unbounded_page_is_capped() {

@@ -73,6 +73,17 @@ pub enum InstanceId {
     Instance { study_uid: String, series_uid: String, sop_uid: String },
 }
 
+impl InstanceId {
+    /// The study the scope lies in.
+    pub fn study_uid(&self) -> &str {
+        match self {
+            InstanceId::Study { study_uid } | InstanceId::Series { study_uid, .. } | InstanceId::Instance { study_uid, .. } => {
+                study_uid
+            }
+        }
+    }
+}
+
 /// One instance, by all three of its UIDs.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct InstanceUids {
