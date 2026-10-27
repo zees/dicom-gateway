@@ -435,12 +435,12 @@ open decision 4.
 5. **Query content.** C-FIND identifiers and QIDO-RS query strings carry
    patient names and IDs into the ARR. Always include them (the profile
    expects it), or make it configurable?
+6. **Audit Log Used.** Not required of a Secure Application. Needed only if
+   the admin UI ever displays audit records, which this plan does not do.
 7. **Frame-by-frame retrieves.** Each WADO-RS frames or bulk data request
    is a record of its own; a viewer scrolling a large multi-frame instance
    makes hundreds. Aggregate them per caller, study and minute, or keep one
    record per request as RAD-107 auditing reads?
-6. **Audit Log Used.** Not required of a Secure Application. Needed only if
-   the admin UI ever displays audit records, which this plan does not do.
 
 ## Later (not in this plan)
 
