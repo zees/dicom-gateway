@@ -459,6 +459,7 @@ where
                 let status = match handle_cget(
                     &mut assoc, &cmd, &id_bytes, ctx_id, &ts_uid, backend,
                     guard.gateway_state(), &peer_aet, &peer_addr, token.as_deref(), &meter,
+                    parties.as_ref().map(|p| p.outbound(None)),
                 ).await {
                     Ok(status) => status,
                     Err(e) => {
@@ -496,7 +497,7 @@ where
                 guard.set_op(ScpOp::CMove);
                 let status = match handle_cmove(
                     &mut assoc, &cmd, &id_bytes, ctx_id, &ts_uid, backend, config, &peer_ip,
-                    guard.gateway_state(), token.as_deref(), &meter,
+                    guard.gateway_state(), token.as_deref(), &meter, parties.as_ref(),
                 ).await {
                     Ok(status) => status,
                     Err(e) => {
@@ -614,7 +615,7 @@ where
                     let (data, ts, class, ok) =
                         (data_bytes.clone(), ts_uid.clone(), cmd.affected_sop_class.clone(), store_result.is_ok());
                     tokio::spawn(async move {
-                        audit.add(&audit_ids(&data, &ts), &class, ok, reached_backend);
+                        audit.add(&audit_ids(&data, &ts), &class, Some(ok), reached_backend.then_some(ok));
                     });
                 }
                 // Fire-and-forget: record transfer after response is sent.
@@ -1621,6 +1622,60 @@ mod tests {
         let guard = gateway.register_scp_assoc("127.0.0.1:0".to_string());
         handle_connection(stream, &test_config(), &backend, None, &PipelineRegistry::default(), guard, Admission::default()).await.unwrap();
         scu.join().unwrap();
+    }
+
+    /// A C-GET sends back to its caller: Begin Transferring, then Instances
+    /// Transferred (Read) with the caller as requesting destination.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cget_is_audited_as_a_transfer_to_the_caller() {
+        use crate::audit::{context::AuditContext, Actor, AuditSink, DataAction, EventKind, Outcome, Requestor};
+        use dicom_core::{DataElement, PrimitiveValue, Tag, VR};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let scu = std::thread::spawn(move || {
+            let mut assoc = establish_association_cget(&scu_cfg(addr.port()), &StorageContexts::built_in(), None).unwrap();
+            let pc_id = find_study_root_get_pc(&assoc).unwrap();
+            let id = crate::dimse::scu::encode::encode_identifier_dataset(&[
+                (0x0008, 0x0052, crate::dimse::scu::encode::encode_str("STUDY")),
+                (0x0020, 0x000D, crate::dimse::scu::encode::encode_uid("1.2.3")),
+            ]);
+            assert_eq!(execute_cget(&mut assoc, pc_id, 1, id).unwrap().len(), 2);
+            let _ = assoc.release();
+        });
+
+        let stream = tokio::task::spawn_blocking(move || listener.accept().unwrap().0)
+            .await.unwrap();
+        let mut header = InMemDicomObject::new_empty();
+        header.put(DataElement::new(Tag(0x0010, 0x0020), VR::LO, PrimitiveValue::from("P1")));
+        header.put(DataElement::new(Tag(0x0020, 0x000D), VR::UI, PrimitiveValue::from("1.2.3")));
+        let dataset = super::super::pdu::encode_dataset(&header, IMPLICIT_VR_LE).unwrap();
+        let instances = ["1.2.3.4.100", "1.2.3.4.101"]
+            .map(|sop| InstanceData {
+                sop_class_uid: CT_STORAGE.to_string(),
+                sop_instance_uid: sop.to_string(),
+                transfer_syntax: IMPLICIT_VR_LE.to_string(),
+                payload: bytes::Bytes::from(dataset.clone()).into(),
+            })
+            .to_vec();
+        let (backend, _) = test_backend(true, vec![], false, instances);
+        let gateway = test_gateway();
+        let (sink, mut rx) = AuditSink::channel(16);
+        gateway.set_audit(Arc::new(AuditContext { sink, gateway: Actor::dicom_node("GATEWAY", None, None) }));
+        let guard = gateway.register_scp_assoc("127.0.0.1:0".to_string());
+        handle_connection(stream, &test_config(), &backend, None, &PipelineRegistry::default(), guard, Admission::default()).await.unwrap();
+        scu.join().unwrap();
+
+        let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert!(matches!(events[0].kind, EventKind::BeginTransferring { .. }));
+        let EventKind::InstancesTransferred { leg, action, outcome, studies } = &events[1].kind else {
+            panic!("unexpected {:?}", events[1].kind)
+        };
+        assert_eq!((*action, *outcome), (DataAction::Read, Outcome::Success));
+        assert_eq!(leg.destination.ae_title.as_deref(), Some("TEST-SCU"));
+        assert_eq!(leg.requestor, Requestor::Destination);
+        assert_eq!(studies[0].sop_classes[CT_STORAGE], 2);
     }
 
     /// Instances the backend's PACS failed to send are counted as failed in

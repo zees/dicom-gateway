@@ -19,6 +19,7 @@ use anyhow::{anyhow, Result};
 use dicom_ul::association::{Association, server::ServerAssociation, CloseSocket, SyncAssociation};
 use tracing::{info, warn};
 
+use crate::audit::{context::Parties, Actor};
 use crate::backend::Backend;
 use crate::config::{cmove_associations, Config, DimseClientConfig, MoveDestinationConfig, RetrieveMethod};
 use crate::dimse::{
@@ -45,6 +46,7 @@ pub(super) async fn handle_cmove<S>(
     gateway: &Arc<GatewayState>,
     token: Option<&str>,
     meter: &OpMeter,
+    parties: Option<&Parties>,
 ) -> Result<u16>
 where
     S: Read + Write + CloseSocket + Send,
@@ -97,6 +99,9 @@ where
 
     let dest_addr = format!("{dest_host}:{dest_port}");
     let dest_aet  = dest_cfg.ae_title.clone();
+    // The move destination is a third node: the instances go there, asked
+    // for by the C-MOVE caller.
+    let audit = parties.map(|p| p.outbound(Some(Actor::dicom_node(&dest_aet, Some(dest_host.clone()), None))));
     let cstore_cfg = DimseClientConfig {
         host: dest_host,
         port: dest_port,
@@ -145,7 +150,7 @@ where
     // sub-operation is reported with a pending C-MOVE-RSP.
     let matches = split_uid_list(&identifier, &level);
     let mut requestor_gone = false;
-    let result = execute_push(backend, &matches, &level, delivery, token, meter, |progress| {
+    let result = execute_push(backend, &matches, &level, delivery, token, meter, audit, |progress| {
         if requestor_gone {
             return;
         }

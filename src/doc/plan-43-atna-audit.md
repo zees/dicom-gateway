@@ -4,7 +4,12 @@
 > `atna-audit`: `src/audit/` (event model, `AuditScope`, `AuditSink`,
 > A.5 XML encoder, RFC 5424 / 5425 framing), 17 unit tests, clippy clean.
 > Step 3 in progress: C-STORE and STOW-RS (both legs), C-FIND and QIDO-RS
-> (both legs), FHIR Patient / ImagingStudy reads and searches built. QIDO-RS
+> (both legs), FHIR Patient / ImagingStudy reads and searches, C-GET,
+> C-MOVE and SEND-RS (backend leg and delivery leg, Begin Transferring on
+> the leg the gateway sends) built. Stores are recorded with action C,
+> retrieves with action R, on every leg. SEND-RS retrieves and re-sends
+> through the gateway (`execute_push`), so the "backend pushes directly"
+> case of *Gateway mode* does not occur. QIDO-RS
 > and FHIR queries are recorded under the Study Root C-FIND SOP class with
 > the request's path and query string as the query; FHIR through one
 > middleware. Not covered: the archive browser's searches (loopback admin

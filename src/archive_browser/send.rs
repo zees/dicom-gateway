@@ -417,6 +417,8 @@ async fn run(
             delivery,
             None,
             &OpMeter::start(),
+            // The archive browser's sends are audited with the admin events.
+            None,
             |progress| {
                 jobs.update(id, |job| {
                     job.completed = u32::from(base.completed) + u32::from(progress.completed);

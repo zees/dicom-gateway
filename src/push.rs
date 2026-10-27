@@ -38,11 +38,12 @@ use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
 use crate::{
+    audit::context::{InstanceIds, TransferAudit},
     backend::{Backend, BackendTrait, InstanceData, InstanceId, RetrieveOptions, ScopeInventory, SendResult, SendStatus},
     config::DimseClientConfig,
     dicomweb::client::stow::StowClient,
     error::GatewayError,
-    dimse::scp::pdu::{extract_transfer_uids, transcode_dataset},
+    dimse::scp::pdu::{audit_ids, extract_transfer_uids, transcode_dataset},
     dimse::scu::{
         client::{establish_association_cstore, establish_association_cstore_tls},
         cstore::execute_cstore,
@@ -102,7 +103,9 @@ pub enum PushDelivery {
 /// `on_progress` is called after every delivered (or failed) instance with the
 /// current running counters, on the task awaiting this call. `meter` collects
 /// the backend wait, the delivery time and the delivered instances for the
-/// Performance tab.
+/// Performance tab. `audit`, when set, counts every retrieved instance on
+/// its backend leg and its delivery on the destination leg (plan 43).
+#[allow(clippy::too_many_arguments)]
 pub async fn execute_push(
     backend: &Backend,
     matches: &[InMemDicomObject],
@@ -110,6 +113,7 @@ pub async fn execute_push(
     delivery: PushDelivery,
     token: Option<&str>,
     meter: &OpMeter,
+    audit: Option<TransferAudit>,
     mut on_progress: impl FnMut(SendResult) + Send,
 ) -> SendResult {
     let is_instance_level = matches!(level.to_ascii_uppercase().as_str(), "IMAGE" | "INSTANCE");
@@ -122,15 +126,19 @@ pub async fn execute_push(
 
     match delivery {
         PushDelivery::StowRs { client } => {
-            push_stow(backend, matches, level, &client, token, meter, &mut result, &mut on_progress).await;
+            push_stow(backend, matches, level, &client, token, meter, audit.as_ref(), &mut result, &mut on_progress).await;
         }
 
         PushDelivery::DimseCStore { cfg, gateway, move_originator, dest_aet, dest_addr, associations } => {
             let target = CStoreTarget { cfg, gateway, move_originator, dest_aet, dest_addr };
             push_dimse_streaming(
-                backend, matches, level, target, associations.max(1), token, meter, &mut result, &mut on_progress,
+                backend, matches, level, target, associations.max(1), token, meter, audit.clone(), &mut result,
+                &mut on_progress,
             ).await;
         }
+    }
+    if let Some(audit) = &audit {
+        audit.complete();
     }
 
     // Determine terminal status.  Empty find/retrieve → Failure (per Supplement 248).
@@ -156,6 +164,7 @@ async fn push_stow(
     client: &StowClient,
     token: Option<&str>,
     meter: &OpMeter,
+    audit: Option<&TransferAudit>,
     result: &mut SendResult,
     on_progress: &mut impl FnMut(SendResult),
 ) {
@@ -194,10 +203,15 @@ async fn push_stow(
             };
 
             let sop = data.sop_instance_uid.clone();
+            let ids = audit.map(|_| instance_ids(&data));
             // The SEND-RS destination is a third party named per request, not the
             // configured backend, so it gets the client's own token — never the
             // backend's fallback `auth_token`.
-            match meter.delivery_async(client.store_instance(&data, token)).await {
+            let delivered = meter.delivery_async(client.store_instance(&data, token)).await;
+            if let (Some(audit), Some(ids)) = (audit, &ids) {
+                audit.add(ids, &data.sop_class_uid, Some(delivered.is_ok()), Some(true));
+            }
+            match delivered {
                 Ok(()) => {
                     info!(sop = %sop, "execute_push: delivered via STOW-RS");
                     result.completed += 1;
@@ -426,6 +440,7 @@ struct Shared {
     /// An extra association was refused, or dropped before it stored anything,
     /// during this delivery: open no more.
     extras_off: AtomicBool,
+    audit: Option<TransferAudit>,
 }
 
 impl Shared {
@@ -513,6 +528,7 @@ async fn push_dimse_streaming(
     associations: usize,
     token: Option<&str>,
     meter: &OpMeter,
+    audit: Option<TransferAudit>,
     result: &mut SendResult,
     on_progress: &mut impl FnMut(SendResult),
 ) {
@@ -557,6 +573,7 @@ async fn push_dimse_streaming(
         events: events_tx,
         pool: Default::default(),
         extras_off: AtomicBool::new(false),
+        audit,
     });
 
     // Feeds the queue. A separate future rather than a `select!` arm: a
@@ -699,7 +716,7 @@ fn deliver_queue<S: Read + Write + CloseSocket>(
         let sop = data.sop_instance_uid.clone();
         exit.in_flight.set(Some(sop.clone()));
         let spare = (!retried).then(|| data.clone());
-        let (outcome, usable) = push_dimse_one(&mut assoc, &mut assoc_meter, data, msg_id, shared);
+        let (outcome, usable) = push_dimse_one(&mut assoc, &mut assoc_meter, data, msg_id, shared, retried);
         msg_id = msg_id.wrapping_add(1);
         if usable {
             exit.in_flight.set(None);
@@ -770,7 +787,27 @@ impl Drop for WorkerExit<'_> {
 /// Deliver one instance via C-STORE on an established association. Returns
 /// the outcome and whether the association is still usable — it is not after
 /// a transport failure, as opposed to a failure status from the destination.
+/// An instance whose first attempt broke the association is retried
+/// elsewhere, so only a usable outcome or a `retried` one is final and audited.
 fn push_dimse_one<S: Read + Write + CloseSocket>(
+    assoc: &mut ClientAssociation<S>,
+    assoc_meter: &mut AssocMeter,
+    data: InstanceData,
+    msg_id: u16,
+    shared: &Shared,
+    retried: bool,
+) -> (SubOp, bool) {
+    let audited = shared.audit.as_ref().map(|audit| (audit, instance_ids(&data), data.sop_class_uid.clone()));
+    let (outcome, usable) = push_dimse_attempt(assoc, assoc_meter, data, msg_id, shared);
+    if let Some((audit, ids, sop_class)) = audited
+        && (usable || retried)
+    {
+        audit.add(&ids, &sop_class, Some(matches!(outcome, SubOp::Completed)), Some(true));
+    }
+    (outcome, usable)
+}
+
+fn push_dimse_attempt<S: Read + Write + CloseSocket>(
     assoc: &mut ClientAssociation<S>,
     assoc_meter: &mut AssocMeter,
     data: InstanceData,
@@ -945,6 +982,15 @@ fn store_and_release<S: Read + Write + CloseSocket>(
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
+
+/// The patient, study and accession of a retrieved instance, for its audit
+/// record; read from the header, as for the transfer log.
+fn instance_ids(data: &InstanceData) -> InstanceIds {
+    data.payload
+        .head(crate::dimse::scp::pdu::TRANSFER_UID_PROBE)
+        .map(|head| audit_ids(&head, &data.transfer_syntax))
+        .unwrap_or_default()
+}
 
 pub(crate) fn extract_scope(obj: &InMemDicomObject, level: &str) -> Option<InstanceId> {
     let study_uid = extract_uid(obj, STUDY_UID_TAG)?;
@@ -1200,7 +1246,7 @@ mod tests {
         };
         let result = tokio::time::timeout(
             Duration::from_secs(15),
-            execute_push(&stream_backend(Some(rx)), &[study_identifier("1.2.3")], "STUDY", delivery, None, &OpMeter::start(), |_| {}),
+            execute_push(&stream_backend(Some(rx)), &[study_identifier("1.2.3")], "STUDY", delivery, None, &OpMeter::start(), None, |_| {}),
         )
         .await
         .expect("delivery hung");
@@ -1262,7 +1308,7 @@ mod tests {
 
         let result = tokio::time::timeout(
             Duration::from_secs(15),
-            execute_push(&backend, &[study_identifier("1.2.3")], "STUDY", delivery, None, &OpMeter::start(), |_| {}),
+            execute_push(&backend, &[study_identifier("1.2.3")], "STUDY", delivery, None, &OpMeter::start(), None, |_| {}),
         )
         .await
         .expect("delivery deadlocked — instances were drained before connecting");
@@ -1355,7 +1401,7 @@ mod tests {
         let meter = OpMeter::start();
         let result = tokio::time::timeout(
             Duration::from_secs(15),
-            execute_push(&backend, &[study_identifier("1.2.3")], "STUDY", delivery, None, &meter, |_| {}),
+            execute_push(&backend, &[study_identifier("1.2.3")], "STUDY", delivery, None, &meter, None, |_| {}),
         )
         .await
         .expect("delivery hung");
@@ -1398,7 +1444,7 @@ mod tests {
             associations: 1,
         };
         let result = execute_push(
-            &backend, &[study_identifier("1.2.3")], "STUDY", delivery, None, &OpMeter::start(), |_| {},
+            &backend, &[study_identifier("1.2.3")], "STUDY", delivery, None, &OpMeter::start(), None, |_| {},
         ).await;
         assert_eq!(result.completed, 0);
         assert_eq!(result.failed, 0, "no connection may be attempted for an empty retrieve");
@@ -1533,7 +1579,7 @@ mod tests {
     async fn push(backend: &Backend, delivery: PushDelivery, on_progress: impl FnMut(SendResult) + Send) -> SendResult {
         tokio::time::timeout(
             Duration::from_secs(20),
-            execute_push(backend, &[study_identifier("1.2.3")], "STUDY", delivery, None, &OpMeter::start(), on_progress),
+            execute_push(backend, &[study_identifier("1.2.3")], "STUDY", delivery, None, &OpMeter::start(), None, on_progress),
         )
         .await
         .expect("delivery hung")
@@ -1588,6 +1634,95 @@ mod tests {
         assert_eq!(received, 10);
         // One extra may already be connecting when the first is dropped.
         assert!((2..=3).contains(&opened), "{opened} associations were opened");
+    }
+
+    /// An audited move counts every instance once on each leg, retries
+    /// included, and begins the study once on the destination leg.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_audited_move_counts_each_instance_once_despite_retries() {
+        use crate::audit::{context::{AuditContext, Parties}, Actor, AuditSink, EventKind, Outcome};
+
+        let (tx, rx) = mpsc::channel::<anyhow::Result<InstanceData>>(10);
+        let mut header = InMemDicomObject::new_empty();
+        header.put(DataElement::new(Tag(0x0010, 0x0020), VR::LO, PrimitiveValue::from("P1")));
+        header.put(DataElement::new(STUDY_UID_TAG, VR::UI, PrimitiveValue::from("1.2.3")));
+        let dataset = crate::dimse::scp::pdu::encode_dataset(&header, IMPLICIT_VR_LE).unwrap();
+        for i in 0..10 {
+            let data = InstanceData { payload: bytes::Bytes::from(dataset.clone()).into(), ..ct_instance(&format!("1.2.3.4.{i}")) };
+            tx.try_send(Ok(data)).unwrap();
+        }
+        drop(tx);
+        let backend = stream_backend(Some(rx));
+
+        let (sink, mut events) = AuditSink::channel(64);
+        let ctx = AuditContext { sink, gateway: Actor::dicom_node("GATEWAY", None, None) };
+        let caller = Actor::dicom_node("WS01", None, None);
+        let pacs = Actor::dicom_node("PACS", None, None);
+        let audit = Parties::new(&ctx, caller, Some(pacs), None).outbound(Some(Actor::dicom_node("DEST-SCP", None, None)));
+        drop(ctx);
+
+        let dest = Dest::start_with(Duration::from_millis(20), usize::MAX, Drops { keep: 1, count: usize::MAX, stores: 0 });
+        let result = tokio::time::timeout(
+            Duration::from_secs(20),
+            execute_push(&backend, &[study_identifier("1.2.3")], "STUDY", dest.delivery(5), None, &OpMeter::start(), Some(audit), |_| {}),
+        )
+        .await
+        .expect("delivery hung");
+        assert_eq!((result.completed, result.failed), (10, 0));
+        dest.finish();
+
+        let events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        let begins = events.iter().filter(|e| matches!(e.kind, EventKind::BeginTransferring { .. })).count();
+        assert_eq!(begins, 1);
+        let counts: Vec<(Outcome, u32)> = events
+            .iter()
+            .filter_map(|e| match &e.kind {
+                EventKind::InstancesTransferred { outcome, studies, .. } => Some((*outcome, studies[0].sop_classes[CT_STORAGE])),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(counts, [(Outcome::Success, 10), (Outcome::Success, 10)], "destination leg, then backend leg");
+    }
+
+    /// SEND-RS delivery by STOW-RS: a refused instance fails the destination
+    /// leg only; both were retrieved.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_audited_stow_delivery_records_what_the_destination_refused() {
+        use crate::audit::{context::{url_node, AuditContext, Parties}, Actor, AuditSink, EventKind, Outcome};
+        use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST")).respond_with(ResponseTemplate::new(200)).up_to_n_times(1).mount(&server).await;
+        Mock::given(method("POST")).respond_with(ResponseTemplate::new(400)).mount(&server).await;
+
+        let mut header = InMemDicomObject::new_empty();
+        header.put(DataElement::new(STUDY_UID_TAG, VR::UI, PrimitiveValue::from("1.2.3")));
+        let dataset = crate::dimse::scp::pdu::encode_dataset(&header, IMPLICIT_VR_LE).unwrap();
+        let (tx, rx) = mpsc::channel::<anyhow::Result<InstanceData>>(2);
+        for sop in ["1.2.3.4.1", "1.2.3.4.2"] {
+            tx.try_send(Ok(InstanceData { payload: bytes::Bytes::from(dataset.clone()).into(), ..ct_instance(sop) })).unwrap();
+        }
+        drop(tx);
+
+        let (sink, mut events) = AuditSink::channel(16);
+        let ctx = AuditContext { sink, gateway: Actor::dicom_node("GATEWAY", None, None) };
+        let audit = Parties::new(&ctx, Actor::http_client("10.0.0.7".into(), None), Some(Actor::dicom_node("PACS", None, None)), None)
+            .outbound(Some(url_node(&server.uri())));
+        drop(ctx);
+        let delivery = PushDelivery::StowRs { client: StowClient::new_with_base_url(&server.uri()).unwrap() };
+        let result = execute_push(
+            &stream_backend(Some(rx)), &[study_identifier("1.2.3")], "STUDY", delivery, None, &OpMeter::start(), Some(audit), |_| {},
+        )
+        .await;
+        assert_eq!((result.completed, result.failed), (1, 1));
+
+        let outcomes: Vec<Outcome> = std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|e| match e.kind {
+                EventKind::InstancesTransferred { outcome, .. } => Some(outcome),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(outcomes, [Outcome::MinorFailure, Outcome::Success], "destination leg, then backend leg");
     }
 
     /// An instance lost to an extra association breaking later in the move is
@@ -1829,7 +1964,7 @@ mod tests {
         };
         let result = tokio::time::timeout(
             Duration::from_secs(15),
-            execute_push(&backend, &[study_identifier("1.2.3")], "STUDY", delivery, None, &OpMeter::start(), |_| {}),
+            execute_push(&backend, &[study_identifier("1.2.3")], "STUDY", delivery, None, &OpMeter::start(), None, |_| {}),
         )
         .await
         .expect("the listing waited for the first instance");

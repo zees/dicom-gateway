@@ -21,6 +21,7 @@
 use tracing::warn;
 
 use crate::{
+    audit::context::TransferAudit,
     backend::{Backend, BackendTrait, FindQuery, SendResult, SendStatus},
     dicomweb::client::stow::StowClient,
     perf::OpMeter,
@@ -31,13 +32,15 @@ use crate::{
 /// one, and deliver it to `stow` via STOW-RS.
 ///
 /// `on_progress` is called after every instance with the current `SendResult`
-/// so the caller can persist running counters; `meter` times the transaction.
+/// so the caller can persist running counters; `meter` times the transaction;
+/// `audit` records what was retrieved and delivered.
 pub async fn execute_send(
     backend: &Backend,
     stow: &StowClient,
     query: &FindQuery,
     token: Option<&str>,
     meter: &OpMeter,
+    audit: Option<TransferAudit>,
     on_progress: impl FnMut(SendResult) + Send,
 ) -> SendResult {
     let matches = match meter.backend(backend.find(query, token)).await {
@@ -55,6 +58,7 @@ pub async fn execute_send(
         PushDelivery::StowRs { client: stow.clone() },
         token,
         meter,
+        audit,
         on_progress,
     )
     .await

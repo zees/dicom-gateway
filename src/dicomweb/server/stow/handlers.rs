@@ -493,7 +493,7 @@ pub async fn store_instances(
         .map(|r| {
             info!(sop_instance = %r.sop_instance_uid, why = %r.why, "STOW-RS: instance not stored");
             if let Some(audit) = &transfer_audit {
-                audit.add(&r.ids, &r.sop_class_uid, false, false);
+                audit.add(&r.ids, &r.sop_class_uid, Some(false), None);
             }
             (r.sop_class_uid, r.sop_instance_uid, r.reason)
         })
@@ -501,7 +501,7 @@ pub async fn store_instances(
 
     for (meta, outcome) in metas.into_iter().zip(outcomes) {
         if let Some(audit) = &transfer_audit {
-            audit.add(&meta.ids, &meta.sop_class_uid, outcome.is_ok(), true);
+            audit.add(&meta.ids, &meta.sop_class_uid, Some(outcome.is_ok()), Some(outcome.is_ok()));
         }
         match outcome {
             Ok(stored) => {

@@ -22,9 +22,20 @@ use dicom_core::Tag;
 use dicom_object::InMemDicomObject;
 
 use super::event::{
-    Actor, AuditEvent, AuditSink, DataAction, EventKind, Leg, Outcome, PatientRef, QueryPayload, Requestor,
-    ScopeTemplate, SharedScope,
+    Actor, AuditEvent, AuditScope, AuditSink, DataAction, EventKind, Leg, Outcome, PatientRef, QueryPayload,
+    Requestor, ScopeTemplate, SharedScope,
 };
+
+/// A server known by its URL, as an audit participant: the URL is its
+/// identity, its host the network access point.
+pub fn url_node(url: &str) -> Actor {
+    Actor {
+        user_id: url.to_string(),
+        ae_title: None,
+        user_name: None,
+        address: reqwest::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_string)),
+    }
+}
 
 /// The SOP class a QIDO-RS or FHIR query is recorded under: Study Root
 /// Query/Retrieve – FIND, the C-FIND a QIDO-RS search stands for (PS3.18).
@@ -141,9 +152,36 @@ impl Parties {
     pub fn inbound(&self) -> TransferAudit {
         let (front, back) = self.legs();
         let scope = |leg: Leg| {
-            SharedScope::new(&self.sink, ScopeTemplate::Transferred { leg: Box::new(leg), action: DataAction::Create })
+            SharedScope::new(AuditScope::new(
+                &self.sink,
+                ScopeTemplate::Transferred { leg: Box::new(leg), action: DataAction::Create },
+            ))
         };
         TransferAudit { front: scope(front), back: back.map(scope) }
+    }
+
+    /// Instances retrieved for the caller: from a relaying backend to the
+    /// gateway, and from the gateway on to `to` (a C-MOVE or SEND-RS
+    /// destination) or, without one, back to the caller itself. The
+    /// gateway sends on the second leg, so it also records Begin
+    /// Transferring there.
+    pub fn outbound(&self, to: Option<Actor>) -> TransferAudit {
+        let read = |leg: Leg| ScopeTemplate::Transferred { leg: Box::new(leg), action: DataAction::Read };
+        let (destination, requestor) = match to {
+            Some(to) => (to, Requestor::Other(self.caller.clone())),
+            None => (self.caller.clone(), Requestor::Destination),
+        };
+        let front = Leg { source: self.gateway.clone(), destination, requestor, credential: None };
+        let back = self.backend.clone().map(|backend| Leg {
+            source: backend,
+            destination: self.gateway.clone(),
+            requestor: Requestor::Other(self.caller.clone()),
+            credential: self.credential.clone(),
+        });
+        TransferAudit {
+            front: SharedScope::new(AuditScope::new(&self.sink, read(front)).announcing()),
+            back: back.map(|leg| SharedScope::new(AuditScope::new(&self.sink, read(leg)))),
+        }
     }
 
     /// One query, on the caller's leg and, when it went to a relaying
@@ -174,7 +212,8 @@ impl Parties {
     }
 }
 
-/// The audit records of one association or request that moves instances.
+/// The audit records of one association or request that moves instances:
+/// the caller's leg (`front`) and, for a relay, the backend leg (`back`).
 #[derive(Clone)]
 pub struct TransferAudit {
     front: SharedScope,
@@ -182,19 +221,19 @@ pub struct TransferAudit {
 }
 
 impl TransferAudit {
-
-    /// Count one instance. `reached_backend` is false when it failed before
-    /// the backend was asked (a refused part, a pipeline error): it then
-    /// counts on the caller's leg only.
-    pub fn add(&self, ids: &InstanceIds, sop_class: &str, ok: bool, reached_backend: bool) {
+    /// Count one instance with its outcome on each leg; `None` leaves it
+    /// off that leg, as for an instance refused before the backend was asked.
+    pub fn add(&self, ids: &InstanceIds, sop_class: &str, front: Option<bool>, back: Option<bool>) {
         if ids.study_uid.is_empty() {
             // Nothing to name the record by; the log has the failure.
             return;
         }
         let accession = ids.accession.as_deref();
-        self.front.add(&ids.study_uid, sop_class, ids.patient.as_ref(), accession, ok);
-        if let (Some(back), true) = (&self.back, reached_backend) {
-            back.add(&ids.study_uid, sop_class, ids.patient.as_ref(), accession, ok);
+        if let Some(ok) = front {
+            self.front.add(&ids.study_uid, sop_class, ids.patient.as_ref(), accession, ok);
+        }
+        if let (Some(scope), Some(ok)) = (&self.back, back) {
+            scope.add(&ids.study_uid, sop_class, ids.patient.as_ref(), accession, ok);
         }
     }
 
@@ -238,8 +277,8 @@ mod tests {
         let backend = Actor::dicom_node("PACS", Some("10.0.0.9".into()), None);
         let fallback = Actor { user_id: "fallback-token".into(), ae_title: None, user_name: None, address: None };
         let audit = Parties::new(&ctx, caller.clone(), Some(backend.clone()), Some(fallback.clone())).inbound();
-        audit.add(&ids("1.2.3"), "1.2.840.10008.5.1.4.1.1.2", true, true);
-        audit.add(&ids("1.2.3"), "1.2.840.10008.5.1.4.1.1.2", false, false);
+        audit.add(&ids("1.2.3"), "1.2.840.10008.5.1.4.1.1.2", Some(true), Some(true));
+        audit.add(&ids("1.2.3"), "1.2.840.10008.5.1.4.1.1.2", Some(false), None);
         audit.complete();
         drop(audit);
 
@@ -268,7 +307,7 @@ mod tests {
     fn archive_records_the_callers_leg_only() {
         let (ctx, mut rx) = ctx();
         let audit = Parties::new(&ctx, Actor::dicom_node("CT01", None, None), None, None).inbound();
-        audit.add(&ids("1.2.3"), "1.2.840.10008.5.1.4.1.1.2", true, true);
+        audit.add(&ids("1.2.3"), "1.2.840.10008.5.1.4.1.1.2", Some(true), Some(true));
         audit.complete();
         drop(audit);
         assert_eq!(drain(&mut rx).len(), 1);
@@ -302,10 +341,53 @@ mod tests {
     fn instance_without_study_is_skipped() {
         let (ctx, mut rx) = ctx();
         let audit = Parties::new(&ctx, Actor::dicom_node("CT01", None, None), None, None).inbound();
-        audit.add(&InstanceIds::default(), "1.2", false, false);
+        audit.add(&InstanceIds::default(), "1.2", Some(false), None);
         audit.complete();
         drop(audit);
         assert!(drain(&mut rx).is_empty());
+    }
+
+    #[test]
+    fn move_records_backend_and_destination_legs() {
+        let (ctx, mut rx) = ctx();
+        let caller = Actor::dicom_node("WS01", None, None);
+        let backend = Actor::dicom_node("PACS", None, None);
+        let dest = Actor::dicom_node("VIEWER", None, None);
+        let audit = Parties::new(&ctx, caller.clone(), Some(backend.clone()), None).outbound(Some(dest.clone()));
+        audit.add(&ids("1.2.3"), "1.2.840.10008.5.1.4.1.1.2", Some(true), Some(true));
+        audit.add(&ids("1.2.3"), "1.2.840.10008.5.1.4.1.1.2", Some(false), Some(true));
+        audit.complete();
+        drop(audit);
+
+        let events = drain(&mut rx);
+        assert_eq!(events.len(), 3, "begin, then one record per leg");
+        let EventKind::BeginTransferring { leg, .. } = &events[0].kind else { panic!("{:?}", events[0].kind) };
+        assert_eq!((&leg.source, &leg.destination), (&ctx.gateway, &dest));
+        let EventKind::InstancesTransferred { leg, action, outcome, .. } = &events[1].kind else { panic!() };
+        assert_eq!((&leg.destination, *action, *outcome), (&dest, DataAction::Read, Outcome::MinorFailure));
+        assert_eq!(leg.requestor, Requestor::Other(caller.clone()));
+        let EventKind::InstancesTransferred { leg, outcome, .. } = &events[2].kind else { panic!() };
+        assert_eq!((&leg.source, *outcome), (&backend, Outcome::Success), "both were retrieved");
+    }
+
+    #[test]
+    fn get_sends_back_to_the_caller() {
+        let (ctx, mut rx) = ctx();
+        let caller = Actor::dicom_node("WS01", None, None);
+        let audit = Parties::new(&ctx, caller.clone(), None, None).outbound(None);
+        audit.add(&ids("1.2.3"), "1.2.840.10008.5.1.4.1.1.2", Some(true), Some(true));
+        audit.complete();
+        drop(audit);
+        let events = drain(&mut rx);
+        let EventKind::InstancesTransferred { leg, .. } = &events[1].kind else { panic!("{:?}", events[1].kind) };
+        assert_eq!((&leg.destination, &leg.requestor), (&caller, &Requestor::Destination));
+    }
+
+    #[test]
+    fn url_node_takes_the_host_as_address() {
+        let node = url_node("https://pacs.example.org:8443/dicomweb");
+        assert_eq!(node.user_id, "https://pacs.example.org:8443/dicomweb");
+        assert_eq!(node.address.as_deref(), Some("pacs.example.org"));
     }
 
     #[test]

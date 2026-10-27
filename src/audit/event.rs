@@ -339,6 +339,9 @@ pub struct AuditScope {
     template: ScopeTemplate,
     studies: BTreeMap<String, StudyTally>,
     abandoned: bool,
+    /// Emit Begin Transferring when a study's first instance is added: the
+    /// gateway is the sending side of this leg.
+    announce: bool,
 }
 
 /// What the collected studies are reported as.
@@ -350,7 +353,14 @@ pub enum ScopeTemplate {
 
 impl AuditScope {
     pub fn new(sink: &AuditSink, template: ScopeTemplate) -> Self {
-        AuditScope { sink: sink.clone(), template, studies: BTreeMap::new(), abandoned: true }
+        AuditScope { sink: sink.clone(), template, studies: BTreeMap::new(), abandoned: true, announce: false }
+    }
+
+    /// Also emit Begin Transferring per study, as its first instance is added.
+    /// Only for a [`ScopeTemplate::Transferred`] leg the gateway sends on.
+    pub fn announcing(mut self) -> Self {
+        self.announce = true;
+        self
     }
 
     /// Count one instance. A failed instance is not counted under its SOP
@@ -367,12 +377,20 @@ impl AuditScope {
             return;
         }
         let tally = self.studies.entry(study_uid.to_string()).or_default();
+        let first = tally.study.is_none();
         let study = tally.study.get_or_insert_with(|| StudyRef::new(study_uid));
         if study.patient.is_none() {
             study.patient = patient.cloned();
         }
         if study.accession.is_none() {
             study.accession = accession.filter(|a| !a.is_empty()).map(str::to_string);
+        }
+        if first
+            && self.announce
+            && let ScopeTemplate::Transferred { leg, .. } = &self.template
+        {
+            let begun = StudyRef { sop_classes: BTreeMap::new(), ..study.clone() };
+            self.sink.emit(AuditEvent::now(EventKind::BeginTransferring { leg: (**leg).clone(), studies: vec![begun] }));
         }
         if ok {
             *study.sop_classes.entry(sop_class.to_string()).or_insert(0) += 1;
@@ -437,8 +455,8 @@ impl Drop for AuditScope {
 pub struct SharedScope(Arc<std::sync::Mutex<AuditScope>>);
 
 impl SharedScope {
-    pub fn new(sink: &AuditSink, template: ScopeTemplate) -> Self {
-        SharedScope(Arc::new(std::sync::Mutex::new(AuditScope::new(sink, template))))
+    pub fn new(scope: AuditScope) -> Self {
+        SharedScope(Arc::new(std::sync::Mutex::new(scope)))
     }
 
     pub fn add(&self, study_uid: &str, sop_class: &str, patient: Option<&PatientRef>, accession: Option<&str>, ok: bool) {
@@ -560,7 +578,7 @@ mod tests {
     #[test]
     fn shared_scope_emits_when_the_last_clone_goes() {
         let (sink, mut rx) = AuditSink::channel(16);
-        let scope = SharedScope::new(&sink, ScopeTemplate::Transferred { leg: Box::new(leg()), action: DataAction::Create });
+        let scope = SharedScope::new(AuditScope::new(&sink, ScopeTemplate::Transferred { leg: Box::new(leg()), action: DataAction::Create }));
         let late = scope.clone();
         scope.mark_complete();
         drop(scope);
@@ -570,6 +588,26 @@ mod tests {
         let events = drain(&mut rx);
         assert_eq!(events.len(), 1);
         assert_eq!(*transferred(&events[0]).0, Outcome::Success);
+    }
+
+    #[test]
+    fn announcing_scope_begins_each_study_once() {
+        let (sink, mut rx) = AuditSink::channel(16);
+        let mut scope =
+            AuditScope::new(&sink, ScopeTemplate::Transferred { leg: Box::new(leg()), action: DataAction::Read }).announcing();
+        scope.add("1.2.3", "1.2.840.10008.5.1.4.1.1.2", None, None, true);
+        scope.add("1.2.3", "1.2.840.10008.5.1.4.1.1.2", None, None, true);
+        scope.add("1.2.4", "1.2.840.10008.5.1.4.1.1.2", None, None, true);
+        scope.finish();
+        let kinds: Vec<&str> = drain(&mut rx)
+            .iter()
+            .map(|e| match &e.kind {
+                EventKind::BeginTransferring { .. } => "begin",
+                EventKind::InstancesTransferred { .. } => "transferred",
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(kinds, ["begin", "begin", "transferred", "transferred"]);
     }
 
     #[test]

@@ -481,15 +481,7 @@ impl Backend {
     /// `None` for the archive, which is the gateway itself.
     pub fn audit_node(&self) -> Option<crate::audit::Actor> {
         match self {
-            Backend::DicomWeb { config, .. } => {
-                let host = reqwest::Url::parse(&config.base_url).ok().and_then(|u| u.host_str().map(str::to_string));
-                Some(crate::audit::Actor {
-                    user_id: config.base_url.clone(),
-                    ae_title: None,
-                    user_name: None,
-                    address: host,
-                })
-            }
+            Backend::DicomWeb { config, .. } => Some(crate::audit::context::url_node(&config.base_url)),
             Backend::Dimse { config, .. } => {
                 Some(crate::audit::Actor::dicom_node(&config.called_ae_title, Some(config.host.clone()), None))
             }
