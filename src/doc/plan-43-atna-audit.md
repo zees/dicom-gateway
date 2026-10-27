@@ -3,9 +3,11 @@
 > *Status: **steps 1–2 built 2026-10-27**, uncommitted on branch
 > `atna-audit`: `src/audit/` (event model, `AuditScope`, `AuditSink`,
 > A.5 XML encoder, RFC 5424 / 5425 framing), 17 unit tests, clippy clean.
-> Nothing emits events yet (step 3). Deviations: `ScopeTemplate` boxes its
-> `Leg` (clippy `large_enum_variant`); an `AuditLogUsed` event is already in
-> the model for plan 44. Based on IHE ITI TF-1
+> Step 3 in progress: C-STORE and STOW-RS (both legs) built. Deviations:
+> `ScopeTemplate` boxes its `Leg` (clippy `large_enum_variant`); an
+> `AuditLogUsed` event is already in the model for plan 44; the backend leg
+> comes from the frontend handler (see *Gateway mode*); the DICOMweb auth
+> layer records what it verified as a `VerifiedIdentity` extension. Based on IHE ITI TF-1
 > §9 (ATNA), ITI TF-2 §3.19 (Authenticate Node [ITI-19]) and §3.20 (Record
 > Audit Event [ITI-20]), and DICOM PS3.15 Annex A.5 (Audit Trail Message
 > Format Profile). The plan was written from those documents as known; the
@@ -220,15 +222,16 @@ The frontend handlers above run in every backend mode, so the frontend leg
 is the same in gateway and archive mode. The backend leg exists only when
 `Backend::is_relay()` is true, and needs these additions:
 
-- **One choke point for the backend leg.** Every backend operation goes
-  through `impl BackendTrait for Backend` in [backend.rs](../backend.rs)
-  (`find`, `retrieve`, `store`, `store_batch`, `store_stream`, `delete`).
-  The backend leg is emitted there, not in `backend/dicomweb.rs` and
-  `backend/dimse.rs` separately: a Query for `find`, Instances Transferred
-  for `retrieve` and the stores, Instances Accessed (Delete) for `delete`.
-  Source and destination are the gateway and the configured backend URL or
-  AE title / host. The frontend's `AuditScope` is passed down, so both legs
-  carry the same requestor.
+- **Both legs from the frontend handler.** *(Built differently from the
+  first draft, which emitted the backend leg inside `impl BackendTrait for
+  Backend`: the backend does not know the requestor, and stores reach it one
+  instance at a time.)* The handler builds a `TransferAudit`
+  ([audit/context.rs](../audit/context.rs)) with the caller, and for a relay
+  `Backend::audit_node()` and `Backend::audit_credential()`. Each instance is
+  added once and counted on both legs (on the caller's leg only when it
+  failed before reaching the backend). Source and destination of the backend
+  leg are the gateway and the configured backend URL or AE title / host; its
+  requestor is the caller.
 - **Requestor and credential.** When the backend leg uses the fallback token
   (plans 17 and 40) rather than the client's own, the record lists two
   ActiveParticipants: the client as requestor (`UserIsRequestor = true`) and

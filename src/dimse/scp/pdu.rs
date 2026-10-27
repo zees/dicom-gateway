@@ -490,6 +490,16 @@ pub(crate) fn extract_transfer_uids(data: &[u8], ts: &str) -> (String, String) {
     (study, series)
 }
 
+/// The patient, study and accession an audit record names, read from the
+/// dataset header like [`extract_transfer_uids`]. Empty when the dataset
+/// cannot be read.
+pub(crate) fn audit_ids(data: &[u8], ts: &str) -> crate::audit::context::InstanceIds {
+    use crate::audit::context::{InstanceIds, ID_TAGS, ID_TAGS_END};
+    read_sparse_dataset(data, ts, &ID_TAGS, ID_TAGS_END)
+        .map(|obj| InstanceIds::from_object(&obj))
+        .unwrap_or_default()
+}
+
 /// Read only `wanted` top-level elements from a dataset.
 ///
 /// Built on the lazy token reader: every other value — including sequence
@@ -648,6 +658,22 @@ mod tests {
         let implicit = transcode_dataset(bytes.into(), JPEG_BASELINE, IMPLICIT_VR_LE).unwrap();
         let obj = decode_dataset(&implicit, IMPLICIT_VR_LE).unwrap();
         assert_eq!(obj.element(STUDY_UID).unwrap().to_str().unwrap(), "1.2.3");
+    }
+
+    #[test]
+    fn audit_ids_reads_patient_and_study_from_the_header() {
+        let mut obj = InMemDicomObject::new_empty();
+        obj.put(DataElement::new(Tag(0x0008, 0x0050), VR::SH, PrimitiveValue::from("ACC1")));
+        obj.put(DataElement::new(Tag(0x0010, 0x0010), VR::PN, PrimitiveValue::from("Doe^Jane")));
+        obj.put(DataElement::new(Tag(0x0010, 0x0020), VR::LO, PrimitiveValue::from("P1")));
+        obj.put(uid_elem(STUDY_UID, "1.2.3"));
+        obj.put(DataElement::new(Tag(0x7FE0, 0x0010), VR::OB, PrimitiveValue::from(vec![0u8; 1024])));
+        let ids = audit_ids(&encode_dataset(&obj, EXPLICIT_VR_LE).unwrap(), EXPLICIT_VR_LE);
+        assert_eq!(ids.study_uid, "1.2.3");
+        assert_eq!(ids.accession.as_deref(), Some("ACC1"));
+        let patient = ids.patient.expect("patient");
+        assert_eq!((patient.id.as_str(), patient.name.as_deref()), ("P1", Some("Doe^Jane")));
+        assert_eq!(audit_ids(b"not a dataset", EXPLICIT_VR_LE), Default::default());
     }
 
     #[test]

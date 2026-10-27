@@ -62,7 +62,8 @@ use super::cget::handle_cget;
 use super::cmove::handle_cmove;
 use super::cstore::handle_cstore;
 use super::echo::handle_cecho;
-use super::pdu::{AssocMessage, extract_transfer_uids, receive_message, send_command};
+use super::pdu::{AssocMessage, audit_ids, extract_transfer_uids, receive_message, send_command};
+use crate::audit::{context::TransferAudit, Actor};
 
 // ── Entry point ───────────────────────────────────────────────────────────────
 
@@ -170,7 +171,10 @@ pub async fn handle_connection(
         }
         guard.set_details(association_details(&assoc, true, &presented));
         let token = presented.jwt();
-        return run_association(assoc, peer, peer_ip, config, backend, pipelines, guard, admission, token, &mut assoc_meter).await;
+        // What the gateway verified about the caller, for the audit trail: the
+        // validated token's subject, else the certificate the handshake checked.
+        let verified = presented.subject().or(certificate_cn);
+        return run_association(assoc, peer, peer_ip, config, backend, pipelines, guard, admission, token, verified, &mut assoc_meter).await;
     }
 
     let assoc = tokio::task::block_in_place(|| {
@@ -179,7 +183,8 @@ pub async fn handle_connection(
     })?;
     guard.set_details(association_details(&assoc, false, &presented));
     let token = presented.jwt();
-    run_association(assoc, peer, peer_ip, config, backend, pipelines, guard, admission, token, &mut assoc_meter).await
+    let verified = presented.subject();
+    run_association(assoc, peer, peer_ip, config, backend, pipelines, guard, admission, token, verified, &mut assoc_meter).await
 }
 
 /// Role negotiation handler for the C-GET SCP association.
@@ -281,6 +286,7 @@ async fn run_association<S>(
     guard: ScpAssocGuard,
     mut admission: Admission,
     token: Option<String>,
+    verified: Option<String>,
     assoc_meter: &mut AssocMeter,
 ) -> Result<()>
 where
@@ -353,6 +359,12 @@ where
         calling_aet: calling_aet.clone(),
         token: token.clone(),
     };
+
+    // ── Audit (plan 43): one record per study and leg for the association ─────
+    let transfer_audit = guard.gateway_state().audit().map(|ctx| {
+        let caller = Actor::dicom_node(&calling_aet, Some(peer_ip.clone()), verified.clone());
+        TransferAudit::inbound(ctx, caller, backend.audit_node(), backend.audit_credential(token.as_deref()))
+    });
 
     // ── Main receive loop ─────────────────────────────────────────────────────
     loop {
@@ -553,6 +565,7 @@ where
                     })),
                     _ => Ok(None),
                 };
+                let reached_backend = received.is_ok();
                 let (data_bytes, store_result) = match received {
                     Ok(changed) => {
                         let data_bytes = changed.unwrap_or(data_bytes);
@@ -592,6 +605,15 @@ where
                     tokio::task::block_in_place(|| meter.script(|| p.stored(&as_instance(&data_bytes), &pipe_ctx)));
                 }
                 assoc_meter.record(&meter, OpKind::CStore, status);
+                // Off the loop, like the transfer log below: reading the
+                // patient and study out of the dataset waits for no one.
+                if let Some(audit) = transfer_audit.clone() {
+                    let (data, ts, class, ok) =
+                        (data_bytes.clone(), ts_uid.clone(), cmd.affected_sop_class.clone(), store_result.is_ok());
+                    tokio::spawn(async move {
+                        audit.add(&audit_ids(&data, &ts), &class, ok, reached_backend);
+                    });
+                }
                 // Fire-and-forget: record transfer after response is sent.
                 // UID extraction happens inside the task (it owns data_bytes)
                 // so the association loop can receive the next message at once.
@@ -661,6 +683,9 @@ where
         }
     }
 
+    if let Some(audit) = &transfer_audit {
+        audit.complete();
+    }
     Ok(())
 }
 
@@ -1102,6 +1127,60 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].sop_instance_uid, "1.2.3.4.5");
         assert_eq!(calls[0].sop_class_uid, CT_STORAGE);
+    }
+
+    /// Two instances of one study in one association give one Instances
+    /// Transferred record naming the caller, the patient and the count.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cstore_association_is_audited_once_per_study() {
+        use crate::audit::{context::AuditContext, Actor, AuditSink, EventKind, Outcome, Requestor};
+        use dicom_core::{DataElement, PrimitiveValue, Tag, VR};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut obj = InMemDicomObject::new_empty();
+        obj.put(DataElement::new(Tag(0x0010, 0x0020), VR::LO, PrimitiveValue::from("P1")));
+        obj.put(DataElement::new(Tag(0x0020, 0x000D), VR::UI, PrimitiveValue::from("1.2.3")));
+        let dataset = super::super::pdu::encode_dataset(&obj, IMPLICIT_VR_LE).unwrap();
+
+        let scu = std::thread::spawn(move || {
+            let sop_class = CT_STORAGE.to_string();
+            let mut assoc = establish_association_cstore(
+                &scu_cfg(addr.port()),
+                &[(sop_class.clone(), IMPLICIT_VR_LE.to_string())],
+                None,
+            ).unwrap();
+            let pc_id = find_pc_for_abstract_syntax(&assoc, &sop_class).unwrap();
+            for (i, sop) in ["1.2.3.4.5", "1.2.3.4.6"].into_iter().enumerate() {
+                execute_cstore(&mut assoc, pc_id, &sop_class, sop, dataset.clone().into(), i as u16 + 1, None).unwrap();
+            }
+            assoc.release().unwrap();
+        });
+
+        let stream = tokio::task::spawn_blocking(move || listener.accept().unwrap().0)
+            .await.unwrap();
+        let (backend, _) = test_backend(true, vec![], false, vec![]);
+        let gateway = test_gateway();
+        let (sink, mut rx) = AuditSink::channel(16);
+        gateway.set_audit(Arc::new(AuditContext { sink, gateway: Actor::dicom_node("GATEWAY", None, None) }));
+        let guard = gateway.register_scp_assoc("127.0.0.1:0".to_string());
+        handle_connection(stream, &test_config(), &backend, None, &PipelineRegistry::default(), guard, Admission::default()).await.unwrap();
+        scu.join().unwrap();
+
+        // Emitted once the last per-instance task has added its instance.
+        let event = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv()).await.unwrap().unwrap();
+        let EventKind::InstancesTransferred { leg, outcome, studies, .. } = event.kind else {
+            panic!("unexpected {:?}", event.kind)
+        };
+        assert_eq!(outcome, Outcome::Success);
+        assert_eq!(leg.source.ae_title.as_deref(), Some("TEST-SCU"));
+        assert_eq!(leg.source.address.as_deref(), Some("127.0.0.1"));
+        assert_eq!(leg.requestor, Requestor::Source);
+        assert_eq!(studies.len(), 1);
+        assert_eq!(studies[0].study_uid, "1.2.3");
+        assert_eq!(studies[0].patient.as_ref().map(|p| p.id.as_str()), Some("P1"));
+        assert_eq!(studies[0].sop_classes[CT_STORAGE], 2);
+        assert!(rx.try_recv().is_err(), "the test backend is not a node of its own: no second leg");
     }
 
     #[tokio::test(flavor = "multi_thread")]

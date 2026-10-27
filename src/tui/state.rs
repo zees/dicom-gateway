@@ -277,6 +277,8 @@ pub struct GatewayState {
     /// Set once at startup when the backend relays to another server: the
     /// token it falls back on, for the admin API to replace (plan 40).
     pub fallback_token: OnceLock<Arc<FallbackToken>>,
+    /// Set once at startup when an audit destination is configured (plan 43).
+    pub audit: OnceLock<Arc<crate::audit::context::AuditContext>>,
 }
 
 impl GatewayState {
@@ -301,7 +303,18 @@ impl GatewayState {
             sop_classes:       SopClassCounters::default(),
             learned_sop_classes: OnceLock::new(),
             fallback_token: OnceLock::new(),
+            audit: OnceLock::new(),
         })
+    }
+
+    /// Register the audit context. No-op on second call.
+    pub fn set_audit(&self, audit: Arc<crate::audit::context::AuditContext>) {
+        let _ = self.audit.set(audit);
+    }
+
+    /// The audit context, or `None` when nothing is audited.
+    pub fn audit(&self) -> Option<&Arc<crate::audit::context::AuditContext>> {
+        self.audit.get()
     }
 
     /// Register the archive store with the gateway state. No-op on second call.

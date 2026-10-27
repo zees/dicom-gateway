@@ -22,6 +22,7 @@
 // step 3 are wired in.
 #![allow(dead_code, unused_imports)]
 
+pub mod context;
 pub mod encode;
 pub mod event;
 pub mod repo;

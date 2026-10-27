@@ -384,8 +384,14 @@ impl AuditScope {
 
     /// Emit the collected studies with the outcome each one earned.
     pub fn finish(mut self) {
-        self.abandoned = false;
+        self.mark_complete();
         // Drop does the emitting.
+    }
+
+    /// The operation ended normally; whenever the scope is dropped, each
+    /// study gets the outcome it earned rather than serious failure.
+    pub fn mark_complete(&mut self) {
+        self.abandoned = false;
     }
 
     fn emit_all(&mut self) {
@@ -422,6 +428,25 @@ impl AuditScope {
 impl Drop for AuditScope {
     fn drop(&mut self) {
         self.emit_all();
+    }
+}
+
+/// An [`AuditScope`] shared with tasks that finish after the operation's own
+/// loop: it emits when the last clone is dropped.
+#[derive(Clone)]
+pub struct SharedScope(Arc<std::sync::Mutex<AuditScope>>);
+
+impl SharedScope {
+    pub fn new(sink: &AuditSink, template: ScopeTemplate) -> Self {
+        SharedScope(Arc::new(std::sync::Mutex::new(AuditScope::new(sink, template))))
+    }
+
+    pub fn add(&self, study_uid: &str, sop_class: &str, patient: Option<&PatientRef>, accession: Option<&str>, ok: bool) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).add(study_uid, sop_class, patient, accession, ok);
+    }
+
+    pub fn mark_complete(&self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).mark_complete();
     }
 }
 
@@ -530,6 +555,21 @@ mod tests {
         assert_eq!(sink.take_dropped(), 2);
         assert_eq!(sink.take_dropped(), 0);
         assert_eq!(drain(&mut rx).len(), 1);
+    }
+
+    #[test]
+    fn shared_scope_emits_when_the_last_clone_goes() {
+        let (sink, mut rx) = AuditSink::channel(16);
+        let scope = SharedScope::new(&sink, ScopeTemplate::Transferred { leg: Box::new(leg()), action: DataAction::Create });
+        let late = scope.clone();
+        scope.mark_complete();
+        drop(scope);
+        assert!(drain(&mut rx).is_empty(), "a clone is still out");
+        late.add("1.2.3", "1.2.840.10008.5.1.4.1.1.2", None, None, true);
+        drop(late);
+        let events = drain(&mut rx);
+        assert_eq!(events.len(), 1);
+        assert_eq!(*transferred(&events[0]).0, Outcome::Success);
     }
 
     #[test]

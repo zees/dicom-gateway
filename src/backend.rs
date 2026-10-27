@@ -476,6 +476,43 @@ impl Backend {
             (None, None) => Credential::None,
         }
     }
+
+    /// The server a relaying backend talks to, as an audit participant;
+    /// `None` for the archive, which is the gateway itself.
+    pub fn audit_node(&self) -> Option<crate::audit::Actor> {
+        match self {
+            Backend::DicomWeb { config, .. } => {
+                let host = reqwest::Url::parse(&config.base_url).ok().and_then(|u| u.host_str().map(str::to_string));
+                Some(crate::audit::Actor {
+                    user_id: config.base_url.clone(),
+                    ae_title: None,
+                    user_name: None,
+                    address: host,
+                })
+            }
+            Backend::Dimse { config, .. } => {
+                Some(crate::audit::Actor::dicom_node(&config.called_ae_title, Some(config.host.clone()), None))
+            }
+            Backend::LocalArchive(_) => None,
+            #[cfg(test)]
+            Backend::Test { .. } => None,
+        }
+    }
+
+    /// The credential this operation presents when it is not the client's
+    /// own: the fallback token (plans 17 and 40). An audit record lists it
+    /// beside the requestor so the backend's own records can be matched.
+    pub fn audit_credential(&self, client_token: Option<&str>) -> Option<crate::audit::Actor> {
+        match self.effective_token(client_token) {
+            Credential::Fallback(_) => Some(crate::audit::Actor {
+                user_id: "fallback-token".into(),
+                ae_title: None,
+                user_name: None,
+                address: None,
+            }),
+            Credential::Client(_) | Credential::None => None,
+        }
+    }
 }
 
 /// The error for an operation whose backend service is switched off in

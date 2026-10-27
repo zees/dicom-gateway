@@ -1,0 +1,249 @@
+/*
+ * DICOM Gateway: A DICOM gateway translating DIMSE <-> DICOMWeb
+ * Copyright (C) 2026 IHE-RO Tooling Group
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published by
+ * the Free Software Foundation, version 3.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY. See the GNU Affero General Public License
+ * for more details (https://www.gnu.org/licenses/).
+ */
+//! What call sites need to audit an operation (plan 43 step 3).
+//!
+//! A relayed transfer has two hops: caller → gateway and gateway → backend.
+//! [`TransferAudit`] keeps both, so a handler records an instance once and
+//! both legs are reported, each with the same requestor. The frontend handler
+//! does this rather than the backend, because only the handler knows who
+//! asked.
+
+use dicom_core::Tag;
+use dicom_object::InMemDicomObject;
+
+use super::event::{Actor, AuditSink, DataAction, Leg, PatientRef, Requestor, ScopeTemplate, SharedScope};
+
+/// Audit handle shared by every call site of an instance.
+pub struct AuditContext {
+    pub sink: AuditSink,
+    /// The gateway as a node: its process ID and SCP AE title.
+    pub gateway: Actor,
+}
+
+/// The identifying attributes of an instance an audit record names.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InstanceIds {
+    pub study_uid: String,
+    pub patient: Option<PatientRef>,
+    pub accession: Option<String>,
+}
+
+const SPECIFIC_CHARACTER_SET: Tag = Tag(0x0008, 0x0005);
+const ACCESSION_NUMBER: Tag = Tag(0x0008, 0x0050);
+const PATIENT_NAME: Tag = Tag(0x0010, 0x0010);
+const PATIENT_ID: Tag = Tag(0x0010, 0x0020);
+const ISSUER_OF_PATIENT_ID: Tag = Tag(0x0010, 0x0021);
+const STUDY_INSTANCE_UID: Tag = Tag(0x0020, 0x000D);
+
+/// The tags [`InstanceIds::from_object`] reads, for a sparse read of the
+/// dataset header; the character set is among them so names decode.
+pub const ID_TAGS: [Tag; 6] =
+    [SPECIFIC_CHARACTER_SET, ACCESSION_NUMBER, PATIENT_NAME, PATIENT_ID, ISSUER_OF_PATIENT_ID, STUDY_INSTANCE_UID];
+/// Nothing [`ID_TAGS`] needs comes after this tag.
+pub const ID_TAGS_END: Tag = STUDY_INSTANCE_UID;
+
+fn text(obj: &InMemDicomObject, tag: Tag) -> Option<String> {
+    obj.element_opt(tag)
+        .ok()
+        .flatten()
+        .and_then(|e| e.to_str().ok().map(|s| s.trim_end_matches('\0').trim().to_string()))
+        .filter(|s| !s.is_empty())
+}
+
+impl InstanceIds {
+    pub fn from_object(obj: &InMemDicomObject) -> Self {
+        InstanceIds {
+            study_uid: text(obj, STUDY_INSTANCE_UID).unwrap_or_default(),
+            patient: text(obj, PATIENT_ID).map(|id| PatientRef {
+                id,
+                issuer: text(obj, ISSUER_OF_PATIENT_ID),
+                name: text(obj, PATIENT_NAME),
+            }),
+            accession: text(obj, ACCESSION_NUMBER),
+        }
+    }
+
+    /// From a DICOM JSON dataset (PS3.18 F.2).
+    pub fn from_json(value: &serde_json::Value) -> Self {
+        let first = |tag: &str| {
+            let v = &value[tag]["Value"][0];
+            // A person name is an object; its alphabetic group is the name.
+            v.as_str()
+                .or_else(|| v["Alphabetic"].as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        };
+        InstanceIds {
+            study_uid: first("0020000D").unwrap_or_default(),
+            patient: first("00100020").map(|id| PatientRef {
+                id,
+                issuer: first("00100021"),
+                name: first("00100010"),
+            }),
+            accession: first("00080050"),
+        }
+    }
+}
+
+/// The audit records of one association or request that moves instances.
+#[derive(Clone)]
+pub struct TransferAudit {
+    front: SharedScope,
+    back: Option<SharedScope>,
+}
+
+impl TransferAudit {
+    /// Instances coming in from `caller`, and for a relay `backend` going on
+    /// to it, presented with `credential` when that is not the caller's own.
+    pub fn inbound(ctx: &AuditContext, caller: Actor, backend: Option<Actor>, credential: Option<Actor>) -> Self {
+        let back = backend.map(|backend| {
+            let leg = Leg {
+                source: ctx.gateway.clone(),
+                destination: backend,
+                requestor: Requestor::Other(caller.clone()),
+                credential,
+            };
+            SharedScope::new(&ctx.sink, ScopeTemplate::Transferred { leg: Box::new(leg), action: DataAction::Create })
+        });
+        let leg = Leg { source: caller, destination: ctx.gateway.clone(), requestor: Requestor::Source, credential: None };
+        TransferAudit {
+            front: SharedScope::new(&ctx.sink, ScopeTemplate::Transferred { leg: Box::new(leg), action: DataAction::Create }),
+            back,
+        }
+    }
+
+    /// Count one instance. `reached_backend` is false when it failed before
+    /// the backend was asked (a refused part, a pipeline error): it then
+    /// counts on the caller's leg only.
+    pub fn add(&self, ids: &InstanceIds, sop_class: &str, ok: bool, reached_backend: bool) {
+        if ids.study_uid.is_empty() {
+            // Nothing to name the record by; the log has the failure.
+            return;
+        }
+        let accession = ids.accession.as_deref();
+        self.front.add(&ids.study_uid, sop_class, ids.patient.as_ref(), accession, ok);
+        if let (Some(back), true) = (&self.back, reached_backend) {
+            back.add(&ids.study_uid, sop_class, ids.patient.as_ref(), accession, ok);
+        }
+    }
+
+    /// The operation ended normally. Records are emitted once every clone
+    /// is gone.
+    pub fn complete(&self) {
+        self.front.mark_complete();
+        if let Some(back) = &self.back {
+            back.mark_complete();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audit::event::{AuditEvent, EventKind, Outcome};
+    use dicom_core::{DataElement, PrimitiveValue, VR};
+
+    fn ctx() -> (AuditContext, tokio::sync::mpsc::Receiver<AuditEvent>) {
+        let (sink, rx) = AuditSink::channel(16);
+        (AuditContext { sink, gateway: Actor::dicom_node("GW", None, None) }, rx)
+    }
+
+    fn drain(rx: &mut tokio::sync::mpsc::Receiver<AuditEvent>) -> Vec<AuditEvent> {
+        std::iter::from_fn(|| rx.try_recv().ok()).collect()
+    }
+
+    fn ids(study: &str) -> InstanceIds {
+        InstanceIds {
+            study_uid: study.into(),
+            patient: Some(PatientRef { id: "P1".into(), issuer: None, name: None }),
+            accession: Some("A1".into()),
+        }
+    }
+
+    #[test]
+    fn relay_records_both_legs_with_the_same_requestor() {
+        let (ctx, mut rx) = ctx();
+        let caller = Actor::dicom_node("CT01", Some("10.0.0.5".into()), None);
+        let backend = Actor::dicom_node("PACS", Some("10.0.0.9".into()), None);
+        let fallback = Actor { user_id: "fallback-token".into(), ae_title: None, user_name: None, address: None };
+        let audit = TransferAudit::inbound(&ctx, caller.clone(), Some(backend.clone()), Some(fallback.clone()));
+        audit.add(&ids("1.2.3"), "1.2.840.10008.5.1.4.1.1.2", true, true);
+        audit.add(&ids("1.2.3"), "1.2.840.10008.5.1.4.1.1.2", false, false);
+        audit.complete();
+        drop(audit);
+
+        let events = drain(&mut rx);
+        assert_eq!(events.len(), 2);
+        let legs: Vec<(&Leg, Outcome, u32)> = events
+            .iter()
+            .map(|e| match &e.kind {
+                EventKind::InstancesTransferred { leg, outcome, studies, .. } => {
+                    (leg, *outcome, studies[0].sop_classes.values().sum())
+                }
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        // Caller's leg: one stored, one failed before the backend.
+        assert_eq!(legs[0].0.source, caller);
+        assert_eq!((legs[0].1, legs[0].2), (Outcome::MinorFailure, 1));
+        // Backend leg: only what reached the backend.
+        assert_eq!(legs[1].0.destination, backend);
+        assert_eq!(legs[1].0.requestor, Requestor::Other(caller));
+        assert_eq!(legs[1].0.credential, Some(fallback));
+        assert_eq!((legs[1].1, legs[1].2), (Outcome::Success, 1));
+    }
+
+    #[test]
+    fn archive_records_the_callers_leg_only() {
+        let (ctx, mut rx) = ctx();
+        let audit = TransferAudit::inbound(&ctx, Actor::dicom_node("CT01", None, None), None, None);
+        audit.add(&ids("1.2.3"), "1.2.840.10008.5.1.4.1.1.2", true, true);
+        audit.complete();
+        drop(audit);
+        assert_eq!(drain(&mut rx).len(), 1);
+    }
+
+    #[test]
+    fn instance_without_study_is_skipped() {
+        let (ctx, mut rx) = ctx();
+        let audit = TransferAudit::inbound(&ctx, Actor::dicom_node("CT01", None, None), None, None);
+        audit.add(&InstanceIds::default(), "1.2", false, false);
+        audit.complete();
+        drop(audit);
+        assert!(drain(&mut rx).is_empty());
+    }
+
+    #[test]
+    fn ids_from_object_and_json() {
+        let mut obj = InMemDicomObject::new_empty();
+        obj.put(DataElement::new(STUDY_INSTANCE_UID, VR::UI, PrimitiveValue::from("1.2.3\0")));
+        obj.put(DataElement::new(PATIENT_ID, VR::LO, PrimitiveValue::from("P1 ")));
+        obj.put(DataElement::new(ISSUER_OF_PATIENT_ID, VR::LO, PrimitiveValue::from("HOSP")));
+        obj.put(DataElement::new(PATIENT_NAME, VR::PN, PrimitiveValue::from("Doe^Jane")));
+        let from_obj = InstanceIds::from_object(&obj);
+        assert_eq!(from_obj.study_uid, "1.2.3");
+        assert_eq!(from_obj.patient, Some(PatientRef { id: "P1".into(), issuer: Some("HOSP".into()), name: Some("Doe^Jane".into()) }));
+        assert_eq!(from_obj.accession, None);
+
+        let json = serde_json::json!({
+            "0020000D": {"vr": "UI", "Value": ["1.2.3"]},
+            "00100020": {"vr": "LO", "Value": ["P1"]},
+            "00100021": {"vr": "LO", "Value": ["HOSP"]},
+            "00100010": {"vr": "PN", "Value": [{"Alphabetic": "Doe^Jane"}]},
+            "00080050": {"vr": "SH", "Value": ["A1"]}
+        });
+        let from_json = InstanceIds::from_json(&json);
+        assert_eq!(from_json.patient, from_obj.patient);
+        assert_eq!(from_json.accession.as_deref(), Some("A1"));
+    }
+}

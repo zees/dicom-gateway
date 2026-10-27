@@ -29,14 +29,15 @@ use std::sync::{Mutex, PoisonError};
 use tokio::sync::mpsc;
 
 use crate::{
+    audit::context::{InstanceIds, TransferAudit},
     backend::{BackendTrait, InstanceData, ReadAheadBudget, Stored, STREAM_BATCH},
     dicomweb::part10::parse_part,
     dicomweb::server::{
-        auth::AuthToken,
+        auth::{verified_identity, AuthToken, VerifiedIdentity},
         perf::meter_of,
         wado::bulk::{bulk_uris, ListenerScheme, MountPath},
     },
-    dimse::scp::pdu::extract_transfer_uids,
+    dimse::scp::pdu::{audit_ids, extract_transfer_uids},
     perf::OpMeter,
     error::GatewayError,
     tui::state::{SubscriptionEvent, TransferEntry, TransferProtocol},
@@ -52,6 +53,9 @@ struct StowMeta {
     study_instance_uid: String,
     series_instance_uid: String,
     bytes: u64,
+    /// Patient, study and accession for the audit record; empty when nothing
+    /// is audited.
+    ids: InstanceIds,
 }
 
 /// Parse the multipart body, handing each instance to `instances` as it arrives.
@@ -67,13 +71,15 @@ struct StowMeta {
 /// event and transfer log come from an early-terminating token read that stops
 /// long before PixelData.
 ///
-/// Returns the instances handed on.
+/// Returns the instances handed on. With `audit`, the patient and accession
+/// are read from the same header region as the UIDs.
 async fn parse_instances(
     content_type: &str,
     body: Body,
     instances: mpsc::Sender<InstanceData>,
     metas: &Mutex<Vec<StowMeta>>,
     budget: &ReadAheadBudget,
+    audit: bool,
 ) -> Result<usize, GatewayError> {
     let mut mp = multer::Multipart::new(body.into_data_stream(), boundary_of(content_type)?);
     let mut parsed = 0usize;
@@ -90,11 +96,9 @@ async fn parse_instances(
 
         let data = parse_part(part)
             .map_err(|e| GatewayError::DicomParse(format!("Not a valid DICOM file: {e}")))?;
-        let (study_instance_uid, series_instance_uid) =
-            extract_transfer_uids(
-                &data.payload.head(crate::dimse::scp::pdu::TRANSFER_UID_PROBE).unwrap_or_default(),
-                &data.transfer_syntax,
-            );
+        let head = data.payload.head(crate::dimse::scp::pdu::TRANSFER_UID_PROBE).unwrap_or_default();
+        let (study_instance_uid, series_instance_uid) = extract_transfer_uids(&head, &data.transfer_syntax);
+        let ids = if audit { audit_ids(&head, &data.transfer_syntax) } else { InstanceIds::default() };
 
         // Held against the budget until the backend is done with it, so a client
         // uploading faster than the backend stores cannot grow the gateway.
@@ -111,6 +115,7 @@ async fn parse_instances(
             study_instance_uid,
             series_instance_uid,
             bytes: data.payload.len(),
+            ids,
         });
         parsed += 1;
         if instances.send(data).await.is_err() {
@@ -140,6 +145,7 @@ struct Rejected {
     sop_instance_uid: String,
     reason: u16,
     why: String,
+    ids: InstanceIds,
 }
 
 /// Failure Reason (0008,1197) for data that cannot be processed.
@@ -211,6 +217,7 @@ async fn parse_json_instances(
             sop_instance_uid: uid("00080018"),
             reason: CANNOT_UNDERSTAND,
             why,
+            ids: InstanceIds::from_json(value),
         });
     };
 
@@ -307,6 +314,7 @@ async fn parse_json_instances(
                         study_instance_uid: meta_uid("0020000D"),
                         series_instance_uid: meta_uid("0020000E"),
                         bytes: data.payload.len(),
+                        ids: InstanceIds::from_json(&value),
                     });
                     handed_on += 1;
                     if instances.send(data).await.is_err() {
@@ -378,6 +386,7 @@ pub async fn store_instances(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Extension(auth): Extension<Option<AuthToken>>,
     Extension(mount): Extension<MountPath>,
+    identity: Option<Extension<VerifiedIdentity>>,
     scheme: Option<Extension<ListenerScheme>>,
     meter: Option<Extension<OpMeter>>,
     headers: HeaderMap,
@@ -386,6 +395,7 @@ pub async fn store_instances(
 ) -> Response {
     info!("STOW-RS: store instances");
     let meter = meter_of(meter);
+    let caller = verified_identity(identity).caller(&addr);
 
     let peer_addr = addr.to_string();
     let token = auth.as_ref().map(|t| t.0.as_str());
@@ -437,12 +447,15 @@ pub async fn store_instances(
     let metas: Mutex<Vec<StowMeta>> = Mutex::new(Vec::new());
     let rejected: Mutex<Vec<Rejected>> = Mutex::new(Vec::new());
 
+    let transfer_audit = state.gateway.audit().map(|ctx| {
+        TransferAudit::inbound(ctx, caller, state.backend.audit_node(), state.backend.audit_credential(token))
+    });
     let receive = async {
         let started = Instant::now();
         let parsed = if json {
             parse_json_instances(&content_type, &request_url, body, instances_tx, &metas, &rejected, &budget).await
         } else {
-            parse_instances(&content_type, body, instances_tx, &metas, &budget).await
+            parse_instances(&content_type, body, instances_tx, &metas, &budget, transfer_audit.is_some()).await
         };
         (parsed, started.elapsed())
     };
@@ -482,11 +495,17 @@ pub async fn store_instances(
         .into_iter()
         .map(|r| {
             info!(sop_instance = %r.sop_instance_uid, why = %r.why, "STOW-RS: instance not stored");
+            if let Some(audit) = &transfer_audit {
+                audit.add(&r.ids, &r.sop_class_uid, false, false);
+            }
             (r.sop_class_uid, r.sop_instance_uid, r.reason)
         })
         .collect();
 
     for (meta, outcome) in metas.into_iter().zip(outcomes) {
+        if let Some(audit) = &transfer_audit {
+            audit.add(&meta.ids, &meta.sop_class_uid, outcome.is_ok(), true);
+        }
         match outcome {
             Ok(stored) => {
                 meter.instance(&meta.sop_class_uid, &meta.sop_instance_uid);
@@ -523,6 +542,10 @@ pub async fn store_instances(
                 failed.push((meta.sop_class_uid, meta.sop_instance_uid, failure_reason(&e)));
             }
         }
+    }
+
+    if let Some(audit) = &transfer_audit {
+        audit.complete();
     }
 
     let status = if failed.is_empty() {

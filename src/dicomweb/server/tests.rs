@@ -61,7 +61,11 @@ async fn start_server_disabling(
     backend: Backend,
     disabled: Vec<DicomWebService>,
 ) -> (String, tokio::task::JoinHandle<()>) {
-    let gateway = GatewayState::new(GatewayConfig {
+    start_server_for(test_gateway(), backend, disabled).await
+}
+
+fn test_gateway() -> Arc<GatewayState> {
+    GatewayState::new(GatewayConfig {
         config_name: "test".to_string(),
         dimse_scp: None,
         dicomweb_frontend: None,
@@ -77,7 +81,14 @@ async fn start_server_disabling(
         fhir_remote_endpoint: None,
         sop_classes_learned: false,
         sop_classes_negotiation: false,
-    });
+    })
+}
+
+async fn start_server_for(
+    gateway: Arc<GatewayState>,
+    backend: Backend,
+    disabled: Vec<DicomWebService>,
+) -> (String, tokio::task::JoinHandle<()>) {
     let state = Arc::new(AppState::new(backend, gateway, None, 3600).with_disabled_services(disabled));
     let router = build_router(state, "/dicomweb", None, None);
 
@@ -599,6 +610,53 @@ fn multipart_part(boundary: &str, dicom: &[u8]) -> Vec<u8> {
     out.extend_from_slice(dicom);
     out.extend_from_slice(b"\r\n");
     out
+}
+
+#[tokio::test]
+async fn stow_request_is_audited_once_per_study() {
+    use crate::audit::{context::AuditContext, Actor, AuditSink, EventKind, Outcome, Requestor};
+
+    let gateway = test_gateway();
+    let (sink, mut rx) = AuditSink::channel(16);
+    gateway.set_audit(Arc::new(AuditContext { sink, gateway: Actor::dicom_node("GATEWAY", None, None) }));
+    let store_calls: Arc<Mutex<Vec<InstanceData>>> = Arc::new(Mutex::new(Vec::new()));
+    let backend = Backend::Test {
+        echo_ok: true,
+        find_result: Arc::new(Mutex::new(vec![])),
+        find_fail: false,
+        retrieve_result: Arc::new(Mutex::new(vec![])),
+        store_calls,
+        retrieve_stream: Arc::new(Mutex::new(None)),
+        retrieve_options: Default::default(),
+        inventory: None,
+    };
+    let (base, handle) = start_server_for(gateway, backend, vec![]).await;
+
+    let boundary = "AuditBoundary";
+    let mut body = multipart_part(boundary, &dicom_part("1.2.3.4.5", true));
+    body.extend(multipart_part(boundary, &dicom_part("1.2.3.4.6", true)));
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    let resp = client()
+        .post(format!("{base}/dicomweb/studies"))
+        .header("Content-Type", format!("multipart/related; type=\"application/dicom\"; boundary=\"{boundary}\""))
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+
+    let event = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv()).await.unwrap().unwrap();
+    let EventKind::InstancesTransferred { leg, outcome, studies, .. } = event.kind else {
+        panic!("unexpected {:?}", event.kind)
+    };
+    assert_eq!(outcome, Outcome::Success);
+    assert_eq!(leg.source.address.as_deref(), Some("127.0.0.1"));
+    assert_eq!(leg.source.user_name, None, "nothing about the caller was verified");
+    assert_eq!(leg.requestor, Requestor::Source);
+    assert_eq!(studies[0].study_uid, "1.2.3");
+    assert_eq!(studies[0].sop_classes[CT_STORAGE], 2);
+    assert!(rx.try_recv().is_err());
+    handle.abort();
 }
 
 /// An instance is stored while the client is still uploading the next one: the

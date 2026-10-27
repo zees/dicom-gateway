@@ -33,6 +33,26 @@ use crate::{app_state::AppState, auth, frontend_tls::PeerCertificate};
 #[derive(Clone)]
 pub struct AuthToken(pub String);
 
+/// What the gateway itself verified about the caller, for the audit trail:
+/// the subject of a token it validated, else the CN of the client certificate
+/// the TLS handshake checked. `None` when it verified nothing. Inserted by
+/// [`require_auth`] on every request it lets through.
+#[derive(Clone, Debug, Default)]
+pub struct VerifiedIdentity(pub Option<String>);
+
+impl VerifiedIdentity {
+    /// The caller at `addr` as an audit participant.
+    pub fn caller(&self, addr: &std::net::SocketAddr) -> crate::audit::Actor {
+        crate::audit::Actor::http_client(addr.ip().to_string(), self.0.clone())
+    }
+}
+
+/// [`VerifiedIdentity`] from a request's extensions; empty when the route is
+/// not behind [`require_auth`].
+pub fn verified_identity(identity: Option<axum::Extension<VerifiedIdentity>>) -> VerifiedIdentity {
+    identity.map(|axum::Extension(id)| id).unwrap_or_default()
+}
+
 /// Archive backend: validate the Bearer token against the registered client list
 /// and reject unrecognized ones. Gateway backends: never reject — the token is a
 /// credential for the backend target, not for this gateway, so it is extracted
@@ -48,14 +68,20 @@ pub async fn require_auth(
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.strip_prefix("Bearer "))
         .map(str::to_owned);
+    let certificate_cn = request
+        .extensions()
+        .get::<PeerCertificate>()
+        .and_then(|peer| peer.common_name.clone());
 
     if !state.enforce_auth {
         request.extensions_mut().insert(bearer.map(AuthToken));
+        request.extensions_mut().insert(VerifiedIdentity(certificate_cn));
         return next.run(request).await;
     }
 
     let Some(auth_cfg) = state.auth.as_deref() else {
         request.extensions_mut().insert(None::<AuthToken>);
+        request.extensions_mut().insert(VerifiedIdentity(certificate_cn));
         return next.run(request).await;
     };
 
@@ -69,15 +95,12 @@ pub async fn require_auth(
 
     // Identity binding (plan 31): a client certificate has to name the AE
     // title the token was issued for.
-    let certificate_cn = request
-        .extensions()
-        .get::<PeerCertificate>()
-        .and_then(|peer| peer.common_name.clone());
     if let Err(reason) = auth::certificate_matches_token(Some(auth_cfg), Some(&subject), certificate_cn.as_deref()) {
         warn!(path = %request.uri().path(), reason = %reason, "DICOMweb request refused");
         return StatusCode::FORBIDDEN.into_response();
     }
 
     request.extensions_mut().insert(Some(AuthToken(token)));
+    request.extensions_mut().insert(VerifiedIdentity(Some(subject)));
     next.run(request).await
 }
