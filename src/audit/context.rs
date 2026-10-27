@@ -18,12 +18,16 @@
 //! does this rather than the backend, because only the handler knows who
 //! asked.
 
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
 use dicom_core::Tag;
 use dicom_object::InMemDicomObject;
 
 use super::event::{
-    Actor, AuditEvent, AuditScope, AuditSink, DataAction, EventKind, Leg, Outcome, PatientRef, QueryPayload,
-    Requestor, ScopeTemplate, SharedScope, StudyRef,
+    Actor, AlertKind, AlertSubject, AuditEvent, AuditScope, AuditSink, DataAction, EventKind, Leg, Outcome,
+    PatientRef, QueryPayload, Requestor, ScopeTemplate, SharedScope, StudyRef,
 };
 
 /// A server known by its URL, as an audit participant: the URL is its
@@ -46,9 +50,78 @@ pub struct AuditContext {
     pub sink: AuditSink,
     /// The gateway as a node: its process ID and SCP AE title.
     pub gateway: Actor,
+    alerts: AlertLimiter,
+}
+
+/// Peer alerts emitted at most once per kind, peer and [`ALERT_WINDOW`]: a
+/// peer retrying a refused handshake must not flood the audit trail. What
+/// was held back is counted into the next alert for that peer.
+#[derive(Default)]
+struct AlertLimiter {
+    last: Mutex<HashMap<(AlertKind, String), (Instant, u32)>>,
+}
+
+const ALERT_WINDOW: Duration = Duration::from_secs(60);
+/// Entries kept before stale ones are pruned.
+const ALERT_PEERS: usize = 1024;
+
+impl AlertLimiter {
+    /// `Some(n)` when an alert may go out now, `n` being how many were held
+    /// back since the last one; `None` to hold this one back.
+    fn admit(&self, kind: AlertKind, peer: &str, now: Instant) -> Option<u32> {
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        if last.len() >= ALERT_PEERS {
+            last.retain(|_, (at, held)| now.duration_since(*at) < ALERT_WINDOW || *held > 0);
+        }
+        match last.get_mut(&(kind, peer.to_string())) {
+            Some((at, held)) if now.duration_since(*at) < ALERT_WINDOW => {
+                *held += 1;
+                None
+            }
+            Some((at, held)) => {
+                let suppressed = std::mem::take(held);
+                *at = now;
+                Some(suppressed)
+            }
+            None => {
+                last.insert((kind, peer.to_string()), (now, 0));
+                Some(0)
+            }
+        }
+    }
 }
 
 impl AuditContext {
+    pub fn new(sink: AuditSink, gateway: Actor) -> Self {
+        AuditContext { sink, gateway, alerts: AlertLimiter::default() }
+    }
+
+    /// A Security Alert the gateway reports: about `subject`, caused by
+    /// `performer` when known.
+    pub fn security_alert(
+        &self,
+        kind: AlertKind,
+        outcome: Outcome,
+        performer: Option<Actor>,
+        subject: AlertSubject,
+        detail: String,
+    ) {
+        let reporter = self.gateway.clone();
+        self.sink.emit(AuditEvent::now(EventKind::SecurityAlert { kind, outcome, reporter, performer, subject, detail }));
+    }
+
+    /// A failure caused by the network peer `performer` at `peer` (an IP
+    /// address): sent at most once a minute per kind and peer, the next one
+    /// saying how many were held back.
+    pub fn peer_alert(&self, kind: AlertKind, peer: &str, performer: Actor, detail: String) {
+        let Some(suppressed) = self.alerts.admit(kind, peer, Instant::now()) else { return };
+        let detail = if suppressed > 0 {
+            format!("{detail} ({suppressed} more from this peer in the last minute not recorded)")
+        } else {
+            detail
+        };
+        self.security_alert(kind, Outcome::MinorFailure, Some(performer), AlertSubject::Node(peer.to_string()), detail);
+    }
     /// Instances of `studies` read, changed or deleted by `actor` in the
     /// archive itself, not moved anywhere (DICOM Instances Accessed).
     pub fn accessed(&self, actor: Actor, action: DataAction, outcome: Outcome, studies: Vec<StudyRef>) {
@@ -301,7 +374,7 @@ mod tests {
 
     fn ctx() -> (AuditContext, tokio::sync::mpsc::Receiver<AuditEvent>) {
         let (sink, rx) = AuditSink::channel(16);
-        (AuditContext { sink, gateway: Actor::dicom_node("GW", None, None) }, rx)
+        (AuditContext::new(sink, Actor::dicom_node("GW", None, None)), rx)
     }
 
     fn drain(rx: &mut tokio::sync::mpsc::Receiver<AuditEvent>) -> Vec<AuditEvent> {
@@ -427,6 +500,33 @@ mod tests {
         let events = drain(&mut rx);
         let EventKind::InstancesTransferred { leg, .. } = &events[1].kind else { panic!("{:?}", events[1].kind) };
         assert_eq!((&leg.destination, &leg.requestor), (&caller, &Requestor::Destination));
+    }
+
+    #[test]
+    fn alerts_are_held_back_per_peer_and_counted_into_the_next() {
+        let limiter = AlertLimiter::default();
+        let t0 = Instant::now();
+        let at = |s| t0 + Duration::from_secs(s);
+        let kind = AlertKind::NodeAuthentication;
+        assert_eq!(limiter.admit(kind, "10.0.0.1", at(0)), Some(0));
+        assert_eq!(limiter.admit(kind, "10.0.0.1", at(1)), None);
+        assert_eq!(limiter.admit(kind, "10.0.0.1", at(30)), None);
+        assert_eq!(limiter.admit(kind, "10.0.0.2", at(30)), Some(0), "another peer");
+        assert_eq!(limiter.admit(AlertKind::UseOfRestrictedFunction, "10.0.0.1", at(30)), Some(0), "another kind");
+        assert_eq!(limiter.admit(kind, "10.0.0.1", at(61)), Some(2), "the two held back are counted");
+        assert_eq!(limiter.admit(kind, "10.0.0.1", at(62)), None);
+    }
+
+    #[test]
+    fn peer_alert_reports_what_was_held_back() {
+        let (ctx, mut rx) = ctx();
+        let peer = Actor::http_client("10.0.0.1".into(), None);
+        ctx.peer_alert(AlertKind::NodeAuthentication, "10.0.0.1", peer.clone(), "refused".into());
+        ctx.peer_alert(AlertKind::NodeAuthentication, "10.0.0.1", peer, "refused".into());
+        let events = drain(&mut rx);
+        assert_eq!(events.len(), 1);
+        let EventKind::SecurityAlert { subject, outcome, .. } = &events[0].kind else { panic!() };
+        assert_eq!((subject, *outcome), (&AlertSubject::Node("10.0.0.1".into()), Outcome::MinorFailure));
     }
 
     #[test]

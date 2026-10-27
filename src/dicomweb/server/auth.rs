@@ -24,7 +24,7 @@ use axum::{
 
 use tracing::warn;
 
-use crate::{app_state::AppState, auth, frontend_tls::PeerCertificate};
+use crate::{app_state::AppState, audit::AlertKind, auth, frontend_tls::PeerCertificate};
 
 /// Bearer token, inserted into request extensions by [`require_auth`].
 ///
@@ -71,6 +71,22 @@ pub fn audit_parties(
     ))
 }
 
+/// Record a refused request as a Security Alert (plan 43), rate-limited per
+/// peer. `certificate_cn` is what the TLS handshake verified, if anything.
+fn alert_refused(
+    state: &AppState,
+    request: &axum::extract::Request,
+    kind: AlertKind,
+    certificate_cn: Option<String>,
+    why: &str,
+) {
+    let Some(audit) = state.gateway.audit() else { return };
+    let Some(addr) = request.extensions().get::<axum::extract::ConnectInfo<std::net::SocketAddr>>() else { return };
+    let ip = addr.0.ip().to_string();
+    let detail = format!("{} {} refused: {why}", request.method(), request.uri().path());
+    audit.peer_alert(kind, &ip, crate::audit::Actor::http_client(ip.clone(), certificate_cn), detail);
+}
+
 /// Archive backend: validate the Bearer token against the registered client list
 /// and reject unrecognized ones. Gateway backends: never reject — the token is a
 /// credential for the backend target, not for this gateway, so it is extracted
@@ -104,10 +120,13 @@ pub async fn require_auth(
     };
 
     let Some(token) = bearer else {
+        alert_refused(&state, &request, AlertKind::UseOfRestrictedFunction, certificate_cn, "no token presented");
         return StatusCode::UNAUTHORIZED.into_response();
     };
 
     let Ok(subject) = auth::validate_token(auth_cfg, &token) else {
+        let why = "the token is not recognised or has expired";
+        alert_refused(&state, &request, AlertKind::UseOfRestrictedFunction, certificate_cn, why);
         return StatusCode::UNAUTHORIZED.into_response();
     };
 
@@ -115,6 +134,7 @@ pub async fn require_auth(
     // title the token was issued for.
     if let Err(reason) = auth::certificate_matches_token(Some(auth_cfg), Some(&subject), certificate_cn.as_deref()) {
         warn!(path = %request.uri().path(), reason = %reason, "DICOMweb request refused");
+        alert_refused(&state, &request, AlertKind::NodeAuthentication, certificate_cn, &reason.to_string());
         return StatusCode::FORBIDDEN.into_response();
     }
 

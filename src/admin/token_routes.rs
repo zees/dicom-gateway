@@ -29,7 +29,8 @@ use axum::{
 use serde::Deserialize;
 use tracing::info;
 
-use super::server::{AdminState, ApiError};
+use super::server::{audit_change, AdminState, ApiError};
+use crate::audit::{Actor, AlertKind};
 use crate::backend::FallbackToken;
 use crate::backend::token::TokenStatus;
 
@@ -64,7 +65,17 @@ pub(super) async fn put_token(
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
     info!(peer = %peer, backend = status.backend, fingerprint = status.fingerprint.as_deref().unwrap_or(""),
           "Backend fallback token replaced through the admin API");
+    let detail = format!("replaced through the admin API, fingerprint {}", status.fingerprint.as_deref().unwrap_or("-"));
+    audit_change(&state, caller(peer), AlertKind::SecurityConfiguration, TOKEN_SUBJECT, detail);
     Ok(Json(status))
+}
+
+/// What a token change is recorded against.
+const TOKEN_SUBJECT: &str = "backend fallback token";
+
+/// The token API has no session: the caller is known by its address only.
+fn caller(peer: SocketAddr) -> Actor {
+    Actor::http_client(peer.ip().to_string(), None)
 }
 
 /// Drop the runtime token: the `config.toml` value, if any, applies again.
@@ -76,6 +87,8 @@ pub(super) async fn delete_token(
     info!(peer = %peer, backend = status.backend, source = status.source,
           fingerprint = status.fingerprint.as_deref().unwrap_or(""),
           "Backend fallback token reset through the admin API");
+    let detail = format!("reset to the {} value through the admin API", status.source);
+    audit_change(&state, caller(peer), AlertKind::SecurityConfiguration, TOKEN_SUBJECT, detail);
     Ok(Json(status))
 }
 
@@ -94,6 +107,9 @@ mod tests {
         let gateway = gateway();
         let token = Arc::new(FallbackToken::new("dicomweb", Some("from-config")));
         gateway.set_fallback_token(Arc::clone(&token));
+        let (sink, mut audit) = crate::audit::AuditSink::channel(16);
+        let gateway_actor = crate::audit::Actor::dicom_node("GATEWAY", None, None);
+        gateway.set_audit(Arc::new(crate::audit::context::AuditContext::new(sink, gateway_actor)));
         let accounts = vec![Account { name: "op".to_string(), hash: "unused".to_string() }];
         let addr = serve_token_api(gateway, accounts, true).await;
 
@@ -114,6 +130,21 @@ mod tests {
 
         let (status, _) = request(addr, "GET", "/api/snapshot", None, "").await;
         assert_eq!(status, 401, "the rest of the UI still needs a session");
+
+        // Both changes are security configuration changes, by the caller's
+        // address; the token itself is never recorded.
+        let details: Vec<String> = std::iter::from_fn(|| audit.try_recv().ok())
+            .map(|e| match e.kind {
+                crate::audit::EventKind::SecurityAlert { kind, detail, .. } => {
+                    assert_eq!(kind, crate::audit::AlertKind::SecurityConfiguration);
+                    detail
+                }
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(details.len(), 2, "{details:?}");
+        assert!(details[0].starts_with("replaced") && details[1].starts_with("reset"), "{details:?}");
+        assert!(details.iter().all(|d| !d.contains("rotated-secret")));
     }
 
     #[tokio::test(flavor = "multi_thread")]

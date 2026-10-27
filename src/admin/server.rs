@@ -1036,6 +1036,23 @@ async fn api_delete_subscription(
     }
 }
 
+// ── Audit ─────────────────────────────────────────────────────────────────────
+
+/// Record a change made through the admin UI or API as a Security Alert
+/// (plan 43): `kind` says what was changed, `subject` what it applies to.
+pub(super) fn audit_change(
+    state: &AdminState,
+    actor: crate::audit::Actor,
+    kind: crate::audit::AlertKind,
+    subject: &str,
+    detail: String,
+) {
+    if let Some(audit) = state.gateway.audit() {
+        let subject = crate::audit::AlertSubject::Uri(subject.to_string());
+        audit.security_alert(kind, crate::audit::Outcome::Success, Some(actor), subject, detail);
+    }
+}
+
 // ── Errors ────────────────────────────────────────────────────────────────────
 
 pub(super) struct ApiError {

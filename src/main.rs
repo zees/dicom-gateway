@@ -375,10 +375,10 @@ pub async fn run_frontend(
     // when a frontend fails on the way up.
     let audit = audit::runtime::AuditRuntime::start(&config)?;
     if let Some(audit) = &audit {
-        gateway.set_audit(Arc::new(audit::context::AuditContext {
-            sink: audit.sink().clone(),
-            gateway: audit.identity().application.clone(),
-        }));
+        gateway.set_audit(Arc::new(audit::context::AuditContext::new(
+            audit.sink().clone(),
+            audit.identity().application.clone(),
+        )));
     }
     let result = serve_frontends(config, instance_dir, stop_rx, gateway).await;
     if let Some(audit) = audit {

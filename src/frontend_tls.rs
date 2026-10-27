@@ -25,6 +25,7 @@ use std::sync::Arc;
 use rustls::server::WebPkiClientVerifier;
 use rustls::RootCertStore;
 
+use crate::audit::{context::AuditContext, Actor, AlertKind};
 use crate::config::{FrontendClientAuthMode, FrontendConfig};
 
 #[derive(Clone, Copy)]
@@ -173,16 +174,42 @@ pub fn peer_common_name(conn: &rustls::ServerConnection) -> Option<String> {
 }
 
 /// Wraps the TLS acceptor of an axum-server listener so every request of a
-/// connection carries its [`PeerCertificate`] as an extension.
+/// connection carries its [`PeerCertificate`] as an extension, and a refused
+/// handshake is recorded as a node authentication failure.
 #[derive(Clone)]
 pub struct PeerCertificateAcceptor<A> {
     inner: A,
+    audit: Option<Arc<AuditContext>>,
 }
 
 impl<A> PeerCertificateAcceptor<A> {
-    pub fn new(inner: A) -> Self {
-        Self { inner }
+    pub fn new(inner: A, audit: Option<Arc<AuditContext>>) -> Self {
+        Self { inner, audit }
     }
+}
+
+/// The remote address of an accepted connection.
+pub trait PeerAddress {
+    fn peer_address(&self) -> Option<std::net::SocketAddr>;
+}
+
+impl PeerAddress for tokio::net::TcpStream {
+    fn peer_address(&self) -> Option<std::net::SocketAddr> {
+        self.peer_addr().ok()
+    }
+}
+
+/// Record a refused TLS handshake from `peer` (plan 43). Only TLS errors
+/// count: a connection that just closes (a port probe, a health check) is
+/// no authentication attempt.
+pub fn audit_handshake_failure(audit: Option<&AuditContext>, peer: Option<std::net::IpAddr>, error: &std::io::Error) {
+    let (Some(audit), Some(ip)) = (audit, peer) else { return };
+    if error.kind() != std::io::ErrorKind::InvalidData {
+        return;
+    }
+    let ip = ip.to_string();
+    let performer = Actor::http_client(ip.clone(), None);
+    audit.peer_alert(AlertKind::NodeAuthentication, &ip, performer, format!("TLS handshake refused: {error}"));
 }
 
 impl<A, I, S, T> axum_server::accept::Accept<I, S> for PeerCertificateAcceptor<A>
@@ -190,6 +217,7 @@ where
     A: axum_server::accept::Accept<I, S, Stream = tokio_rustls::server::TlsStream<T>>,
     A::Future: Send + 'static,
     A::Service: Send + 'static,
+    I: PeerAddress,
     T: Send + 'static,
 {
     type Stream = tokio_rustls::server::TlsStream<T>;
@@ -199,9 +227,11 @@ where
     >;
 
     fn accept(&self, stream: I, service: S) -> Self::Future {
+        let peer = stream.peer_address().map(|a| a.ip());
+        let audit = self.audit.clone();
         let accepting = self.inner.accept(stream, service);
         Box::pin(async move {
-            let (stream, service) = accepting.await?;
+            let (stream, service) = accepting.await.inspect_err(|e| audit_handshake_failure(audit.as_deref(), peer, e))?;
             let peer = PeerCertificate { common_name: peer_common_name(stream.get_ref().1) };
             Ok((stream, tower_http::add_extension::AddExtension::new(service, peer)))
         })

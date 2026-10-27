@@ -63,7 +63,10 @@ use super::cmove::handle_cmove;
 use super::cstore::handle_cstore;
 use super::echo::handle_cecho;
 use super::pdu::{AssocMessage, audit_ids, extract_transfer_uids, receive_message, send_command};
-use crate::audit::{context::Parties, Actor, AuditScope, DataAction, ScopeTemplate};
+use crate::audit::{
+    context::{AuditContext, Parties},
+    Actor, AlertKind, AuditScope, DataAction, ScopeTemplate,
+};
 use crate::audit::event::SharedScope;
 
 // ── Entry point ───────────────────────────────────────────────────────────────
@@ -146,12 +149,14 @@ pub async fn handle_connection(
     // implement are refused in the receive loop instead.
     opts = opts.promiscuous(config.frontend.scp.accept_unknown_sop_classes);
 
+    let audit = guard.gateway_state().audit().cloned();
     if let Some(tls) = tls_config {
         let mut assoc = tokio::task::block_in_place(|| {
             opts.tls_config(tls)
                 .establish_tls(socket)
                 .map_err(|e| anyhow!("TLS association negotiation failed: {}", e))
-        })?;
+        })
+        .inspect_err(|e| audit_refused(audit.as_deref(), &peer_ip, &presented, true, e))?;
         // Identity binding: the certificate, verified by the handshake, has
         // to name the AE title the token was issued for. Only known once the
         // association request is in, so a mismatch aborts what was accepted.
@@ -167,6 +172,10 @@ pub async fn handle_connection(
             certificate_cn.as_deref(),
         ) {
             warn!(peer = %peer, calling_ae = %assoc.peer_ae_title().trim(), reason = %reason, "Association aborted");
+            if let Some(audit) = &audit {
+                let caller = Actor::dicom_node(assoc.peer_ae_title().trim(), Some(peer_ip.clone()), certificate_cn.clone());
+                audit.peer_alert(AlertKind::NodeAuthentication, &peer_ip, caller, format!("association aborted: {reason}"));
+            }
             let _ = tokio::task::block_in_place(|| assoc.abort());
             return Err(anyhow!("Association aborted: {reason}"));
         }
@@ -181,11 +190,40 @@ pub async fn handle_connection(
     let assoc = tokio::task::block_in_place(|| {
         opts.establish(socket)
             .map_err(|e| anyhow!("Association negotiation failed: {}", e))
-    })?;
+    })
+    .inspect_err(|e| audit_refused(audit.as_deref(), &peer_ip, &presented, false, e))?;
     guard.set_details(association_details(&assoc, false, &presented));
     let token = presented.jwt();
     let verified = presented.subject();
     run_association(assoc, peer, peer_ip, config, backend, pipelines, guard, admission, token, verified, &mut assoc_meter).await
+}
+
+/// Record why an association from `peer_ip` was not established (plan 43):
+/// a refused token or AE title is the use of a restricted function, a
+/// refused TLS handshake a node authentication failure. Anything else is a
+/// protocol error, not a security event.
+fn audit_refused(
+    audit: Option<&AuditContext>,
+    peer_ip: &str,
+    presented: &PresentedIdentity,
+    tls: bool,
+    error: &anyhow::Error,
+) {
+    let Some(audit) = audit else { return };
+    if let Some((calling_ae, reason)) = presented.refusal() {
+        let caller = Actor::dicom_node(&calling_ae, Some(peer_ip.to_string()), None);
+        audit.peer_alert(AlertKind::UseOfRestrictedFunction, peer_ip, caller, format!("association refused: {reason}"));
+        return;
+    }
+    let tls_refused = tls
+        && error.chain().any(|cause| {
+            cause.downcast_ref::<std::io::Error>().is_some_and(|io| io.kind() == std::io::ErrorKind::InvalidData)
+                || cause.downcast_ref::<rustls::Error>().is_some()
+        });
+    if tls_refused {
+        let caller = Actor::http_client(peer_ip.to_string(), None);
+        audit.peer_alert(AlertKind::NodeAuthentication, peer_ip, caller, format!("TLS handshake refused: {error:#}"));
+    }
 }
 
 /// Role negotiation handler for the C-GET SCP association.
@@ -341,6 +379,11 @@ where
                 if !allowed {
                     warn!(peer_aet = %peer_aet, peer_ip = %peer_ip,
                           "Caller not in allowed list; aborting association");
+                    if let Some(audit) = guard.gateway_state().audit() {
+                        let caller = Actor::dicom_node(&peer_aet, Some(peer_ip.clone()), verified.clone());
+                        let detail = "association aborted: caller not in [archive] allowed_callers".to_string();
+                        audit.peer_alert(AlertKind::UseOfRestrictedFunction, &peer_ip, caller, detail);
+                    }
                     assoc_meter.set_outcome(AssocOutcome::Refused);
                     let _ = tokio::task::block_in_place(|| assoc.abort());
                     return Ok(());
@@ -1075,7 +1118,7 @@ mod tests {
         let (backend, _) = test_backend(true, vec![InMemDicomObject::new_empty()], false, vec![]);
         let gateway = test_gateway();
         let (sink, mut rx) = AuditSink::channel(16);
-        gateway.set_audit(Arc::new(AuditContext { sink, gateway: Actor::dicom_node("GATEWAY", None, None) }));
+        gateway.set_audit(Arc::new(AuditContext::new(sink, Actor::dicom_node("GATEWAY", None, None))));
         let guard = gateway.register_scp_assoc("127.0.0.1:0".to_string());
         handle_connection(stream, &test_config(), &backend, None, &PipelineRegistry::default(), guard, Admission::default()).await.unwrap();
         scu.join().unwrap();
@@ -1218,7 +1261,7 @@ mod tests {
         let (backend, _) = test_backend(true, vec![], false, vec![]);
         let gateway = test_gateway();
         let (sink, mut rx) = AuditSink::channel(16);
-        gateway.set_audit(Arc::new(AuditContext { sink, gateway: Actor::dicom_node("GATEWAY", None, None) }));
+        gateway.set_audit(Arc::new(AuditContext::new(sink, Actor::dicom_node("GATEWAY", None, None))));
         let guard = gateway.register_scp_assoc("127.0.0.1:0".to_string());
         handle_connection(stream, &test_config(), &backend, None, &PipelineRegistry::default(), guard, Admission::default()).await.unwrap();
         scu.join().unwrap();
@@ -1679,7 +1722,7 @@ mod tests {
         let (backend, _) = test_backend(true, vec![], false, instances);
         let gateway = test_gateway();
         let (sink, mut rx) = AuditSink::channel(16);
-        gateway.set_audit(Arc::new(AuditContext { sink, gateway: Actor::dicom_node("GATEWAY", None, None) }));
+        gateway.set_audit(Arc::new(AuditContext::new(sink, Actor::dicom_node("GATEWAY", None, None))));
         let guard = gateway.register_scp_assoc("127.0.0.1:0".to_string());
         handle_connection(stream, &test_config(), &backend, None, &PipelineRegistry::default(), guard, Admission::default()).await.unwrap();
         scu.join().unwrap();
@@ -2551,6 +2594,13 @@ mod presented_identity_tests {
     /// Try one association calling as `TEST-SCU` with a token issued to
     /// `token_for`; whether the gateway accepted it.
     fn associate(token_for: &str, bind_identity: bool) -> (bool, Option<String>) {
+        let (accepted, subject, _) = associate_recording(token_for, bind_identity);
+        (accepted, subject)
+    }
+
+    /// [`associate`], plus the refusal the access check recorded for the
+    /// audit trail.
+    fn associate_recording(token_for: &str, bind_identity: bool) -> (bool, Option<String>, Option<(String, String)>) {
         use crate::config::{AuthConfig, ClientAuthConfig};
         let key = crate::auth::generate_secret_key();
         let token = crate::auth::generate_token(&key, token_for, None).unwrap();
@@ -2580,7 +2630,17 @@ mod presented_identity_tests {
             .establish(socket)
             .is_ok();
         let _ = scu.join();
-        (accepted, presented.subject())
+        (accepted, presented.subject(), presented.refusal())
+    }
+
+    #[test]
+    fn a_refused_association_says_why_for_the_audit_trail() {
+        let (accepted, _, refusal) = associate_recording("CT1", true);
+        assert!(!accepted);
+        let (calling, reason) = refusal.expect("refusal recorded");
+        assert_eq!(calling, "TEST-SCU");
+        assert!(reason.contains("not the one the token was issued for"), "{reason}");
+        assert_eq!(associate_recording("TEST-SCU", true).2, None, "an accepted association records none");
     }
 
     #[test]
@@ -2714,7 +2774,7 @@ mod pipeline_tests {
         let gateway = crate::pipeline::test_support::gateway();
         if let Some(sink) = audit {
             let gateway_actor = crate::audit::Actor::dicom_node("GATEWAY", None, None);
-            gateway.set_audit(Arc::new(crate::audit::context::AuditContext { sink, gateway: gateway_actor }));
+            gateway.set_audit(Arc::new(crate::audit::context::AuditContext::new(sink, gateway_actor)));
         }
         let pipelines = PipelineRegistry::build(&cfg.frontend.scp, Arc::clone(&backend), Arc::clone(&gateway)).unwrap();
         let stream = tokio::task::spawn_blocking(move || listener.accept().unwrap().0).await.unwrap();

@@ -618,7 +618,7 @@ async fn stow_request_is_audited_once_per_study() {
 
     let gateway = test_gateway();
     let (sink, mut rx) = AuditSink::channel(16);
-    gateway.set_audit(Arc::new(AuditContext { sink, gateway: Actor::dicom_node("GATEWAY", None, None) }));
+    gateway.set_audit(Arc::new(AuditContext::new(sink, Actor::dicom_node("GATEWAY", None, None))));
     let store_calls: Arc<Mutex<Vec<InstanceData>>> = Arc::new(Mutex::new(Vec::new()));
     let backend = Backend::Test {
         echo_ok: true,
@@ -1226,7 +1226,7 @@ async fn start_fhir_test_server_for(
 fn audited(gateway: &Arc<GatewayState>) -> tokio::sync::mpsc::Receiver<crate::audit::AuditEvent> {
     use crate::audit::{context::AuditContext, Actor, AuditSink};
     let (sink, rx) = AuditSink::channel(16);
-    gateway.set_audit(Arc::new(AuditContext { sink, gateway: Actor::dicom_node("GATEWAY", None, None) }));
+    gateway.set_audit(Arc::new(AuditContext::new(sink, Actor::dicom_node("GATEWAY", None, None))));
     rx
 }
 

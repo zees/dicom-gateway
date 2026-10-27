@@ -408,6 +408,8 @@ pub async fn run(
         "DICOMWeb frontend request limits"
     );
     let router = build_router(Arc::clone(&state), &fe_cfg.path, fhir_path, limits);
+    // Refused TLS handshakes are node authentication failures (plan 43).
+    let audit = state.gateway.audit().cloned();
     let addr = fe_cfg.socket_addr()?;
 
     let tls = match frontend_tls::for_listener(frontend, FrontendListener::DicomWeb)? {
@@ -446,6 +448,7 @@ pub async fn run(
         axum_server::bind(addr)
             .acceptor(frontend_tls::PeerCertificateAcceptor::new(
                 RustlsAcceptor::new(tls).acceptor(NoDelayAcceptor),
+                audit,
             ))
             .handle(handle)
             .serve(router.into_make_service_with_connect_info::<SocketAddr>())

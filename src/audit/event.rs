@@ -184,7 +184,7 @@ pub enum AppAction {
 }
 
 /// The Security Alert event type codes the gateway emits (DCM 110126…).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AlertKind {
     NodeAuthentication,
     NetworkConfiguration,

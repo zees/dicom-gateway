@@ -1646,7 +1646,7 @@ mod tests {
         let backend = stream_backend(Some(rx));
 
         let (sink, mut events) = AuditSink::channel(64);
-        let ctx = AuditContext { sink, gateway: Actor::dicom_node("GATEWAY", None, None) };
+        let ctx = AuditContext::new(sink, Actor::dicom_node("GATEWAY", None, None));
         let caller = Actor::dicom_node("WS01", None, None);
         let pacs = Actor::dicom_node("PACS", None, None);
         let audit = Parties::new(&ctx, caller, Some(pacs), None).outbound(Some(Actor::dicom_node("DEST-SCP", None, None)));
@@ -1696,7 +1696,7 @@ mod tests {
         drop(tx);
 
         let (sink, mut events) = AuditSink::channel(16);
-        let ctx = AuditContext { sink, gateway: Actor::dicom_node("GATEWAY", None, None) };
+        let ctx = AuditContext::new(sink, Actor::dicom_node("GATEWAY", None, None));
         let audit = Parties::new(&ctx, Actor::http_client("10.0.0.7".into(), None), Some(Actor::dicom_node("PACS", None, None)), None)
             .outbound(Some(url_node(&server.uri())));
         drop(ctx);

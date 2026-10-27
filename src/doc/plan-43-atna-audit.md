@@ -22,7 +22,16 @@
 > the studies as they are afterwards), pipeline rewrites (Instances Accessed
 > U, actor `pipeline <AE>`) and pipeline-emitted instances (Instances
 > Accessed C, plus the backend leg). The archive never overwrites a valid
-> file (ADR-22), so there is no overwrite event. QIDO-RS
+> file (ADR-22), so there is no overwrite event. Security alerts built:
+> refused TLS handshakes on both frontends and a certificate that does not
+> match the token (Node Authentication); refused tokens and AE titles,
+> `allowed_callers` refusals and DICOMweb 401s (Use of Restricted
+> Function), all rate-limited to one per kind and peer per minute;
+> configuration saves (Software Configuration); client onboarding, trusted
+> backend certificates and the runtime token API (Security Configuration).
+> Association limits (`max_associations*`) are capacity, not a security
+> decision, and are logged only. A handshake that just closes (probe,
+> health check) is no authentication attempt and is not recorded. QIDO-RS
 > and FHIR queries are recorded under the Study Root C-FIND SOP class with
 > the request's path and query string as the query; FHIR through one
 > middleware. Not covered: the archive browser's searches (loopback admin
