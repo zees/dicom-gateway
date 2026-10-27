@@ -511,9 +511,14 @@ pub struct AuditRepositoryConfig {
     /// truncated and flagged.
     #[serde(default = "default_audit_max_message")]
     pub max_message: usize,
+    /// Days a record is kept; `0` keeps everything. Six years by default, a
+    /// common regulatory minimum (plan 44 open decision 2).
+    #[serde(default = "default_audit_retain_days")]
+    pub retain_days: u64,
 }
 
 fn default_audit_max_message() -> usize { 65536 }
+fn default_audit_retain_days() -> u64 { 2190 }
 
 /// RFC 5425 requires a receiver to accept messages of at least this size.
 pub const AUDIT_MIN_MESSAGE: usize = 2048;
@@ -1306,6 +1311,10 @@ pub struct AdminUserConfig {
     /// password. An account whose hash is empty can never authenticate.
     #[serde(default)]
     pub password_hash: String,
+    /// May read the audit repository (plan 44). Off by default: the audit
+    /// log names patients and who looked at them.
+    #[serde(default)]
+    pub audit_reader: bool,
 }
 
 /// Browser administration and observation UI, served by the instance itself.
@@ -3309,6 +3318,7 @@ acquire_timeout_secs = 45
         let repo = cfg.audit_repository().expect("enabled by default");
         assert_eq!(repo.db.as_deref(), Some(Path::new("/srv/gateways/audit/archive.db")));
         assert_eq!(repo.max_message, 65536);
+        assert_eq!(repo.retain_days, 2190);
     }
 
     #[test]

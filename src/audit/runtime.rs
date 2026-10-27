@@ -32,7 +32,8 @@ use tracing::{debug, error, info, warn};
 
 use super::encode::{SourceIdentity, SyslogHeader, syslog_message, to_xml};
 use super::event::{Actor, AlertKind, AlertSubject, AppAction, AuditEvent, AuditSink, EventKind, Outcome};
-use super::repo::{AuditRepo, Incoming};
+use super::repo::maintenance::maintain;
+use super::repo::{AuditLog, AuditRepo, Incoming};
 use crate::config::Config;
 
 /// Events queued before [`AuditSink::emit`] starts dropping.
@@ -99,8 +100,10 @@ fn hostname() -> String {
 pub struct AuditRuntime {
     sink: AuditSink,
     identity: Arc<Identity>,
+    log: Arc<AuditLog>,
     stop: oneshot::Sender<()>,
     task: JoinHandle<()>,
+    maintenance: JoinHandle<()>,
 }
 
 impl AuditRuntime {
@@ -116,10 +119,28 @@ impl AuditRuntime {
         let identity = Arc::new(Identity::from_config(config));
         let (sink, rx) = AuditSink::channel(QUEUE);
         let (stop, stop_rx) = oneshot::channel();
+        let log = Arc::new(AuditLog::new(Arc::clone(&repo), path));
         let task = tokio::spawn(run(rx, stop_rx, repo, Arc::clone(&identity), sink.drop_counter()));
-        let runtime = AuditRuntime { sink, identity, stop, task };
+        let runtime = AuditRuntime {
+            maintenance: tokio::spawn(maintain(
+                Arc::clone(&log),
+                repo_cfg.retain_days,
+                sink.clone(),
+                identity.application.clone(),
+            )),
+            sink,
+            identity,
+            log,
+            stop,
+            task,
+        };
         runtime.sink.emit(runtime.application_activity(AppAction::Start));
         Ok(Some(runtime))
+    }
+
+    /// The repository, for the admin page.
+    pub fn log(&self) -> &Arc<AuditLog> {
+        &self.log
     }
 
     pub fn sink(&self) -> &AuditSink {
@@ -139,6 +160,7 @@ impl AuditRuntime {
     }
 
     pub async fn stop(self) {
+        self.maintenance.abort();
         self.sink.emit(self.application_activity(AppAction::Stop));
         let _ = self.stop.send(());
         match tokio::time::timeout(DRAIN_TIMEOUT, self.task).await {

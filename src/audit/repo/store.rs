@@ -95,7 +95,7 @@ pub struct Filter {
     pub parse_error: Option<bool>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct RecordSummary {
     pub seq: i64,
     pub received_at: i64,
@@ -204,6 +204,12 @@ impl AuditRepo {
         }
         tx.commit()?;
         Ok(seqs)
+    }
+
+    /// The newest record's seq; `None` for an empty log.
+    pub fn head_seq(&self) -> Result<Option<i64>> {
+        let conn = self.reader()?;
+        Ok(conn.query_row("SELECT MAX(seq) FROM records", [], |r| r.get(0))?)
     }
 
     /// Newest first. `before` is the seq to continue below (cursor paging).

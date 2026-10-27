@@ -30,6 +30,7 @@ use quick_xml::reader::Reader;
 pub enum Format {
     DicomXml,
     /// Reserved for the FHIR feed (plan 44 part C).
+    #[allow(dead_code)]
     FhirJson,
     /// Anything else, including syslog that is not an audit message.
     Other,
@@ -45,7 +46,7 @@ impl Format {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct Participant {
     pub user_id: Option<String>,
     pub alt_user_id: Option<String>,
@@ -56,7 +57,7 @@ pub struct Participant {
     pub net_access_point: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct Object {
     pub type_code: Option<i64>,
     pub role: Option<i64>,

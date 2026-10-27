@@ -1,21 +1,31 @@
 # Plan 44 — Audit Record Repository
 
-> *Status: **A2, A1 (partly) and A3 built 2026-10-27** on branch
-> `atna-audit`. A2: `src/audit/repo/` (parser, store, hash chain, search,
-> verify, prune). A1: `[atna]` and `[atna.repository]` in `config.rs`;
-> `retain_days` and `audit_reader` come with A4/A5, the config editor group
-> is not built. A3: `src/audit/runtime.rs`, started and stopped around the
-> frontends in `run_frontend`. Deviations: the hash also covers `origin`,
-> `origin_subject` and `transport`, which are not derived from `raw`; the
-> child tables have an index on `seq` and no `REFERENCES` constraint;
-> `audit_source_id` and `enterprise_site_id` sit in `[atna]`, not
-> `[atna.audit]`, as they label every destination; the default database is
+> *Status: **part A built 2026-10-27** on branch `atna-audit` (A1–A5;
+> A6, the documentation, open). A1: `[atna]`, `[atna.repository]` with
+> `retain_days`, `audit_reader` on `[[admin.users]]`; no config editor
+> group. A2: `src/audit/repo/` (parser, store, hash chain, search, verify,
+> prune). A3: `src/audit/runtime.rs`, around the frontends in
+> `run_frontend`. A4: `repo/maintenance.rs`, the newest 1000 records
+> verified at startup, pruning once a day. A5: the Audit page
+> (`admin/audit_routes.rs`, `assets/audit.html`, `assets/audit.js`), linked
+> from the dashboard, Patients and Clients. Live-checked on a scratch
+> instance: Application Start, a QIDO-RS Query, the login, the page's API as
+> an `audit_reader`, a full chain verification, and Audit Log Used for each
+> read. Not run: Application Stop in the binary (a Windows background
+> process cannot be sent Ctrl-C; the unit test covers it). Deviations: the
+> hash also covers `origin`, `origin_subject` and `transport`, which are not
+> derived from `raw`; the child tables have an index on `seq` and no
+> `REFERENCES` constraint; `audit_source_id` and `enterprise_site_id` sit in
+> `[atna]`, as they label every destination; the default database is
 > `audit/<instance>.db`, since instances may share a folder; the writer
-> takes what is queued (up to 500) instead of waiting up to 200 ms, so an
-> idle gateway writes at once; an unopenable repository stops the start.
-> Not run: an end-to-end start and stop of the binary. Depends on plan 43
-> (event model, encoder, sender). Based on IHE ITI TF-1 §9 (ATNA), ITI TF-2
-> §3.20 (Record Audit Event [ITI-20]), the RESTful ATNA transactions
+> takes what is queued (up to 500) instead of waiting up to 200 ms; an
+> unopenable repository stops the start; without admin accounts nobody may
+> read the log (nothing would say who did); pruning is recorded as Audit Log
+> Used by the gateway and a broken chain as a Use of Restricted Function
+> alert, outcome major failure, until open decision 1 settles the codes; the
+> verification runs inside the request rather than polled. Depends on plan
+> 43 (event model, encoder, sender). Based on IHE ITI TF-1 §9 (ATNA), ITI
+> TF-2 §3.20 (Record Audit Event [ITI-20]), the RESTful ATNA transactions
 > Retrieve ATNA Audit Event [ITI-81] and Record Audit Event FHIR feed, and
 > DICOM PS3.15 Annex A.5. As in plan 43, the details have to be re-checked
 > against the current revisions before building parts B and C (open

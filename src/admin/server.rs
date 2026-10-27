@@ -123,6 +123,9 @@ pub struct AdminOptions {
     /// Where the archive browser listens, when it is served — for the
     /// Overview's link to it.
     pub archive_browser: Option<SocketAddr>,
+    /// Accounts with `audit_reader = true`: the only ones who may read the
+    /// audit repository (plan 44). Without accounts nobody may.
+    pub audit_readers: Vec<String>,
 }
 
 impl AdminOptions {
@@ -327,6 +330,11 @@ pub(super) fn build_router(state: AdminState) -> Router {
         .route("/logout", post(logout))
         .route("/config", get(super::config_routes::get_config).post(super::config_routes::post_config))
         .route("/clients", get(super::clients_routes::get_clients).post(super::clients_routes::post_clients))
+        .route("/audit", get(super::audit_routes::get_audit_page))
+        .route("/assets/audit.js", get(super::audit_routes::audit_js))
+        .route("/api/audit/records", get(super::audit_routes::api_records))
+        .route("/api/audit/records/{seq}", get(super::audit_routes::api_record))
+        .route("/api/audit/verify", get(super::audit_routes::api_last_check).post(super::audit_routes::api_verify))
         .route("/patients", get(super::patients_routes::get_patients_page))
         .route("/assets/patients.js", get(super::patients_routes::patients_js))
         .route("/api/patients", get(super::patients_routes::api_patients))

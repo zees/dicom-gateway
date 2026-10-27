@@ -476,6 +476,7 @@ dir = "archive"
                 log_dir: None,
                 log_file: false,
                 archive_browser: None,
+                audit_readers: Vec::new(),
             }),
             started_unix: 0,
             stop_rx,

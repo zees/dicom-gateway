@@ -21,9 +21,6 @@
 pub mod context;
 pub mod encode;
 pub mod event;
-// Search, verify and prune serve the admin page (plan 44 A4/A5); the TLS,
-// UDP and FHIR transports the site-wide receiver (plan 44 parts B and C).
-#[allow(dead_code, unused_imports)]
 pub mod repo;
 pub mod runtime;
 

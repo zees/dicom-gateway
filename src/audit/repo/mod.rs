@@ -17,8 +17,10 @@
 //! gateway's own events take that path too, so the parser that foreign
 //! messages rely on is exercised from the start.
 
+pub mod maintenance;
 pub mod parse;
 mod schema;
 pub mod store;
 
-pub use store::{AuditRepo, ChainBreak, Filter, Incoming, Record, RecordSummary, Transport, Verified};
+pub use maintenance::AuditLog;
+pub use store::{AuditRepo, Filter, Incoming};

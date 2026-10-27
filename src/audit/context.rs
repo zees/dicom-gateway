@@ -19,12 +19,13 @@
 //! asked.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use dicom_core::Tag;
 use dicom_object::InMemDicomObject;
 
+use super::repo::AuditLog;
 use super::event::{
     Actor, AlertKind, AlertSubject, AuditEvent, AuditScope, AuditSink, DataAction, EventKind, Leg, Outcome,
     PatientRef, QueryPayload, Requestor, ScopeTemplate, SharedScope, StudyRef,
@@ -51,6 +52,8 @@ pub struct AuditContext {
     /// The gateway as a node: its process ID and SCP AE title.
     pub gateway: Actor,
     alerts: AlertLimiter,
+    /// The local repository, when there is one (plan 44).
+    log: Option<Arc<AuditLog>>,
 }
 
 /// Peer alerts emitted at most once per kind, peer and [`ALERT_WINDOW`]: a
@@ -93,7 +96,24 @@ impl AlertLimiter {
 
 impl AuditContext {
     pub fn new(sink: AuditSink, gateway: Actor) -> Self {
-        AuditContext { sink, gateway, alerts: AlertLimiter::default() }
+        AuditContext { sink, gateway, alerts: AlertLimiter::default(), log: None }
+    }
+
+    /// With the local repository the admin page reads.
+    pub fn with_log(mut self, log: Arc<AuditLog>) -> Self {
+        self.log = Some(log);
+        self
+    }
+
+    pub fn log(&self) -> Option<&Arc<AuditLog>> {
+        self.log.as_ref()
+    }
+
+    /// `user` read the audit log: `what` says which part (plan 44 design
+    /// decision 5). Recorded like any other event, so reading the log leaves
+    /// its own trace in it.
+    pub fn log_used(&self, user: Actor, what: String) {
+        self.sink.emit(AuditEvent::now(EventKind::AuditLogUsed { outcome: Outcome::Success, user, log_uri: what }));
     }
 
     /// A Security Alert the gateway reports: about `subject`, caused by

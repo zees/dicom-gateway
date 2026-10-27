@@ -1664,3 +1664,28 @@ form.inline { display: inline; }
 #dialog-preview .grid tr.target td { font-weight: 600; border-top: 2px solid var(--border); }
 #survivor-choices { display: flex; flex-direction: column; gap: 4px; margin-bottom: 8px; }
 h2 .controls input[type="search"] { font: inherit; padding: 3px 8px; }
+
+/* Audit page (plan 44) */
+#audit-table tbody tr[data-seq] { cursor: pointer; }
+#audit-table td.error { color: var(--error); }
+.field input[type="datetime-local"] {
+  font: inherit;
+  font-size: 13px;
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 5px 8px;
+}
+.audit-raw {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-family: var(--mono);
+  font-size: 12px;
+  max-height: 360px;
+  overflow: auto;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 8px;
+}

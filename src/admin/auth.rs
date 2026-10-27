@@ -314,10 +314,11 @@ mod tests {
     #[test]
     fn an_account_without_a_hash_is_not_an_account() {
         let users = vec![
-            crate::config::AdminUserConfig { name: "ghost".into(), password_hash: "  ".into() },
+            crate::config::AdminUserConfig { name: "ghost".into(), password_hash: "  ".into(), audit_reader: false },
             crate::config::AdminUserConfig {
                 name: "op".into(),
                 password_hash: hash_password("x").unwrap(),
+                audit_reader: false,
             },
         ];
         let accounts = Account::from_config(&users);
