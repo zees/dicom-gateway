@@ -486,6 +486,38 @@ pub struct FhirConfig {
     pub oauth: Option<FhirOAuthConfig>,
 }
 
+// ── ATNA ──────────────────────────────────────────────────────────────────────
+
+/// IHE ATNA audit trail (plans 43 and 44).
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct AtnaConfig {
+    /// `AuditSourceID` of every audit message. Defaults to `name`, else the
+    /// host name.
+    pub audit_source_id: Option<String>,
+    /// `AuditEnterpriseSiteID`, e.g. the hospital's name.
+    pub enterprise_site_id: Option<String>,
+    /// The audit record repository inside the gateway.
+    pub repository: Option<AuditRepositoryConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AuditRepositoryConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// SQLite file. Defaults to `audit/<instance>.db` next to the config, so
+    /// instances sharing a folder keep separate logs.
+    pub db: Option<PathBuf>,
+    /// Longest message stored whole, in bytes; longer ones are stored
+    /// truncated and flagged.
+    #[serde(default = "default_audit_max_message")]
+    pub max_message: usize,
+}
+
+fn default_audit_max_message() -> usize { 65536 }
+
+/// RFC 5425 requires a receiver to accept messages of at least this size.
+pub const AUDIT_MIN_MESSAGE: usize = 2048;
+
 // ── Top-level config ──────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Deserialize)]
@@ -529,9 +561,17 @@ pub struct Config {
     /// FHIR R4 integration — local server or push to external server.
     /// Only active when `backend.mode = "archive"`.
     pub fhir: Option<FhirConfig>,
+    /// IHE ATNA audit trail.
+    #[serde(default)]
+    pub atna: AtnaConfig,
 }
 
 impl Config {
+    /// The `[atna.repository]` section when it is switched on.
+    pub fn audit_repository(&self) -> Option<&AuditRepositoryConfig> {
+        self.atna.repository.as_ref().filter(|r| r.enabled)
+    }
+
     /// The `[archive]` section when the archive browser is to be served: it is
     /// switched on and there is a local archive for it to browse.
     pub fn archive_browser(&self) -> Option<&ArchiveConfig> {
@@ -1683,6 +1723,13 @@ pub fn resolve_paths(config: &mut Config, config_path: &Path) {
             anchor(&mut oauth.tls_ca_cert);
         }
     }
+    if let Some(repo) = config.atna.repository.as_mut() {
+        let db = repo
+            .db
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("audit").join(format!("{}.db", instance_name(config_path))));
+        repo.db = Some(resolve_against(&base, &db));
+    }
 }
 
 pub fn load(path: &Path) -> Result<Config> {
@@ -1961,6 +2008,15 @@ pub fn validate(config: &Config) -> Result<()> {
         ));
     }
     validate_pipelines(config)?;
+    if let Some(repo) = config.audit_repository()
+        && repo.max_message < AUDIT_MIN_MESSAGE
+    {
+        return Err(anyhow!(
+            "[atna.repository] max_message = {} is below {AUDIT_MIN_MESSAGE}, the smallest \
+             message size RFC 5425 requires a receiver to accept",
+            repo.max_message
+        ));
+    }
     if config.dicomweb.as_ref().is_some_and(|dw| !dw.service_enabled(DicomWebService::SendRs)) {
         return Err(anyhow!(
             "[dicomweb] disabled_services: \"send_rs\" is a frontend service; \
@@ -3244,6 +3300,37 @@ acquire_timeout_secs = 45
             PathBuf::from("./dicom-archive")
         );
         assert_eq!(cfg.log.dir, Some(PathBuf::from("./logs")));
+    }
+
+    #[test]
+    fn audit_repository_defaults_to_a_per_instance_db() {
+        let mut cfg = parse("[atna.repository]\n");
+        resolve_paths(&mut cfg, Path::new("/srv/gateways/archive.toml"));
+        let repo = cfg.audit_repository().expect("enabled by default");
+        assert_eq!(repo.db.as_deref(), Some(Path::new("/srv/gateways/audit/archive.db")));
+        assert_eq!(repo.max_message, 65536);
+    }
+
+    #[test]
+    fn audit_repository_db_is_anchored_at_the_config() {
+        let mut cfg = parse("[atna.repository]\ndb = \"logs/audit.db\"\n");
+        resolve_paths(&mut cfg, Path::new("/srv/gateways/archive.toml"));
+        assert_eq!(
+            cfg.audit_repository().and_then(|r| r.db.as_deref()),
+            Some(Path::new("/srv/gateways/logs/audit.db"))
+        );
+    }
+
+    #[test]
+    fn audit_repository_off_unless_configured_or_enabled() {
+        assert!(parse("").audit_repository().is_none());
+        assert!(parse("[atna.repository]\nenabled = false\n").audit_repository().is_none());
+    }
+
+    #[test]
+    fn audit_repository_max_message_below_rfc_5425_minimum_fails_validate() {
+        let err = validate(&parse("[atna.repository]\nmax_message = 100\n")).unwrap_err().to_string();
+        assert!(err.contains("max_message"), "{err}");
     }
 
     #[test]

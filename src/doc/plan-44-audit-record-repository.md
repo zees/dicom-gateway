@@ -1,11 +1,19 @@
 # Plan 44 — Audit Record Repository
 
-> *Status: **A2 built 2026-10-27** on branch `atna-audit`
-> (`src/audit/repo/`: parser, store, hash chain, search, verify, prune;
-> 13 unit tests). Deviations: the hash also covers `origin`,
+> *Status: **A2, A1 (partly) and A3 built 2026-10-27** on branch
+> `atna-audit`. A2: `src/audit/repo/` (parser, store, hash chain, search,
+> verify, prune). A1: `[atna]` and `[atna.repository]` in `config.rs`;
+> `retain_days` and `audit_reader` come with A4/A5, the config editor group
+> is not built. A3: `src/audit/runtime.rs`, started and stopped around the
+> frontends in `run_frontend`. Deviations: the hash also covers `origin`,
 > `origin_subject` and `transport`, which are not derived from `raw`; the
-> child tables have an index on `seq`; no `REFERENCES` constraint, rows are
-> deleted explicitly. Depends on plan 43
+> child tables have an index on `seq` and no `REFERENCES` constraint;
+> `audit_source_id` and `enterprise_site_id` sit in `[atna]`, not
+> `[atna.audit]`, as they label every destination; the default database is
+> `audit/<instance>.db`, since instances may share a folder; the writer
+> takes what is queued (up to 500) instead of waiting up to 200 ms, so an
+> idle gateway writes at once; an unopenable repository stops the start.
+> Not run: an end-to-end start and stop of the binary. Depends on plan 43
 > (event model, encoder, sender). Based on IHE ITI TF-1 §9 (ATNA), ITI TF-2
 > §3.20 (Record Audit Event [ITI-20]), the RESTful ATNA transactions
 > Retrieve ATNA Audit Event [ITI-81] and Record Audit Event FHIR feed, and
@@ -85,7 +93,7 @@ their own status lines when built.
 ```toml
 [atna.repository]
 enabled      = true
-db           = "audit/audit.db"     # default; relative to the instance directory
+db           = "audit/<instance>.db" # default; relative to the config file
 retain_days  = 2190                 # 6 years; 0 keeps everything
 max_message  = 65536                # bytes; larger messages are stored truncated and flagged
 

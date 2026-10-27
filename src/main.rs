@@ -370,6 +370,23 @@ pub async fn run_frontend(
     stop_rx: tokio::sync::watch::Receiver<bool>,
     gateway: Arc<GatewayState>,
 ) -> Result<()> {
+    // Started before any listener accepts and stopped after all have closed,
+    // so Application Start and Stop bracket everything the instance did, even
+    // when a frontend fails on the way up.
+    let audit = audit::runtime::AuditRuntime::start(&config)?;
+    let result = serve_frontends(config, instance_dir, stop_rx, gateway).await;
+    if let Some(audit) = audit {
+        audit.stop().await;
+    }
+    result
+}
+
+async fn serve_frontends(
+    config: config::Config,
+    instance_dir: PathBuf,
+    stop_rx: tokio::sync::watch::Receiver<bool>,
+    gateway: Arc<GatewayState>,
+) -> Result<()> {
     log_disabled_services(&config);
     let result = match config.frontend.mode {
         FrontendMode::Dimse => {

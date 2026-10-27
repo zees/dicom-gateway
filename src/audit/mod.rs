@@ -25,6 +25,7 @@
 pub mod encode;
 pub mod event;
 pub mod repo;
+pub mod runtime;
 
 pub use event::{
     Actor, AlertKind, AlertSubject, AppAction, AuditEvent, AuditScope, AuditSink, DataAction,

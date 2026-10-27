@@ -312,6 +312,12 @@ impl AuditSink {
     pub fn take_dropped(&self) -> u64 {
         self.dropped.swap(0, Ordering::Relaxed)
     }
+
+    /// The loss counter itself, for the writer, which must not hold a sink:
+    /// a sink keeps the channel open.
+    pub fn drop_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.dropped)
+    }
 }
 
 // ── Scope ─────────────────────────────────────────────────────────────────────

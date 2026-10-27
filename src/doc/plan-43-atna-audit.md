@@ -108,6 +108,8 @@ ATNA has three parts:
 ```toml
 [atna]
 enforce = true                       # ITI-19 strict mode (step 5); default false
+audit_source_id      = "GATEWAY01"   # default: [name], else the host name
+enterprise_site_id   = "Example Hospital"
 
 [atna.audit]
 enabled              = true
@@ -117,8 +119,6 @@ transport            = "tls"         # "tls" (RFC 5425) | "udp" (RFC 5426)
 tls_ca_cert          = "/pki/arr-ca.pem"
 tls_client_cert      = "/pki/gateway.pem"   # default: [frontend] tls_cert
 tls_client_key       = "/pki/gateway.key"   # default: [frontend] tls_key
-audit_source_id      = "GATEWAY01"   # default: [name], else the host name
-enterprise_site_id   = "Example Hospital"
 spool_max_bytes      = 104857600     # 100 MiB
 events               = ["all"]       # or a list of the event names of step 3
 ```
