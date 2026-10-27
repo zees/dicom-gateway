@@ -13,6 +13,7 @@
 mod admin;
 mod app_state;
 mod archive_browser;
+mod audit;
 mod auth;
 mod config;
 mod error;
