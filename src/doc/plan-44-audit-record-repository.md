@@ -1,6 +1,11 @@
 # Plan 44 — Audit Record Repository
 
-> *Status: **plan written 2026-10-27**, nothing built. Depends on plan 43
+> *Status: **A2 built 2026-10-27** on branch `atna-audit`
+> (`src/audit/repo/`: parser, store, hash chain, search, verify, prune;
+> 13 unit tests). Deviations: the hash also covers `origin`,
+> `origin_subject` and `transport`, which are not derived from `raw`; the
+> child tables have an index on `seq`; no `REFERENCES` constraint, rows are
+> deleted explicitly. Depends on plan 43
 > (event model, encoder, sender). Based on IHE ITI TF-1 §9 (ATNA), ITI TF-2
 > §3.20 (Record Audit Event [ITI-20]), the RESTful ATNA transactions
 > Retrieve ATNA Audit Event [ITI-81] and Record Audit Event FHIR feed, and
@@ -137,7 +142,7 @@ CREATE TABLE IF NOT EXISTS records (
     parse_error    TEXT,
     truncated      INTEGER NOT NULL DEFAULT 0,
     raw            BLOB    NOT NULL,
-    hash           BLOB    NOT NULL    -- SHA-256(prev hash || seq || received_at || raw)
+    hash           BLOB    NOT NULL    -- SHA-256(prev hash || seq || received_at || origin || origin_subject || transport || raw)
 );
 CREATE INDEX IF NOT EXISTS idx_records_time   ON records(event_time);
 CREATE INDEX IF NOT EXISTS idx_records_event  ON records(event_id, event_time);
