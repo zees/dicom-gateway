@@ -26,6 +26,7 @@ use dicom_core::Tag;
 use dicom_object::InMemDicomObject;
 
 use super::repo::AuditLog;
+use super::sender::Forwarder;
 use super::event::{
     Actor, AlertKind, AlertSubject, AuditEvent, AuditScope, AuditSink, DataAction, EventKind, Leg, Outcome,
     PatientRef, QueryPayload, Requestor, ScopeTemplate, SharedScope, StudyRef,
@@ -54,6 +55,8 @@ pub struct AuditContext {
     alerts: AlertLimiter,
     /// The local repository, when there is one (plan 44).
     log: Option<Arc<AuditLog>>,
+    /// The syslog sender, when there is one.
+    forwarder: Option<Arc<Forwarder>>,
 }
 
 /// Peer alerts emitted at most once per kind, peer and [`ALERT_WINDOW`]: a
@@ -96,7 +99,7 @@ impl AlertLimiter {
 
 impl AuditContext {
     pub fn new(sink: AuditSink, gateway: Actor) -> Self {
-        AuditContext { sink, gateway, alerts: AlertLimiter::default(), log: None }
+        AuditContext { sink, gateway, alerts: AlertLimiter::default(), log: None, forwarder: None }
     }
 
     /// With the local repository the admin page reads.
@@ -107,6 +110,16 @@ impl AuditContext {
 
     pub fn log(&self) -> Option<&Arc<AuditLog>> {
         self.log.as_ref()
+    }
+
+    /// With the syslog sender whose state the admin page shows.
+    pub fn with_forwarder(mut self, forwarder: Arc<Forwarder>) -> Self {
+        self.forwarder = Some(forwarder);
+        self
+    }
+
+    pub fn forwarder(&self) -> Option<&Arc<Forwarder>> {
+        self.forwarder.as_ref()
     }
 
     /// `user` read the audit log: `what` says which part (plan 44 design

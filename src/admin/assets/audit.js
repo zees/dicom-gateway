@@ -206,6 +206,27 @@ function showCheck(check) {
   banner.hidden = false;
 }
 
+// ── Forwarding ──────────────────────────────────────────────────────────────
+
+function showForwarding(f) {
+  const banner = el('forwarding');
+  if (!f) {
+    banner.hidden = true;
+    return;
+  }
+  const backlog = f.backlog_bytes ? `, ${f.backlog_bytes} bytes waiting in the spool` : '';
+  const oversized = f.oversized ? `, ${f.oversized} too large for UDP` : '';
+  if (f.connected || (!f.last_error && !f.backlog_bytes)) {
+    banner.textContent = `Forwarding to ${f.target}: ${f.sent} messages sent since the start${backlog}${oversized}.`;
+    banner.className = 'banner ok';
+  } else {
+    banner.textContent = `Forwarding to ${f.target} is failing: ${f.last_error || 'not connected'}` +
+      `${backlog}${oversized}. Messages are kept and sent once it is reachable.`;
+    banner.className = 'banner error';
+  }
+  banner.hidden = false;
+}
+
 el('verify').addEventListener('click', async () => {
   const button = el('verify');
   button.disabled = true;
@@ -238,5 +259,8 @@ if (logout.dataset.user) {
   });
 }
 
-api('api/audit/verify').then((data) => showCheck(data.check)).catch(() => {});
+api('api/audit/verify').then((data) => {
+  showCheck(data.check);
+  showForwarding(data.forwarding);
+}).catch(() => {});
 search(false);

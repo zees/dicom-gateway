@@ -23,6 +23,8 @@ pub mod encode;
 pub mod event;
 pub mod repo;
 pub mod runtime;
+pub mod sender;
+pub mod spool;
 
 pub use event::{
     Actor, AlertKind, AlertSubject, AuditScope, DataAction, Outcome, PatientRef, QueryPayload, ScopeTemplate,

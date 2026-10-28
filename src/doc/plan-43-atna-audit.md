@@ -1,7 +1,8 @@
 # Plan 43 — IHE ATNA: node authentication and audit trail
 
-> *Status: **steps 1–3 built 2026-10-27** on branch `atna-audit`
-> (build order steps 1, 2 and 5); steps 4 and 5 open. Every DIMSE,
+> *Status: **steps 1–3 built 2026-10-27, step 4 built 2026-10-28** on
+> branch `atna-audit` (build order steps 1, 2, 5 and 7); step 5 open. See
+> *What step 4 built* below. Every DIMSE,
 > DICOMweb, FHIR, archive and admin operation that touches patient data or
 > security now emits its audit event; see *What step 3 records* below for
 > what was built and how it differs from the design. Not run: an end-to-end
@@ -55,6 +56,34 @@ Deviations from the design below: `ScopeTemplate` boxes its `Leg` (clippy
 the backend leg comes from the frontend handler, not from `Backend`; the
 DICOMweb auth layer records what it verified as a `VerifiedIdentity`
 extension; the DIMSE access check records why it refused.
+
+### What step 4 built
+
+- `[atna.audit]` (`host`, `port`, `transport`, `tls_ca_cert`,
+  `tls_client_cert` / `_key`, `spool_dir`, `spool_max_bytes`) next to
+  `[atna.repository]`; either alone starts the pipeline, both store locally
+  *and* send. The writer encodes each event once and hands the same bytes to
+  the repository and to the spool (`src/audit/spool.rs`), from which
+  `src/audit/sender.rs` sends RFC 5425 frames over TLS 1.2/1.3 or RFC 5426
+  datagrams. A connection the ARR has closed is detected before a batch goes
+  out on it; failures back off 1 s to 60 s; shutdown gives the sender 3 s and
+  leaves the rest spooled. A full spool drops the newest and records Audit
+  Recording Stopped (`audit-spool`).
+- **The config editor has an "Audit trail" tab** (Logging group) for
+  `[atna]`, the repository and the sender. Any admin may switch either off;
+  the save is recorded as a Software Configuration alert before the restart.
+  Accepted for a test archive; a production build would restrict it.
+- The Audit page shows the sender's state (target, connected, sent,
+  backlog, last error) from `GET /api/audit/verify`.
+
+Deviations, all shortcuts for a test archive: `tls_ca_cert` and the client
+certificate are optional (without a CA the OS store is used; without a
+client certificate the frontend's, else none), where the design required
+them; step 5's `enforce` is where they become mandatory. A UDP message over
+65 507 bytes is not sent (logged and counted) rather than sent with the
+query truncated. No `events` filter. Open decision 1 was not re-checked
+against the current ITI TF-2 / PS3.15 releases (no network access in this
+session); the transports follow RFC 5424/5425/5426 as written.
 
 ## Build order (plans 43 and 44 together)
 

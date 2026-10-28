@@ -165,14 +165,18 @@ pub async fn api_record(
     })))
 }
 
-/// `GET /api/audit/verify`: the last chain check, if any.
+/// `GET /api/audit/verify`: the last chain check, if any, and the state of
+/// forwarding to a remote ARR.
 pub async fn api_last_check(
     State(state): State<AdminState>,
     session: Option<Extension<SessionInfo>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let (_, log, _) = reader(&state, session.as_deref(), peer)?;
-    Ok(Json(serde_json::json!({ "check": log.last_check() })))
+    let (ctx, log, _) = reader(&state, session.as_deref(), peer)?;
+    Ok(Json(serde_json::json!({
+        "check": log.last_check(),
+        "forwarding": ctx.forwarder().map(|f| f.report()),
+    })))
 }
 
 /// `POST /api/audit/verify`: check the whole chain now. A break is reported

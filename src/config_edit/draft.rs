@@ -432,6 +432,54 @@ impl Default for AuthEdit {
     }
 }
 
+/// `[atna]`, `[atna.repository]` and `[atna.audit]`: the audit trail.
+///
+/// Switching a part off writes `enabled = false` into its table rather than
+/// removing it, so its other settings survive for switching it on again.
+pub struct AtnaEdit {
+    pub audit_source_id: String,
+    pub enterprise_site_id: String,
+    /// `[atna.repository]` is present and enabled.
+    pub repository: bool,
+    /// Blank = key absent, `audit/<instance>.db`.
+    pub repository_db: String,
+    pub retain_days: String,
+    /// `[atna.audit]` is present and enabled.
+    pub sender: bool,
+    pub host: String,
+    /// Blank = key absent, the transport's default port.
+    pub port: String,
+    /// Index into [`AUDIT_TRANSPORTS`].
+    pub transport: usize,
+    pub tls_ca_cert: String,
+    pub tls_client_cert: String,
+    pub tls_client_key: String,
+    pub spool_max_bytes: String,
+}
+
+impl Default for AtnaEdit {
+    fn default() -> Self {
+        Self {
+            audit_source_id: String::new(),
+            enterprise_site_id: String::new(),
+            repository: false,
+            repository_db: String::new(),
+            retain_days: "2190".into(),
+            sender: false,
+            host: String::new(),
+            port: String::new(),
+            transport: 0,
+            tls_ca_cert: String::new(),
+            tls_client_cert: String::new(),
+            tls_client_key: String::new(),
+            spool_max_bytes: (100u64 * 1024 * 1024).to_string(),
+        }
+    }
+}
+
+/// `[atna.audit] transport`, in the order of the select.
+pub const AUDIT_TRANSPORTS: &[&str] = &["tls", "udp"];
+
 pub const FHIR_MODES: &[&str] = &["local", "remote"];
 pub const AUTH_MODES: &[&str] = &["local", "remote"];
 pub const FRONTEND_MODES: &[&str] = &["dimse", "dicom_web", "both"];
@@ -506,6 +554,7 @@ pub struct ConfigDraft {
     pub admin: AdminEdit,
     pub performance: PerformanceEdit,
     pub render: RenderEdit,
+    pub atna: AtnaEdit,
 }
 
 impl ConfigDraft {
@@ -559,6 +608,13 @@ impl ConfigDraft {
         let cfg = config::parse_file(path)?;
         let mut draft = Self::new();
         draft.from_config(&cfg);
+        // The default database, filled in by `resolve_paths`, stays unwritten.
+        let mut defaults: Config = toml::from_str("[atna.repository]").expect("a valid table");
+        config::resolve_paths(&mut defaults, path);
+        let default_db = defaults.atna.repository.and_then(|r| r.db).map(|p| p.display().to_string());
+        if default_db.as_deref() == Some(draft.atna.repository_db.as_str()) {
+            draft.atna.repository_db.clear();
+        }
         Ok(draft)
     }
 
@@ -837,6 +893,26 @@ impl ConfigDraft {
 
         // Rendering
         self.render.enabled = cfg.render.enabled;
+
+        // Audit trail
+        let path_text = |p: &Option<std::path::PathBuf>| p.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
+        self.atna.audit_source_id = cfg.atna.audit_source_id.clone().unwrap_or_default();
+        self.atna.enterprise_site_id = cfg.atna.enterprise_site_id.clone().unwrap_or_default();
+        if let Some(repo) = &cfg.atna.repository {
+            self.atna.repository = repo.enabled;
+            self.atna.repository_db = path_text(&repo.db);
+            self.atna.retain_days = repo.retain_days.to_string();
+        }
+        if let Some(sender) = &cfg.atna.audit {
+            self.atna.sender = sender.enabled;
+            self.atna.host = sender.host.clone();
+            self.atna.port = sender.port.map(|p| p.to_string()).unwrap_or_default();
+            self.atna.transport = AUDIT_TRANSPORTS.iter().position(|t| *t == sender.transport.as_str()).unwrap_or(0);
+            self.atna.tls_ca_cert = path_text(&sender.tls_ca_cert);
+            self.atna.tls_client_cert = path_text(&sender.tls_client_cert);
+            self.atna.tls_client_key = path_text(&sender.tls_client_key);
+            self.atna.spool_max_bytes = sender.spool_max_bytes.to_string();
+        }
 
         // Auth
         if let Some(auth_cfg) = &cfg.auth {
@@ -1225,6 +1301,56 @@ impl ConfigDraft {
             set_value(render.as_table_mut().unwrap(), "enabled", false);
         }
 
+        // [atna], [atna.repository], [atna.audit]
+        //
+        // The [admin] rule: nothing is added to a file that has never audited,
+        // and a part switched off keeps its table with `enabled = false`.
+        let a = &self.atna;
+        if a.repository || a.sender || !a.audit_source_id.trim().is_empty()
+            || !a.enterprise_site_id.trim().is_empty() || doc.get("atna").is_some()
+        {
+            let atna = doc["atna"].or_insert(Item::Table(Table::new()));
+            let t = atna.as_table_mut().unwrap();
+            set_optional_str(t, "audit_source_id", &a.audit_source_id);
+            set_optional_str(t, "enterprise_site_id", &a.enterprise_site_id);
+
+            if a.repository || t.get("repository").is_some() {
+                let repo = t["repository"].or_insert(Item::Table(Table::new()));
+                let rt = repo.as_table_mut().unwrap();
+                if a.repository {
+                    rt.remove("enabled");
+                    set_optional_str(rt, "db", &a.repository_db);
+                    if let Ok(days) = a.retain_days.trim().parse::<i64>() {
+                        set_value(rt, "retain_days", days);
+                    }
+                } else {
+                    set_value(rt, "enabled", false);
+                }
+            }
+
+            if a.sender || t.get("audit").is_some() {
+                let audit = t["audit"].or_insert(Item::Table(Table::new()));
+                let st = audit.as_table_mut().unwrap();
+                if a.sender {
+                    st.remove("enabled");
+                    set_value(st, "host", a.host.trim());
+                    set_optional_int(st, "port", &a.port);
+                    match AUDIT_TRANSPORTS.get(a.transport) {
+                        Some(&transport) if a.transport > 0 => set_value(st, "transport", transport),
+                        _ => { st.remove("transport"); }
+                    }
+                    set_optional_str(st, "tls_ca_cert", &a.tls_ca_cert);
+                    set_optional_str(st, "tls_client_cert", &a.tls_client_cert);
+                    set_optional_str(st, "tls_client_key", &a.tls_client_key);
+                    if let Ok(bytes) = a.spool_max_bytes.trim().parse::<i64>() {
+                        set_value(st, "spool_max_bytes", bytes);
+                    }
+                } else {
+                    set_value(st, "enabled", false);
+                }
+            }
+        }
+
         // [auth] + [[auth.clients]]
         if self.auth.enabled {
             if self.auth.secret_key.trim().is_empty() {
@@ -1508,6 +1634,39 @@ note = "keep me"
         let draft = ConfigDraft::read(&path).expect("the editor must still open it");
         assert_eq!(draft.frontend.bind_addr, "");
         assert_eq!(draft.scp.ae_title, "DEPT-GW", "the rest of the file is intact");
+    }
+
+    #[test]
+    fn a_config_that_never_audited_gets_no_atna_section() {
+        let mut draft = draft_of(SAMPLE);
+        assert!(!draft.atna.repository && !draft.atna.sender);
+        assert!(!written(&mut draft, SAMPLE).contains("atna"));
+    }
+
+    #[test]
+    fn switching_the_audit_trail_on_and_off_keeps_its_settings() {
+        let mut draft = draft_of(SAMPLE);
+        draft.atna.repository = true;
+        draft.atna.sender = true;
+        draft.atna.host = "arr.example.org".into();
+        draft.atna.transport = 1;
+        let on = written(&mut draft, SAMPLE);
+        let cfg: Config = toml::from_str(&on).expect("the gateway accepts the result");
+        assert!(cfg.audit_repository().is_some());
+        let sender = cfg.audit_sender().expect("sending");
+        assert_eq!((sender.host.as_str(), sender.port()), ("arr.example.org", 514));
+        let atna: toml::Table = toml::from_str::<toml::Table>(&on).unwrap()["atna"].as_table().unwrap().clone();
+        assert!(atna.values().filter_map(|v| v.as_table()).all(|t| !t.contains_key("enabled")), "on is the default: {atna:?}");
+
+        let mut draft = draft_of(&on);
+        assert!(draft.atna.repository && draft.atna.sender);
+        assert_eq!(draft.atna.repository_db, "", "the default database is not written out");
+        draft.atna.repository = false;
+        draft.atna.sender = false;
+        let off = written(&mut draft, &on);
+        let cfg: Config = toml::from_str(&off).unwrap();
+        assert!(cfg.audit_repository().is_none() && cfg.audit_sender().is_none());
+        assert_eq!(cfg.atna.audit.unwrap().host, "arr.example.org", "kept for switching it on again");
     }
 
     #[test]

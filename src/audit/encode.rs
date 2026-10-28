@@ -394,8 +394,6 @@ pub fn syslog_message(header: &SyslogHeader, time: &DateTime<Utc>, xml: &str) ->
 }
 
 /// RFC 5425 octet-counting frame: the length in bytes, a space, the message.
-// Used by the syslog-over-TLS sender (plan 43 step 4).
-#[allow(dead_code)]
 pub fn octet_counted(message: &[u8]) -> Vec<u8> {
     let mut out = format!("{} ", message.len()).into_bytes();
     out.extend_from_slice(message);

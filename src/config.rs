@@ -498,7 +498,64 @@ pub struct AtnaConfig {
     pub enterprise_site_id: Option<String>,
     /// The audit record repository inside the gateway.
     pub repository: Option<AuditRepositoryConfig>,
+    /// A remote Audit Record Repository every message is sent to (ITI-20).
+    pub audit: Option<AuditSenderConfig>,
 }
+
+/// How audit messages reach a remote ARR.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AuditTransport {
+    /// Syslog over TLS, RFC 5425.
+    #[default]
+    Tls,
+    /// Syslog over UDP, RFC 5426: neither authenticated nor encrypted.
+    Udp,
+}
+
+impl AuditTransport {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AuditTransport::Tls => "tls",
+            AuditTransport::Udp => "udp",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AuditSenderConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub host: String,
+    /// Defaults to 6514 for TLS (RFC 5425) and 514 for UDP (RFC 5426).
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub transport: AuditTransport,
+    /// CA (or the ARR's own certificate) to trust; without it the OS store.
+    pub tls_ca_cert: Option<PathBuf>,
+    /// Client certificate for mutual TLS; defaults to `[frontend] tls_cert`.
+    pub tls_client_cert: Option<PathBuf>,
+    /// Defaults to `[frontend] tls_key`.
+    pub tls_client_key: Option<PathBuf>,
+    /// Where messages wait until the ARR has them. Defaults to
+    /// `audit/<instance>-spool` next to the config.
+    pub spool_dir: Option<PathBuf>,
+    /// Spool size beyond which new messages are dropped (and counted).
+    #[serde(default = "default_audit_spool_max_bytes")]
+    pub spool_max_bytes: u64,
+}
+
+impl AuditSenderConfig {
+    pub fn port(&self) -> u16 {
+        self.port.unwrap_or(match self.transport {
+            AuditTransport::Tls => 6514,
+            AuditTransport::Udp => 514,
+        })
+    }
+}
+
+fn default_audit_spool_max_bytes() -> u64 { 100 * 1024 * 1024 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct AuditRepositoryConfig {
@@ -575,6 +632,11 @@ impl Config {
     /// The `[atna.repository]` section when it is switched on.
     pub fn audit_repository(&self) -> Option<&AuditRepositoryConfig> {
         self.atna.repository.as_ref().filter(|r| r.enabled)
+    }
+
+    /// The `[atna.audit]` section when it is switched on.
+    pub fn audit_sender(&self) -> Option<&AuditSenderConfig> {
+        self.atna.audit.as_ref().filter(|a| a.enabled)
     }
 
     /// The `[archive]` section when the archive browser is to be served: it is
@@ -1739,6 +1801,16 @@ pub fn resolve_paths(config: &mut Config, config_path: &Path) {
             .unwrap_or_else(|| PathBuf::from("audit").join(format!("{}.db", instance_name(config_path))));
         repo.db = Some(resolve_against(&base, &db));
     }
+    if let Some(sender) = config.atna.audit.as_mut() {
+        anchor(&mut sender.tls_ca_cert);
+        anchor(&mut sender.tls_client_cert);
+        anchor(&mut sender.tls_client_key);
+        let spool = sender
+            .spool_dir
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("audit").join(format!("{}-spool", instance_name(config_path))));
+        sender.spool_dir = Some(resolve_against(&base, &spool));
+    }
 }
 
 pub fn load(path: &Path) -> Result<Config> {
@@ -2025,6 +2097,14 @@ pub fn validate(config: &Config) -> Result<()> {
              message size RFC 5425 requires a receiver to accept",
             repo.max_message
         ));
+    }
+    if let Some(sender) = config.audit_sender() {
+        if sender.host.trim().is_empty() {
+            return Err(anyhow!("[atna.audit] host is required: the Audit Record Repository to send to"));
+        }
+        if sender.tls_client_cert.is_some() != sender.tls_client_key.is_some() {
+            return Err(anyhow!("[atna.audit] tls_client_cert and tls_client_key go together"));
+        }
     }
     if config.dicomweb.as_ref().is_some_and(|dw| !dw.service_enabled(DicomWebService::SendRs)) {
         return Err(anyhow!(
@@ -3341,6 +3421,28 @@ acquire_timeout_secs = 45
     fn audit_repository_max_message_below_rfc_5425_minimum_fails_validate() {
         let err = validate(&parse("[atna.repository]\nmax_message = 100\n")).unwrap_err().to_string();
         assert!(err.contains("max_message"), "{err}");
+    }
+
+    #[test]
+    fn audit_sender_defaults_and_anchoring() {
+        let mut cfg = parse("[atna.audit]\nhost = \"arr\"\ntls_ca_cert = \"pki/arr.pem\"\n");
+        resolve_paths(&mut cfg, Path::new("/srv/gateways/archive.toml"));
+        let sender = cfg.audit_sender().expect("enabled by default");
+        assert_eq!((sender.transport, sender.port()), (AuditTransport::Tls, 6514));
+        assert_eq!(sender.spool_dir.as_deref(), Some(Path::new("/srv/gateways/audit/archive-spool")));
+        assert_eq!(sender.tls_ca_cert.as_deref(), Some(Path::new("/srv/gateways/pki/arr.pem")));
+        assert_eq!(parse("[atna.audit]\nhost = \"arr\"\ntransport = \"udp\"\n").audit_sender().unwrap().port(), 514);
+        assert!(parse("[atna.audit]\nenabled = false\n").audit_sender().is_none());
+    }
+
+    #[test]
+    fn audit_sender_needs_a_host_and_a_whole_client_identity() {
+        let err = validate(&parse("[atna.audit]\n")).unwrap_err().to_string();
+        assert!(err.contains("host"), "{err}");
+        let err = validate(&parse("[atna.audit]\nhost = \"arr\"\ntls_client_cert = \"a.pem\"\n")).unwrap_err().to_string();
+        assert!(err.contains("tls_client_key"), "{err}");
+        let unused = validate(&parse("[atna.audit]\nenabled = false\n")).err().map(|e| e.to_string());
+        assert!(!unused.is_some_and(|e| e.contains("atna")), "an unused section is not checked");
     }
 
     #[test]
