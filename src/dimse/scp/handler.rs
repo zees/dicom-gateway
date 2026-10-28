@@ -1609,6 +1609,44 @@ mod tests {
         assert_eq!(*dest_count.lock().unwrap(), 1, "destination must receive the instance via RET routing");
     }
 
+    /// The auto-route connects back without TLS: under `[atna] enforce` it is
+    /// refused as an unknown destination, nothing is sent, and the refusal is
+    /// a Security Alert.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cmove_handler_refuses_ret_routing_under_atna_enforce() {
+        use crate::audit::{context::AuditContext, Actor, AlertKind, AuditSink, EventKind};
+
+        let (dest_port, dest_count, _dest_handle) = start_cstore_dest();
+        let dest_aet = format!("RET{dest_port}");
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let scp_port = listener.local_addr().unwrap().port();
+        let scu = std::thread::spawn(move || run_cmove_scu(scp_port, &dest_aet, "1.2.3.study"));
+
+        let stream = tokio::task::spawn_blocking(move || listener.accept().unwrap().0).await.unwrap();
+        let instances = vec![
+            InstanceData { sop_class_uid: CT_STORAGE.to_string(), sop_instance_uid: "1.2.3.4.210".to_string(), transfer_syntax: IMPLICIT_VR_LE.to_string(), payload: Default::default() },
+        ];
+        let (backend, _) = test_backend(true, vec![], false, instances);
+        let gateway = test_gateway();
+        let (sink, mut rx) = AuditSink::channel(16);
+        gateway.set_audit(Arc::new(AuditContext::new(sink, Actor::dicom_node("GATEWAY", None, None))));
+        let guard = gateway.register_scp_assoc("127.0.0.1:0".to_string());
+        let mut cfg = test_config();
+        cfg.atna.enforce = true;
+        handle_connection(stream, &cfg, &backend, None, &PipelineRegistry::default(), guard, Admission::default()).await.unwrap();
+
+        assert_eq!(scu.join().unwrap(), crate::dimse::STATUS_MOVE_DESTINATION_UNKNOWN);
+        assert_eq!(*dest_count.lock().unwrap(), 0, "nothing goes out without TLS");
+        let alert = std::iter::from_fn(|| rx.try_recv().ok()).find_map(|e| match e.kind {
+            EventKind::SecurityAlert { kind, detail, .. } => Some((kind, detail)),
+            _ => None,
+        });
+        let (kind, detail) = alert.expect("a Security Alert");
+        assert_eq!(kind, AlertKind::UseOfRestrictedFunction);
+        assert!(detail.contains("enforce"), "{detail}");
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn cmove_handler_missing_dimse_host_sends_failure_rsp() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

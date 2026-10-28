@@ -19,12 +19,13 @@ use anyhow::{anyhow, Result};
 use dicom_ul::association::{Association, server::ServerAssociation, CloseSocket, SyncAssociation};
 use tracing::{info, warn};
 
-use crate::audit::{context::Parties, Actor};
+use crate::audit::{context::Parties, Actor, AlertKind};
 use crate::backend::Backend;
 use crate::config::{cmove_associations, Config, DimseClientConfig, MoveDestinationConfig, RetrieveMethod};
 use crate::dimse::{
     build_cmove_rsp_command, DimseCommand,
-    STATUS_FAILURE_CANNOT_UNDERSTAND, STATUS_PENDING, STATUS_SUCCESS, STATUS_WARNING_SUBOP_INCOMPLETE,
+    STATUS_FAILURE_CANNOT_UNDERSTAND, STATUS_MOVE_DESTINATION_UNKNOWN, STATUS_PENDING, STATUS_SUCCESS,
+    STATUS_WARNING_SUBOP_INCOMPLETE,
 };
 use crate::perf::OpMeter;
 use crate::push::{execute_push, PushDelivery};
@@ -69,6 +70,25 @@ where
         let port: u16 = port_str
             .parse()
             .map_err(|_| anyhow!("RET destination port overflow: {}", port_str))?;
+        // The auto-route connects back without TLS, which ITI-19 strict mode
+        // forbids; no configuration check can see it coming.
+        if config.atna.enforce {
+            warn!(destination = %destination, host = %peer_ip, "C-MOVE auto-route refused: [atna] enforce requires TLS");
+            if let Some(audit) = gateway.audit() {
+                let caller = Actor::dicom_node(assoc.peer_ae_title().trim(), Some(peer_ip.to_string()), None);
+                audit.peer_alert(
+                    AlertKind::UseOfRestrictedFunction,
+                    peer_ip,
+                    caller,
+                    format!("C-MOVE to {destination} refused: the auto-route has no TLS and [atna] enforce is on"),
+                );
+            }
+            let rsp = build_cmove_rsp_command(
+                &cmd.affected_sop_class, cmd.message_id, STATUS_MOVE_DESTINATION_UNKNOWN, 0, 0, 0, 0,
+            );
+            tokio::task::block_in_place(|| meter.delivery(|| send_command(assoc, ctx_id, rsp)))?;
+            return Ok(STATUS_MOVE_DESTINATION_UNKNOWN);
+        }
         info!(destination = %destination, host = %peer_ip, port, "C-MOVE auto-route via RET<port>");
         MoveDestinationConfig {
             ae_title: destination.clone(),

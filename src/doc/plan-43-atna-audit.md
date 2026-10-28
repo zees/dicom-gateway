@@ -1,8 +1,9 @@
 # Plan 43 — IHE ATNA: node authentication and audit trail
 
-> *Status: **steps 1–3 built 2026-10-27, step 4 built 2026-10-28** on
-> branch `atna-audit` (build order steps 1, 2, 5 and 7); step 5 open. See
-> *What step 4 built* below. Every DIMSE,
+> *Status: **steps 1–3 built 2026-10-27, steps 4 and 5 built 2026-10-28**
+> on branch `atna-audit` (build order steps 1, 2, 5, 7 and 8); step 7, the
+> documentation, open. See *What step 4 built* and *What step 5 built*
+> below. Every DIMSE,
 > DICOMweb, FHIR, archive and admin operation that touches patient data or
 > security now emits its audit event; see *What step 3 records* below for
 > what was built and how it differs from the design. Not run: an end-to-end
@@ -84,6 +85,26 @@ them; step 5's `enforce` is where they become mandatory. A UDP message over
 query truncated. No `events` filter. Open decision 1 was not re-checked
 against the current ITI TF-2 / PS3.15 releases (no network access in this
 session); the transports follow RFC 5424/5425/5426 as written.
+
+### What step 5 built
+
+`[atna] enforce = true` makes `validate` refuse, all at once and each
+naming its key ([config.rs](../config.rs) `atna_refusals`): a DIMSE or
+DICOMweb listener without TLS or with client certificates other than
+`required`; a non-loopback admin listener without TLS or
+`require_client_cert`; a non-loopback archive browser (it has neither TLS
+nor a login); the backend in use, every move destination (C-STORE and
+`send_rs_url`) and a remote FHIR endpoint without TLS or a client
+certificate, and a non-https OAuth token endpoint; `[atna.audit]` over UDP,
+or over TLS without `tls_ca_cert` or any client certificate. The editor's
+Audit trail tab has the switch, and a save that strict mode refuses shows
+the list. A C-MOVE to `RET<port>` is refused at runtime with A801 and a Use
+of Restricted Function alert. A test pins every `tls_version_mode` at
+TLS 1.2 or later.
+
+Additions to the design: the archive browser and the OAuth token endpoint,
+which the list above did not mention; the ARR connection's CA and client
+certificate, optional without `enforce` (step 4).
 
 ## Build order (plans 43 and 44 together)
 

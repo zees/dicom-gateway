@@ -491,6 +491,10 @@ pub struct FhirConfig {
 /// IHE ATNA audit trail (plans 43 and 44).
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct AtnaConfig {
+    /// ITI-19 strict mode: refuse a configuration in which any connection
+    /// carrying PHI is not mutually authenticated TLS ([`atna_refusals`]).
+    #[serde(default)]
+    pub enforce: bool,
     /// `AuditSourceID` of every audit message. Defaults to `name`, else the
     /// host name.
     pub audit_source_id: Option<String>,
@@ -2069,6 +2073,112 @@ fn validate_pipelines(config: &Config) -> Result<()> {
     Ok(())
 }
 
+/// Every connection that `[atna] enforce = true` refuses, each naming the
+/// key to change (plan 43 step 5). Empty when the configuration meets
+/// ITI-19: every listener requires a client certificate, every outbound
+/// connection is TLS with a client certificate of its own.
+///
+/// One path is decided at runtime instead: the C-MOVE auto-route
+/// `RET<port>`, which the C-MOVE handler refuses under `enforce`.
+pub fn atna_refusals(config: &Config) -> Vec<String> {
+    let mut refusals = Vec::new();
+    let mut refuse = |text: String| refusals.push(text);
+    let https = |url: &str| url.trim_start().to_ascii_lowercase().starts_with("https://");
+    let fe = &config.frontend;
+
+    // Listeners.
+    let dimse = matches!(fe.mode, FrontendMode::Dimse | FrontendMode::Both);
+    let dicomweb = matches!(fe.mode, FrontendMode::DicomWeb | FrontendMode::Both);
+    if dimse && !fe.dimse_tls_enabled() {
+        refuse("the DIMSE listener has no TLS: set [frontend] tls_dimse_enabled = true with tls_cert and tls_key".into());
+    }
+    if dimse && fe.tls_client_auth_dimse != FrontendClientAuthMode::Required {
+        refuse("the DIMSE listener accepts callers without a certificate: set [frontend] tls_client_auth_dimse = \"required\"".into());
+    }
+    if dicomweb && !fe.dicomweb_tls_enabled() {
+        refuse("the DICOMweb listener has no TLS: set [frontend] tls_dicomweb_enabled = true with tls_cert and tls_key".into());
+    }
+    if dicomweb && fe.tls_client_auth_dicomweb != FrontendClientAuthMode::Required {
+        refuse("the DICOMweb listener accepts clients without a certificate: set [frontend] tls_client_auth_dicomweb = \"required\"".into());
+    }
+    if config.admin.enabled && config.admin.socket_addr().is_ok_and(|a| !a.ip().is_loopback()) {
+        if config.admin.tls_material().is_none() {
+            refuse("[admin] bind_addr is not loopback and has no TLS: set [admin] tls_cert and tls_key".into());
+        }
+        if !config.admin.require_client_cert {
+            refuse("[admin] bind_addr is not loopback: set [admin] require_client_cert = true".into());
+        }
+    }
+    if let Some(archive) = config.archive_browser()
+        && archive.browser_socket_addr().is_ok_and(|a| !a.ip().is_loopback())
+    {
+        refuse("the archive browser has neither TLS nor a login: set [archive] browser_bind_addr to a loopback address".into());
+    }
+
+    // Outbound connections.
+    if config.backend.mode == BackendMode::DicomWeb
+        && let Some(dw) = &config.dicomweb
+    {
+        if !dw.use_tls_enabled() || !https(&dw.base_url) {
+            refuse("[dicomweb] base_url is not https".into());
+        }
+        if dw.tls_client_cert.is_none() {
+            refuse("[dicomweb] has no client certificate: set tls_client_cert and tls_client_key".into());
+        }
+    }
+    if config.backend.mode == BackendMode::Dimse
+        && let Some(dc) = &config.dimse_client
+    {
+        if !dc.use_tls_enabled() {
+            refuse("[dimse_client] has no TLS: set use_tls = true".into());
+        }
+        if dc.tls_client_cert.is_none() {
+            refuse("[dimse_client] has no client certificate: set tls_client_cert and tls_client_key".into());
+        }
+    }
+    for dest in &config.move_destinations {
+        let name = dest.ae_title.trim();
+        if dest.host.is_some() && dest.tls_server_name.is_none() {
+            refuse(format!("[[move_destinations]] {name} has no TLS: set tls_server_name"));
+        }
+        if dest.send_rs_url.as_deref().is_some_and(|u| !https(u)) {
+            refuse(format!("[[move_destinations]] {name} send_rs_url is not https"));
+        }
+        if dest.tls_client_cert.is_none() {
+            refuse(format!("[[move_destinations]] {name} has no client certificate: set tls_client_cert and tls_client_key"));
+        }
+    }
+    if let Some(fhir) = &config.fhir
+        && fhir.mode == FhirMode::Remote
+    {
+        if !https(fhir.endpoint.as_deref().unwrap_or("")) {
+            refuse("[fhir] endpoint is not https".into());
+        }
+        if fhir.tls_client_cert.is_none() {
+            refuse("[fhir] has no client certificate: set tls_client_cert and tls_client_key".into());
+        }
+        if fhir.oauth.as_ref().is_some_and(|o| !https(&o.token_endpoint)) {
+            refuse("[fhir.oauth] token_endpoint is not https".into());
+        }
+    }
+    if let Some(sender) = config.audit_sender() {
+        match sender.transport {
+            AuditTransport::Udp => {
+                refuse("[atna.audit] transport = \"udp\" is neither encrypted nor authenticated: use \"tls\"".into())
+            }
+            AuditTransport::Tls => {
+                if sender.tls_ca_cert.is_none() {
+                    refuse("[atna.audit] has no tls_ca_cert to authenticate the Audit Record Repository".into());
+                }
+                if sender.tls_client_cert.is_none() && fe.tls_cert.is_none() {
+                    refuse("[atna.audit] has no client certificate: set tls_client_cert and tls_client_key, or [frontend] tls_cert".into());
+                }
+            }
+        }
+    }
+    refusals
+}
+
 pub fn validate(config: &Config) -> Result<()> {
     let extra_lists = std::iter::once(("frontend.scp", &config.frontend.scp.extra_sop_classes))
         .chain(config.dimse_client.as_ref().map(|dc| ("dimse_client", &dc.extra_sop_classes)));
@@ -2097,6 +2207,16 @@ pub fn validate(config: &Config) -> Result<()> {
              message size RFC 5425 requires a receiver to accept",
             repo.max_message
         ));
+    }
+    if config.atna.enforce {
+        let refusals = atna_refusals(config);
+        if !refusals.is_empty() {
+            return Err(anyhow!(
+                "[atna] enforce = true requires mutually authenticated TLS on every connection \
+                 carrying patient data (IHE ITI-19):\n  - {}",
+                refusals.join("\n  - ")
+            ));
+        }
     }
     if let Some(sender) = config.audit_sender() {
         if sender.host.trim().is_empty() {
@@ -3443,6 +3563,93 @@ acquire_timeout_secs = 45
         assert!(err.contains("tls_client_key"), "{err}");
         let unused = validate(&parse("[atna.audit]\nenabled = false\n")).err().map(|e| e.to_string());
         assert!(!unused.is_some_and(|e| e.contains("atna")), "an unused section is not checked");
+    }
+
+    /// Every PHI-carrying connection of this gateway, mutually authenticated.
+    const STRICT: &str = r#"
+[frontend]
+mode = "both"
+tls_cert = "gw.pem"
+tls_key = "gw.key"
+tls_client_ca = "ca.pem"
+tls_client_auth_dimse = "required"
+tls_client_auth_dicomweb = "required"
+[frontend.dicomweb]
+bind_addr = "0.0.0.0:443"
+[backend]
+mode = "archive"
+[archive]
+dir = "archive"
+[[move_destinations]]
+ae_title = "WS1"
+host = "ws1"
+port = 104
+tls_server_name = "ws1"
+tls_client_cert = "gw.pem"
+tls_client_key = "gw.key"
+[atna]
+enforce = true
+[atna.audit]
+host = "arr"
+tls_ca_cert = "arr-ca.pem"
+"#;
+
+    #[test]
+    fn a_fully_mutual_tls_configuration_meets_strict_mode() {
+        assert_eq!(atna_refusals(&parse(STRICT)), Vec::<String>::new());
+    }
+
+    #[test]
+    fn strict_mode_names_every_connection_that_is_not_mutual_tls() {
+        let lax = STRICT
+            .replace("tls_client_auth_dimse = \"required\"", "tls_client_auth_dimse = \"optional\"")
+            .replace("tls_server_name = \"ws1\"\n", "")
+            .replace("tls_ca_cert = \"arr-ca.pem\"", "transport = \"udp\"");
+        let refusals = atna_refusals(&parse(&lax));
+        assert_eq!(refusals.len(), 3, "{refusals:#?}");
+        for key in ["tls_client_auth_dimse", "WS1 has no TLS", "udp"] {
+            assert!(refusals.iter().any(|r| r.contains(key)), "{key} missing from {refusals:#?}");
+        }
+        let err = validate(&parse(&lax)).unwrap_err().to_string();
+        assert!(err.contains("ITI-19") && err.contains("tls_client_auth_dimse"), "{err}");
+    }
+
+    #[test]
+    fn strict_mode_covers_the_backends_admin_and_browser() {
+        let cfg = parse(
+            "[frontend]\nmode = \"dicom_web\"\n[backend]\nmode = \"dicom_web\"\n\
+             [dicomweb]\nbase_url = \"http://pacs/dicomweb\"\n\
+             [admin]\nenabled = true\nbind_addr = \"0.0.0.0:8443\"\n[atna]\nenforce = true\n",
+        );
+        let refusals = atna_refusals(&cfg).join("\n");
+        for key in ["base_url is not https", "[dicomweb] has no client certificate", "[admin] tls_cert", "require_client_cert"] {
+            assert!(refusals.contains(key), "{key} missing from\n{refusals}");
+        }
+        let browser = parse("[archive]\ndir = \"a\"\nbrowser = true\nbrowser_bind_addr = \"0.0.0.0:8090\"\n");
+        assert!(atna_refusals(&browser).iter().any(|r| r.contains("archive browser")));
+    }
+
+    #[test]
+    fn without_enforce_nothing_new_is_refused() {
+        let lax = STRICT.replace("enforce = true", "enforce = false").replace("tls_ca_cert = \"arr-ca.pem\"", "transport = \"udp\"");
+        let err = validate(&parse(&lax)).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(!err.contains("ITI-19"), "{err}");
+    }
+
+    /// Strict mode needs no TLS version rule because no mode goes below
+    /// TLS 1.2 (BCP 195). A mode that did would have to add one.
+    #[test]
+    fn every_tls_version_mode_meets_the_tls_1_2_floor() {
+        for mode in [FrontendTlsVersionMode::Tls13, FrontendTlsVersionMode::Tls13WithFallback12, FrontendTlsVersionMode::Tls12] {
+            for v in mode.protocol_versions() {
+                assert!(
+                    matches!(v.version, rustls::ProtocolVersion::TLSv1_2 | rustls::ProtocolVersion::TLSv1_3),
+                    "{} allows {:?}",
+                    mode.as_str(),
+                    v.version
+                );
+            }
+        }
     }
 
     #[test]

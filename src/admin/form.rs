@@ -763,6 +763,9 @@ pub fn sections(d: &ConfigDraft) -> Vec<Section> {
                    trail off. Records are read on the Audit page, by accounts with \
                    audit_reader = true in the configuration file.",
             fields: vec![
+                boolean("atna.enforce", "Require mutual TLS (ITI-19)", d.atna.enforce,
+                    "refuse to save or start unless every connection carrying patient data is TLS \
+                     with client certificates; the save names each one that is not"),
                 text("atna.audit_source_id", "Audit source ID", &d.atna.audit_source_id,
                     "names this gateway in every record; blank uses the Name, else the host name"),
                 text("atna.enterprise_site_id", "Site", &d.atna.enterprise_site_id, "e.g. the hospital's name"),
@@ -942,6 +945,7 @@ pub fn apply(d: &mut ConfigDraft, form: &HashMap<String, String>) {
     index_field!("log.level", LOG_LEVELS => log.level);
     d.log.file = b("log.file");
 
+    d.atna.enforce = b("atna.enforce");
     text_field!("atna.audit_source_id" => atna.audit_source_id);
     text_field!("atna.enterprise_site_id" => atna.enterprise_site_id);
     d.atna.repository = b("atna.repository");

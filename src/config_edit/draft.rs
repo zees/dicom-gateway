@@ -437,6 +437,8 @@ impl Default for AuthEdit {
 /// Switching a part off writes `enabled = false` into its table rather than
 /// removing it, so its other settings survive for switching it on again.
 pub struct AtnaEdit {
+    /// `[atna] enforce`; written only when on.
+    pub enforce: bool,
     pub audit_source_id: String,
     pub enterprise_site_id: String,
     /// `[atna.repository]` is present and enabled.
@@ -460,6 +462,7 @@ pub struct AtnaEdit {
 impl Default for AtnaEdit {
     fn default() -> Self {
         Self {
+            enforce: false,
             audit_source_id: String::new(),
             enterprise_site_id: String::new(),
             repository: false,
@@ -896,6 +899,7 @@ impl ConfigDraft {
 
         // Audit trail
         let path_text = |p: &Option<std::path::PathBuf>| p.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
+        self.atna.enforce = cfg.atna.enforce;
         self.atna.audit_source_id = cfg.atna.audit_source_id.clone().unwrap_or_default();
         self.atna.enterprise_site_id = cfg.atna.enterprise_site_id.clone().unwrap_or_default();
         if let Some(repo) = &cfg.atna.repository {
@@ -1306,11 +1310,16 @@ impl ConfigDraft {
         // The [admin] rule: nothing is added to a file that has never audited,
         // and a part switched off keeps its table with `enabled = false`.
         let a = &self.atna;
-        if a.repository || a.sender || !a.audit_source_id.trim().is_empty()
+        if a.enforce || a.repository || a.sender || !a.audit_source_id.trim().is_empty()
             || !a.enterprise_site_id.trim().is_empty() || doc.get("atna").is_some()
         {
             let atna = doc["atna"].or_insert(Item::Table(Table::new()));
             let t = atna.as_table_mut().unwrap();
+            if a.enforce {
+                set_value(t, "enforce", true);
+            } else {
+                t.remove("enforce");
+            }
             set_optional_str(t, "audit_source_id", &a.audit_source_id);
             set_optional_str(t, "enterprise_site_id", &a.enterprise_site_id);
 
@@ -1641,6 +1650,27 @@ note = "keep me"
         let mut draft = draft_of(SAMPLE);
         assert!(!draft.atna.repository && !draft.atna.sender);
         assert!(!written(&mut draft, SAMPLE).contains("atna"));
+    }
+
+    /// Strict mode is checked before anything is written: the sample's plain
+    /// listeners make the save fail and name what to change.
+    #[test]
+    fn enforce_is_written_only_when_on_and_checked_before_saving() {
+        let mut draft = draft_of(SAMPLE);
+        draft.atna.enforce = true;
+        let on = written(&mut draft, SAMPLE);
+        assert!(on.contains("enforce = true"), "{on}");
+        assert!(draft_of(&on).atna.enforce);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, SAMPLE).unwrap();
+        let err = format!("{:#}", draft.check(&path).unwrap_err());
+        assert!(err.contains("ITI-19") && err.contains("tls_client_auth_dimse"), "{err}");
+
+        let mut draft = draft_of(&on);
+        draft.atna.enforce = false;
+        assert!(!written(&mut draft, &on).contains("enforce"));
     }
 
     #[test]
