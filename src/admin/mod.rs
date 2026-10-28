@@ -107,6 +107,7 @@ pub fn prepare(config: &Config, config_path: &Path) -> Option<AdminOptions> {
             .filter(|u| u.audit_reader && !u.password_hash.trim().is_empty())
             .map(|u| u.name.trim().to_string())
             .collect(),
+        audit_readers_only: config.atna.enforce,
     })
 }
 

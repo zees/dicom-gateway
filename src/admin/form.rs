@@ -760,12 +760,13 @@ pub fn sections(d: &ConfigDraft) -> Vec<Section> {
             when: &[],
             note: "IHE ATNA audit records of every operation on patient data and every security \
                    event. Saving this page is itself recorded, including switching the audit \
-                   trail off. Records are read on the Audit page, by accounts with \
-                   audit_reader = true in the configuration file.",
+                   trail off. Records are read on the Audit page; with mutual TLS required, \
+                   only by accounts with audit_reader = true in the configuration file.",
             fields: vec![
                 boolean("atna.enforce", "Require mutual TLS (ITI-19)", d.atna.enforce,
                     "refuse to save or start unless every connection carrying patient data is TLS \
-                     with client certificates; the save names each one that is not"),
+                     with client certificates; the save names each one that is not. Also limits \
+                     the Audit page to audit_reader accounts"),
                 text("atna.audit_source_id", "Audit source ID", &d.atna.audit_source_id,
                     "names this gateway in every record; blank uses the Name, else the host name"),
                 text("atna.enterprise_site_id", "Site", &d.atna.enterprise_site_id, "e.g. the hospital's name"),

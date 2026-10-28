@@ -123,9 +123,12 @@ pub struct AdminOptions {
     /// Where the archive browser listens, when it is served — for the
     /// Overview's link to it.
     pub archive_browser: Option<SocketAddr>,
-    /// Accounts with `audit_reader = true`: the only ones who may read the
-    /// audit repository (plan 44). Without accounts nobody may.
+    /// Accounts with `audit_reader = true`: under `[atna] enforce` the only
+    /// ones who may read the audit repository (plan 44).
     pub audit_readers: Vec<String>,
+    /// `[atna] enforce`: reading the audit log takes an `audit_reader`
+    /// login. Off, whoever may use the admin UI may read it.
+    pub audit_readers_only: bool,
 }
 
 impl AdminOptions {

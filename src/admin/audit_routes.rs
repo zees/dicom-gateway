@@ -13,9 +13,10 @@
 //! The Audit page (plan 44 A5): search the audit repository, read one
 //! record, verify the hash chain.
 //!
-//! Only a logged-in account with `audit_reader = true` gets anything but the
-//! page shell: the log names patients and who looked at them. Without
-//! accounts nobody may read it, since nothing would say who did. Every
+//! Under `[atna] enforce` only a logged-in account with `audit_reader = true`
+//! gets anything but the page shell: the log names patients and who looked
+//! at them, and without accounts nothing would say who did. Otherwise
+//! whoever may use the admin UI may read it — this is a test archive. Every
 //! search and every record read is itself recorded (Audit Log Used).
 
 use std::net::SocketAddr;
@@ -37,6 +38,8 @@ use crate::audit::Actor;
 
 /// Records one search returns.
 const PAGE: usize = 100;
+/// The reader recorded in Audit Log Used when the admin UI has no login.
+const ANONYMOUS: &str = "admin UI without login";
 
 pub async fn get_audit_page(State(state): State<AdminState>, session: Option<Extension<SessionInfo>>) -> Html<String> {
     let (csrf, user) = match session.as_deref() {
@@ -66,10 +69,17 @@ fn reader(
     let not_here = || ApiError::new(StatusCode::NOT_FOUND, "this instance keeps no audit repository: [atna.repository]");
     let ctx = state.gateway.audit().cloned().ok_or_else(not_here)?;
     let log = ctx.log().cloned().ok_or_else(not_here)?;
+    if !state.opts.audit_readers_only {
+        // Whoever got past the admin UI's own login, or reached it on
+        // loopback without one; recorded by name when there is one.
+        let user = session.map(|s| s.user.as_str()).filter(|u| !u.is_empty()).unwrap_or(ANONYMOUS);
+        return Ok((ctx, log, Actor::person(user, Some(peer.ip().to_string()))));
+    }
     let Some(user) = session.map(|s| s.user.as_str()) else {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            "the audit log can only be read after logging in with an account that has audit_reader = true",
+            "with [atna] enforce, the audit log can only be read after logging in with an account \
+             that has audit_reader = true",
         ));
     };
     if !state.opts.audit_readers.iter().any(|r| r == user) {
@@ -238,10 +248,10 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn only_an_audit_reader_reads_the_log_and_reading_is_recorded() {
+    async fn under_enforce_only_an_audit_reader_reads_the_log_and_reading_is_recorded() {
         let (_dir, gateway, mut rx) = audited();
         let accounts = ["reader", "other"].map(|name| Account { name: name.into(), hash: hash_password("pw").unwrap() }).to_vec();
-        let addr = serve_audit(gateway, accounts, vec!["reader".into()]).await;
+        let addr = serve_audit(gateway, accounts, Some(vec!["reader".into()])).await;
         let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
         let get = |cookie: Option<String>, path: &'static str| {
             let mut req = client.get(format!("http://{addr}{path}"));
@@ -276,10 +286,34 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn without_logins_nobody_reads_the_log() {
+    async fn under_enforce_without_logins_nobody_reads_the_log() {
         let (_dir, gateway, _rx) = audited();
-        let addr = serve_audit(gateway, Vec::new(), Vec::new()).await;
+        let addr = serve_audit(gateway, Vec::new(), Some(Vec::new())).await;
         let status = reqwest::get(format!("http://{addr}/api/audit/records")).await.unwrap().status();
         assert_eq!(status.as_u16(), 403);
+    }
+
+    /// Without `[atna] enforce`, the admin UI's own access rules decide: any
+    /// account, or anyone on a UI without accounts. Reading is still recorded.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn without_enforce_whoever_uses_the_admin_ui_reads_the_log() {
+        let (_dir, gateway, mut rx) = audited();
+        let addr = serve_audit(gateway, Vec::new(), None).await;
+        let status = reqwest::get(format!("http://{addr}/api/audit/records")).await.unwrap().status();
+        assert_eq!(status.as_u16(), 200);
+        let used = std::iter::from_fn(|| rx.try_recv().ok()).find_map(|e| match e.kind {
+            EventKind::AuditLogUsed { user, .. } => Some(user.user_id),
+            _ => None,
+        });
+        assert_eq!(used.as_deref(), Some(super::ANONYMOUS));
+
+        let (_dir, gateway, _rx) = audited();
+        let accounts = vec![Account { name: "other".into(), hash: hash_password("pw").unwrap() }];
+        let addr = serve_audit(gateway, accounts, None).await;
+        let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+        assert_eq!(client.get(format!("http://{addr}/api/audit/records")).send().await.unwrap().status().as_u16(), 401, "still a login");
+        let cookie = login(&client, addr, "other").await;
+        let resp = client.get(format!("http://{addr}/api/audit/records")).header("Cookie", cookie).send().await.unwrap();
+        assert_eq!(resp.status().as_u16(), 200, "no audit_reader needed");
     }
 }

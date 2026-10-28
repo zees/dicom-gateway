@@ -216,7 +216,7 @@ pub(super) mod tests {
         accounts: Vec<Account>,
         allow_patient_edit: bool,
     ) -> SocketAddr {
-        serve_opts(gateway, accounts, allow_patient_edit, None, false, Vec::new()).await
+        serve_opts(gateway, accounts, allow_patient_edit, None, false, None).await
     }
 
     /// [`serve`], choosing `[admin] allow_token_api`.
@@ -225,7 +225,7 @@ pub(super) mod tests {
         accounts: Vec<Account>,
         allow_token_api: bool,
     ) -> SocketAddr {
-        serve_opts(gateway, accounts, false, None, allow_token_api, Vec::new()).await
+        serve_opts(gateway, accounts, false, None, allow_token_api, None).await
     }
 
     /// [`serve`], with the Log tab's file viewer reading `log_dir`.
@@ -234,14 +234,15 @@ pub(super) mod tests {
         accounts: Vec<Account>,
         log_dir: Option<std::path::PathBuf>,
     ) -> SocketAddr {
-        serve_opts(gateway, accounts, false, log_dir, false, Vec::new()).await
+        serve_opts(gateway, accounts, false, log_dir, false, None).await
     }
 
-    /// [`serve`], naming the accounts with `audit_reader = true`.
+    /// [`serve`] for the audit log: `Some` names the accounts with
+    /// `audit_reader = true` under `[atna] enforce`; `None` is without it.
     pub(in crate::admin) async fn serve_audit(
         gateway: Arc<GatewayState>,
         accounts: Vec<Account>,
-        audit_readers: Vec<String>,
+        audit_readers: Option<Vec<String>>,
     ) -> SocketAddr {
         serve_opts(gateway, accounts, false, None, false, audit_readers).await
     }
@@ -252,7 +253,7 @@ pub(super) mod tests {
         allow_patient_edit: bool,
         log_dir: Option<std::path::PathBuf>,
         allow_token_api: bool,
-        audit_readers: Vec<String>,
+        audit_readers: Option<Vec<String>>,
     ) -> SocketAddr {
         let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
         let state = AdminState {
@@ -275,7 +276,8 @@ pub(super) mod tests {
                 log_file: log_dir.is_some(),
                 log_dir,
                 archive_browser: None,
-                audit_readers,
+                audit_readers_only: audit_readers.is_some(),
+                audit_readers: audit_readers.unwrap_or_default(),
             }),
             started_unix: 0,
             stop_rx,
