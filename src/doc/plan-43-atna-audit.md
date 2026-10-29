@@ -610,21 +610,89 @@ the gateway.
 **A4. Web UI.** `trusted_proxies` and `client_cert_header` as fields in the
 DICOMweb listener and admin sections, shown only when TLS is off.
 
-**A5. Not covered.**
+**A5. DIMSE behind something on the same host.** DIMSE has no headers, but
+two setups put a plaintext DIMSE hop on loopback:
 
-- **DIMSE.** There are no headers. Proxies that terminate TLS for raw TCP
-  can pass the client CN with PROXY protocol v2 (HAProxy
-  `send-proxy-v2-ssl-cn`). That would be a third mechanism, for a setup
-  that is rare for DIMSE. Strict mode keeps refusing a plaintext DIMSE
-  listener; DIMSE TLS terminates in the gateway.
+1. **A chained gateway.** A client speaks DICOMweb over mutual TLS to a
+   DICOMweb-to-DIMSE gateway, for example a second instance of this
+   software in gateway mode. That gateway opens plaintext DIMSE
+   associations to the archive on the same host. The gateway is an
+   application, not a proxy: it uses its own AE title and audits the
+   original client itself (IP, certificate name, the DICOMweb request).
+   The archive records the gateway's AE at `127.0.0.1` as the requesting
+   node. That split is what ATNA expects: each application audits its own
+   edge, and the ARR has both records. Nothing has to be forwarded; only
+   strict mode has to allow the hop, **on both sides**: the archive's
+   plaintext listener, and the gateway's DIMSE backend, which
+   `atna_refusals` also refuses today.
+2. **A TCP proxy terminating TLS**, for example a Traefik TCP router with a
+   `RequireAndVerifyClientCert` TLS option, or HAProxy in `mode tcp`. The
+   archive sees `127.0.0.1` and the calling AE title. PROXY protocol, sent
+   by the proxy before the association, carries the client IP:
+   - Traefik sends v1 or v2 with addresses only, as far as known; whether
+     a current version adds the TLS TLVs (the client certificate's name)
+     has to be checked.
+   - HAProxy sends the name with `send-proxy-v2-ssl-cn`.
+
+   Two more points to check:
+   - Traefik routes TCP with TLS by SNI. Many DIMSE TLS clients send none,
+     so the router needs `HostSNI(*)`.
+   - In this case, a client that fails the certificate check is rejected
+     by the proxy; that is the same gap as A3.
+
+The design covers both setups with one strict-mode switch and one optional
+identity mechanism:
+
+```toml
+[atna]
+trust_loopback = true           # default false
+
+[frontend.dimse]
+trusted_proxies = ["127.0.0.1/32", "::1/128"]
+proxy_protocol  = true          # default false
+```
+
+**`trust_loopback`** is an explicit statement by the operator: whatever
+connects over loopback is part of this Secure Application. That is either
+a proxy that verifies client certificates, or an application that enforces
+ATNA itself. The gateway cannot check that statement. With it, strict mode
+accepts:
+
+- a plaintext DIMSE listener whose `bind_addr` is loopback;
+- a DIMSE or DICOMweb backend, or a move destination, whose host is a
+  loopback address. This is setup 1 seen from the gateway's side.
+
+`validate` still refuses a plaintext listener that is not on loopback. The
+startup log says once that `trust_loopback` is on, and the conformance
+statement names the setting. It does **not** relax A2: an HTTP proxy can
+always pass the certificate, so the DICOMweb and admin listeners still
+need `client_cert_header`.
+
+**`proxy_protocol`** reads a PROXY v1 or v2 header at the start of a
+connection from a trusted proxy:
+
+- The client IP from the header replaces the peer address in limits, logs
+  and audit records.
+- A v2 `PP2_SUBTYPE_SSL_CN` TLV, when present, fills `PeerCertificate`,
+  as a direct TLS connection does.
+- A connection from a trusted proxy without a valid header is closed, and
+  a connection from any other peer is read as plain DIMSE.
+
+The header is optional under `trust_loopback`: without it the records name
+`127.0.0.1`, which is accurate but not useful.
+
+**A6. Not covered.**
+
 - **The archive browser.** It has no login, so a proxy in front of it does
   not change the refusal.
 - **Outgoing connections** (backends, move destinations, the ARR). A
   proxy in front of the gateway does not affect them.
 
 **Security note.** On a loopback listener, any local process can connect
-and set the header. Local processes are inside the trust boundary already;
-they can read the config file and the TLS keys. The manual says so.
+and set the header or a PROXY header, or, under `trust_loopback`, open a
+DIMSE association with no certificate at all. Local processes are inside
+the trust boundary already; they can read the config file and the TLS
+keys. The manual says so.
 
 ### Build
 
@@ -636,7 +704,10 @@ After plan 18 step 2 (client IP), and independent of plan 44.
 | A2 | `atna_refusals` exception | Loopback + loopback-only `trusted_proxies` + header + CA passes; a non-loopback bind, a non-loopback proxy entry, or a missing header or CA is refused, naming the key |
 | A3 | Audit participant from the forwarded IP and CN | A proxied DICOMweb retrieve records the client IP and CN, not `127.0.0.1` |
 | A4 | Editor fields | The fields round-trip through `ConfigDraft` |
-| A5 | Manual and conformance statement | nginx and HAProxy examples; the proxy-alert gap stated |
+| A5a | `[atna] trust_loopback` in `atna_refusals` | With it, a loopback DIMSE listener and a loopback backend or move destination pass; a non-loopback one is still refused; the DICOMweb and admin rules of A2 are unchanged |
+| A5b | PROXY protocol v1/v2 on the DIMSE listener | A trusted peer's header sets the client IP and, with the SSL CN TLV, the CN; a trusted peer without a header is closed; an untrusted peer is read as plain DIMSE |
+| A5c | Live check of the two setups | Two instances (gateway → archive over loopback) under `enforce` record the client at the gateway and the gateway's AE at the archive; a Traefik TCP router with client auth reaches the archive, with and without PROXY protocol |
+| A6 | Manual and conformance statement | nginx, HAProxy and Traefik examples; `trust_loopback` and the proxy-alert gap stated |
 
 ## Later (not in this plan)
 
