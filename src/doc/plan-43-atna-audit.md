@@ -3,7 +3,8 @@
 > *Status: **steps 1–3 built 2026-10-27, steps 4 and 5 built 2026-10-28**
 > on branch `atna-audit` (build order steps 1, 2, 5, 7 and 8); step 7, the
 > documentation, open. See *What step 4 built* and *What step 5 built*
-> below. Every DIMSE,
+> below. The amendment *TLS terminated by a reverse proxy* (2026-10-29) is
+> not built. Every DIMSE,
 > DICOMweb, FHIR, archive and admin operation that touches patient data or
 > security now emits its audit event; see *What step 3 records* below for
 > what was built and how it differs from the design. Not run: an end-to-end
@@ -516,6 +517,126 @@ open decision 4.
    is a record of its own; a viewer scrolling a large multi-frame instance
    makes hundreds. Aggregate them per caller, study and minute, or keep one
    record per request as RAD-107 auditing reads?
+
+## Amendment: TLS terminated by a reverse proxy (2026-10-29, not built)
+
+**The problem.** A common deployment puts nginx, HAProxy or Traefik in
+front of the DICOMweb and admin listeners
+([plan 18](plan-18-frontend-edge-hardening.md)). The proxy does TLS and
+forwards plain HTTP over loopback. Today that breaks ATNA in three ways:
+
+- `[atna] enforce` refuses the configuration, because the listener has no
+  TLS and no `required` client authentication.
+- Audit records name the proxy (`127.0.0.1`) as the requesting node, with
+  no certificate subject. The real client is lost.
+- A failed client-certificate handshake happens in the proxy, so the
+  gateway never sees it and raises no ITI-19 Security Alert.
+
+**What ATNA asks.** ITI-19 covers links between nodes over the network. It
+does not cover a hop inside one host. If the proxy runs on the gateway's
+host and is run by the same administrators, the proxy and the gateway
+together are the Secure Application, and a plaintext loopback hop between
+them is acceptable. Two conditions follow:
+
+1. The proxy must check client certificates (`ssl_verify_client on`, plan
+   18 D9) and pass the verified identity on.
+2. The gateway must accept that identity only from the proxy.
+
+A proxy on **another host** puts a network link between the two. That link
+needs mutual TLS itself: the gateway's listener keeps TLS with `required`
+client auth, and the proxy presents a client certificate (nginx
+`proxy_ssl_certificate`). This works today and needs no change; audit
+records then name the proxy, not the end client.
+
+### Design
+
+**A1. Client identity from the proxy.** Two keys, on `[frontend.dicomweb]`
+and on `[admin]`:
+
+```toml
+trusted_proxies    = ["127.0.0.1/32", "::1/128"]  # plan 18 step 2
+client_cert_header = "X-Client-Cert"              # default: unset
+```
+
+`trusted_proxies` and the client-IP resolution are plan 18 step 2, which
+this amendment needs first. `client_cert_header` names a header holding
+the client certificate as URL-encoded PEM (nginx
+`$ssl_client_escaped_cert`, HAProxy `ssl_c_der` base64 also accepted).
+
+For a request from a trusted proxy, the gateway:
+
+1. parses the certificate;
+2. checks its chain against the listener's client CA (`tls_client_ca`),
+   which catches a proxy left at `ssl_verify_client optional`. Revocation
+   stays the proxy's job (`ssl_crl`).
+3. puts its common name into the same `PeerCertificate` extension that
+   `frontend_tls::PeerCertificateAcceptor` fills for a direct TLS
+   connection.
+
+Everything downstream reads `PeerCertificate`, so the auth check, the audit
+`Actor::http_client` and the request log need no change.
+
+The header is **removed** from a request whose peer is not a trusted proxy.
+With `client_cert_header` set, a request from a trusted proxy without a
+valid certificate gets 401, as a direct connection without a certificate
+would under `required`, and raises the same Security Alert (Node
+Authentication failure, with the client IP from the forwarded header).
+
+```nginx
+ssl_verify_client on;
+proxy_set_header X-Client-Cert   $ssl_client_escaped_cert;
+proxy_set_header X-Forwarded-For $remote_addr;
+```
+
+**A2. Strict mode.** `atna_refusals` accepts a DICOMweb or admin listener
+without TLS when all of these hold:
+
+- `bind_addr` is loopback;
+- every `trusted_proxies` entry is loopback;
+- `client_cert_header` is set and `tls_client_ca` is configured.
+
+Any other plaintext listener is still refused. The refusal text names both
+remedies: TLS with `required` on the listener, or loopback with
+`client_cert_header`.
+
+**A3. Audit records.** The requesting participant's network access point
+is the resolved client IP, its user ID the certificate's common name. The
+proxy does not appear. A gap remains: the proxy's own handshake failures (a
+client with no certificate or a wrong one never reaches the gateway). The
+manual says to send the proxy's error log to the ARR as well, and the
+conformance statement records that these alerts come from the proxy, not
+the gateway.
+
+**A4. Web UI.** `trusted_proxies` and `client_cert_header` as fields in the
+DICOMweb listener and admin sections, shown only when TLS is off.
+
+**A5. Not covered.**
+
+- **DIMSE.** There are no headers. Proxies that terminate TLS for raw TCP
+  can pass the client CN with PROXY protocol v2 (HAProxy
+  `send-proxy-v2-ssl-cn`). That would be a third mechanism, for a setup
+  that is rare for DIMSE. Strict mode keeps refusing a plaintext DIMSE
+  listener; DIMSE TLS terminates in the gateway.
+- **The archive browser.** It has no login, so a proxy in front of it does
+  not change the refusal.
+- **Outgoing connections** (backends, move destinations, the ARR). A
+  proxy in front of the gateway does not affect them.
+
+**Security note.** On a loopback listener, any local process can connect
+and set the header. Local processes are inside the trust boundary already;
+they can read the config file and the TLS keys. The manual says so.
+
+### Build
+
+After plan 18 step 2 (client IP), and independent of plan 44.
+
+| # | Step | Done when |
+|---|---|---|
+| A1 | Header parsing and chain check; `PeerCertificate` from the header | Header from a trusted peer sets the CN; from an untrusted peer it is ignored; an unverifiable or missing certificate gives 401 and a Security Alert |
+| A2 | `atna_refusals` exception | Loopback + loopback-only `trusted_proxies` + header + CA passes; a non-loopback bind, a non-loopback proxy entry, or a missing header or CA is refused, naming the key |
+| A3 | Audit participant from the forwarded IP and CN | A proxied DICOMweb retrieve records the client IP and CN, not `127.0.0.1` |
+| A4 | Editor fields | The fields round-trip through `ConfigDraft` |
+| A5 | Manual and conformance statement | nginx and HAProxy examples; the proxy-alert gap stated |
 
 ## Later (not in this plan)
 

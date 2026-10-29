@@ -12,7 +12,10 @@ are trusted participants; vendor attribution is handled outside the archive.
 
 Out of scope: tenant separation, per-vendor quotas, inter-vendor authorization,
 OIDC/OAuth2 migration (plan 07), gateway-terminated mTLS (plan 13 — unusable in
-this topology, since TLS terminates at the proxy).
+this topology, since TLS terminates at the proxy). Client certificates checked
+by the proxy (D9) can be passed on to the gateway and its audit trail; that,
+and ATNA strict mode behind a proxy, is plan 43's amendment *TLS terminated by
+a reverse proxy*, which builds on step 2.
 
 ## Middleware order
 
