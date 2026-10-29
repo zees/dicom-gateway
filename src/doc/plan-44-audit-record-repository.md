@@ -2,8 +2,8 @@
 
 > *Status: **part A built 2026-10-27** on branch `atna-audit` (A1–A5;
 > A6, the documentation, open). A1: `[atna]`, `[atna.repository]` with
-> `retain_days`, `audit_reader` on `[[admin.users]]`; no config editor
-> group. A2: `src/audit/repo/` (parser, store, hash chain, search, verify,
+> `retain_days`, `audit_reader` on `[[admin.users]]`; the config editor's
+> Logging → Audit trail tab came with plan 43 step 4. A2: `src/audit/repo/` (parser, store, hash chain, search, verify,
 > prune). A3: `src/audit/runtime.rs`, around the frontends in
 > `run_frontend`. A4: `repo/maintenance.rs`, the newest 1000 records
 > verified at startup, pruning once a day. A5: the Audit page
@@ -19,8 +19,10 @@
 > `[atna]`, as they label every destination; the default database is
 > `audit/<instance>.db`, since instances may share a folder; the writer
 > takes what is queued (up to 500) instead of waiting up to 200 ms; an
-> unopenable repository stops the start; without admin accounts nobody may
-> read the log (nothing would say who did); pruning is recorded as Audit Log
+> unopenable repository stops the start; `audit_reader` is required only
+> under `[atna] enforce` (2026-10-28), otherwise whoever may use the admin
+> UI reads the log, recorded under the account or "admin UI without
+> login"; under `enforce` without admin accounts nobody may read it; pruning is recorded as Audit Log
 > Used by the gateway and a broken chain as a Use of Restricted Function
 > alert, outcome major failure, until open decision 1 settles the codes; the
 > verification runs inside the request rather than polled. Depends on plan
