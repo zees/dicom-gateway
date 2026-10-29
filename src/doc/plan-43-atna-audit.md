@@ -107,6 +107,13 @@ Additions to the design: the archive browser and the OAuth token endpoint,
 which the list above did not mention; the ARR connection's CA and client
 certificate, optional without `enforce` (step 4).
 
+Not checked: whether audit records go anywhere. `enforce` validates
+`[atna.audit]` when it is configured, but does not require it, so a
+configuration with no ARR, or with only the local repository, passes. That
+matters most in gateway mode: the gateway holds no data, its records belong
+with the site's, and the local repository is not an ARR before plan 44
+part B. Open decision 8.
+
 ## Build order (plans 43 and 44 together)
 
 Plan 44 depends on this plan's event model and encoder, but its local
@@ -433,6 +440,9 @@ open decision 4.
 - `doc/manual/05_tls.md`: a section "ATNA strict mode" with a complete
   mutual-TLS example for frontend, backend and ARR.
 - `doc/manual/06_operations.md`: the spool, ARR health, NTP requirement.
+  In gateway mode, configure `[atna.audit]`: the gateway's records belong
+  in the site's ARR, usually the one the PACS behind it uses, and nothing
+  enforces this yet (open decision 8).
 - `doc/dcs/06_configuration.md` §6.6: replace *Not implemented* with the
   syslog configuration. `doc/dcs/08_security.md`: the audited events table
   (step 3), Secure Application, the cipher-suite statement, the time
@@ -517,6 +527,15 @@ open decision 4.
    is a record of its own; a viewer scrolling a large multi-frame instance
    makes hundreds. Aggregate them per caller, study and minute, or keep one
    record per request as RAD-107 auditing reads?
+8. **An ARR under `enforce`.** A Secure Application sends ITI-20 to an ARR,
+   but `enforce` does not require `[atna.audit]` (see *What step 5 built*).
+   Proposed: with `enforce` and a relaying backend (gateway mode), refuse a
+   configuration without `[atna.audit]`, naming the key; in archive mode,
+   accept the local repository alone, which suits a test archive. The Audit
+   trail tab's forwarding section would say so in its hint. Where the PACS
+   behind the gateway runs an ARR, `[atna.audit]` normally points there, so
+   the gateway's backend-leg records and the PACS's own sit side by side.
+   Not built (2026-10-29): documented only.
 
 ## Amendment: TLS terminated by a reverse proxy (2026-10-29, not built)
 
