@@ -35,7 +35,7 @@ The change log now gives a partial detection signal: every store appends a row, 
 
 ### Delete is irreversible
 
-With `[archive] allow_delete = true`, the DICOMweb `DELETE` routes and the archive browser remove studies, series or instances. Files are unlinked first, then index rows; the startup reconcile relies on that order, and would otherwise bring deleted instances back. There is no soft delete, trash or retention hold. The switch is off by default, which is the right default. With it on, every token holder — or everyone, without `[auth]` — has permanent delete rights over every patient (`T1`, `D10`). The change log records deletions, which is useful for a client that mirrors the archive, but it is not an audit record ([§9](09_recommendations.md), item 8).
+With `[archive] allow_delete = true`, the DICOMweb `DELETE` routes and the archive browser remove studies, series or instances. Files are unlinked first, then index rows; the startup reconcile relies on that order, and would otherwise bring deleted instances back. There is no soft delete, trash or retention hold. The switch is off by default, which is the right default. With it on, every token holder — or everyone, without `[auth]` — has permanent delete rights over every patient (`T1`, `D10`). The change log records deletions, which is useful for a client that mirrors the archive, but it is not an audit record. With `[atna.audit]` or `[atna.repository]`, each delete is also an ATNA Instances Accessed (delete) record naming the caller and the patient ([§9](09_recommendations.md), item 8).
 
 ### Startup reconcile trusts the directory
 

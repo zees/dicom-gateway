@@ -1,7 +1,11 @@
 # Plan 44 — Audit Record Repository
 
 > *Status: **part A built 2026-10-27** on branch `atna-audit` (A1–A5;
-> A6, the documentation, open). A1: `[atna]`, `[atna.repository]` with
+> A6, the documentation, written 2026-11-06: manual page
+> `12_audit_log.md`, `[atna]` / `[atna.repository]` / `[atna.audit]` and
+> `audit_reader` in the configuration reference, arc42 ADR-27, STRIDE §8
+> "the audit repository". The DCS is unchanged: part A is not an ARR. ADR-26
+> and the rest of the `[atna]` documentation are plan 43 step 7). A1: `[atna]`, `[atna.repository]` with
 > `retain_days`, `audit_reader` on `[[admin.users]]`; the config editor's
 > Logging → Audit trail tab came with plan 43 step 4. A2: `src/audit/repo/` (parser, store, hash chain, search, verify,
 > prune). A3: `src/audit/runtime.rs`, around the frontends in

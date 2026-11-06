@@ -193,4 +193,24 @@ Not implemented.
 
 ## 6.6 Configuration of Audit Trail – Syslog
 
-Not implemented. Logging is performed to stdout or a log file via the `tracing` framework. Log entries include timestamps, log level, AE title, peer address, DIMSE command, and relevant UIDs. File logging rotates on size (`log.max_file_size`) and prunes on age and count (`log.retain_days`, `log.max_files`), so the log directory is bounded without operator action.
+The gateway emits DICOM Audit Messages (PS3.15 Annex A.5) as an IHE ATNA Secure Application. Audit messages are off unless `[atna.audit]` (send) or `[atna.repository]` (store locally) is configured. The audited events are listed in 8.9.
+
+**Transport.** Syslog (RFC 5424) with MSGID `IHE+RFC-3881`, facility 10 (authpriv), severity 5 (notice), the audit message as a UTF-8 body with a BOM. `EventDateTime` is the time the event happened, not the time it was sent.
+
+| Parameter | Configuration key | Default |
+|---|---|---|
+| Audit Record Repository host | `atna.audit.host` | — (required) |
+| Port | `atna.audit.port` | 6514 (TLS), 514 (UDP) |
+| Transport | `atna.audit.transport` | `tls`: RFC 5425, TLS 1.2 or 1.3, octet-counting framing. `udp`: RFC 5426, one message per datagram, at most 65 507 bytes |
+| CA trusted for the ARR | `atna.audit.tls_ca_cert` | OS trust store |
+| Client certificate (mutual TLS) | `atna.audit.tls_client_cert`, `tls_client_key` | `frontend.tls_cert`, `frontend.tls_key` |
+| Spool folder | `atna.audit.spool_dir` | `audit/<instance>-spool` |
+| Spool limit | `atna.audit.spool_max_bytes` | 100 MiB |
+| AuditSourceID | `atna.audit_source_id` | `name`, else the host name |
+| AuditEnterpriseSiteID | `atna.enterprise_site_id` | — |
+
+**Delivery.** Each message is written to a disk spool before it is sent and is removed from it once written to the ARR connection. A restart resumes from the spool. Messages may be delivered more than once after a broken connection, but are not lost while the spool has room. When the spool is full, new messages are dropped, and the loss is reported as a Security Alert (Audit Recording Stopped).
+
+**Local repository.** With `[atna.repository]`, the same messages are also stored in a local database and can be searched in the admin UI. It receives no messages from other systems, so it is not an Audit Record Repository actor (see 10).
+
+Operational logging is separate from the audit trail: it goes to stdout or a log file via the `tracing` framework, with timestamps, log level, AE title, peer address, DIMSE command and relevant UIDs. File logging rotates on size (`log.max_file_size`) and prunes on age and count (`log.retain_days`, `log.max_files`).

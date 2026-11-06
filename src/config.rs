@@ -3629,6 +3629,51 @@ tls_ca_cert = "arr-ca.pem"
         assert!(atna_refusals(&browser).iter().any(|r| r.contains("archive browser")));
     }
 
+    /// The strict-mode examples of the manual (`doc/manual/05_tls.md`, "A
+    /// complete example") pass `validate` under `enforce`: the archive one
+    /// as printed, the gateway one with its backend section in place of the
+    /// archive's and one frontend.
+    #[test]
+    fn the_manuals_strict_mode_examples_pass() {
+        let page = include_str!("../doc/manual/05_tls.md").replace("\r\n", "\n");
+        let section = &page[page.find("### A complete example").expect("the section")..];
+        let blocks: Vec<&str> = section
+            .split("```toml\n")
+            .skip(1)
+            .take(2)
+            .map(|b| &b[..b.find("```").expect("a closed block")])
+            .collect();
+        // The certificates and keys the examples name, under pki/.
+        let dir = tempfile::tempdir().unwrap();
+        let pki = dir.path().join("pki");
+        std::fs::create_dir(&pki).unwrap();
+        for (cert, key) in [("gateway.pem", "gateway.key"), ("admin.pem", "admin.key"), ("site-ca.pem", "site-ca.key"), ("operators-ca.pem", "operators-ca.key")] {
+            let made = tempfile::tempdir().unwrap();
+            let (c, k) = tls_material(made.path());
+            std::fs::copy(c, pki.join(cert)).unwrap();
+            std::fs::copy(k, pki.join(key)).unwrap();
+        }
+        let config_path = dir.path().join("gateway.toml");
+        let load = |text: &str| {
+            let mut cfg = parse(text);
+            resolve_paths(&mut cfg, &config_path);
+            cfg
+        };
+
+        let archive = load(blocks[0]);
+        assert!(archive.atna.enforce);
+        assert_eq!(atna_refusals(&archive), Vec::<String>::new());
+        validate(&archive).expect("the archive example");
+
+        let gateway = blocks[0]
+            .replace("mode                     = \"both\"", "mode                     = \"dicom_web\"")
+            .replace("[backend]\nmode = \"archive\"\n\n[archive]\ndir = \"archive\"\n", blocks[1]);
+        let gateway = load(&gateway);
+        assert_eq!(gateway.backend.mode, BackendMode::DicomWeb);
+        assert_eq!(atna_refusals(&gateway), Vec::<String>::new());
+        validate(&gateway).expect("the gateway example");
+    }
+
     #[test]
     fn without_enforce_nothing_new_is_refused() {
         let lax = STRICT.replace("enforce = true", "enforce = false").replace("tls_ca_cert = \"arr-ca.pem\"", "transport = \"udp\"");

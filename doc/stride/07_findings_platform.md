@@ -8,7 +8,7 @@ This section consolidates the threats that cut across the frontends and backends
 |---|---|---|
 | Spoofing | `S14`, `S15`, `S17` | `secret_key`, backend `auth_token`s and any OAuth `client_secret` are stored in plaintext in `config.toml`. A read of the config file is equivalent to minting valid tokens or to authenticating as the gateway to its backends. Admin passwords are stored as argon2id hashes. |
 | Tampering | `T2`, `T7`, `T16` | The same `config.toml` defines every security control. It can be written by anyone with file access, by the admin UI (`allow_config_write`, on by default), and by the tray's certificate dialog. On Linux a file watcher restarts the gateway on every change, so a write takes effect at once. There is no signature or integrity tag on the configuration. |
-| Repudiation | `R4`, `R7` | Saves through the admin UI are logged with the operator's user name, and token issue/removal is logged. Direct edits of the file are not attributed to anyone, and the log itself is not tamper-evident. |
+| Repudiation | `R4`, `R7` | Saves through the admin UI are logged with the operator's user name, and token issue/removal is logged. Direct edits of the file are not attributed to anyone, and the log itself is not tamper-evident. With the audit trail on, admin UI saves are also ATNA Security Alerts; the spool and the ARR connection are below. |
 | Information Disclosure | `I3`, `I5`, `I11`, `I20` | Logs go to stderr and to rotating files under `logs/`. PHI is not logged — only DICOM tags, UIDs, and counts — which spot-checks support. The request log keeps only the `Authorization` scheme, never the token. Log files, config and archive are umask-dependent on Linux. |
 | Denial of Service | `D1`, `D7`, `D11` | The gateway is a single process per host. A configuration change restarts it, which is a brief outage, and can be triggered from the admin UI. A problem in the `[admin]` section refuses only the admin listener, never the DICOM service. Resource limits on file descriptors, memory, and threads come from the OS. |
 | Elevation of Privilege | `E1`, `E11`, `E14` | On Windows the service always runs as **LocalSystem** — `service install` refuses `--user` there. On Linux, `service install --scope system` runs the unit as the *invoking* user unless `--user` names another, and the unit carries no systemd sandboxing. Any code-execution vulnerability in the gateway process inherits that account. |
@@ -64,6 +64,19 @@ What the log *does* contain is enough to drive operations:
 Log files rotate by size and are pruned by `retain_days` and `max_files`, so they no longer grow without bound (`D7`). The pruning also means evidence ages out: an operator who needs logs for an investigation must ship them elsewhere before they expire. The log directory's file mode is umask-dependent — the same caveat as for the archive directory ([§6](06_findings_archive.md)).
 
 The HTTP request log records the `Authorization` scheme but never the token, and a test asserts it (`src/dicomweb/server/request_log.rs`). Any future logging change that captures request headers must keep that property. FHIR subscription endpoints are logged in full, and may carry tokens in their query string ([§5](05_findings_fhir.md)).
+
+The log is not the audit trail. That is a separate path (next section), so the "no PHI in the log" rule still holds; audit messages carry PHI by design.
+
+### Audit spool and the ARR connection
+
+Plan 43 (arc42 ADR-26) adds an ATNA audit trail. With `[atna.audit]`, every audit message goes through a spool on disk to a remote Audit Record Repository.
+
+- **The spool is PHI at rest.** `audit/<instance>-spool/` holds every unsent message: patient IDs and names, study UIDs, the full content of queries, and who did what. Unlike the repository's folder (`0700`, [§8](08_findings_management.md#admin-ui-the-audit-repository)), the spool folder is created with the process umask on Linux, and its Windows ACL is inherited (`I1`, `I3`). When the repository is configured too, both default to the same `audit/` folder, which then is `0700`. Item 13 ([§9](09_recommendations.md)) applies here too.
+- **A new outbound path.** The gateway connects to `[atna.audit] host`. Over TLS (the default) the ARR is verified against `tls_ca_cert`, or the OS store when that is unset, and the gateway presents a client certificate: its own `tls_client_cert`, else the frontend's. A missing CA therefore trusts every public CA, so anyone with a publicly trusted certificate for that host name receives the audit stream (`I2`, `S2`). `[atna] enforce` requires `tls_ca_cert` and a client certificate.
+- **UDP** (`transport = "udp"`) sends the messages in clear text and unauthenticated (`I2`). `enforce` refuses it.
+- **Loss, not back-pressure.** When the in-memory queue (4096 events) or the spool (`spool_max_bytes`) is full, new events are dropped and counted, and the loss is itself recorded (Audit Recording Stopped). Clinical traffic is never slowed or refused for the audit trail's sake. An attacker who can flood the gateway, or keep the ARR unreachable long enough, can therefore create gaps, though not hide them (`R7`, `D1`).
+- **Duplicates.** Delivery is at least once: after a broken connection, an ARR may receive a message twice.
+- **Switching it off** is a configuration change any admin session can make; it is recorded as a Software Configuration alert before the restart ([§8](08_findings_management.md#admin-ui-the-audit-repository)).
 
 ### Service installation
 

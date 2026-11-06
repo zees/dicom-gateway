@@ -2,8 +2,8 @@
 
 > *Status: **steps 1–3 built 2026-10-27, steps 4 and 5 built 2026-10-28**
 > on branch `atna-audit` (build order steps 1, 2, 5, 7 and 8); step 7, the
-> documentation, open. See *What step 4 built* and *What step 5 built*
-> below. The amendment *TLS terminated by a reverse proxy* (2026-10-29) is
+> documentation, written 2026-11-06 (see *What step 7 wrote*). See *What
+> step 4 built* and *What step 5 built* below. The amendment *TLS terminated by a reverse proxy* (2026-10-29) is
 > not built. Every DIMSE,
 > DICOMweb, FHIR, archive and admin operation that touches patient data or
 > security now emits its audit event; see *What step 3 records* below for
@@ -113,6 +113,36 @@ configuration with no ARR, or with only the local repository, passes. That
 matters most in gateway mode: the gateway holds no data, its records belong
 with the site's, and the local repository is not an ARR before plan 44
 part B. Open decision 8.
+
+### What step 7 wrote
+
+- Manual: `[atna]` and `[atna.audit]` in the configuration reference;
+  "ATNA strict mode" in `05_tls.md` (the table of rules, a complete
+  archive example and its gateway variant, versions and cipher suites);
+  "Audit trail" in `06_operations.md` (the spool, ARR health with the log
+  lines, gateway mode, the clock). The audit page itself is plan 44's
+  `12_audit_log.md`.
+- A test, `config::tests::the_manuals_strict_mode_examples_pass`, reads
+  both examples out of `05_tls.md` and runs `validate` on them under
+  `enforce`, with real certificates; it caught three mistakes in the first
+  draft.
+- DCS: §6.6 replaces *Not implemented*; §8.2 the NTP requirement; §8.4.2
+  the cipher-suite statement; a new §8.9 (Secure Application, the audited
+  events with their codes, strict mode, limitations); a new section 10,
+  the IHE Integration Statement (ATNA Secure Application, STX BCP195, ATX
+  TLS and UDP Syslog).
+- arc42: ADR-26; the §11 risk closed, with a new one for audit loss under
+  load.
+- STRIDE: item 8 implemented; the Repudiation rows of §3–§7 updated; §7
+  "Audit spool and the ARR connection".
+
+Found while writing it: the spool folder is not created `0700` (only the
+repository's is), and the backlog warning after 15 minutes of step 4 was
+not built. Both are stated in the docs as they are. The DCS profile table
+in §8.4.2 claims the Basic and AES TLS profiles; with rustls offering no
+CBC suites, those claims need checking with open decision 1. The
+Integration Statement's options are claimed from the documents as known,
+not re-checked.
 
 ## Build order (plans 43 and 44 together)
 
