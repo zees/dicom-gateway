@@ -450,6 +450,9 @@ Stores the records in this gateway, searchable on the admin UI's Audit page. An 
 | `db` | path | `audit/<instance>.db` | SQLite database. A relative path resolves against the config file's directory |
 | `retain_days` | integer | `2190` | Delete records older than this, checked at startup and daily; `0` keeps everything |
 | `max_message` | integer | `65536` | Longest message stored whole, in bytes; longer ones are stored truncated and flagged. At least `2048` (RFC 5425) |
+| `listen_tls` | string | — | Receive other systems' audit messages as syslog over TLS (RFC 5425), e.g. `"0.0.0.0:6514"`. Needs `[frontend] tls_cert`, `tls_key` and `tls_client_ca`: every sender must present a certificate. See [Receiving from other systems](12_audit_log.md#receiving-from-other-systems) |
+| `listen_udp` | string | — | The same over UDP (RFC 5426), e.g. `"0.0.0.0:514"`: neither encrypted nor authenticated. Refused under `[atna] enforce` |
+| `allowed_networks` | list | `[]` | Senders accepted on both listeners, as networks (`"10.20.0.0/16"`) or addresses. Empty accepts every sender |
 
 A repository that cannot be opened stops the instance from starting.
 

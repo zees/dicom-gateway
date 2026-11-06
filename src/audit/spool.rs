@@ -110,6 +110,14 @@ impl Spool {
     /// last run left off.
     pub fn open(dir: &Path, max_bytes: u64) -> Result<Self> {
         fs::create_dir_all(dir).with_context(|| format!("Cannot create the audit spool {}", dir.display()))?;
+        // Patient IDs and names, queries, who did what: readable by the
+        // service account only, as the repository is.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+                .with_context(|| format!("Cannot restrict {}", dir.display()))?;
+        }
         let mut committed = read_committed(dir)?;
         let mut existing = segments(dir)?;
         for &old in existing.iter().filter(|&&s| s < committed.segment) {

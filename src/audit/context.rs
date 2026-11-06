@@ -26,6 +26,7 @@ use dicom_core::Tag;
 use dicom_object::InMemDicomObject;
 
 use super::repo::AuditLog;
+use super::repo::receive::ReceiverStatus;
 use super::sender::Forwarder;
 use super::event::{
     Actor, AlertKind, AlertSubject, AuditEvent, AuditScope, AuditSink, DataAction, EventKind, Leg, Outcome,
@@ -57,6 +58,8 @@ pub struct AuditContext {
     log: Option<Arc<AuditLog>>,
     /// The syslog sender, when there is one.
     forwarder: Option<Arc<Forwarder>>,
+    /// The ITI-20 receiver, when the repository listens (plan 44 part B).
+    receiver: Option<Arc<ReceiverStatus>>,
 }
 
 /// Peer alerts emitted at most once per kind, peer and [`ALERT_WINDOW`]: a
@@ -99,7 +102,17 @@ impl AlertLimiter {
 
 impl AuditContext {
     pub fn new(sink: AuditSink, gateway: Actor) -> Self {
-        AuditContext { sink, gateway, alerts: AlertLimiter::default(), log: None, forwarder: None }
+        AuditContext { sink, gateway, alerts: AlertLimiter::default(), log: None, forwarder: None, receiver: None }
+    }
+
+    /// With the receiver whose state the admin page shows.
+    pub fn with_receiver(mut self, receiver: Arc<ReceiverStatus>) -> Self {
+        self.receiver = Some(receiver);
+        self
+    }
+
+    pub fn receiver(&self) -> Option<&Arc<ReceiverStatus>> {
+        self.receiver.as_ref()
     }
 
     /// With the local repository the admin page reads.

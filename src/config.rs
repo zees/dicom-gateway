@@ -12,6 +12,7 @@
  */
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 // ── Frontend ──────────────────────────────────────────────────────────────────
@@ -576,6 +577,96 @@ pub struct AuditRepositoryConfig {
     /// common regulatory minimum (plan 44 open decision 2).
     #[serde(default = "default_audit_retain_days")]
     pub retain_days: u64,
+    /// Receive other systems' audit messages (ITI-20) as syslog over TLS,
+    /// RFC 5425, e.g. `"0.0.0.0:6514"`. Uses the `[frontend]` certificate and
+    /// requires a client certificate verified against `[frontend]
+    /// tls_client_ca` (plan 44 part B).
+    pub listen_tls: Option<String>,
+    /// Receive them as syslog over UDP, RFC 5426, e.g. `"0.0.0.0:514"`:
+    /// neither encrypted nor authenticated.
+    pub listen_udp: Option<String>,
+    /// Senders accepted on both listeners, as `address/prefix` or a single
+    /// address. Empty accepts every sender (TLS still needs a certificate).
+    #[serde(default)]
+    pub allowed_networks: Vec<String>,
+}
+
+impl AuditRepositoryConfig {
+    /// `listen_tls`, parsed; `validate` has checked it.
+    pub fn listen_tls_addr(&self) -> Result<Option<SocketAddr>> {
+        parse_listen(&self.listen_tls, "listen_tls")
+    }
+
+    pub fn listen_udp_addr(&self) -> Result<Option<SocketAddr>> {
+        parse_listen(&self.listen_udp, "listen_udp")
+    }
+
+    pub fn networks(&self) -> Result<Vec<IpNetwork>> {
+        self.allowed_networks
+            .iter()
+            .map(|n| n.parse().map_err(|e| anyhow!("[atna.repository] allowed_networks: {e}")))
+            .collect()
+    }
+
+    /// Whether this repository receives messages from other systems.
+    pub fn receives(&self) -> bool {
+        self.listen_tls.is_some() || self.listen_udp.is_some()
+    }
+}
+
+fn parse_listen(value: &Option<String>, key: &str) -> Result<Option<SocketAddr>> {
+    value
+        .as_deref()
+        .map(|v| {
+            v.trim()
+                .parse()
+                .map_err(|_| anyhow!("[atna.repository] {key} = {v:?} is not an address and port, e.g. \"0.0.0.0:6514\""))
+        })
+        .transpose()
+}
+
+/// An IP network, `10.20.0.0/16`, or a single address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IpNetwork {
+    addr: IpAddr,
+    prefix: u8,
+}
+
+impl IpNetwork {
+    /// Whether `ip` is in this network; an IPv4-mapped IPv6 address counts
+    /// as the IPv4 address it maps.
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        match (self.addr, ip.to_canonical()) {
+            (IpAddr::V4(net), IpAddr::V4(ip)) => {
+                let mask = u32::MAX.checked_shl(32 - u32::from(self.prefix)).unwrap_or(0);
+                u32::from(net) & mask == u32::from(ip) & mask
+            }
+            (IpAddr::V6(net), IpAddr::V6(ip)) => {
+                let mask = u128::MAX.checked_shl(128 - u32::from(self.prefix)).unwrap_or(0);
+                u128::from(net) & mask == u128::from(ip) & mask
+            }
+            _ => false,
+        }
+    }
+}
+
+impl std::str::FromStr for IpNetwork {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, String> {
+        let s = s.trim();
+        let (addr, prefix) = match s.split_once('/') {
+            Some((a, p)) => (a, Some(p)),
+            None => (s, None),
+        };
+        let addr: IpAddr = addr.parse().map_err(|_| format!("{s:?} is not an address or a network like 10.20.0.0/16"))?;
+        let max = if addr.is_ipv4() { 32 } else { 128 };
+        let prefix = match prefix {
+            Some(p) => p.parse::<u8>().ok().filter(|&p| p <= max).ok_or_else(|| format!("{s:?}: the prefix must be 0 to {max}"))?,
+            None => max,
+        };
+        Ok(IpNetwork { addr, prefix })
+    }
 }
 
 fn default_audit_max_message() -> usize { 65536 }
@@ -2073,6 +2164,57 @@ fn validate_pipelines(config: &Config) -> Result<()> {
     Ok(())
 }
 
+/// The ITI-20 receiver of `[atna.repository]` (plan 44 part B): parseable
+/// addresses and networks, the frontend's certificate and client CA for TLS,
+/// and no forwarding back into itself.
+fn validate_audit_receiver(config: &Config, repo: &AuditRepositoryConfig) -> Result<()> {
+    let tls = repo.listen_tls_addr()?;
+    let udp = repo.listen_udp_addr()?;
+    repo.networks()?;
+    if tls.is_some() {
+        let fe = &config.frontend;
+        if fe.tls_cert.is_none() || fe.tls_key.is_none() {
+            return Err(anyhow!(
+                "[atna.repository] listen_tls needs the gateway's certificate: set [frontend] tls_cert and tls_key"
+            ));
+        }
+        if fe.tls_client_ca.is_none() {
+            return Err(anyhow!(
+                "[atna.repository] listen_tls authenticates its senders by certificate (ITI-19): set [frontend] tls_client_ca"
+            ));
+        }
+    }
+    if let Some(sender) = config.audit_sender() {
+        let listener = match sender.transport {
+            AuditTransport::Tls => tls,
+            AuditTransport::Udp => udp,
+        };
+        if let Some(listener) = listener
+            && listener.port() == sender.port()
+            && is_this_host(sender.host.trim(), listener.ip())
+        {
+            return Err(anyhow!(
+                "[atna.audit] host {}:{} is this instance's own [atna.repository] listener: records would be \
+                 forwarded to themselves",
+                sender.host.trim(),
+                sender.port()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Whether `host` names the machine a listener bound to `bind` runs on, as
+/// far as that can be told without DNS: a loopback name or address, or the
+/// bind address itself.
+fn is_this_host(host: &str, bind: IpAddr) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified() || ip == bind)
+}
+
 /// Every connection that `[atna] enforce = true` refuses, each naming the
 /// key to change (plan 43 step 5). Empty when the configuration meets
 /// ITI-19: every listener requires a client certificate, every outbound
@@ -2161,6 +2303,9 @@ pub fn atna_refusals(config: &Config) -> Vec<String> {
             refuse("[fhir.oauth] token_endpoint is not https".into());
         }
     }
+    if config.audit_repository().is_some_and(|r| r.listen_udp.is_some()) {
+        refuse("[atna.repository] listen_udp receives audit messages neither encrypted nor authenticated: remove it, and use listen_tls".into());
+    }
     if let Some(sender) = config.audit_sender() {
         match sender.transport {
             AuditTransport::Udp => {
@@ -2207,6 +2352,9 @@ pub fn validate(config: &Config) -> Result<()> {
              message size RFC 5425 requires a receiver to accept",
             repo.max_message
         ));
+    }
+    if let Some(repo) = config.audit_repository() {
+        validate_audit_receiver(config, repo)?;
     }
     if config.atna.enforce {
         let refusals = atna_refusals(config);
@@ -3563,6 +3711,55 @@ acquire_timeout_secs = 45
         assert!(err.contains("tls_client_key"), "{err}");
         let unused = validate(&parse("[atna.audit]\nenabled = false\n")).err().map(|e| e.to_string());
         assert!(!unused.is_some_and(|e| e.contains("atna")), "an unused section is not checked");
+    }
+
+    // ── Audit receiver (plan 44 part B) ─────────────────────────────────────
+
+    #[test]
+    fn ip_networks_match_their_addresses() {
+        let net: IpNetwork = "10.20.0.0/16".parse().unwrap();
+        assert!(net.contains("10.20.3.4".parse().unwrap()));
+        assert!(!net.contains("10.21.0.1".parse().unwrap()));
+        assert!(net.contains("::ffff:10.20.0.9".parse().unwrap()), "an IPv4-mapped address is its IPv4 address");
+        assert!(!net.contains("fd00::1".parse().unwrap()));
+        let one: IpNetwork = "192.0.2.7".parse().unwrap();
+        assert!(one.contains("192.0.2.7".parse().unwrap()) && !one.contains("192.0.2.8".parse().unwrap()));
+        let v6: IpNetwork = "fd00::/8".parse().unwrap();
+        assert!(v6.contains("fd12::1".parse().unwrap()));
+        let all: IpNetwork = "0.0.0.0/0".parse().unwrap();
+        assert!(all.contains("203.0.113.1".parse().unwrap()));
+        for bad in ["10.0.0.0/33", "host/8", "10.0.0.0/x"] {
+            assert!(bad.parse::<IpNetwork>().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_audit_receiver_is_checked() {
+        let err = |text: &str| validate(&parse(text)).unwrap_err().to_string();
+        assert!(err("[atna.repository]\nlisten_tls = \"6514\"\n").contains("listen_tls"));
+        assert!(err("[atna.repository]\nlisten_udp = \"0.0.0.0:514\"\nallowed_networks = [\"10/8\"]\n").contains("allowed_networks"));
+        let e = err("[atna.repository]\nlisten_tls = \"0.0.0.0:6514\"\n");
+        assert!(e.contains("tls_cert"), "{e}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let (cert, key) = tls_material(dir.path());
+        let tls = format!("[frontend]\ntls_cert = '{}'\ntls_key = '{}'\n", cert.display(), key.display());
+        let e = err(&format!("{tls}[archive]\ndir = 'a'\n[atna.repository]\nlisten_tls = \"0.0.0.0:6514\"\n"));
+        assert!(e.contains("tls_client_ca"), "{e}");
+        let ok = format!("{tls}tls_client_ca = '{}'\n[archive]\ndir = 'a'\n[atna.repository]\nlisten_tls = \"0.0.0.0:6514\"\n", cert.display());
+        validate(&parse(&ok)).expect("a TLS receiver with the frontend's certificate and client CA");
+
+        // Forwarding into its own listener.
+        let e = err(&format!("{ok}[atna.audit]\nhost = \"localhost\"\ntls_ca_cert = 'ca.pem'\n"));
+        assert!(e.contains("forwarded to themselves"), "{e}");
+        validate(&parse(&format!("{ok}[atna.audit]\nhost = \"arr.example.org\"\n"))).expect("another ARR");
+        validate(&parse(&format!("{ok}[atna.audit]\nhost = \"localhost\"\nport = 6515\n"))).expect("another port");
+    }
+
+    #[test]
+    fn strict_mode_refuses_the_udp_receiver() {
+        let cfg = parse("[atna]\nenforce = true\n[atna.repository]\nlisten_udp = \"0.0.0.0:514\"\n");
+        assert!(atna_refusals(&cfg).iter().any(|r| r.contains("listen_udp")));
     }
 
     /// Every PHI-carrying connection of this gateway, mutually authenticated.

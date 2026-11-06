@@ -19,6 +19,9 @@ The DICOM Gateway supports encrypted transport for all network interfaces using 
 | DICOMWeb HTTP(S) | 8080 | Yes (`frontend.dicomweb.bind_addr`) |
 | DIMSE SCU backend | configurable | Yes (`dimse_client.port`) |
 | DICOMWeb backend | derived from `base_url` | Yes (`dicomweb.base_url`) |
+| Audit messages received, syslog TLS | none (off); 6514 customary | Yes (`atna.repository.listen_tls`) |
+| Audit messages received, syslog UDP | none (off); 514 customary | Yes (`atna.repository.listen_udp`) |
+| Audit messages sent | 6514 (TLS), 514 (UDP) | Yes (`atna.audit.port`) |
 
 ## 8.4 DICOM Security Profiles Support
 
@@ -210,7 +213,9 @@ Audit messages follow PS3.15 Annex A.5. One message is produced per study per as
 - the DIMSE and DICOMweb listeners need TLS with `tls_client_auth_* = "required"`;
 - a non-loopback admin listener needs TLS and `require_client_cert`; the archive browser must be bound to loopback;
 - the backend, every move destination, a remote FHIR endpoint and the Audit Record Repository need TLS with a client certificate; an OAuth token endpoint must be HTTPS;
-- syslog over UDP is refused.
+- syslog over UDP is refused, for sending (`atna.audit.transport`) and for receiving (`atna.repository.listen_udp`).
+
+The syslog TLS receiver always requires a client certificate, with or without strict mode.
 
 A C-MOVE to an auto-routed `RET<port>` destination, which connects back without TLS, is refused at runtime with status A801 and a Security Alert.
 

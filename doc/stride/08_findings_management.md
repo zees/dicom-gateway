@@ -100,6 +100,14 @@ Plan 44 (arc42 ADR-27) adds an audit repository, `[atna.repository]`: a SQLite d
 - **Turning it off is an admin action.** Any admin session can switch the repository and the sender off in the configuration editor. The save is recorded as a Software Configuration alert before the restart, so the last record says who did it (`R4`). That is acceptable for a test archive; a production build would restrict it.
 - **Availability.** An unopenable database stops the instance from starting: an instance configured to audit does not run without its audit trail (`D1`). A full queue drops events and records the loss as a Security Alert; it never blocks DICOM or HTTP traffic.
 
+**Receiving other systems' records (plan 44 part B).** With `listen_tls` or `listen_udp`, the repository is a network listener of its own:
+
+- **Who may write.** Over TLS, any sender with a certificate from `[frontend] tls_client_ca` (`S2`). That is the same CA the DICOM frontends trust, so a modality's client certificate, including one issued by the gateway CA, also lets it store audit records. A separate client CA for the receiver is not supported. Over UDP, anyone who can reach the port, with a spoofable source address (`S1`, `T7`). `allowed_networks` narrows both; `[atna] enforce` refuses UDP.
+- **What a record proves.** The receiver records the sender's address and certificate subject beside each message, and the hash chain covers them. The content is whatever the sender wrote: a sender can claim any AuditSourceID, user or patient. Reviewers must read the origin, not the message, to know who sent it (`R7`).
+- **Flooding.** There is no rate limit or quota per sender; records are kept for `retain_days` whatever their volume. A sender with a valid certificate, or anyone on UDP, can fill the disk and bury real records among false ones (`D1`, `D3`). TLS senders are slowed by back-pressure, not refused; at most 256 TLS connections are served at once. The Audit page shows per-sender volume for the last hour.
+- **Parsing untrusted input.** Every message goes through the XML parser (`quick-xml`), which is now reachable from the network (`E4`). The page renders every value as text, never as markup.
+- **Forwarding.** Received messages are passed on unchanged to `[atna.audit]`, so a remote ARR receives what any accepted sender wrote, under the gateway's certificate.
+
 ### Observe endpoint
 
 The tray and `attach` read state over a local endpoint with no network exposure:

@@ -175,8 +175,8 @@ pub async fn api_record(
     })))
 }
 
-/// `GET /api/audit/verify`: the last chain check, if any, and the state of
-/// forwarding to a remote ARR.
+/// `GET /api/audit/verify`: the last chain check, if any, the state of
+/// forwarding to a remote ARR, and what the receiver has had from whom.
 pub async fn api_last_check(
     State(state): State<AdminState>,
     session: Option<Extension<SessionInfo>>,
@@ -186,6 +186,7 @@ pub async fn api_last_check(
     Ok(Json(serde_json::json!({
         "check": log.last_check(),
         "forwarding": ctx.forwarder().map(|f| f.report()),
+        "receiving": ctx.receiver().map(|r| r.report()),
     })))
 }
 

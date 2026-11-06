@@ -374,6 +374,8 @@ pub async fn run_frontend(
     // so Application Start and Stop bracket everything the instance did, even
     // when a frontend fails on the way up.
     let audit = audit::runtime::AuditRuntime::start(&config)?;
+    let mut receiving = None;
+    let mut receiver_failed = None;
     if let Some(audit) = &audit {
         let mut ctx = audit::context::AuditContext::new(audit.sink().clone(), audit.identity().application.clone());
         if let Some(log) = audit.log() {
@@ -382,9 +384,40 @@ pub async fn run_frontend(
         if let Some(forwarder) = audit.forwarder() {
             ctx = ctx.with_forwarder(Arc::clone(forwarder));
         }
-        gateway.set_audit(Arc::new(ctx));
+        let receiver = audit::repo::receive::ReceiverStatus::for_config(&config)?;
+        if let Some(status) = &receiver {
+            ctx = ctx.with_receiver(Arc::clone(status));
+        }
+        let ctx = Arc::new(ctx);
+        gateway.set_audit(Arc::clone(&ctx));
+        // Other systems' audit messages (plan 44 part B), stored by the same
+        // repository the gateway's own events go to.
+        if let (Some(status), Some(log)) = (receiver, audit.log()) {
+            let started = audit::repo::receive::start(
+                &config,
+                status,
+                Arc::clone(&log.repo),
+                audit.forwarder().cloned(),
+                ctx,
+            )
+            .await;
+            match started {
+                Ok(r) => receiving = Some(r),
+                Err(e) => receiver_failed = Some(e),
+            }
+        }
+    }
+    if let Some(e) = receiver_failed {
+        // Application Stop still brackets the Start already recorded.
+        if let Some(audit) = audit {
+            audit.stop().await;
+        }
+        return Err(e);
     }
     let result = serve_frontends(config, instance_dir, stop_rx, gateway).await;
+    if let Some(receiving) = receiving {
+        receiving.stop().await;
+    }
     if let Some(audit) = audit {
         audit.stop().await;
     }

@@ -30,6 +30,20 @@
   <p class="banner" id="chain" hidden></p>
   <p class="banner" id="forwarding" hidden></p>
 
+  <section class="panel" id="receiving" hidden>
+    <h2>Receiving</h2>
+    <p class="note" id="receiving-summary"></p>
+    <div class="table-scroll">
+      <table class="grid" id="receiving-table">
+        <thead><tr>
+          <th>Sender</th><th>Certificate</th><th>Transport</th><th class="num">Last hour</th>
+          <th class="num">Total</th><th class="num">Not parsed</th><th class="num">Dropped</th><th>Last message</th>
+        </tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </section>
+
   <section class="panel">
     <h2>Search</h2>
     <p class="note">Every search and every record opened here is itself recorded in this log.</p>
@@ -47,6 +61,7 @@
       <div class="field"><label for="q-patient">Patient ID</label><input type="text" id="q-patient"></div>
       <div class="field"><label for="q-study">Study Instance UID</label><input type="text" id="q-study"></div>
       <div class="field"><label for="q-source">Audit source</label><input type="text" id="q-source"></div>
+      <div class="field"><label for="q-origin">Sent from (address)</label><input type="text" id="q-origin" placeholder="local, or a sender's IP"></div>
       <div class="field"><label><input type="checkbox" id="q-unparsed"> Only records that did not parse</label></div>
       <div class="save-bar">
         <button type="reset" id="clear">Clear</button>

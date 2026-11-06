@@ -1,6 +1,7 @@
 # Plan 44 — Audit Record Repository
 
-> *Status: **part A built 2026-10-27** on branch `atna-audit` (A1–A5;
+> *Status: **part B built 2026-11-06** on branch `atna-audit`; see *What
+> part B built* below. **Part A built 2026-10-27** (A1–A5;
 > A6, the documentation, written 2026-11-06: manual page
 > `12_audit_log.md`, `[atna]` / `[atna.repository]` / `[atna.audit]` and
 > `audit_reader` in the configuration reference, arc42 ADR-27, STRIDE §8
@@ -36,6 +37,71 @@
 > DICOM PS3.15 Annex A.5. As in plan 43, the details have to be re-checked
 > against the current revisions before building parts B and C (open
 > decision 1).*
+
+### What part B built
+
+- **Config:** `listen_tls`, `listen_udp`, `allowed_networks` on
+  `[atna.repository]`, with `validate` rules: addresses and networks parse
+  (a small `IpNetwork` in `config.rs`, no crate); `listen_tls` needs
+  `[frontend] tls_cert`, `tls_key` and `tls_client_ca`; `[atna.audit]`
+  pointing at this instance's own listener (a loopback name or address,
+  or the bind address, with the same port and transport) is refused.
+  `[atna] enforce` refuses `listen_udp`. All three fields are on the
+  editor's Audit trail tab.
+- **B1, `src/audit/repo/receive.rs`:** a TLS listener (the frontend
+  certificate, client certificate required against `tls_client_ca` and
+  `tls_crl`, TLS 1.3 and 1.2 whatever `tls_version_mode` says) reading
+  RFC 5425 octet-counted frames, and a UDP listener, one record per
+  datagram. `allowed_networks` before the handshake and per datagram.
+  Origin is the sender's `ip:port` (IPv4-mapped addresses canonicalised),
+  `origin_subject` the certificate's full subject DN (`pki::subject`, new).
+  An oversized frame is read to the end and stored cut to `max_message + 1`
+  bytes, so the store flags it truncated. A malformed frame header stores
+  what was read, closes the connection and raises a Use of Restricted
+  Function alert; a connection closed inside a message stores what came.
+  TLS senders get back-pressure (the listener awaits the bounded queue);
+  UDP datagrams are dropped and counted per sender when it is full, and
+  the loss is an Audit Recording Stopped alert (`audit-receiver-udp`).
+  A refused handshake is a Node Authentication alert, a sender outside
+  `allowed_networks` a Use of Restricted Function alert, both through
+  the existing per-peer rate limit. At most 256 TLS connections at once.
+- **Writer:** its own task, batches of up to 500, through
+  `AuditRepo::insert_reporting` (new: says per record whether it parsed),
+  so the same lock-guarded writer connection keeps one chain with the
+  gateway's own events.
+- **B2:** received messages are appended to plan 43's spool as raw bytes,
+  unchanged. No new spool record type was needed: the spool holds whole
+  syslog messages and the sender frames them. Loop guard: a message
+  whose origin address is one of the remote ARR's resolved addresses is
+  not forwarded.
+- **B3:** `GET /api/audit/verify` returns `receiving`: the bound listener
+  addresses, UDP drops, refusals, and per sender (by address) the
+  certificate subject, records in the last hour (per-minute buckets),
+  total, parse errors, drops and last message. The Audit page shows it as
+  a Receiving panel; clicking a sender fills the new *Sent from* search
+  field. The `origin` filter now matches a sender's address on any port.
+- **Startup and shutdown:** the receiver starts in `run_frontend` after
+  the audit context exists (it raises alerts through it) and stops before
+  the audit runtime, so its queue is stored before Application Stop. A
+  listener that cannot be bound stops the start, after recording
+  Application Stop.
+- Also: the spool folder is now `0700` on Unix (plan 43 step 7 found it
+  was not).
+
+Tests: frame reading (octet counts, oversize, every malformed case); the
+per-source status; the gateway's own sender delivering over mutual TLS to
+the receiver, with origin, subject, a non-IHE message stored, and the
+chain intact; a sender without a certificate refused and alerted; UDP
+refused outside `allowed_networks`, stored and forwarded unchanged inside,
+and not forwarded back to its origin; the origin filter; the config rules;
+the editor round trip.
+
+Not done: the back-pressure test (a TLS sender slowed with nothing lost),
+the part B load test, and a live run of two instances or `logger` /
+`openssl s_client` against the binary. The 3 onboarding tests and 1 tray
+test that fail on Windows (path separators) fail the same way without
+these changes. Open decision 1 (alert codes for a malformed frame or a
+refused network) is still open; both use Use of Restricted Function.
 
 ## Build order
 

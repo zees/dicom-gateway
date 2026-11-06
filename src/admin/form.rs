@@ -776,6 +776,16 @@ pub fn sections(d: &ConfigDraft) -> Vec<Section> {
                     "blank: audit/<instance>.db next to the configuration").when(AUDIT_REPOSITORY),
                 number("atna.retain_days", "Keep records for", &d.atna.retain_days,
                     "days; 0 keeps them all").when(AUDIT_REPOSITORY),
+                text("atna.listen_tls", "Receive over TLS", &d.atna.listen_tls,
+                    "address:port, e.g. 0.0.0.0:6514; other systems send their records here (ITI-20). \
+                     Uses the frontend certificate and requires a client certificate from the \
+                     frontend's client CA. Blank: do not receive").when(AUDIT_REPOSITORY),
+                text("atna.listen_udp", "Receive over UDP", &d.atna.listen_udp,
+                    "address:port, e.g. 0.0.0.0:514; neither encrypted nor authenticated, refused \
+                     with mutual TLS required. Blank: do not receive").when(AUDIT_REPOSITORY),
+                text("atna.allowed_networks", "Accept senders from", &d.atna.allowed_networks,
+                    "networks, comma separated, e.g. 10.20.0.0/16, 192.0.2.7; blank accepts every \
+                     sender").when(AUDIT_REPOSITORY),
             ],
             subsection: Some(Subsection {
                 title: "Send to an Audit Record Repository",
@@ -952,6 +962,9 @@ pub fn apply(d: &mut ConfigDraft, form: &HashMap<String, String>) {
     d.atna.repository = b("atna.repository");
     text_field!("atna.repository_db" => atna.repository_db);
     text_field!("atna.retain_days" => atna.retain_days);
+    text_field!("atna.listen_tls" => atna.listen_tls);
+    text_field!("atna.listen_udp" => atna.listen_udp);
+    text_field!("atna.allowed_networks" => atna.allowed_networks);
     d.atna.sender = b("atna.sender");
     text_field!("atna.host" => atna.host);
     text_field!("atna.port" => atna.port);

@@ -408,5 +408,5 @@ The detailed reasoning for most decisions lives in the plan documents (`src/doc/
 - The chain is tamper *evidence*, not protection: anyone with write access to the host can rebuild a consistent chain. Only a copy outside the host, through `[atna.audit]`, guards against that.
 - Each local event is encoded and parsed once more than it strictly needs to be. The audit path is low-volume, so this costs little.
 - The database is patient data at rest (patient IDs, names, query contents), with its own backup and access needs (STRIDE §8).
-- Part A alone is not an ARR in IHE terms: it receives no ITI-20. The conformance statement claims the actor only once part B is built.
+- Part A alone is not an ARR in IHE terms: it receives no ITI-20. Part B adds the syslog receiver (`src/audit/repo/receive.rs`, TLS with client certificates and UDP), whose messages take the same ingest path with the sender's address and certificate subject as origin. Its records are written by a second writer task; the store's single writer connection, under a lock, keeps the chain in order between the two.
 - Pruning and a broken chain are recorded as Audit Log Used and as a Use of Restricted Function alert, until the right PS3.15 codes are checked (plan 44 open decision 1).

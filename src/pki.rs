@@ -675,6 +675,13 @@ pub fn random_password() -> String {
     bytes.iter().map(|b| ALPHABET[usize::from(*b) % ALPHABET.len()] as char).collect()
 }
 
+/// The subject distinguished name of a DER certificate, as text
+/// (`CN=gateway, O=Example`).
+pub fn subject(der: &[u8]) -> Option<String> {
+    let (_, cert) = parse_x509_certificate(der).ok()?;
+    Some(cert.subject().to_string())
+}
+
 /// The subject common name of a DER certificate.
 pub fn common_name(der: &[u8]) -> Option<String> {
     let (_, cert) = parse_x509_certificate(der).ok()?;

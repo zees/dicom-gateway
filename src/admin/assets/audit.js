@@ -92,7 +92,7 @@ function query(before) {
   add('to', time('q-to'));
   add('event', el('q-event').value);
   add('outcome', el('q-outcome').value);
-  for (const key of ['user', 'patient', 'study', 'source']) add(key, el(`q-${key}`).value.trim());
+  for (const key of ['user', 'patient', 'study', 'source', 'origin']) add(key, el(`q-${key}`).value.trim());
   if (el('q-unparsed').checked) p.set('parse_error', 'true');
   if (before) p.set('before', String(before));
   return p.toString();
@@ -227,6 +227,47 @@ function showForwarding(f) {
   banner.hidden = false;
 }
 
+// ── Receiving ───────────────────────────────────────────────────────────────
+
+// Other systems sending to this repository (plan 44 part B). A sender row
+// filters the search to what it sent.
+function showReceiving(r) {
+  const panel = el('receiving');
+  if (!r) {
+    panel.hidden = true;
+    return;
+  }
+  const listening = [r.listen_tls && `TLS on ${r.listen_tls}`, r.listen_udp && `UDP on ${r.listen_udp}`].filter(Boolean);
+  const notes = [
+    `Listening for audit messages: ${listening.join(', ')}.`,
+    r.dropped_udp ? `${r.dropped_udp} UDP messages dropped because the repository was behind.` : '',
+    r.refused ? `${r.refused} connections or messages refused from outside allowed_networks.` : '',
+    r.sources.length ? 'Click a sender to search what it sent.' : 'Nothing received since the start.',
+  ];
+  el('receiving-summary').textContent = notes.filter(Boolean).join(' ');
+  el('receiving-table').tBodies[0].replaceChildren(...r.sources.map((s) => {
+    const parse = node('td', { class: 'num', text: String(s.parse_errors) });
+    if (s.parse_errors) parse.className = 'num error';
+    const dropped = node('td', { class: 'num', text: String(s.dropped) });
+    if (s.dropped) dropped.className = 'num error';
+    return node('tr', {
+      onclick: () => {
+        el('q-origin').value = s.source;
+        search(false);
+      },
+    },
+    node('td', { class: 'mono', text: s.source }),
+    node('td', { text: s.subject || '' }),
+    node('td', { text: s.transport.toUpperCase() }),
+    node('td', { class: 'num', text: String(s.last_hour) }),
+    node('td', { class: 'num', text: String(s.total) }),
+    parse,
+    dropped,
+    node('td', { text: when(s.last_seen) }));
+  }));
+  panel.hidden = false;
+}
+
 el('verify').addEventListener('click', async () => {
   const button = el('verify');
   button.disabled = true;
@@ -262,5 +303,6 @@ if (logout.dataset.user) {
 api('api/audit/verify').then((data) => {
   showCheck(data.check);
   showForwarding(data.forwarding);
+  showReceiving(data.receiving);
 }).catch(() => {});
 search(false);

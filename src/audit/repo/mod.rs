@@ -19,6 +19,7 @@
 
 pub mod maintenance;
 pub mod parse;
+pub mod receive;
 mod schema;
 pub mod store;
 

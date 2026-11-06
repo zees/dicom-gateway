@@ -1,6 +1,6 @@
 # Audit Log
 
-The gateway can keep its own audit trail: a record of who stored, queried, retrieved, changed or deleted which patient's data, and of every security-relevant event (logins, refused connections, configuration changes). The records are IHE ATNA audit messages (DICOM PS3.15 Annex A.5), stored in a database of their own and read on the admin UI's **Audit log** page.
+The gateway can keep its own audit trail: a record of who stored, queried, retrieved, changed or deleted which patient's data, and of every security-relevant event (logins, refused connections, configuration changes). The records are IHE ATNA audit messages (DICOM PS3.15 Annex A.5), stored in a database of their own and read on the admin UI's **Audit log** page. It can also receive other systems' audit messages and so be the site's Audit Record Repository; see [Receiving from other systems](#receiving-from-other-systems).
 
 The audit repository is independent of the backend: it works in archive mode and in gateway mode alike. It can be combined with sending every record to a remote Audit Record Repository (ARR); see [Forwarding](#forwarding).
 
@@ -121,6 +121,35 @@ A remote ARR is where the authoritative copy belongs: it is outside the host, an
 
 ---
 
+## Receiving from other systems
+
+The repository can also be the site's Audit Record Repository: modalities, viewers and the PACS send their audit messages to it (ITI-20), and they are stored, searched and verified like the gateway's own.
+
+```toml
+[atna.repository]
+listen_tls       = "0.0.0.0:6514"          # syslog over TLS, RFC 5425
+# listen_udp     = "0.0.0.0:514"           # syslog over UDP, RFC 5426
+allowed_networks = ["10.20.0.0/16"]        # optional; blank accepts every sender
+```
+
+In the configuration editor these are **Receive over TLS**, **Receive over UDP** and **Accept senders from** on the Audit trail tab.
+
+**Over TLS** the gateway presents its `[frontend]` certificate and **requires a client certificate** from every sender, verified against `[frontend] tls_client_ca` (and `tls_crl`). Both are required for `listen_tls`. TLS 1.3 and 1.2 are offered whatever `tls_version_mode` says, because many audit senders speak only 1.2. A sender without a valid certificate is refused at the handshake and recorded as a Security Alert (Node Authentication). The gateway CA's client certificates (the [Clients](09_clients.md) page) are accepted as well when the client CA includes it: a certificate issued to a modality also lets it send audit messages.
+
+**Over UDP** nothing is encrypted and nothing authenticates the sender; anyone who can reach the port can store a record. `[atna] enforce` refuses `listen_udp`. Use it only for devices that cannot do TLS, and restrict it with `allowed_networks`.
+
+**`allowed_networks`** is checked before the TLS handshake and on every datagram. A refused sender is counted and recorded as a Security Alert (Use of Restricted Function), at most once a minute per address.
+
+**What is stored.** Every message, as received, whatever it is: a DICOM audit message, a message in the older RFC 3881 format, or syslog that is not an audit message at all. One that cannot be read is stored with the reason and shows up under *only records that did not parse*. The record says **where it came from**: the sender's address and, over TLS, its certificate's subject. That, not the AuditSourceID inside the message, is what tells you who sent it: a message can claim any source.
+
+A message longer than `max_message` is stored truncated and flagged; the rest of it is read and discarded. A TLS sender that breaks the framing (anything but `length SP message`) has what it sent stored, is disconnected, and is recorded as a Security Alert.
+
+**When the repository is busy.** A TLS sender waits: the gateway stops reading until it has stored what it has, so TCP slows the sender down and nothing is lost. A UDP message that arrives while the queue is full is dropped, counted per sender, and the loss is recorded as Audit Recording Stopped.
+
+**Forwarding.** With `[atna.audit]` as well, every received message is also sent on to that ARR, byte for byte. A message that came from that ARR is not sent back to it. A configuration whose `[atna.audit]` points at this instance's own listener is refused. Two gateways that forward to each other are not detected: do not set that up.
+
+**The Audit page** shows a **Receiving** panel: the listeners, and per sender the certificate, records in the last hour, the total since the start, how many did not parse, how many were dropped, and the last message. Click a sender to search what it sent; the search's **Sent from** field takes `local` (the gateway's own records) or a sender's address.
+
 ## Where the data is, and who can read it
 
 The database is `audit/<instance>.db` next to the configuration file, with SQLite's `-wal` and `-shm` files beside it. On Linux the `audit` folder is created readable by the service account only (`0700`); on Windows it inherits the configuration folder's permissions.
@@ -135,6 +164,7 @@ The records are full DICOM audit messages: any tool that reads ATNA messages can
 
 ## What it is not (yet)
 
-- **Not an ARR for other systems.** The repository stores the gateway's own events only. Receiving audit messages from modalities, viewers or the PACS (ITI-20) is planned (plan 44 part B), as is searching it over FHIR (ITI-81, part C).
+- **No search over FHIR.** Retrieving records with ITI-81, and receiving them as FHIR AuditEvents, is planned (plan 44 part C). Records are read on the Audit page only.
+- **No disk quota.** Records are kept for `retain_days`, however many there are. A sender that floods the receiver fills the disk; watch the Receiving panel.
 - **No export.** A search result cannot yet be downloaded as CSV or as a set of messages.
 - **No alerting.** Nothing raises an alarm on repeated failed logins or refused connections; the records are there to be searched.

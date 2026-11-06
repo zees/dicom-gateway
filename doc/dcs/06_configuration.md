@@ -211,6 +211,17 @@ The gateway emits DICOM Audit Messages (PS3.15 Annex A.5) as an IHE ATNA Secure 
 
 **Delivery.** Each message is written to a disk spool before it is sent and is removed from it once written to the ARR connection. A restart resumes from the spool. Messages may be delivered more than once after a broken connection, but are not lost while the spool has room. When the spool is full, new messages are dropped, and the loss is reported as a Security Alert (Audit Recording Stopped).
 
-**Local repository.** With `[atna.repository]`, the same messages are also stored in a local database and can be searched in the admin UI. It receives no messages from other systems, so it is not an Audit Record Repository actor (see 10).
+**Local repository.** With `[atna.repository]`, the same messages are also stored in a local database and can be searched in the admin UI.
+
+**Receiving (Audit Record Repository).** With `listen_tls` and/or `listen_udp` in `[atna.repository]`, the gateway also receives other systems' audit messages (see 10):
+
+| Parameter | Configuration key | Default |
+|---|---|---|
+| TLS listener (RFC 5425) | `atna.repository.listen_tls` | — (not listening). Server certificate `frontend.tls_cert`; a client certificate is required and verified against `frontend.tls_client_ca` (and `frontend.tls_crl`); TLS 1.3 and 1.2 |
+| UDP listener (RFC 5426) | `atna.repository.listen_udp` | — (not listening) |
+| Accepted senders | `atna.repository.allowed_networks` | every address |
+| Largest message stored whole | `atna.repository.max_message` | 65 536 bytes (at least 2048); longer messages are stored truncated and flagged |
+
+Every message is stored as received, including messages that are not DICOM audit messages or cannot be parsed, with the sender's address and TLS certificate subject. With `[atna.audit]` configured, received messages are forwarded to that repository unchanged, except to the address they came from.
 
 Operational logging is separate from the audit trail: it goes to stdout or a log file via the `tracing` framework, with timestamps, log level, AE title, peer address, DIMSE command and relevant UIDs. File logging rotates on size (`log.max_file_size`) and prunes on age and count (`log.retain_days`, `log.max_files`).

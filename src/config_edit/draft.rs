@@ -446,6 +446,12 @@ pub struct AtnaEdit {
     /// Blank = key absent, `audit/<instance>.db`.
     pub repository_db: String,
     pub retain_days: String,
+    /// `[atna.repository] listen_tls` / `listen_udp`; blank = key absent,
+    /// not listening (plan 44 part B).
+    pub listen_tls: String,
+    pub listen_udp: String,
+    /// `[atna.repository] allowed_networks`, comma separated.
+    pub allowed_networks: String,
     /// `[atna.audit]` is present and enabled.
     pub sender: bool,
     pub host: String,
@@ -468,6 +474,9 @@ impl Default for AtnaEdit {
             repository: false,
             repository_db: String::new(),
             retain_days: "2190".into(),
+            listen_tls: String::new(),
+            listen_udp: String::new(),
+            allowed_networks: String::new(),
             sender: false,
             host: String::new(),
             port: String::new(),
@@ -906,6 +915,9 @@ impl ConfigDraft {
             self.atna.repository = repo.enabled;
             self.atna.repository_db = path_text(&repo.db);
             self.atna.retain_days = repo.retain_days.to_string();
+            self.atna.listen_tls = repo.listen_tls.clone().unwrap_or_default();
+            self.atna.listen_udp = repo.listen_udp.clone().unwrap_or_default();
+            self.atna.allowed_networks = repo.allowed_networks.join(", ");
         }
         if let Some(sender) = &cfg.atna.audit {
             self.atna.sender = sender.enabled;
@@ -1332,6 +1344,15 @@ impl ConfigDraft {
                     if let Ok(days) = a.retain_days.trim().parse::<i64>() {
                         set_value(rt, "retain_days", days);
                     }
+                    set_optional_str(rt, "listen_tls", &a.listen_tls);
+                    set_optional_str(rt, "listen_udp", &a.listen_udp);
+                    let networks: Vec<&str> =
+                        a.allowed_networks.split(',').map(str::trim).filter(|n| !n.is_empty()).collect();
+                    if networks.is_empty() {
+                        rt.remove("allowed_networks");
+                    } else {
+                        set_value(rt, "allowed_networks", Array::from_iter(networks));
+                    }
                 } else {
                     set_value(rt, "enabled", false);
                 }
@@ -1697,6 +1718,28 @@ note = "keep me"
         let cfg: Config = toml::from_str(&off).unwrap();
         assert!(cfg.audit_repository().is_none() && cfg.audit_sender().is_none());
         assert_eq!(cfg.atna.audit.unwrap().host, "arr.example.org", "kept for switching it on again");
+    }
+
+    #[test]
+    fn the_audit_receiver_round_trips() {
+        let mut draft = draft_of(SAMPLE);
+        draft.atna.repository = true;
+        draft.atna.listen_tls = "0.0.0.0:6514".into();
+        draft.atna.allowed_networks = " 10.20.0.0/16, ,192.0.2.7 ".into();
+        let on = written(&mut draft, SAMPLE);
+        let cfg: Config = toml::from_str(&on).unwrap();
+        let repo = cfg.audit_repository().unwrap();
+        assert_eq!(repo.listen_tls.as_deref(), Some("0.0.0.0:6514"));
+        assert_eq!(repo.listen_udp, None, "blank is not written");
+        assert_eq!(repo.allowed_networks, ["10.20.0.0/16", "192.0.2.7"]);
+
+        let mut draft = draft_of(&on);
+        assert_eq!(draft.atna.allowed_networks, "10.20.0.0/16, 192.0.2.7");
+        draft.atna.listen_tls.clear();
+        draft.atna.allowed_networks.clear();
+        let off = written(&mut draft, &on);
+        let repo = toml::from_str::<Config>(&off).unwrap().atna.repository.unwrap();
+        assert!(repo.listen_tls.is_none() && repo.allowed_networks.is_empty(), "cleared fields remove their keys");
     }
 
     #[test]

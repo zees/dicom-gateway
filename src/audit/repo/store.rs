@@ -127,6 +127,14 @@ pub struct Record {
     pub hash: String,
 }
 
+/// One stored record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stored {
+    pub seq: i64,
+    /// `false` when it was stored with a `parse_error`.
+    pub parsed: bool,
+}
+
 /// Where a chain check stopped.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChainBreak {
@@ -183,6 +191,11 @@ impl AuditRepo {
 
     /// Store `batch` in one transaction and return the assigned seqs.
     pub fn insert(&self, batch: Vec<Incoming>) -> Result<Vec<i64>> {
+        Ok(self.insert_reporting(batch)?.into_iter().map(|s| s.seq).collect())
+    }
+
+    /// [`Self::insert`], saying for each record whether it parsed.
+    pub fn insert_reporting(&self, batch: Vec<Incoming>) -> Result<Vec<Stored>> {
         if batch.is_empty() {
             return Ok(Vec::new());
         }
@@ -200,7 +213,7 @@ impl AuditRepo {
             let hash = chain_hash(&prev, seq, &msg);
             insert_one(&tx, seq, &msg, &parsed, truncated, &hash)?;
             prev = hash;
-            seqs.push(seq);
+            seqs.push(Stored { seq, parsed: parsed.parse_error.is_none() });
         }
         tx.commit()?;
         Ok(seqs)
@@ -234,7 +247,13 @@ impl AuditRepo {
             q.and(" AND r.source_id = ?", [v.clone().into()]);
         }
         if let Some(v) = &f.origin {
-            q.and(" AND r.origin = ?", [v.clone().into()]);
+            // A sender's address alone matches every port it sent from.
+            let prefix = match v.trim().trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>() {
+                Ok(std::net::IpAddr::V6(ip)) => format!("[{ip}]:%"),
+                Ok(ip) => format!("{ip}:%"),
+                Err(_) => v.clone(),
+            };
+            q.and(" AND (r.origin = ? OR r.origin LIKE ?)", [v.clone().into(), prefix.into()]);
         }
         match f.parse_error {
             Some(true) => q.sql.push_str(" AND r.parse_error IS NOT NULL"),
@@ -586,6 +605,34 @@ mod tests {
 
     fn repo(dir: &tempfile::TempDir) -> AuditRepo {
         AuditRepo::open(&dir.path().join("audit").join("audit.db"), 65536).unwrap()
+    }
+
+    /// A sender is found by its address whatever port each connection came
+    /// from; `local` still means the gateway's own records.
+    #[test]
+    fn the_origin_filter_matches_a_sender_by_address() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(&dir);
+        let from = |origin: &str| Incoming { origin: origin.into(), transport: Transport::Tls, ..Incoming::local(b"x".to_vec()) };
+        let stored = repo
+            .insert_reporting(vec![
+                Incoming::local(b"<1>1 - - - - - - x".to_vec()),
+                from("10.0.0.5:40001"),
+                from("10.0.0.5:40002"),
+                from("10.0.0.50:40001"),
+                from("[fd00::5]:514"),
+            ])
+            .unwrap();
+        assert!(stored[0].parsed, "syslog that is not an audit message still parses");
+        assert!(!stored[1].parsed, "`x` is not syslog at all");
+        let seqs = |origin: &str| -> Vec<i64> {
+            let f = Filter { origin: Some(origin.into()), ..Default::default() };
+            repo.search(&f, None, 10).unwrap().iter().map(|r| r.seq).collect()
+        };
+        assert_eq!(seqs("10.0.0.5"), [3, 2]);
+        assert_eq!(seqs("10.0.0.5:40001"), [2]);
+        assert_eq!(seqs("fd00::5"), [5]);
+        assert_eq!(seqs("local"), [1]);
     }
 
     fn message(study: &str, patient: &str, ae: &str) -> Vec<u8> {
