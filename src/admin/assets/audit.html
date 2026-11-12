@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Audit log — {{name}} — DICOM Gateway</title>
+<meta name="application-name" content="{{name}}">
+<link rel="stylesheet" href="assets/style.css">
+<link rel="icon" href="data:,">
+</head>
+<body>
+<header class="topbar">
+  <div class="identity">
+    <h1>Audit log</h1>
+    <span class="meta">{{identity}}</span>
+  </div>
+  <div class="status">
+    <a href="./" class="link">← Dashboard</a>
+    <a href="patients" class="link">Patients</a>
+    <a href="config" class="link">Configuration →</a>
+    <button type="button" id="logout" data-user="{{user}}" hidden></button>
+  </div>
+</header>
+<input type="hidden" id="csrf" value="{{csrf}}">
+
+<noscript><p class="notice">The Audit page needs JavaScript.</p></noscript>
+
+<main>
+  <p class="banner" id="notice" hidden></p>
+  <p class="banner" id="chain" hidden></p>
+  <p class="banner" id="forwarding" hidden></p>
+
+  <section class="panel" id="receiving" hidden>
+    <h2>Receiving</h2>
+    <p class="note" id="receiving-summary"></p>
+    <div class="table-scroll">
+      <table class="grid" id="receiving-table">
+        <thead><tr>
+          <th>Sender</th><th>Certificate</th><th>Transport</th><th class="num">Last hour</th>
+          <th class="num">Total</th><th class="num">Not parsed</th><th class="num">Dropped</th><th>Last message</th>
+        </tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="panel">
+    <h2>Search</h2>
+    <p class="note">Every search and every record opened here is itself recorded in this log.</p>
+    <form id="search" class="fields-grid">
+      <div class="field"><label for="q-from">From</label><input type="datetime-local" id="q-from"></div>
+      <div class="field"><label for="q-to">To</label><input type="datetime-local" id="q-to"></div>
+      <div class="field"><label for="q-event">Event</label>
+        <select id="q-event"><option value="">(any)</option></select></div>
+      <div class="field"><label for="q-outcome">Outcome</label>
+        <select id="q-outcome">
+          <option value="">(any)</option><option value="0">Success</option><option value="4">Minor failure</option>
+          <option value="8">Serious failure</option><option value="12">Major failure</option>
+        </select></div>
+      <div class="field"><label for="q-user">User or AE title</label><input type="text" id="q-user"></div>
+      <div class="field"><label for="q-patient">Patient ID</label><input type="text" id="q-patient"></div>
+      <div class="field"><label for="q-study">Study Instance UID</label><input type="text" id="q-study"></div>
+      <div class="field"><label for="q-source">Audit source</label><input type="text" id="q-source"></div>
+      <div class="field"><label for="q-origin">Sent from (address)</label><input type="text" id="q-origin" placeholder="local, or a sender's IP"></div>
+      <div class="field"><label><input type="checkbox" id="q-unparsed"> Only records that did not parse</label></div>
+      <div class="save-bar">
+        <button type="reset" id="clear">Clear</button>
+        <button type="submit" class="primary">Search</button>
+      </div>
+    </form>
+  </section>
+
+  <section class="panel">
+    <h2>Records <span class="count" id="count"></span>
+      <span class="controls"><button type="button" id="verify">Verify chain</button></span>
+    </h2>
+    <div class="table-scroll">
+      <table class="grid" id="audit-table">
+        <thead><tr>
+          <th>Time</th><th>Event</th><th>Action</th><th>Outcome</th><th>User</th>
+          <th>Patients</th><th>Source</th><th class="num">#</th>
+        </tr></thead>
+        <tbody><tr class="empty"><td colspan="8">Loading…</td></tr></tbody>
+      </table>
+    </div>
+    <div class="save-bar"><button type="button" id="older" hidden>Older records</button></div>
+  </section>
+</main>
+
+<div class="modal" id="detail" hidden>
+  <div class="modal-box wide">
+    <h3 id="detail-title"></h3>
+    <p class="note" id="detail-meta"></p>
+    <h4>Participants</h4>
+    <div class="table-scroll"><table class="grid" id="detail-participants">
+      <thead><tr><th>User ID</th><th>Alternative</th><th>Name</th><th>Role</th><th>Requestor</th><th>Address</th></tr></thead>
+      <tbody></tbody>
+    </table></div>
+    <h4>Objects</h4>
+    <div class="table-scroll"><table class="grid" id="detail-objects">
+      <thead><tr><th>ID</th><th>Type</th><th>Name</th></tr></thead>
+      <tbody></tbody>
+    </table></div>
+    <h4>Message as received</h4>
+    <pre class="audit-raw" id="detail-raw"></pre>
+    <div class="save-bar"><button type="button" id="detail-close">Close</button></div>
+  </div>
+</div>
+
+<script src="assets/audit.js"></script>
+</body>
+</html>

@@ -20,6 +20,7 @@ use dicom_ul::association::{server::ServerAssociation, CloseSocket, SyncAssociat
 use dicom_ul::pdu::PresentationContextResultReason;
 use tracing::{debug, error, info};
 
+use crate::audit::context::TransferAudit;
 use crate::backend::{Backend, BackendTrait, InstanceData, InstanceId, RetrieveOptions};
 use crate::dimse::{
     build_cget_rsp_command, build_cstore_rq_command, DimseCommand,
@@ -33,7 +34,7 @@ use crate::tui::state::{TransferEntry, TransferProtocol};
 use super::mapping::{cget_uids, query_level, split_uid_list};
 use dicom_object::InMemDicomObject;
 use super::pdu::{
-    decode_dataset, extract_transfer_uids, transcode_dataset,
+    audit_ids, decode_dataset, extract_transfer_uids, transcode_dataset,
     find_presentation_context, receive_cstore_rsp,
     send_command,
 };
@@ -51,6 +52,7 @@ pub(super) async fn handle_cget<S>(
     dest_addr: &str,
     token: Option<&str>,
     meter: &OpMeter,
+    audit: Option<TransferAudit>,
 ) -> Result<u16>
 where
     S: Read + Write + CloseSocket,
@@ -96,7 +98,24 @@ where
                 }
             };
             let InstanceData { sop_class_uid, sop_instance_uid, transfer_syntax, payload } = instance;
+            // Retrieved from the backend either way; delivered or not decides
+            // the requester's leg.
+            let ids = audit.as_ref().map(|_| match &payload {
+                crate::backend::Payload::Memory(bytes) => audit_ids(bytes, &transfer_syntax),
+                crate::backend::Payload::File(_) => tokio::task::block_in_place(|| {
+                    payload
+                        .head(super::pdu::TRANSFER_UID_PROBE)
+                        .map(|head| audit_ids(&head, &transfer_syntax))
+                        .unwrap_or_default()
+                }),
+            });
+            let record = |delivered: bool| {
+                if let (Some(audit), Some(ids)) = (&audit, &ids) {
+                    audit.add(ids, &sop_class_uid, Some(delivered), Some(true));
+                }
+            };
             if find_presentation_context(assoc, &sop_class_uid).is_none() {
+                record(false);
                 error!(sop_class = %sop_class_uid, sop_instance = %sop_instance_uid,
                        "No presentation context for SOP class {}; the requester did not propose it", sop_class_uid);
                 gateway.sop_classes.record_not_offered(dest_aet, &sop_class_uid);
@@ -132,6 +151,7 @@ where
             }) {
                 Ok(status) => {
                     update_counters(status, &mut completed, &mut failed, &mut warnings);
+                    record(status == 0x0000 || status & 0xF000 == 0xB000);
                     if status == 0x0000 || status & 0xF000 == 0xB000 {
                         meter.instance(&sop_class_uid, &sop_instance_uid);
                         meter.bytes(size);
@@ -150,7 +170,11 @@ where
                         });
                     }
                 }
-                Err(e) => { error!(error = %e, "C-STORE sub-op failed"); failed += 1; }
+                Err(e) => {
+                    error!(error = %e, "C-STORE sub-op failed");
+                    record(false);
+                    failed += 1;
+                }
             }
 
             let rsp = build_cget_rsp_command(
@@ -174,6 +198,9 @@ where
         &cmd.affected_sop_class, cmd.message_id, final_status,
         0, completed, failed, warnings,
     );
+    if let Some(audit) = &audit {
+        audit.complete();
+    }
     tokio::task::block_in_place(|| meter.delivery(|| send_command(assoc, ctx_id, rsp)))?;
     Ok(final_status)
 }

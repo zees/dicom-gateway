@@ -331,6 +331,7 @@ Each instance can serve its own live dashboard over HTTP. Several gateways in on
 |---|---|---|
 | `name` | string | Account name |
 | `password_hash` | string | argon2id PHC string. Never a plaintext password; an account with an empty hash can never authenticate |
+| `audit_reader` | bool | Default `false`. May read the audit log under `[atna] enforce`; without `enforce`, any account may. See [Who may read it](12_audit_log.md#who-may-read-it) |
 
 Mint a hash with:
 
@@ -426,6 +427,50 @@ The certificate authority the Clients page issues client certificates with. Ever
 | `ca_cert` | path | `pki/<instance>/ca.pem` | CA certificate |
 | `ca_key` | path | `pki/<instance>/ca.key` | CA private key, written readable by its owner only and never overwritten |
 | `crl` | path | `pki/<instance>/crl.pem` | The CRL the CA signs when a client is revoked |
+
+---
+
+## `[atna]` — Audit trail
+
+IHE ATNA: the gateway's audit records and, optionally, strict node authentication. Without `[atna.repository]` or `[atna.audit]` no audit records are made. Edited in the configuration editor under **Logging → Audit trail**. See [Audit Log](12_audit_log.md).
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `enforce` | bool | `false` | ITI-19 strict mode: `validate` refuses any connection carrying patient data that is not mutually authenticated TLS, naming each key to change; see [ATNA strict mode](05_tls.md#atna-strict-mode). Also limits the audit log to `audit_reader` accounts |
+| `audit_source_id` | string | `name`, else the host name | `AuditSourceID` of every record |
+| `enterprise_site_id` | string | — | `AuditEnterpriseSiteID`, e.g. the hospital's name |
+
+### `[atna.repository]` — Audit repository
+
+Stores the records in this gateway, searchable on the admin UI's Audit page. An empty table switches it on.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `enabled` | bool | `true` | `false` keeps the settings but stores nothing |
+| `db` | path | `audit/<instance>.db` | SQLite database. A relative path resolves against the config file's directory |
+| `retain_days` | integer | `2190` | Delete records older than this, checked at startup and daily; `0` keeps everything |
+| `max_message` | integer | `65536` | Longest message stored whole, in bytes; longer ones are stored truncated and flagged. At least `2048` (RFC 5425) |
+| `listen_tls` | string | — | Receive other systems' audit messages as syslog over TLS (RFC 5425), e.g. `"0.0.0.0:6514"`. Needs `[frontend] tls_cert`, `tls_key` and `tls_client_ca`: every sender must present a certificate. See [Receiving from other systems](12_audit_log.md#receiving-from-other-systems) |
+| `listen_udp` | string | — | The same over UDP (RFC 5426), e.g. `"0.0.0.0:514"`: neither encrypted nor authenticated. Refused under `[atna] enforce` |
+| `allowed_networks` | list | `[]` | Senders accepted on both listeners, as networks (`"10.20.0.0/16"`) or addresses. Empty accepts every sender |
+
+A repository that cannot be opened stops the instance from starting.
+
+### `[atna.audit]` — Sending to an Audit Record Repository
+
+Sends every record to a remote ARR (ITI-20) as syslog. Messages are spooled on disk first and sent from there, so an unreachable ARR loses nothing until the spool is full. Combined with `[atna.repository]`, records are stored locally *and* sent. See [Sending to an Audit Record Repository](06_operations.md#sending-to-an-audit-record-repository).
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `enabled` | bool | `true` | `false` keeps the settings but sends nothing |
+| `host` | string | — | The ARR. Required |
+| `port` | integer | `6514` for TLS, `514` for UDP | |
+| `transport` | string | `"tls"` | `"tls"` (RFC 5425) or `"udp"` (RFC 5426: neither authenticated nor encrypted; refused under `enforce`) |
+| `tls_ca_cert` | path | OS trust store | CA, or the ARR's own certificate, to trust. Required under `enforce` |
+| `tls_client_cert` | path | `[frontend] tls_cert` | Client certificate for mutual TLS. A client certificate is required under `enforce` |
+| `tls_client_key` | path | `[frontend] tls_key` | Goes with `tls_client_cert` |
+| `spool_dir` | path | `audit/<instance>-spool` | Where messages wait until the ARR has them |
+| `spool_max_bytes` | integer | `104857600` (100 MiB) | Beyond this, new messages are not spooled; the loss is recorded as a Security Alert |
 
 ## Editing the configuration
 

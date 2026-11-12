@@ -70,6 +70,17 @@ pub(super) enum Target {
     Stow { base_url: String },
 }
 
+/// The transfer records of one sent entry (plan 43): from the archive to
+/// `target`, asked for by the archive browser.
+fn audit_send(state: &BrowserState, target: &Target) -> Option<crate::audit::context::TransferAudit> {
+    let audit = state.gateway.audit()?;
+    let to = match target {
+        Target::Dimse { aet, host, .. } => crate::audit::Actor::dicom_node(aet, Some(host.clone()), None),
+        Target::Stow { base_url } => crate::audit::context::url_node(base_url),
+    };
+    Some(crate::audit::context::Parties::new(audit, super::browser_actor(), None, None).outbound(Some(to)))
+}
+
 impl Target {
     fn protocol(&self) -> &'static str {
         match self {
@@ -417,6 +428,7 @@ async fn run(
             delivery,
             None,
             &OpMeter::start(),
+            audit_send(&state, &target),
             |progress| {
                 jobs.update(id, |job| {
                     job.completed = u32::from(base.completed) + u32::from(progress.completed);

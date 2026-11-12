@@ -24,6 +24,7 @@
 //! [`Snapshot`]: dicom_gateway::snapshot::Snapshot
 //! [`GatewayState`]: crate::tui::GatewayState
 
+mod audit_routes;
 pub mod auth;
 mod clients_page;
 mod clients_routes;
@@ -99,6 +100,14 @@ pub fn prepare(config: &Config, config_path: &Path) -> Option<AdminOptions> {
         log_dir: config.log.dir.clone(),
         log_file: config.log.file,
         archive_browser: config.archive_browser().and_then(|a| a.browser_socket_addr().ok()),
+        audit_readers: config
+            .admin
+            .users
+            .iter()
+            .filter(|u| u.audit_reader && !u.password_hash.trim().is_empty())
+            .map(|u| u.name.trim().to_string())
+            .collect(),
+        audit_readers_only: config.atna.enforce,
     })
 }
 

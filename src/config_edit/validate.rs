@@ -212,6 +212,7 @@ pub fn admin_warnings(admin: &AdminEdit, accounts: usize) -> Vec<String> {
             .map(|_| AdminUserConfig {
                 name: String::new(),
                 password_hash: "placeholder".to_string(),
+                audit_reader: false,
             })
             .collect(),
         allow_network_without_login: admin.allow_network_without_login,

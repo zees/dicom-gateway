@@ -9,7 +9,7 @@ The DICOM Gateway supports encrypted transport for all network interfaces using 
 - The gateway and its peers must be reachable over TCP/IP.
 - For DICOM-TLS, the gateway's certificate must be trusted by the connecting SCU, and vice versa for mTLS.
 - For HTTPS, standard PKI trust chains apply. A custom CA certificate can be provided when using self-signed certificates.
-- No time synchronization (NTP) requirement is enforced by the gateway itself.
+- Time synchronization: the gateway uses the operating system clock and neither sets nor checks it. Where audit messages are sent (8.9), the host must run an NTP client synchronized to the site's time source with an accuracy better than one second (IHE Consistent Time). The gateway is not itself a Time Client actor.
 
 ## 8.3 TCP Port Configuration
 
@@ -19,6 +19,9 @@ The DICOM Gateway supports encrypted transport for all network interfaces using 
 | DICOMWeb HTTP(S) | 8080 | Yes (`frontend.dicomweb.bind_addr`) |
 | DIMSE SCU backend | configurable | Yes (`dimse_client.port`) |
 | DICOMWeb backend | derived from `base_url` | Yes (`dicomweb.base_url`) |
+| Audit messages received, syslog TLS | none (off); 6514 customary | Yes (`atna.repository.listen_tls`) |
+| Audit messages received, syslog UDP | none (off); 514 customary | Yes (`atna.repository.listen_udp`) |
+| Audit messages sent | 6514 (TLS), 514 (UDP) | Yes (`atna.audit.port`) |
 
 ## 8.4 DICOM Security Profiles Support
 
@@ -55,7 +58,7 @@ The gateway supports the following PS3.15 Annex B profiles:
 
 **Protocol versions (backend connections):** TLS 1.2 and TLS 1.3 offered; server selects.
 
-**Cipher suites:** Delegated to `rustls` defaults; known-weak suites (RC4, 3DES, NULL cipher, anonymous cipher) are not offered. The cipher suite list cannot be manually configured.
+**Cipher suites:** Delegated to `rustls` defaults, which offer only ECDHE key exchange with AES-GCM or ChaCha20-Poly1305, the suites recommended by BCP 195. Known-weak suites (RC4, 3DES, NULL cipher, anonymous cipher, CBC) are not offered. In particular `TLS_RSA_WITH_AES_128_CBC_SHA`, the suite older DICOM TLS and IHE ATNA configurations name as their baseline, is **not** offered: a peer that offers only that suite cannot connect. The cipher suite list cannot be manually configured.
 
 **Certificate:** A shared PEM certificate chain and private key file are used for both the DIMSE SCP and the DICOMWeb HTTPS server (`frontend.tls_cert`, `frontend.tls_key`). Independent enable/disable flags (`frontend.tls_dimse_enabled`, `frontend.tls_dicomweb_enabled`) allow fine-grained control.
 
@@ -120,7 +123,7 @@ Not applicable (media services not implemented).
 
 ### 8.7.3 Other Security Features
 
-The gateway logs all inbound associations, DIMSE commands, and HTTP requests with peer address and relevant UIDs at configurable log levels.
+The gateway logs all inbound associations, DIMSE commands, and HTTP requests with peer address and relevant UIDs at configurable log levels. This operational log is not an audit trail; the audit trail is described in 8.9.
 
 ## 8.8 JWT Client Authentication
 
@@ -167,3 +170,61 @@ Forwarding is unconditional: it does not require the `[auth]` section, and the f
 - The HMAC signing key, and any configured backend `auth_token`, are stored in the TOML config file in plaintext.
 - JWT signature is not re-verified on each request.
 - Calling AE title is not matched against the token's `sub` claim.
+
+## 8.9 Audit Trail
+
+The gateway is an IHE ATNA **Secure Application**: it audits its own actions, not those of the operating system it runs on (logins to the host, OS configuration, file access by other programs). It is not a Secure Node. The integration statement is in section 10; the syslog transport is configured as in 6.6.
+
+### 8.9.1 Audited events
+
+Audit messages follow PS3.15 Annex A.5. One message is produced per study per association or HTTP request, not per instance, listing the SOP classes and instance counts of the study.
+
+| Event (EventID) | EventTypeCode / action | Emitted for |
+|---|---|---|
+| Application Activity (110100) | Application Start (110120), Application Stop (110121) | Start and orderly stop of the gateway process |
+| DICOM Instances Transferred (110104) | Action C | C-STORE and STOW-RS |
+| DICOM Instances Transferred (110104) | Action R | C-GET, C-MOVE, SEND-RS, WADO-RS retrieve and metadata, frames and bulk data |
+| Begin Transferring DICOM Instances (110102) | — | The leg on which the gateway sends a retrieved study, once it starts sending |
+| Query (110112) | — | C-FIND; QIDO-RS and FHIR Patient / ImagingStudy searches (recorded under the Study Root C-FIND SOP Class, with the request path and query string as the query) |
+| DICOM Instances Accessed (110103) | Action D | DICOMweb DELETE, deletes in the archive browser |
+| DICOM Instances Accessed (110103) | Action U | Patient corrections; instances changed by a pipeline script |
+| DICOM Instances Accessed (110103) | Action C, R | Instances created by a pipeline script; instances viewed in the archive browser |
+| Patient Record (110110) | Action U | Patient edit, merge and move in the admin UI (old and new patient) |
+| User Authentication (110114) | Login (110122), Logout (110123) | Admin UI login (success and failure) and logout |
+| Security Alert (110113) | Node Authentication (110126) | A refused TLS handshake on a frontend listener; a client certificate that does not match the token's identity |
+| Security Alert (110113) | Use of Restricted Function (110132) | A refused token, AE title, `allowed_callers` entry, or DICOMweb `401`; a C-MOVE to `RET<port>` refused under strict mode; a broken audit hash chain. Rate-limited to one message per kind and peer per minute |
+| Security Alert (110113) | Software Configuration (110131) | A configuration save in the admin UI |
+| Security Alert (110113) | Security Configuration (110129) | Client onboarding, trusted backend certificates, the runtime token API |
+| Security Alert (110113) | Audit Recording Stopped (110133) | Audit messages lost because the queue or the spool was full |
+| Audit Log Used (110101) | — | Searches and record views on the admin UI's Audit page; retention runs of the local repository |
+
+**Gateway mode.** With a DICOMweb or DIMSE backend, a relayed operation produces one message for the client → gateway leg and one for the gateway → backend leg, with the client as the requestor in both. A C-MOVE has a third leg, gateway → move destination. When the backend leg uses the configured fallback token rather than the client's own, the gateway is listed as the participant presenting the credential.
+
+**Participant identity.** The requesting ActiveParticipant's UserID is, in order of preference: the token's subject (or AE title), the client certificate's subject, the calling AE title. NetworkAccessPointID is the peer's IP address. A calling AE title that was not authenticated is recorded as an AE title (AlternativeUserID), not as a user.
+
+**Patient and study objects.** Studies are identified by Study Instance UID (ParticipantObjectIDTypeCode 110180), with the SOP classes, counts and accession number in the description; patients by Patient ID (type code 2), as `ID^^^&issuer&ISO` when the issuer is known. Queries carry the C-FIND identifier, or the QIDO-RS / FHIR query string, base64-encoded in ParticipantObjectQuery.
+
+**Not audited.** Association limits and rate limiting (capacity, not a security decision); a connection that closes without an authentication attempt; FHIR Subscription create, update and delete; operating-system events.
+
+### 8.9.2 Node authentication (strict mode)
+
+`[atna] enforce = true` (default `false`) makes the gateway refuse to start with any connection carrying patient data that is not mutually authenticated TLS:
+
+- the DIMSE and DICOMweb listeners need TLS with `tls_client_auth_* = "required"`;
+- a non-loopback admin listener needs TLS and `require_client_cert`; the archive browser must be bound to loopback;
+- the backend, every move destination, a remote FHIR endpoint and the Audit Record Repository need TLS with a client certificate; an OAuth token endpoint must be HTTPS;
+- syslog over UDP is refused, for sending (`atna.audit.transport`) and for receiving (`atna.repository.listen_udp`).
+
+The syslog TLS receiver always requires a client certificate, with or without strict mode.
+
+A C-MOVE to an auto-routed `RET<port>` destination, which connects back without TLS, is refused at runtime with status A801 and a Security Alert.
+
+Without `enforce`, TLS settings are not checked as a whole, and audit messages can be produced on their own.
+
+### 8.9.3 Limitations
+
+- The gateway does not require `[atna.audit]` under `enforce`; a strict configuration may send its audit messages nowhere, or keep them only locally.
+- Audit messages lost when the spool is full are counted and reported, not kept. There is no "fail closed" mode that stops traffic while the Audit Record Repository is unreachable.
+- Messages larger than 65 507 bytes cannot be sent over UDP; they are logged and dropped.
+- A reverse proxy terminating TLS on the gateway's host is not supported under `enforce`, and connection failures it handles are not audited by the gateway.
+- The event set and codes were written from PS3.15 Annex A.5 and IHE ITI TF-2 as known when the feature was built; they have not yet been validated against the current releases or the Gazelle audit message validator.

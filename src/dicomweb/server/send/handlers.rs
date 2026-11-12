@@ -20,10 +20,11 @@
 //! GET   /studies/{study_uid}/series/{series_uid}/instances/send-requests/{tx_uid}
 
 use std::io::Cursor;
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::{
-    extract::{Extension, Path, Query, State},
+    extract::{ConnectInfo, Extension, Path, Query, State},
     http::{header, StatusCode},
     response::{IntoResponse, Response},
     Json,
@@ -35,11 +36,12 @@ use tracing::{error, info};
 
 use crate::{
     app_state::AppState,
+    audit::context::{url_node, Parties},
     backend::{FindQuery, SendResult, SendStatus},
     dicomweb::{
         client::stow::StowClient,
         server::{
-            auth::AuthToken,
+            auth::{audit_parties, AuthToken, VerifiedIdentity},
             qido::params::{
                 build_instance_identifier, build_series_identifier, build_study_identifier,
                 InstanceQueryParams, SeriesQueryParams, StudyQueryParams,
@@ -97,6 +99,7 @@ async fn handle_post_send(
     destination: Option<String>,
     token: Option<String>,
     identifier_bytes: Vec<u8>,
+    parties: Option<Parties>,
 ) -> Response {
     // What gets measured is the transaction, not this POST: its clock starts
     // here and stops when the background delivery has finished.
@@ -110,6 +113,8 @@ async fn handle_post_send(
                 .into_response();
         }
     };
+    // The destination is a third node, named by the caller.
+    let audit = parties.map(|p| p.outbound(Some(url_node(&destination_url))));
 
     // 2. Check for duplicate transaction UID (409 Conflict if still alive).
     {
@@ -160,6 +165,7 @@ async fn handle_post_send(
             &query,
             token.as_deref(),
             &meter,
+            audit,
             |progress| {
                 let state = Arc::clone(&state_clone);
                 let uid = tx_uid_clone.clone();
@@ -223,13 +229,16 @@ async fn handle_get_send(state: Arc<AppState>, tx_uid: String) -> Response {
 pub async fn send_studies(
     State(state): State<Arc<AppState>>,
     Path(tx_uid): Path<String>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Extension(auth): Extension<Option<AuthToken>>,
+    identity: Option<Extension<VerifiedIdentity>>,
     Query(dest): Query<DestinationParam>,
     Query(params): Query<StudyQueryParams>,
 ) -> Response {
     let token = auth.map(|t| t.0);
+    let parties = audit_parties(&state, &addr, identity, token.as_deref());
     let identifier_bytes = build_study_identifier(&params);
-    handle_post_send(state, tx_uid, dest.destination, token, identifier_bytes).await
+    handle_post_send(state, tx_uid, dest.destination, token, identifier_bytes, parties).await
 }
 
 pub async fn check_send_studies(
@@ -245,13 +254,16 @@ pub async fn check_send_studies(
 pub async fn send_series_in_study(
     State(state): State<Arc<AppState>>,
     Path((study_uid, tx_uid)): Path<(String, String)>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Extension(auth): Extension<Option<AuthToken>>,
+    identity: Option<Extension<VerifiedIdentity>>,
     Query(dest): Query<DestinationParam>,
     Query(params): Query<SeriesQueryParams>,
 ) -> Response {
     let token = auth.map(|t| t.0);
+    let parties = audit_parties(&state, &addr, identity, token.as_deref());
     let identifier_bytes = build_series_identifier(&study_uid, &params);
-    handle_post_send(state, tx_uid, dest.destination, token, identifier_bytes).await
+    handle_post_send(state, tx_uid, dest.destination, token, identifier_bytes, parties).await
 }
 
 pub async fn check_send_series_in_study(
@@ -267,13 +279,16 @@ pub async fn check_send_series_in_study(
 pub async fn send_instances_in_series(
     State(state): State<Arc<AppState>>,
     Path((study_uid, series_uid, tx_uid)): Path<(String, String, String)>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Extension(auth): Extension<Option<AuthToken>>,
+    identity: Option<Extension<VerifiedIdentity>>,
     Query(dest): Query<DestinationParam>,
     Query(params): Query<InstanceQueryParams>,
 ) -> Response {
     let token = auth.map(|t| t.0);
+    let parties = audit_parties(&state, &addr, identity, token.as_deref());
     let identifier_bytes = build_instance_identifier(&study_uid, &series_uid, &params);
-    handle_post_send(state, tx_uid, dest.destination, token, identifier_bytes).await
+    handle_post_send(state, tx_uid, dest.destination, token, identifier_bytes, parties).await
 }
 
 pub async fn check_send_instances_in_series(

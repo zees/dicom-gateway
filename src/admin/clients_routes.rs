@@ -41,7 +41,8 @@ use dicom_gateway::{
 use super::auth::SessionInfo;
 use super::clients_page::{self, ClientsContext};
 use super::config_page::Banner;
-use super::server::AdminState;
+use super::server::{audit_change, AdminState};
+use crate::audit::{Actor, AlertKind};
 
 #[derive(Debug, Default, Deserialize)]
 pub struct ClientsView {
@@ -180,6 +181,13 @@ pub async fn post_clients(
                 token = bundle.token_issued,
                 "Client material issued from the admin UI"
             );
+            let detail = format!(
+                "{what}: client {}, certificate serial {}, token issued: {}",
+                bundle.ae_title,
+                bundle.serial.as_deref().unwrap_or("-"),
+                bundle.token_issued
+            );
+            audit_change(&state, Actor::person(&user, None), AlertKind::SecurityConfiguration, &path.display().to_string(), detail);
             let draft = draft_again(&state);
             let ctx = context(&state, &draft, &csrf, &user);
             Html(clients_page::render_issued(&bundle, &ctx, &state.run, what)).into_response()
@@ -207,6 +215,8 @@ pub async fn post_clients(
                 return error_page(&state, &draft_again(&state), &csrf, &user, &format!("Not saved — {e}"));
             }
             info!(user = %user, client = %ae_title, action = %action, "Clients page change saved");
+            let detail = format!("clients page: {action} for {ae_title}");
+            audit_change(&state, Actor::person(&user, None), AlertKind::SecurityConfiguration, &path.display().to_string(), detail);
             Redirect::to(&format!("clients?saved={}", urlencode(&state.run))).into_response()
         }
 
@@ -466,6 +476,8 @@ dir = "archive"
                 log_dir: None,
                 log_file: false,
                 archive_browser: None,
+                audit_readers: Vec::new(),
+                audit_readers_only: false,
             }),
             started_unix: 0,
             stop_rx,

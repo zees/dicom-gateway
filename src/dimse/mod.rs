@@ -71,6 +71,8 @@ pub const STATUS_FAILURE: u16 = 0x0110;
 pub const STATUS_WARNING_SUBOP_INCOMPLETE: u16 = 0xB000;
 /// Failure – SOP Class not supported.
 pub const STATUS_SOP_CLASS_NOT_SUPPORTED: u16 = 0x0122;
+/// C-MOVE failure – Move Destination unknown.
+pub const STATUS_MOVE_DESTINATION_UNKNOWN: u16 = 0xA801;
 
 // ── Dataset type flags ────────────────────────────────────────────────────────
 

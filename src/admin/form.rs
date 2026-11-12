@@ -25,7 +25,7 @@ use std::collections::HashMap;
 
 use crate::config::{DicomWebService, DimseService, PERF_OPERATIONS};
 use dicom_gateway::config_edit::draft::{
-    AllowedCallerEdit, ConfigDraft, MoveDestEdit, PipelineEdit, RetrieveCacheEdit, ServiceSwitches, AUTH_MODES, BACKEND_ENCODINGS, BACKEND_MODES, FHIR_MODES,
+    AllowedCallerEdit, ConfigDraft, MoveDestEdit, PipelineEdit, RetrieveCacheEdit, ServiceSwitches, AUDIT_TRANSPORTS, AUTH_MODES, BACKEND_ENCODINGS, BACKEND_MODES, FHIR_MODES,
     FRONTEND_CLIENT_AUTH_MODES, FRONTEND_ENCODINGS, FRONTEND_MODES, FRONTEND_TLS_VERSION_MODE_LABELS, LOG_LEVELS,
     RETRIEVE_METHODS,
 };
@@ -322,6 +322,10 @@ const FHIR_OAUTH: When = &[
 ];
 
 const AUTH_ON: When = &[Clause::Checked("auth.enabled")];
+
+const AUDIT_REPOSITORY: When = &[Clause::Checked("atna.repository")];
+const AUDIT_SENDER: When = &[Clause::Checked("atna.sender")];
+const AUDIT_SENDER_TLS: When = &[Clause::Checked("atna.sender"), Clause::SelectIn("atna.transport", &[0])];
 
 /// One checkbox per entry of [`PERF_OPERATIONS`], in the same order.
 ///
@@ -749,6 +753,61 @@ pub fn sections(d: &ConfigDraft) -> Vec<Section> {
             subsection: None,
         },
         Section {
+            key: "logging.audit",
+            group: Group::Logging,
+            title: "Audit trail",
+            reason: "",
+            when: &[],
+            note: "IHE ATNA audit records of every operation on patient data and every security \
+                   event. Saving this page is itself recorded, including switching the audit \
+                   trail off. Records are read on the Audit page; with mutual TLS required, \
+                   only by accounts with audit_reader = true in the configuration file.",
+            fields: vec![
+                boolean("atna.enforce", "Require mutual TLS (ITI-19)", d.atna.enforce,
+                    "refuse to save or start unless every connection carrying patient data is TLS \
+                     with client certificates; the save names each one that is not. Also limits \
+                     the Audit page to audit_reader accounts"),
+                text("atna.audit_source_id", "Audit source ID", &d.atna.audit_source_id,
+                    "names this gateway in every record; blank uses the Name, else the host name"),
+                text("atna.enterprise_site_id", "Site", &d.atna.enterprise_site_id, "e.g. the hospital's name"),
+                boolean("atna.repository", "Keep an audit repository", d.atna.repository,
+                    "store the records in this gateway, searchable on the Audit page"),
+                path("atna.repository_db", "Database", &d.atna.repository_db,
+                    "blank: audit/<instance>.db next to the configuration").when(AUDIT_REPOSITORY),
+                number("atna.retain_days", "Keep records for", &d.atna.retain_days,
+                    "days; 0 keeps them all").when(AUDIT_REPOSITORY),
+                text("atna.listen_tls", "Receive over TLS", &d.atna.listen_tls,
+                    "address:port, e.g. 0.0.0.0:6514; other systems send their records here (ITI-20). \
+                     Uses the frontend certificate and requires a client certificate from the \
+                     frontend's client CA. Blank: do not receive").when(AUDIT_REPOSITORY),
+                text("atna.listen_udp", "Receive over UDP", &d.atna.listen_udp,
+                    "address:port, e.g. 0.0.0.0:514; neither encrypted nor authenticated, refused \
+                     with mutual TLS required. Blank: do not receive").when(AUDIT_REPOSITORY),
+                text("atna.allowed_networks", "Accept senders from", &d.atna.allowed_networks,
+                    "networks, comma separated, e.g. 10.20.0.0/16, 192.0.2.7; blank accepts every \
+                     sender").when(AUDIT_REPOSITORY),
+            ],
+            subsection: Some(Subsection {
+                title: "Send to an Audit Record Repository",
+                note: "Every record is also sent as syslog (ITI-20). Records wait in a spool \
+                       on disk while the repository cannot be reached and are sent once it can.",
+                fields: vec![
+                    boolean("atna.sender", "Send records", d.atna.sender, ""),
+                    text("atna.host", "Host", &d.atna.host, "").when(AUDIT_SENDER),
+                    number("atna.port", "Port", &d.atna.port, "blank: 6514 for TLS, 514 for UDP").when(AUDIT_SENDER),
+                    select("atna.transport", "Transport", AUDIT_TRANSPORTS, d.atna.transport,
+                        "tls is RFC 5425; udp (RFC 5426) is neither encrypted nor authenticated").when(AUDIT_SENDER),
+                    path("atna.tls_ca_cert", "CA certificate", &d.atna.tls_ca_cert,
+                        "the repository's CA or certificate; blank trusts the system store").when(AUDIT_SENDER_TLS),
+                    path("atna.tls_client_cert", "Client certificate", &d.atna.tls_client_cert,
+                        "blank presents the frontend's TLS certificate").when(AUDIT_SENDER_TLS),
+                    path("atna.tls_client_key", "Client key", &d.atna.tls_client_key, "").when(AUDIT_SENDER_TLS),
+                    number("atna.spool_max_bytes", "Spool size", &d.atna.spool_max_bytes,
+                        "bytes; beyond it new records are not sent, and that is itself recorded").when(AUDIT_SENDER),
+                ],
+            }),
+        },
+        Section {
             key: "general",
             group: Group::General,
             title: "General",
@@ -896,6 +955,24 @@ pub fn apply(d: &mut ConfigDraft, form: &HashMap<String, String>) {
 
     index_field!("log.level", LOG_LEVELS => log.level);
     d.log.file = b("log.file");
+
+    d.atna.enforce = b("atna.enforce");
+    text_field!("atna.audit_source_id" => atna.audit_source_id);
+    text_field!("atna.enterprise_site_id" => atna.enterprise_site_id);
+    d.atna.repository = b("atna.repository");
+    text_field!("atna.repository_db" => atna.repository_db);
+    text_field!("atna.retain_days" => atna.retain_days);
+    text_field!("atna.listen_tls" => atna.listen_tls);
+    text_field!("atna.listen_udp" => atna.listen_udp);
+    text_field!("atna.allowed_networks" => atna.allowed_networks);
+    d.atna.sender = b("atna.sender");
+    text_field!("atna.host" => atna.host);
+    text_field!("atna.port" => atna.port);
+    index_field!("atna.transport", AUDIT_TRANSPORTS => atna.transport);
+    text_field!("atna.tls_ca_cert" => atna.tls_ca_cert);
+    text_field!("atna.tls_client_cert" => atna.tls_client_cert);
+    text_field!("atna.tls_client_key" => atna.tls_client_key);
+    text_field!("atna.spool_max_bytes" => atna.spool_max_bytes);
 
     for (name, op) in PERF_FIELDS.iter().zip(PERF_OPERATIONS) {
         d.performance.set_recorded(op.id, b(name));
@@ -1316,7 +1393,7 @@ mod relevance_tests {
             of(Group::Backend),
             ["Mode", "DIMSE Backend", "DICOMWeb Backend", "Archive"]
         );
-        assert_eq!(of(Group::Logging), ["Logging", "Performance"]);
+        assert_eq!(of(Group::Logging), ["Logging", "Performance", "Audit trail"]);
         assert_eq!(of(Group::General), ["General"]);
 
         // Grouped, not interleaved: the renderer emits one sub-nav per group by

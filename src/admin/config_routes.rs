@@ -35,7 +35,8 @@ use dicom_gateway::{
 use super::auth::SessionInfo;
 use super::config_page::{self, Banner, PageContext};
 use super::form;
-use super::server::{AdminState, ApiError};
+use super::server::{audit_change, AdminState, ApiError};
+use crate::audit::{Actor, AlertKind};
 
 // ── The form ──────────────────────────────────────────────────────────────────
 
@@ -187,6 +188,8 @@ pub async fn post_config(
     match draft.write(&path) {
         Ok(()) => {
             info!(user = %user, path = %path_text, "Configuration written from the admin UI");
+            let detail = "configuration saved from the admin UI; the instance restarts to apply it".to_string();
+            audit_change(&state, Actor::person(&user, None), AlertKind::SoftwareConfiguration, &path_text, detail);
             // Post/Redirect/Get. Answering the save with a page would leave the
             // browser standing on the result of a post, and the reload the
             // operator presses while waiting for the restart would replay it —
@@ -635,6 +638,8 @@ pub async fn post_trust(
     let user = session.map(|s| s.user.clone()).unwrap_or_default();
     info!(user = %user, file = %path.display(), sha256 = %fingerprint, subject = %cert.subject,
           "backend certificate trusted in the editor");
+    let detail = format!("backend certificate {} (SHA-256 {fingerprint}) trusted in the editor", cert.subject);
+    audit_change(&state, Actor::person(&user, None), AlertKind::SecurityConfiguration, &path.display().to_string(), detail);
 
     let mut set = Vec::new();
     match target {

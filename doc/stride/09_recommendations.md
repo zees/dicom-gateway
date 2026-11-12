@@ -21,7 +21,7 @@ Each item points at the section that motivates it. Item numbers are stable — t
 | 5 | Constant-time token-hash comparison | P2 | Open |
 | 6 | Secrets from out-of-band files | P2 | Open |
 | 7 | Inbound request and association limits | P2 | Concurrency caps done; size and rate limits open (plan 18) |
-| 8 | Audit trail | P2 | Open |
+| 8 | Audit trail | P2 | **Implemented** (plans 43, 44), opt-in |
 | 9 | Log archive overwrites | P2 | Partly covered by the change log |
 | 10 | Subscription retry, quarantine and timeout | P2 | Open |
 | 19 | Refuse a non-loopback archive browser without a waiver | P2 | Open — new |
@@ -95,7 +95,11 @@ Still outstanding for `D3` / `D12` — plan 18 covers the first two:
 
 ### 8. Emit DICOM Audit Trail (or equivalent) for gateway-mediated operations — [§3](03_findings_dimse.md), [§4](04_findings_dicomweb.md)
 
-Implement an optional ATNA-style audit emitter for association establishment, C-STORE / STOW-RS ingest, C-MOVE / SEND-RS dispatch, deletes, and DICOM object overwrites in the archive. Include admin UI configuration changes. Operators who need a regulator-presentable audit trail can then point the gateway at their SIEM. The change log and the admin UI's views are operational tools, not substitutes. Closes `R3`, `R5`, `R7` for deployments that opt in.
+> **Implemented** (plans 43 and 44, arc42 ADR-26 and ADR-27). The gateway is an IHE ATNA Secure Application. With `[atna.audit]` it sends PS3.15 A.5 audit messages over syslog TLS (or UDP) to an Audit Record Repository, through a disk spool; with `[atna.repository]` it keeps them in a hash-chained local database, searchable on the admin UI's Audit page. Stores, queries, retrieves, deletes, patient changes, pipeline changes, admin logins, configuration saves and refused connections are recorded, both legs of a relay in gateway mode. `[atna] enforce` refuses any configuration whose patient-data connections are not mutual TLS (ITI-19). The archive never overwrites a stored instance (ADR-22), so there is no overwrite event.
+>
+> This closes `R3`, `R5` and `R7` for deployments that send to an ARR outside the host. With only the local repository, the records are tamper-*evident*: whoever can write the host's files can rebuild them ([§8](08_findings_management.md#admin-ui-the-audit-repository)). It is off by default, and has not yet been run against a reference ARR. New residual risks: the spool and the repository are PHI at rest ([§7](07_findings_platform.md#audit-spool-and-the-arr-connection)), and audit events are dropped, not traffic stopped, when the queue or the spool is full.
+
+Original recommendation: implement an optional ATNA-style audit emitter for association establishment, C-STORE / STOW-RS ingest, C-MOVE / SEND-RS dispatch, deletes, and DICOM object overwrites in the archive. Include admin UI configuration changes. Operators who need a regulator-presentable audit trail can then point the gateway at their SIEM. The change log and the admin UI's views are operational tools, not substitutes. Closes `R3`, `R5`, `R7` for deployments that opt in.
 
 ### 9. Log and rate-limit DICOM-object overwrites in the local archive — [§6](06_findings_archive.md)
 
@@ -160,7 +164,7 @@ The findings cluster into four themes:
 1. **Make security defaults explicit.** Items 2, 3, 4, 13, 19, 21 — push opt-in security toward opt-out.
 2. **Stop the gateway sending where a caller says.** Items 1, 18 — FHIR subscriptions, SEND-RS and the archive browser share one missing check, and it is the most exploitable gap in the product.
 3. **Protect the operator surfaces.** Items 17, 19 — the admin UI and archive browser are powerful by design; their loopback defaults must hold up against a browser on the same host.
-4. **Close the audit and authorisation gaps.** Items 8, 9, 10, 20 — the gateway holds a network position and serves PHI; what a token may do and what the gateway records of it should reflect that.
+4. **Close the audit and authorisation gaps.** Items 8 (done), 9, 10, 20 — the gateway holds a network position and serves PHI; what a token may do and what the gateway records of it should reflect that.
 
 Underneath sits the hygiene layer — secrets out of the config file, constant-time comparison, fuzzed parsers and tested error responses (items 5, 6, 11, 14).
 

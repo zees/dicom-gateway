@@ -29,6 +29,8 @@ The detailed reasoning for most decisions lives in the plan documents (`src/doc/
 | [23](#adr-23-pipelines-are-scripts-run-by-a-hook-beside-the-backend-and-chosen-by-called-ae-title) | Pipelines are scripts, run by a hook beside the backend | Accepted |
 | [24](#adr-24-instance-attributes-read-from-the-files-on-demand-unanswerable-queries-refused) | Instance attributes read from the files on demand; unanswerable queries refused | Accepted |
 | [25](#adr-25-runtime-fallback-token-memory-only) | Runtime fallback token, memory-only | Accepted |
+| [26](#adr-26-audit-trail-as-a-dedicated-path-with-a-disk-spool-not-a-log-layer) | Audit trail as a dedicated path with a disk spool, not a log layer | Accepted |
+| [27](#adr-27-audit-repository-a-separate-database-the-raw-message-as-the-record-a-hash-chain) | Audit repository: a separate database, the raw message as the record, a hash chain | Accepted (part A) |
 
 ---
 
@@ -369,3 +371,42 @@ The detailed reasoning for most decisions lives in the plan documents (`src/doc/
 - A rotator has to push again after every restart, or on a schedule shorter than the token's lifetime.
 - Replacing the token with one of *another* backend identity still serves cached entries the old one retrieved until they expire or the instance restarts.
 - Any local process that can reach the admin listener can replace the token while the switch is on.
+
+## ADR-26: Audit trail as a dedicated path with a disk spool, not a log layer
+
+**Context:** The gateway had no audit trail (STRIDE item 8). IHE ATNA asks a Secure Application to send DICOM audit messages (PS3.15 A.5) to an Audit Record Repository (ITI-20) and to mutually authenticate every node it exchanges patient data with (ITI-19). The gateway already logs every operation through `tracing`, so a log layer that formats some lines as audit messages was the obvious shortcut. Plan 43.
+
+**Decision:**
+- **Secure Application, not Secure Node.** The gateway audits its own actions; the OS it runs on is out of scope.
+- **A dedicated path.** `src/audit/` has typed events, its own bounded channel and its own sender. Audit records are not subject to `RUST_LOG`, log rotation or a change of log format. Each event adds one `debug!` line for operators, nothing more.
+- **Emitting never blocks traffic.** Call sites `try_send` into a queue of 4096 events. A full queue counts the loss, and the next batch is preceded by an Audit Recording Stopped alert carrying the count.
+- **One record per study per association or request.** DIMSE and DICOMweb handlers collect into a scope that is flushed at A-RELEASE or the end of the request; a scope dropped unflushed is flushed with a failure outcome, so an early return still leaves a record.
+- **Both legs of a relay**, built in the frontend handler, which knows the requestor; the backend does not. The client is the requestor of both legs.
+- **Identity from what was verified:** token subject, then certificate subject, then calling AE title, which is recorded as an AE title, not as a user.
+- **A disk spool before the network.** Each message is encoded once and written to an append-only spool (`audit/<instance>-spool/`); the sender advances a committed position after a successful write. Syslog over TLS has no acknowledgement, so delivery is at least once. A full spool drops the newest messages, not the oldest.
+- **Strict ITI-19 is a mode** (`[atna] enforce`), checked by `validate` with one refusal per connection, naming the key. It is not the default.
+
+**Consequences:**
+- The audit trail survives an unreachable ARR and a restart; the ARR may see duplicates after a broken connection.
+- An overloaded gateway loses audit events rather than slowing clinical traffic, and says so in the audit trail itself. Sites that need "fail closed" have no such setting (plan 43 open decision 3).
+- The spool is patient data at rest (STRIDE §7).
+- `rustls` cannot offer `TLS_RSA_WITH_AES_128_CBC_SHA`; peers limited to it cannot connect, with or without strict mode.
+- A reverse proxy terminating TLS on the same host is refused under `enforce` until plan 43's amendment is built.
+
+## ADR-27: Audit repository: a separate database, the raw message as the record, a hash chain
+
+**Context:** The gateway emits ATNA audit messages (plan 43). Many sites that run it have no Audit Record Repository, so the messages would have nowhere to go, and a test archive needs a way to see them at all. The repository is meant to grow into a site-wide ARR that receives other nodes' messages over syslog (ITI-20) and answers ITI-81 searches, so its first version must not need a migration for that. Plan 44.
+
+**Decision:**
+- **A separate SQLite database** (`audit/<instance>.db`), not a table in the archive index. It works with every backend, deleting studies, rebuilding the index or merging patients never touches it, and audit writes do not compete with the archive's writer. One writer task stores whatever is queued, up to 500 records, in one transaction.
+- **The raw message is the record.** The gateway's own events are encoded once, as the RFC 5424 message a remote ARR would receive, and those bytes are what is stored and what is sent. The repository parses them back (`quick-xml`) into columns and child tables used only for searching and display. A message that does not parse is stored anyway, with the error. Every record, local now and foreign later, takes the same ingest path, so the parser part B depends on is in use from the start.
+- **A SHA-256 hash chain.** Each record's hash covers the previous hash, its sequence number, receive time, origin, origin subject, transport and the raw bytes. Pruning moves an anchor to the last deleted record in the same transaction, so the remaining chain still verifies. The newest 1000 records are verified at startup, the whole chain on demand.
+- **Reading is audited.** Every search and every record opened on the admin UI's Audit page stores an Audit Log Used event. Under `[atna] enforce` only accounts with `audit_reader = true` may read; otherwise whoever may use the admin UI.
+
+**Consequences:**
+- The gateway keeps a complete, searchable audit trail without any other system, in either backend mode.
+- The chain is tamper *evidence*, not protection: anyone with write access to the host can rebuild a consistent chain. Only a copy outside the host, through `[atna.audit]`, guards against that.
+- Each local event is encoded and parsed once more than it strictly needs to be. The audit path is low-volume, so this costs little.
+- The database is patient data at rest (patient IDs, names, query contents), with its own backup and access needs (STRIDE §8).
+- Part A alone is not an ARR in IHE terms: it receives no ITI-20. Part B adds the syslog receiver (`src/audit/repo/receive.rs`, TLS with client certificates and UDP), whose messages take the same ingest path with the sender's address and certificate subject as origin. Its records are written by a second writer task; the store's single writer connection, under a lock, keeps the chain in order between the two.
+- Pruning and a broken chain are recorded as Audit Log Used and as a Use of Restricted Function alert, until the right PS3.15 codes are checked (plan 44 open decision 1).

@@ -42,9 +42,17 @@ pub struct PresentedIdentity {
     identity: Arc<Mutex<Option<UserIdentity>>>,
     /// The AE title the token was issued for, once it has been validated.
     subject: Arc<Mutex<Option<String>>>,
+    /// Why the access check refused the association: calling AE title and
+    /// reason, for the audit trail.
+    refusal: Arc<Mutex<Option<(String, String)>>>,
 }
 
 impl PresentedIdentity {
+    /// The calling AE title and the reason, when the access check refused.
+    pub fn refusal(&self) -> Option<(String, String)> {
+        self.refusal.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     pub fn get(&self) -> Option<UserIdentity> {
         self.identity.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
@@ -86,22 +94,27 @@ impl AccessControl for GatewayAccessControl {
         let Some(auth_cfg) = self.auth.as_deref() else {
             return Ok(());
         };
+        let refuse = |reason: &str, code| {
+            let calling = calling_ae_title.trim().to_string();
+            *self.presented.refusal.lock().unwrap_or_else(|e| e.into_inner()) = Some((calling, reason.to_string()));
+            code
+        };
 
         let identity = user_identity
-            .ok_or(AssociationRJServiceUserReason::NoReasonGiven)?;
+            .ok_or_else(|| refuse("no token presented", AssociationRJServiceUserReason::NoReasonGiven))?;
 
         match identity.identity_type() {
             UserIdentityType::Jwt => {}
-            _ => return Err(AssociationRJServiceUserReason::NoReasonGiven),
+            _ => return Err(refuse("the user identity is not a JWT", AssociationRJServiceUserReason::NoReasonGiven)),
         }
 
         let primary_field = identity.primary_field();
         let token = std::str::from_utf8(&primary_field)
-            .map_err(|_| AssociationRJServiceUserReason::NoReasonGiven)?;
+            .map_err(|_| refuse("the token is not UTF-8", AssociationRJServiceUserReason::NoReasonGiven))?;
 
         let subject = auth::validate_token(auth_cfg, token).map_err(|_| {
             warn!(calling_ae = %calling_ae_title.trim(), "Association refused: the token is not recognised or has expired");
-            AssociationRJServiceUserReason::NoReasonGiven
+            refuse("the token is not recognised or has expired", AssociationRJServiceUserReason::NoReasonGiven)
         })?;
 
         // Identity binding (plan 31): a token opens associations only for the
@@ -113,7 +126,10 @@ impl AccessControl for GatewayAccessControl {
                 "Association refused: the calling AE title is not the one the token was issued for \
                  ([auth] bind_identity)"
             );
-            return Err(AssociationRJServiceUserReason::CallingAETitleNotRecognized);
+            return Err(refuse(
+                "the calling AE title is not the one the token was issued for",
+                AssociationRJServiceUserReason::CallingAETitleNotRecognized,
+            ));
         }
 
         *self.presented.subject.lock().unwrap_or_else(|e| e.into_inner()) = Some(subject);

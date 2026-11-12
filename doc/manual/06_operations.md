@@ -275,6 +275,58 @@ Alternatively use `services.msc` or PowerShell's `Start-Service` / `Stop-Service
 
 ---
 
+## Audit trail
+
+With `[atna.repository]` or `[atna.audit]` configured, the gateway records an ATNA audit message for every operation on patient data and every security event. What is recorded, and the admin UI's Audit page, are described in [Audit Log](12_audit_log.md). The keys are in the [Configuration Reference](03_configuration_reference.md#atna--audit-trail).
+
+### Sending to an Audit Record Repository
+
+`[atna.audit]` sends every record to a remote ARR as syslog: RFC 5425 over TLS (port 6514), or RFC 5426 over UDP (port 514). Each message is an RFC 5424 message with MSGID `IHE+RFC-3881` and the DICOM audit message (PS3.15 A.5) as its body.
+
+```toml
+[atna.audit]
+host        = "arr.example.org"
+tls_ca_cert = "pki/arr-ca.pem"
+# tls_client_cert / tls_client_key default to [frontend] tls_cert / tls_key
+```
+
+**The spool.** Every message is written to a spool on disk before it is sent: `audit/<instance>-spool/` next to the configuration, in segment files of up to 4 MiB. The sender reads from the spool, and moves its position on once the ARR has a batch. So:
+
+- While the ARR is unreachable, messages wait in the spool. The sender retries after 1 s, doubling up to 60 s.
+- A restart resumes where the sender left off. On shutdown the sender gets 3 seconds to deliver what is queued; the rest is sent at the next start.
+- Syslog has no acknowledgement. A message that was on the wire when a connection broke is sent again, so the ARR may see a few messages twice. It never sees fewer.
+- Over `spool_max_bytes` (100 MiB by default) of unsent messages, new ones are no longer spooled; the oldest are kept, because they are the ones an investigation needs. The loss is recorded as a Security Alert (Audit Recording Stopped, subject `audit-spool`), stored locally and sent once there is room.
+- Over UDP, a message larger than 65 507 bytes (a very large C-FIND identifier) cannot be sent; it is logged and counted, not sent.
+
+The spool holds patient data (patient IDs, names, query contents): protect it like the archive.
+
+**Is it working?** The Audit page shows a banner: *Forwarding to tls://arr.example.org:6514: N messages sent since the start*, with the backlog, or *is failing* with the last error. The log says the same:
+
+| Level | Message | Means |
+|---|---|---|
+| `info` | `Audit messages are sent to an Audit Record Repository` | At startup, with the spool folder, the target and the backlog |
+| `info` | `Connected to the Audit Record Repository` | A connection is up |
+| `warn` | `Audit Record Repository unreachable` | Connecting failed; with the error and the backlog. Retried with backoff |
+| `warn` | `Sending audit messages failed; they stay spooled` | A write failed; the batch is sent again on the next connection |
+| `warn` | `Audit spool was full; messages were not forwarded` | `spool_max_bytes` reached |
+| `warn` | `Audit queue was full; events were dropped` | Events came faster than they could be written; recorded as Audit Recording Stopped, subject `audit-queue` |
+| `warn` | `Audit messages not yet sent stay spooled for the next start` | Shutdown came before the ARR had everything |
+
+Nothing warns about a backlog that keeps growing; watch the banner or the `unreachable` lines.
+
+**In gateway mode**, configure `[atna.audit]`. The gateway holds no data of its own: its records belong in the site's ARR, usually the one the PACS behind it sends to, where the gateway's backend-leg records sit next to the PACS's own. Nothing enforces this, not even `[atna] enforce`.
+
+An instance configured to audit does not start without its audit trail: a spool or repository that cannot be opened stops the start, with the reason in the log.
+
+### Clock
+
+Audit records carry the time the event happened, from the operating system clock, in UTC with milliseconds. ATNA asks that all systems sending to one ARR agree within about one second (Consistent Time, ITI-1). The gateway does not set or check the clock. Run an NTP client on the host against the site's time server:
+
+- **Linux:** `chrony` or `systemd-timesyncd`. `timedatectl` should report `System clock synchronized: yes`.
+- **Windows:** the Windows Time service, configured for the site's NTP server (`w32tm /config /manualpeerlist:<server> /syncfromflags:manual /update`). `w32tm /query /status` shows the source and the last sync.
+
+---
+
 ## Health check
 
 The DICOMWeb frontend exposes a `/health` endpoint (relative to the configured `path`):

@@ -62,7 +62,12 @@ use super::cget::handle_cget;
 use super::cmove::handle_cmove;
 use super::cstore::handle_cstore;
 use super::echo::handle_cecho;
-use super::pdu::{AssocMessage, extract_transfer_uids, receive_message, send_command};
+use super::pdu::{AssocMessage, audit_ids, extract_transfer_uids, receive_message, send_command};
+use crate::audit::{
+    context::{AuditContext, Parties},
+    Actor, AlertKind, AuditScope, DataAction, ScopeTemplate,
+};
+use crate::audit::event::SharedScope;
 
 // ── Entry point ───────────────────────────────────────────────────────────────
 
@@ -144,12 +149,14 @@ pub async fn handle_connection(
     // implement are refused in the receive loop instead.
     opts = opts.promiscuous(config.frontend.scp.accept_unknown_sop_classes);
 
+    let audit = guard.gateway_state().audit().cloned();
     if let Some(tls) = tls_config {
         let mut assoc = tokio::task::block_in_place(|| {
             opts.tls_config(tls)
                 .establish_tls(socket)
                 .map_err(|e| anyhow!("TLS association negotiation failed: {}", e))
-        })?;
+        })
+        .inspect_err(|e| audit_refused(audit.as_deref(), &peer_ip, &presented, true, e))?;
         // Identity binding: the certificate, verified by the handshake, has
         // to name the AE title the token was issued for. Only known once the
         // association request is in, so a mismatch aborts what was accepted.
@@ -165,21 +172,58 @@ pub async fn handle_connection(
             certificate_cn.as_deref(),
         ) {
             warn!(peer = %peer, calling_ae = %assoc.peer_ae_title().trim(), reason = %reason, "Association aborted");
+            if let Some(audit) = &audit {
+                let caller = Actor::dicom_node(assoc.peer_ae_title().trim(), Some(peer_ip.clone()), certificate_cn.clone());
+                audit.peer_alert(AlertKind::NodeAuthentication, &peer_ip, caller, format!("association aborted: {reason}"));
+            }
             let _ = tokio::task::block_in_place(|| assoc.abort());
             return Err(anyhow!("Association aborted: {reason}"));
         }
         guard.set_details(association_details(&assoc, true, &presented));
         let token = presented.jwt();
-        return run_association(assoc, peer, peer_ip, config, backend, pipelines, guard, admission, token, &mut assoc_meter).await;
+        // What the gateway verified about the caller, for the audit trail: the
+        // validated token's subject, else the certificate the handshake checked.
+        let verified = presented.subject().or(certificate_cn);
+        return run_association(assoc, peer, peer_ip, config, backend, pipelines, guard, admission, token, verified, &mut assoc_meter).await;
     }
 
     let assoc = tokio::task::block_in_place(|| {
         opts.establish(socket)
             .map_err(|e| anyhow!("Association negotiation failed: {}", e))
-    })?;
+    })
+    .inspect_err(|e| audit_refused(audit.as_deref(), &peer_ip, &presented, false, e))?;
     guard.set_details(association_details(&assoc, false, &presented));
     let token = presented.jwt();
-    run_association(assoc, peer, peer_ip, config, backend, pipelines, guard, admission, token, &mut assoc_meter).await
+    let verified = presented.subject();
+    run_association(assoc, peer, peer_ip, config, backend, pipelines, guard, admission, token, verified, &mut assoc_meter).await
+}
+
+/// Record why an association from `peer_ip` was not established (plan 43):
+/// a refused token or AE title is the use of a restricted function, a
+/// refused TLS handshake a node authentication failure. Anything else is a
+/// protocol error, not a security event.
+fn audit_refused(
+    audit: Option<&AuditContext>,
+    peer_ip: &str,
+    presented: &PresentedIdentity,
+    tls: bool,
+    error: &anyhow::Error,
+) {
+    let Some(audit) = audit else { return };
+    if let Some((calling_ae, reason)) = presented.refusal() {
+        let caller = Actor::dicom_node(&calling_ae, Some(peer_ip.to_string()), None);
+        audit.peer_alert(AlertKind::UseOfRestrictedFunction, peer_ip, caller, format!("association refused: {reason}"));
+        return;
+    }
+    let tls_refused = tls
+        && error.chain().any(|cause| {
+            cause.downcast_ref::<std::io::Error>().is_some_and(|io| io.kind() == std::io::ErrorKind::InvalidData)
+                || cause.downcast_ref::<rustls::Error>().is_some()
+        });
+    if tls_refused {
+        let caller = Actor::http_client(peer_ip.to_string(), None);
+        audit.peer_alert(AlertKind::NodeAuthentication, peer_ip, caller, format!("TLS handshake refused: {error:#}"));
+    }
 }
 
 /// Role negotiation handler for the C-GET SCP association.
@@ -281,6 +325,7 @@ async fn run_association<S>(
     guard: ScpAssocGuard,
     mut admission: Admission,
     token: Option<String>,
+    verified: Option<String>,
     assoc_meter: &mut AssocMeter,
 ) -> Result<()>
 where
@@ -334,6 +379,11 @@ where
                 if !allowed {
                     warn!(peer_aet = %peer_aet, peer_ip = %peer_ip,
                           "Caller not in allowed list; aborting association");
+                    if let Some(audit) = guard.gateway_state().audit() {
+                        let caller = Actor::dicom_node(&peer_aet, Some(peer_ip.clone()), verified.clone());
+                        let detail = "association aborted: caller not in [archive] allowed_callers".to_string();
+                        audit.peer_alert(AlertKind::UseOfRestrictedFunction, &peer_ip, caller, detail);
+                    }
                     assoc_meter.set_outcome(AssocOutcome::Refused);
                     let _ = tokio::task::block_in_place(|| assoc.abort());
                     return Ok(());
@@ -352,6 +402,22 @@ where
         assoc_id: guard.id,
         calling_aet: calling_aet.clone(),
         token: token.clone(),
+    };
+
+    // ── Audit (plan 43): who takes part; transfers get one record per study
+    // and leg for the whole association, queries one each ─────────────────
+    let parties = guard.gateway_state().audit().map(|ctx| {
+        let caller = Actor::dicom_node(&calling_aet, Some(peer_ip.clone()), verified.clone());
+        Parties::new(ctx, caller, backend.audit_node(), backend.audit_credential(token.as_deref()))
+    });
+    let transfer_audit = parties.as_ref().map(Parties::inbound);
+    // What the pipeline's on_receive rewrote, with the pipeline as the actor.
+    let pipeline_audit = match (&pipeline, guard.gateway_state().audit()) {
+        (Some(p), Some(ctx)) if p.has_on_receive() => {
+            let template = ScopeTemplate::Accessed { actor: Actor::pipeline(&p.ae_title), action: DataAction::Update };
+            Some(SharedScope::new(AuditScope::new(&ctx.sink, template)))
+        }
+        _ => None,
     };
 
     // ── Main receive loop ─────────────────────────────────────────────────────
@@ -403,6 +469,7 @@ where
                 guard.set_op(ScpOp::CFind);
                 let status = match handle_cfind(
                     &mut assoc, &cmd, &id_bytes, ctx_id, &ts_uid, backend, token.as_deref(), &meter,
+                    parties.as_ref(),
                 ).await {
                     Ok(()) => STATUS_SUCCESS,
                     Err(e) => {
@@ -444,6 +511,7 @@ where
                 let status = match handle_cget(
                     &mut assoc, &cmd, &id_bytes, ctx_id, &ts_uid, backend,
                     guard.gateway_state(), &peer_aet, &peer_addr, token.as_deref(), &meter,
+                    parties.as_ref().map(|p| p.outbound(None)),
                 ).await {
                     Ok(status) => status,
                     Err(e) => {
@@ -481,7 +549,7 @@ where
                 guard.set_op(ScpOp::CMove);
                 let status = match handle_cmove(
                     &mut assoc, &cmd, &id_bytes, ctx_id, &ts_uid, backend, config, &peer_ip,
-                    guard.gateway_state(), token.as_deref(), &meter,
+                    guard.gateway_state(), token.as_deref(), &meter, parties.as_ref(),
                 ).await {
                     Ok(status) => status,
                     Err(e) => {
@@ -553,6 +621,8 @@ where
                     })),
                     _ => Ok(None),
                 };
+                let reached_backend = received.is_ok();
+                let rewritten = matches!(received, Ok(Some(_)));
                 let (data_bytes, store_result) = match received {
                     Ok(changed) => {
                         let data_bytes = changed.unwrap_or(data_bytes);
@@ -592,6 +662,20 @@ where
                     tokio::task::block_in_place(|| meter.script(|| p.stored(&as_instance(&data_bytes), &pipe_ctx)));
                 }
                 assoc_meter.record(&meter, OpKind::CStore, status);
+                // Off the loop, like the transfer log below: reading the
+                // patient and study out of the dataset waits for no one.
+                if let Some(audit) = transfer_audit.clone() {
+                    let (data, ts, class, ok) =
+                        (data_bytes.clone(), ts_uid.clone(), cmd.affected_sop_class.clone(), store_result.is_ok());
+                    let rewrite = pipeline_audit.clone().filter(|_| rewritten);
+                    tokio::spawn(async move {
+                        let ids = audit_ids(&data, &ts);
+                        audit.add(&ids, &class, Some(ok), reached_backend.then_some(ok));
+                        if let Some(rewrite) = rewrite.filter(|_| !ids.study_uid.is_empty()) {
+                            rewrite.add(&ids.study_uid, &class, ids.patient.as_ref(), ids.accession.as_deref(), true);
+                        }
+                    });
+                }
                 // Fire-and-forget: record transfer after response is sent.
                 // UID extraction happens inside the task (it owns data_bytes)
                 // so the association loop can receive the next message at once.
@@ -661,6 +745,12 @@ where
         }
     }
 
+    if let Some(audit) = &transfer_audit {
+        audit.complete();
+    }
+    if let Some(audit) = &pipeline_audit {
+        audit.mark_complete();
+    }
     Ok(())
 }
 
@@ -1011,6 +1101,40 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn cfind_is_audited_with_its_identifier() {
+        use crate::audit::{context::AuditContext, Actor, AuditSink, EventKind, Outcome};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let scu = std::thread::spawn(move || {
+            let mut assoc = establish_association(&scu_cfg(addr.port()), None).unwrap();
+            let pc_id = find_study_root_pc(&assoc).unwrap();
+            execute_cfind(&mut assoc, pc_id, 1, vec![]).unwrap();
+            assoc.release().unwrap();
+        });
+
+        let stream = tokio::task::spawn_blocking(move || listener.accept().unwrap().0)
+            .await.unwrap();
+        let (backend, _) = test_backend(true, vec![InMemDicomObject::new_empty()], false, vec![]);
+        let gateway = test_gateway();
+        let (sink, mut rx) = AuditSink::channel(16);
+        gateway.set_audit(Arc::new(AuditContext::new(sink, Actor::dicom_node("GATEWAY", None, None))));
+        let guard = gateway.register_scp_assoc("127.0.0.1:0".to_string());
+        handle_connection(stream, &test_config(), &backend, None, &PipelineRegistry::default(), guard, Admission::default()).await.unwrap();
+        scu.join().unwrap();
+
+        let event = rx.try_recv().expect("one Query record");
+        let EventKind::Query { leg, outcome, sop_class, query, .. } = event.kind else {
+            panic!("unexpected {:?}", event.kind)
+        };
+        assert_eq!(outcome, Outcome::Success);
+        assert_eq!(sop_class, STUDY_ROOT_FIND);
+        assert_eq!(leg.source.ae_title.as_deref(), Some("TEST-SCU"));
+        assert!(query.transfer_syntax.is_some(), "a DIMSE query records its transfer syntax");
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn cfind_handler_backend_error_sends_failure() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1102,6 +1226,60 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].sop_instance_uid, "1.2.3.4.5");
         assert_eq!(calls[0].sop_class_uid, CT_STORAGE);
+    }
+
+    /// Two instances of one study in one association give one Instances
+    /// Transferred record naming the caller, the patient and the count.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cstore_association_is_audited_once_per_study() {
+        use crate::audit::{context::AuditContext, Actor, AuditSink, EventKind, Outcome, Requestor};
+        use dicom_core::{DataElement, PrimitiveValue, Tag, VR};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut obj = InMemDicomObject::new_empty();
+        obj.put(DataElement::new(Tag(0x0010, 0x0020), VR::LO, PrimitiveValue::from("P1")));
+        obj.put(DataElement::new(Tag(0x0020, 0x000D), VR::UI, PrimitiveValue::from("1.2.3")));
+        let dataset = super::super::pdu::encode_dataset(&obj, IMPLICIT_VR_LE).unwrap();
+
+        let scu = std::thread::spawn(move || {
+            let sop_class = CT_STORAGE.to_string();
+            let mut assoc = establish_association_cstore(
+                &scu_cfg(addr.port()),
+                &[(sop_class.clone(), IMPLICIT_VR_LE.to_string())],
+                None,
+            ).unwrap();
+            let pc_id = find_pc_for_abstract_syntax(&assoc, &sop_class).unwrap();
+            for (i, sop) in ["1.2.3.4.5", "1.2.3.4.6"].into_iter().enumerate() {
+                execute_cstore(&mut assoc, pc_id, &sop_class, sop, dataset.clone().into(), i as u16 + 1, None).unwrap();
+            }
+            assoc.release().unwrap();
+        });
+
+        let stream = tokio::task::spawn_blocking(move || listener.accept().unwrap().0)
+            .await.unwrap();
+        let (backend, _) = test_backend(true, vec![], false, vec![]);
+        let gateway = test_gateway();
+        let (sink, mut rx) = AuditSink::channel(16);
+        gateway.set_audit(Arc::new(AuditContext::new(sink, Actor::dicom_node("GATEWAY", None, None))));
+        let guard = gateway.register_scp_assoc("127.0.0.1:0".to_string());
+        handle_connection(stream, &test_config(), &backend, None, &PipelineRegistry::default(), guard, Admission::default()).await.unwrap();
+        scu.join().unwrap();
+
+        // Emitted once the last per-instance task has added its instance.
+        let event = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv()).await.unwrap().unwrap();
+        let EventKind::InstancesTransferred { leg, outcome, studies, .. } = event.kind else {
+            panic!("unexpected {:?}", event.kind)
+        };
+        assert_eq!(outcome, Outcome::Success);
+        assert_eq!(leg.source.ae_title.as_deref(), Some("TEST-SCU"));
+        assert_eq!(leg.source.address.as_deref(), Some("127.0.0.1"));
+        assert_eq!(leg.requestor, Requestor::Source);
+        assert_eq!(studies.len(), 1);
+        assert_eq!(studies[0].study_uid, "1.2.3");
+        assert_eq!(studies[0].patient.as_ref().map(|p| p.id.as_str()), Some("P1"));
+        assert_eq!(studies[0].sop_classes[CT_STORAGE], 2);
+        assert!(rx.try_recv().is_err(), "the test backend is not a node of its own: no second leg");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1431,6 +1609,44 @@ mod tests {
         assert_eq!(*dest_count.lock().unwrap(), 1, "destination must receive the instance via RET routing");
     }
 
+    /// The auto-route connects back without TLS: under `[atna] enforce` it is
+    /// refused as an unknown destination, nothing is sent, and the refusal is
+    /// a Security Alert.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cmove_handler_refuses_ret_routing_under_atna_enforce() {
+        use crate::audit::{context::AuditContext, Actor, AlertKind, AuditSink, EventKind};
+
+        let (dest_port, dest_count, _dest_handle) = start_cstore_dest();
+        let dest_aet = format!("RET{dest_port}");
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let scp_port = listener.local_addr().unwrap().port();
+        let scu = std::thread::spawn(move || run_cmove_scu(scp_port, &dest_aet, "1.2.3.study"));
+
+        let stream = tokio::task::spawn_blocking(move || listener.accept().unwrap().0).await.unwrap();
+        let instances = vec![
+            InstanceData { sop_class_uid: CT_STORAGE.to_string(), sop_instance_uid: "1.2.3.4.210".to_string(), transfer_syntax: IMPLICIT_VR_LE.to_string(), payload: Default::default() },
+        ];
+        let (backend, _) = test_backend(true, vec![], false, instances);
+        let gateway = test_gateway();
+        let (sink, mut rx) = AuditSink::channel(16);
+        gateway.set_audit(Arc::new(AuditContext::new(sink, Actor::dicom_node("GATEWAY", None, None))));
+        let guard = gateway.register_scp_assoc("127.0.0.1:0".to_string());
+        let mut cfg = test_config();
+        cfg.atna.enforce = true;
+        handle_connection(stream, &cfg, &backend, None, &PipelineRegistry::default(), guard, Admission::default()).await.unwrap();
+
+        assert_eq!(scu.join().unwrap(), crate::dimse::STATUS_MOVE_DESTINATION_UNKNOWN);
+        assert_eq!(*dest_count.lock().unwrap(), 0, "nothing goes out without TLS");
+        let alert = std::iter::from_fn(|| rx.try_recv().ok()).find_map(|e| match e.kind {
+            EventKind::SecurityAlert { kind, detail, .. } => Some((kind, detail)),
+            _ => None,
+        });
+        let (kind, detail) = alert.expect("a Security Alert");
+        assert_eq!(kind, AlertKind::UseOfRestrictedFunction);
+        assert!(detail.contains("enforce"), "{detail}");
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn cmove_handler_missing_dimse_host_sends_failure_rsp() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1505,6 +1721,60 @@ mod tests {
         let guard = gateway.register_scp_assoc("127.0.0.1:0".to_string());
         handle_connection(stream, &test_config(), &backend, None, &PipelineRegistry::default(), guard, Admission::default()).await.unwrap();
         scu.join().unwrap();
+    }
+
+    /// A C-GET sends back to its caller: Begin Transferring, then Instances
+    /// Transferred (Read) with the caller as requesting destination.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cget_is_audited_as_a_transfer_to_the_caller() {
+        use crate::audit::{context::AuditContext, Actor, AuditSink, DataAction, EventKind, Outcome, Requestor};
+        use dicom_core::{DataElement, PrimitiveValue, Tag, VR};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let scu = std::thread::spawn(move || {
+            let mut assoc = establish_association_cget(&scu_cfg(addr.port()), &StorageContexts::built_in(), None).unwrap();
+            let pc_id = find_study_root_get_pc(&assoc).unwrap();
+            let id = crate::dimse::scu::encode::encode_identifier_dataset(&[
+                (0x0008, 0x0052, crate::dimse::scu::encode::encode_str("STUDY")),
+                (0x0020, 0x000D, crate::dimse::scu::encode::encode_uid("1.2.3")),
+            ]);
+            assert_eq!(execute_cget(&mut assoc, pc_id, 1, id).unwrap().len(), 2);
+            let _ = assoc.release();
+        });
+
+        let stream = tokio::task::spawn_blocking(move || listener.accept().unwrap().0)
+            .await.unwrap();
+        let mut header = InMemDicomObject::new_empty();
+        header.put(DataElement::new(Tag(0x0010, 0x0020), VR::LO, PrimitiveValue::from("P1")));
+        header.put(DataElement::new(Tag(0x0020, 0x000D), VR::UI, PrimitiveValue::from("1.2.3")));
+        let dataset = super::super::pdu::encode_dataset(&header, IMPLICIT_VR_LE).unwrap();
+        let instances = ["1.2.3.4.100", "1.2.3.4.101"]
+            .map(|sop| InstanceData {
+                sop_class_uid: CT_STORAGE.to_string(),
+                sop_instance_uid: sop.to_string(),
+                transfer_syntax: IMPLICIT_VR_LE.to_string(),
+                payload: bytes::Bytes::from(dataset.clone()).into(),
+            })
+            .to_vec();
+        let (backend, _) = test_backend(true, vec![], false, instances);
+        let gateway = test_gateway();
+        let (sink, mut rx) = AuditSink::channel(16);
+        gateway.set_audit(Arc::new(AuditContext::new(sink, Actor::dicom_node("GATEWAY", None, None))));
+        let guard = gateway.register_scp_assoc("127.0.0.1:0".to_string());
+        handle_connection(stream, &test_config(), &backend, None, &PipelineRegistry::default(), guard, Admission::default()).await.unwrap();
+        scu.join().unwrap();
+
+        let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert!(matches!(events[0].kind, EventKind::BeginTransferring { .. }));
+        let EventKind::InstancesTransferred { leg, action, outcome, studies } = &events[1].kind else {
+            panic!("unexpected {:?}", events[1].kind)
+        };
+        assert_eq!((*action, *outcome), (DataAction::Read, Outcome::Success));
+        assert_eq!(leg.destination.ae_title.as_deref(), Some("TEST-SCU"));
+        assert_eq!(leg.requestor, Requestor::Destination);
+        assert_eq!(studies[0].sop_classes[CT_STORAGE], 2);
     }
 
     /// Instances the backend's PACS failed to send are counted as failed in
@@ -2362,6 +2632,13 @@ mod presented_identity_tests {
     /// Try one association calling as `TEST-SCU` with a token issued to
     /// `token_for`; whether the gateway accepted it.
     fn associate(token_for: &str, bind_identity: bool) -> (bool, Option<String>) {
+        let (accepted, subject, _) = associate_recording(token_for, bind_identity);
+        (accepted, subject)
+    }
+
+    /// [`associate`], plus the refusal the access check recorded for the
+    /// audit trail.
+    fn associate_recording(token_for: &str, bind_identity: bool) -> (bool, Option<String>, Option<(String, String)>) {
         use crate::config::{AuthConfig, ClientAuthConfig};
         let key = crate::auth::generate_secret_key();
         let token = crate::auth::generate_token(&key, token_for, None).unwrap();
@@ -2391,7 +2668,17 @@ mod presented_identity_tests {
             .establish(socket)
             .is_ok();
         let _ = scu.join();
-        (accepted, presented.subject())
+        (accepted, presented.subject(), presented.refusal())
+    }
+
+    #[test]
+    fn a_refused_association_says_why_for_the_audit_trail() {
+        let (accepted, _, refusal) = associate_recording("CT1", true);
+        assert!(!accepted);
+        let (calling, reason) = refusal.expect("refusal recorded");
+        assert_eq!(calling, "TEST-SCU");
+        assert!(reason.contains("not the one the token was issued for"), "{reason}");
+        assert_eq!(associate_recording("TEST-SCU", true).2, None, "an accepted association records none");
     }
 
     #[test]
@@ -2443,6 +2730,7 @@ mod pipeline_tests {
             let ds = new_dataset();
             ds.set("SOPClassUID", "1.2.840.10008.5.1.4.1.1.7");
             ds.set("SOPInstanceUID", uid);
+            ds.set("StudyInstanceUID", "1.2.3");
             ds.set("SeriesDescription", text);
             ds
         }
@@ -2483,6 +2771,11 @@ mod pipeline_tests {
 
     /// Send one CT to `called_aet`; what reached the backend 2 s later.
     async fn send_to(called_aet: &'static str) -> Vec<InstanceData> {
+        send_audited_to(called_aet, None).await
+    }
+
+    /// [`send_to`], recording audit events into `audit` when given.
+    async fn send_audited_to(called_aet: &'static str, audit: Option<crate::audit::AuditSink>) -> Vec<InstanceData> {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("hooks.rhai"), SCRIPT).unwrap();
         let mut cfg: Config = toml::from_str("").unwrap();
@@ -2517,6 +2810,10 @@ mod pipeline_tests {
             inventory: None,
         });
         let gateway = crate::pipeline::test_support::gateway();
+        if let Some(sink) = audit {
+            let gateway_actor = crate::audit::Actor::dicom_node("GATEWAY", None, None);
+            gateway.set_audit(Arc::new(crate::audit::context::AuditContext::new(sink, gateway_actor)));
+        }
         let pipelines = PipelineRegistry::build(&cfg.frontend.scp, Arc::clone(&backend), Arc::clone(&gateway)).unwrap();
         let stream = tokio::task::spawn_blocking(move || listener.accept().unwrap().0).await.unwrap();
         let guard = gateway.register_scp_assoc("127.0.0.1:0".to_string());
@@ -2540,5 +2837,29 @@ mod pipeline_tests {
         let plain = send_to("GATEWAY").await;
         assert_eq!(plain.len(), 1, "forwarded only");
         assert_eq!(series_description(&plain[0]), "CHEST", "unchanged");
+    }
+
+    /// What the script rewrote is an update by the pipeline; what it emitted
+    /// is created by the pipeline.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pipelines_rewrites_and_new_instances_are_audited() {
+        use crate::audit::{AuditEvent, DataAction, EventKind};
+        let (sink, mut rx) = crate::audit::AuditSink::channel(64);
+        send_audited_to("SCRIPTED", Some(sink)).await;
+        let events: Vec<AuditEvent> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        let accessed: Vec<(DataAction, String, u32)> = events
+            .iter()
+            .filter_map(|e| match &e.kind {
+                EventKind::InstancesAccessed { action, actor, studies, .. } => {
+                    Some((*action, actor.user_id.clone(), studies[0].sop_classes.values().sum()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(accessed.contains(&(DataAction::Update, "pipeline SCRIPTED".to_string(), 1)), "{accessed:?}");
+        assert!(
+            accessed.iter().any(|(action, who, _)| *action == DataAction::Create && who == "pipeline SCRIPTED"),
+            "{accessed:?}"
+        );
     }
 }

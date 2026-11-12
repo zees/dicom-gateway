@@ -106,6 +106,130 @@ tls_client_key  = "/etc/certs/me.key"
 
 ---
 
+## ATNA strict mode
+
+IHE ATNA's Authenticate Node transaction (ITI-19) asks that every connection carrying patient data be TLS with **mutual** certificate authentication. `[atna] enforce = true` makes the gateway check this for its whole configuration:
+
+```toml
+[atna]
+enforce = true
+```
+
+With it, a configuration that does not meet ITI-19 does not start, and the configuration editor refuses to save it. The message lists every connection at once, each with the key to change:
+
+```
+[atna] enforce = true requires mutually authenticated TLS on every connection carrying patient data (IHE ITI-19):
+  - the DIMSE listener accepts callers without a certificate: set [frontend] tls_client_auth_dimse = "required"
+  - [dicomweb] has no client certificate: set tls_client_cert and tls_client_key
+```
+
+Without `enforce`, nothing about TLS changes, and the audit trail can be used on its own.
+
+### What strict mode requires
+
+| Connection | Required |
+|---|---|
+| DIMSE listener (`frontend.mode` `dimse` or `both`) | TLS, and `tls_client_auth_dimse = "required"` |
+| DICOMweb listener (`dicom_web` or `both`) | TLS, and `tls_client_auth_dicomweb = "required"` |
+| Admin UI on a non-loopback `bind_addr` | `tls_cert` / `tls_key`, and `require_client_cert = true`. A loopback admin UI is accepted as it is |
+| Archive browser | A loopback `browser_bind_addr`: it has neither TLS nor a login |
+| DICOMweb backend | An `https://` `base_url`, and `tls_client_cert` / `tls_client_key` |
+| DIMSE backend | TLS, and `tls_client_cert` / `tls_client_key` |
+| Every `[[move_destinations]]` entry | `tls_server_name` when it has a `host`, an `https://` `send_rs_url` when it has one, and a client certificate either way |
+| Remote FHIR endpoint (`[fhir] mode = "remote"`) | An `https://` endpoint and a client certificate; an `https://` OAuth `token_endpoint` |
+| Audit Record Repository (`[atna.audit]`) | `transport = "tls"`, a `tls_ca_cert`, and a client certificate (its own, or `[frontend] tls_cert`) |
+
+One path cannot be checked in the configuration: the C-MOVE auto-route `RET<port>` connects back to the caller without TLS. Under `enforce` such a C-MOVE is refused with status `A801` (Move Destination unknown), logged at `warn`, and recorded as a Security Alert.
+
+Under `enforce` the admin UI's Audit page is also limited to accounts with `audit_reader = true`; see [Audit Log](12_audit_log.md#who-may-read-it).
+
+### A complete example
+
+An archive with both frontends, an admin UI reachable on the network, one move destination, and an ARR. One certificate identifies the gateway on all its connections; client certificates are checked against the site CA.
+
+```toml
+[frontend]
+mode                     = "both"
+tls_cert                 = "pki/gateway.pem"
+tls_key                  = "pki/gateway.key"
+tls_version_mode         = "tls_1_3_with_fallback_1_2"
+tls_client_ca            = "pki/site-ca.pem"
+tls_client_auth_dimse    = "required"
+tls_client_auth_dicomweb = "required"
+
+[frontend.dicomweb]
+bind_addr = "0.0.0.0:443"
+
+[backend]
+mode = "archive"
+
+[archive]
+dir = "archive"
+
+[admin]
+enabled             = true
+bind_addr           = "0.0.0.0:8443"
+tls_cert            = "pki/admin.pem"
+tls_key             = "pki/admin.key"
+require_client_cert = true
+tls_client_ca       = "pki/operators-ca.pem"
+
+[[admin.users]]
+name          = "auditor"
+password_hash = "$argon2id$..."
+audit_reader  = true
+
+[[move_destinations]]
+ae_title        = "VIEWER"
+host            = "viewer.example.org"
+port            = 2762
+tls_server_name = "viewer.example.org"
+tls_ca_cert     = "pki/site-ca.pem"
+tls_client_cert = "pki/gateway.pem"
+tls_client_key  = "pki/gateway.key"
+
+[atna]
+enforce            = true
+audit_source_id    = "GATEWAY01"
+enterprise_site_id = "Example Hospital"
+
+[atna.repository]
+
+[atna.audit]
+host        = "arr.example.org"
+port        = 6514
+transport   = "tls"
+tls_ca_cert = "pki/site-ca.pem"
+# tls_client_cert / tls_client_key default to [frontend] tls_cert / tls_key
+```
+
+In gateway mode, run one frontend (`[frontend] mode = "dimse"` or `"dicom_web"`; both together need the local archive), and replace `[backend]` and `[archive]` with the backend's section and a client certificate:
+
+```toml
+[backend]
+mode = "dicom_web"
+
+[dicomweb]
+base_url        = "https://pacs.example.org/dicomweb"
+tls_ca_cert     = "pki/site-ca.pem"
+tls_client_cert = "pki/gateway.pem"
+tls_client_key  = "pki/gateway.key"
+```
+
+`enforce` does not require `[atna.audit]`: a configuration with only the local repository, or with no audit trail at all, passes. In gateway mode the gateway's records belong in the site's ARR; configure `[atna.audit]` there.
+
+### Protocol versions and cipher suites
+
+All three `tls_version_mode` values offer TLS 1.2 or later; connections to backends, move destinations and the ARR offer TLS 1.3 and 1.2. TLS 1.0 and 1.1 are never offered.
+
+TLS is `rustls`. It offers only ECDHE key exchange with AES-GCM or ChaCha20-Poly1305, the suites BCP 195 recommends. It cannot offer `TLS_RSA_WITH_AES_128_CBC_SHA`, the old DICOM and ATNA baseline suite: a peer that speaks only that suite cannot connect to the gateway, with or without `enforce`.
+
+### Behind a reverse proxy
+
+A DICOMweb or admin listener behind a reverse proxy that does TLS on the same host is plain HTTP on loopback, and `enforce` refuses it today. A proxy on another host works when it connects to a TLS listener with a client certificate of its own; the audit records then name the proxy, not the end client. Support for proxies on the same host is planned (plan 43, amendment).
+
+---
+
 ## Generating a self-signed certificate (for testing)
 
 On a desktop, use the tray's **Certificate** menu: **Frontend listeners…** creates a pair for the DIMSE and DICOMWeb listeners, **Admin UI…** one for the browser admin UI. Both write the files next to the configuration and set the paths in it, and both work while the instance is stopped. See [Certificates from the tray](06_operations.md#certificates-from-the-tray).

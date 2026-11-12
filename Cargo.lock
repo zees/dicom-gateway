@@ -1582,6 +1582,7 @@ dependencies = [
  "multer",
  "opener",
  "p12-keystore",
+ "quick-xml",
  "rand 0.10.3",
  "ratatui",
  "rcgen",

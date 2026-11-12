@@ -129,6 +129,9 @@ eframe = { version = "0.36", default-features = false, features = ["default_font
 opener = "0.8"
 http-body = "1"
 rhai = { version = "1.26", features = ["sync"] }
+# Parses DICOM audit messages (PS3.15 A.5) for the audit repository; same
+# version the dependency tree already carries.
+quick-xml = "0.41"
 
 [dev-dependencies]
 tempfile = "3"

@@ -16,3 +16,4 @@
 | 7 | Network and Media Communication Details | [07_network_communication.md](07_network_communication.md) |
 | 8 | Security | [08_security.md](08_security.md) |
 | 9 | Information Object Definitions | [09_iods.md](09_iods.md) |
+| 10 | IHE Integration Statement | [10_ihe_integration_statement.md](10_ihe_integration_statement.md) |

@@ -12,6 +12,7 @@
  */
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 // ── Frontend ──────────────────────────────────────────────────────────────────
@@ -486,6 +487,194 @@ pub struct FhirConfig {
     pub oauth: Option<FhirOAuthConfig>,
 }
 
+// ── ATNA ──────────────────────────────────────────────────────────────────────
+
+/// IHE ATNA audit trail (plans 43 and 44).
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct AtnaConfig {
+    /// ITI-19 strict mode: refuse a configuration in which any connection
+    /// carrying PHI is not mutually authenticated TLS ([`atna_refusals`]).
+    #[serde(default)]
+    pub enforce: bool,
+    /// `AuditSourceID` of every audit message. Defaults to `name`, else the
+    /// host name.
+    pub audit_source_id: Option<String>,
+    /// `AuditEnterpriseSiteID`, e.g. the hospital's name.
+    pub enterprise_site_id: Option<String>,
+    /// The audit record repository inside the gateway.
+    pub repository: Option<AuditRepositoryConfig>,
+    /// A remote Audit Record Repository every message is sent to (ITI-20).
+    pub audit: Option<AuditSenderConfig>,
+}
+
+/// How audit messages reach a remote ARR.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AuditTransport {
+    /// Syslog over TLS, RFC 5425.
+    #[default]
+    Tls,
+    /// Syslog over UDP, RFC 5426: neither authenticated nor encrypted.
+    Udp,
+}
+
+impl AuditTransport {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AuditTransport::Tls => "tls",
+            AuditTransport::Udp => "udp",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AuditSenderConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub host: String,
+    /// Defaults to 6514 for TLS (RFC 5425) and 514 for UDP (RFC 5426).
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub transport: AuditTransport,
+    /// CA (or the ARR's own certificate) to trust; without it the OS store.
+    pub tls_ca_cert: Option<PathBuf>,
+    /// Client certificate for mutual TLS; defaults to `[frontend] tls_cert`.
+    pub tls_client_cert: Option<PathBuf>,
+    /// Defaults to `[frontend] tls_key`.
+    pub tls_client_key: Option<PathBuf>,
+    /// Where messages wait until the ARR has them. Defaults to
+    /// `audit/<instance>-spool` next to the config.
+    pub spool_dir: Option<PathBuf>,
+    /// Spool size beyond which new messages are dropped (and counted).
+    #[serde(default = "default_audit_spool_max_bytes")]
+    pub spool_max_bytes: u64,
+}
+
+impl AuditSenderConfig {
+    pub fn port(&self) -> u16 {
+        self.port.unwrap_or(match self.transport {
+            AuditTransport::Tls => 6514,
+            AuditTransport::Udp => 514,
+        })
+    }
+}
+
+fn default_audit_spool_max_bytes() -> u64 { 100 * 1024 * 1024 }
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AuditRepositoryConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// SQLite file. Defaults to `audit/<instance>.db` next to the config, so
+    /// instances sharing a folder keep separate logs.
+    pub db: Option<PathBuf>,
+    /// Longest message stored whole, in bytes; longer ones are stored
+    /// truncated and flagged.
+    #[serde(default = "default_audit_max_message")]
+    pub max_message: usize,
+    /// Days a record is kept; `0` keeps everything. Six years by default, a
+    /// common regulatory minimum (plan 44 open decision 2).
+    #[serde(default = "default_audit_retain_days")]
+    pub retain_days: u64,
+    /// Receive other systems' audit messages (ITI-20) as syslog over TLS,
+    /// RFC 5425, e.g. `"0.0.0.0:6514"`. Uses the `[frontend]` certificate and
+    /// requires a client certificate verified against `[frontend]
+    /// tls_client_ca` (plan 44 part B).
+    pub listen_tls: Option<String>,
+    /// Receive them as syslog over UDP, RFC 5426, e.g. `"0.0.0.0:514"`:
+    /// neither encrypted nor authenticated.
+    pub listen_udp: Option<String>,
+    /// Senders accepted on both listeners, as `address/prefix` or a single
+    /// address. Empty accepts every sender (TLS still needs a certificate).
+    #[serde(default)]
+    pub allowed_networks: Vec<String>,
+}
+
+impl AuditRepositoryConfig {
+    /// `listen_tls`, parsed; `validate` has checked it.
+    pub fn listen_tls_addr(&self) -> Result<Option<SocketAddr>> {
+        parse_listen(&self.listen_tls, "listen_tls")
+    }
+
+    pub fn listen_udp_addr(&self) -> Result<Option<SocketAddr>> {
+        parse_listen(&self.listen_udp, "listen_udp")
+    }
+
+    pub fn networks(&self) -> Result<Vec<IpNetwork>> {
+        self.allowed_networks
+            .iter()
+            .map(|n| n.parse().map_err(|e| anyhow!("[atna.repository] allowed_networks: {e}")))
+            .collect()
+    }
+
+    /// Whether this repository receives messages from other systems.
+    pub fn receives(&self) -> bool {
+        self.listen_tls.is_some() || self.listen_udp.is_some()
+    }
+}
+
+fn parse_listen(value: &Option<String>, key: &str) -> Result<Option<SocketAddr>> {
+    value
+        .as_deref()
+        .map(|v| {
+            v.trim()
+                .parse()
+                .map_err(|_| anyhow!("[atna.repository] {key} = {v:?} is not an address and port, e.g. \"0.0.0.0:6514\""))
+        })
+        .transpose()
+}
+
+/// An IP network, `10.20.0.0/16`, or a single address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IpNetwork {
+    addr: IpAddr,
+    prefix: u8,
+}
+
+impl IpNetwork {
+    /// Whether `ip` is in this network; an IPv4-mapped IPv6 address counts
+    /// as the IPv4 address it maps.
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        match (self.addr, ip.to_canonical()) {
+            (IpAddr::V4(net), IpAddr::V4(ip)) => {
+                let mask = u32::MAX.checked_shl(32 - u32::from(self.prefix)).unwrap_or(0);
+                u32::from(net) & mask == u32::from(ip) & mask
+            }
+            (IpAddr::V6(net), IpAddr::V6(ip)) => {
+                let mask = u128::MAX.checked_shl(128 - u32::from(self.prefix)).unwrap_or(0);
+                u128::from(net) & mask == u128::from(ip) & mask
+            }
+            _ => false,
+        }
+    }
+}
+
+impl std::str::FromStr for IpNetwork {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, String> {
+        let s = s.trim();
+        let (addr, prefix) = match s.split_once('/') {
+            Some((a, p)) => (a, Some(p)),
+            None => (s, None),
+        };
+        let addr: IpAddr = addr.parse().map_err(|_| format!("{s:?} is not an address or a network like 10.20.0.0/16"))?;
+        let max = if addr.is_ipv4() { 32 } else { 128 };
+        let prefix = match prefix {
+            Some(p) => p.parse::<u8>().ok().filter(|&p| p <= max).ok_or_else(|| format!("{s:?}: the prefix must be 0 to {max}"))?,
+            None => max,
+        };
+        Ok(IpNetwork { addr, prefix })
+    }
+}
+
+fn default_audit_max_message() -> usize { 65536 }
+fn default_audit_retain_days() -> u64 { 2190 }
+
+/// RFC 5425 requires a receiver to accept messages of at least this size.
+pub const AUDIT_MIN_MESSAGE: usize = 2048;
+
 // ── Top-level config ──────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Deserialize)]
@@ -529,9 +718,22 @@ pub struct Config {
     /// FHIR R4 integration — local server or push to external server.
     /// Only active when `backend.mode = "archive"`.
     pub fhir: Option<FhirConfig>,
+    /// IHE ATNA audit trail.
+    #[serde(default)]
+    pub atna: AtnaConfig,
 }
 
 impl Config {
+    /// The `[atna.repository]` section when it is switched on.
+    pub fn audit_repository(&self) -> Option<&AuditRepositoryConfig> {
+        self.atna.repository.as_ref().filter(|r| r.enabled)
+    }
+
+    /// The `[atna.audit]` section when it is switched on.
+    pub fn audit_sender(&self) -> Option<&AuditSenderConfig> {
+        self.atna.audit.as_ref().filter(|a| a.enabled)
+    }
+
     /// The `[archive]` section when the archive browser is to be served: it is
     /// switched on and there is a local archive for it to browse.
     pub fn archive_browser(&self) -> Option<&ArchiveConfig> {
@@ -1266,6 +1468,10 @@ pub struct AdminUserConfig {
     /// password. An account whose hash is empty can never authenticate.
     #[serde(default)]
     pub password_hash: String,
+    /// May read the audit repository (plan 44). Off by default: the audit
+    /// log names patients and who looked at them.
+    #[serde(default)]
+    pub audit_reader: bool,
 }
 
 /// Browser administration and observation UI, served by the instance itself.
@@ -1683,6 +1889,23 @@ pub fn resolve_paths(config: &mut Config, config_path: &Path) {
             anchor(&mut oauth.tls_ca_cert);
         }
     }
+    if let Some(repo) = config.atna.repository.as_mut() {
+        let db = repo
+            .db
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("audit").join(format!("{}.db", instance_name(config_path))));
+        repo.db = Some(resolve_against(&base, &db));
+    }
+    if let Some(sender) = config.atna.audit.as_mut() {
+        anchor(&mut sender.tls_ca_cert);
+        anchor(&mut sender.tls_client_cert);
+        anchor(&mut sender.tls_client_key);
+        let spool = sender
+            .spool_dir
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("audit").join(format!("{}-spool", instance_name(config_path))));
+        sender.spool_dir = Some(resolve_against(&base, &spool));
+    }
 }
 
 pub fn load(path: &Path) -> Result<Config> {
@@ -1941,6 +2164,166 @@ fn validate_pipelines(config: &Config) -> Result<()> {
     Ok(())
 }
 
+/// The ITI-20 receiver of `[atna.repository]` (plan 44 part B): parseable
+/// addresses and networks, the frontend's certificate and client CA for TLS,
+/// and no forwarding back into itself.
+fn validate_audit_receiver(config: &Config, repo: &AuditRepositoryConfig) -> Result<()> {
+    let tls = repo.listen_tls_addr()?;
+    let udp = repo.listen_udp_addr()?;
+    repo.networks()?;
+    if tls.is_some() {
+        let fe = &config.frontend;
+        if fe.tls_cert.is_none() || fe.tls_key.is_none() {
+            return Err(anyhow!(
+                "[atna.repository] listen_tls needs the gateway's certificate: set [frontend] tls_cert and tls_key"
+            ));
+        }
+        if fe.tls_client_ca.is_none() {
+            return Err(anyhow!(
+                "[atna.repository] listen_tls authenticates its senders by certificate (ITI-19): set [frontend] tls_client_ca"
+            ));
+        }
+    }
+    if let Some(sender) = config.audit_sender() {
+        let listener = match sender.transport {
+            AuditTransport::Tls => tls,
+            AuditTransport::Udp => udp,
+        };
+        if let Some(listener) = listener
+            && listener.port() == sender.port()
+            && is_this_host(sender.host.trim(), listener.ip())
+        {
+            return Err(anyhow!(
+                "[atna.audit] host {}:{} is this instance's own [atna.repository] listener: records would be \
+                 forwarded to themselves",
+                sender.host.trim(),
+                sender.port()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Whether `host` names the machine a listener bound to `bind` runs on, as
+/// far as that can be told without DNS: a loopback name or address, or the
+/// bind address itself.
+fn is_this_host(host: &str, bind: IpAddr) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified() || ip == bind)
+}
+
+/// Every connection that `[atna] enforce = true` refuses, each naming the
+/// key to change (plan 43 step 5). Empty when the configuration meets
+/// ITI-19: every listener requires a client certificate, every outbound
+/// connection is TLS with a client certificate of its own.
+///
+/// One path is decided at runtime instead: the C-MOVE auto-route
+/// `RET<port>`, which the C-MOVE handler refuses under `enforce`.
+pub fn atna_refusals(config: &Config) -> Vec<String> {
+    let mut refusals = Vec::new();
+    let mut refuse = |text: String| refusals.push(text);
+    let https = |url: &str| url.trim_start().to_ascii_lowercase().starts_with("https://");
+    let fe = &config.frontend;
+
+    // Listeners.
+    let dimse = matches!(fe.mode, FrontendMode::Dimse | FrontendMode::Both);
+    let dicomweb = matches!(fe.mode, FrontendMode::DicomWeb | FrontendMode::Both);
+    if dimse && !fe.dimse_tls_enabled() {
+        refuse("the DIMSE listener has no TLS: set [frontend] tls_dimse_enabled = true with tls_cert and tls_key".into());
+    }
+    if dimse && fe.tls_client_auth_dimse != FrontendClientAuthMode::Required {
+        refuse("the DIMSE listener accepts callers without a certificate: set [frontend] tls_client_auth_dimse = \"required\"".into());
+    }
+    if dicomweb && !fe.dicomweb_tls_enabled() {
+        refuse("the DICOMweb listener has no TLS: set [frontend] tls_dicomweb_enabled = true with tls_cert and tls_key".into());
+    }
+    if dicomweb && fe.tls_client_auth_dicomweb != FrontendClientAuthMode::Required {
+        refuse("the DICOMweb listener accepts clients without a certificate: set [frontend] tls_client_auth_dicomweb = \"required\"".into());
+    }
+    if config.admin.enabled && config.admin.socket_addr().is_ok_and(|a| !a.ip().is_loopback()) {
+        if config.admin.tls_material().is_none() {
+            refuse("[admin] bind_addr is not loopback and has no TLS: set [admin] tls_cert and tls_key".into());
+        }
+        if !config.admin.require_client_cert {
+            refuse("[admin] bind_addr is not loopback: set [admin] require_client_cert = true".into());
+        }
+    }
+    if let Some(archive) = config.archive_browser()
+        && archive.browser_socket_addr().is_ok_and(|a| !a.ip().is_loopback())
+    {
+        refuse("the archive browser has neither TLS nor a login: set [archive] browser_bind_addr to a loopback address".into());
+    }
+
+    // Outbound connections.
+    if config.backend.mode == BackendMode::DicomWeb
+        && let Some(dw) = &config.dicomweb
+    {
+        if !dw.use_tls_enabled() || !https(&dw.base_url) {
+            refuse("[dicomweb] base_url is not https".into());
+        }
+        if dw.tls_client_cert.is_none() {
+            refuse("[dicomweb] has no client certificate: set tls_client_cert and tls_client_key".into());
+        }
+    }
+    if config.backend.mode == BackendMode::Dimse
+        && let Some(dc) = &config.dimse_client
+    {
+        if !dc.use_tls_enabled() {
+            refuse("[dimse_client] has no TLS: set use_tls = true".into());
+        }
+        if dc.tls_client_cert.is_none() {
+            refuse("[dimse_client] has no client certificate: set tls_client_cert and tls_client_key".into());
+        }
+    }
+    for dest in &config.move_destinations {
+        let name = dest.ae_title.trim();
+        if dest.host.is_some() && dest.tls_server_name.is_none() {
+            refuse(format!("[[move_destinations]] {name} has no TLS: set tls_server_name"));
+        }
+        if dest.send_rs_url.as_deref().is_some_and(|u| !https(u)) {
+            refuse(format!("[[move_destinations]] {name} send_rs_url is not https"));
+        }
+        if dest.tls_client_cert.is_none() {
+            refuse(format!("[[move_destinations]] {name} has no client certificate: set tls_client_cert and tls_client_key"));
+        }
+    }
+    if let Some(fhir) = &config.fhir
+        && fhir.mode == FhirMode::Remote
+    {
+        if !https(fhir.endpoint.as_deref().unwrap_or("")) {
+            refuse("[fhir] endpoint is not https".into());
+        }
+        if fhir.tls_client_cert.is_none() {
+            refuse("[fhir] has no client certificate: set tls_client_cert and tls_client_key".into());
+        }
+        if fhir.oauth.as_ref().is_some_and(|o| !https(&o.token_endpoint)) {
+            refuse("[fhir.oauth] token_endpoint is not https".into());
+        }
+    }
+    if config.audit_repository().is_some_and(|r| r.listen_udp.is_some()) {
+        refuse("[atna.repository] listen_udp receives audit messages neither encrypted nor authenticated: remove it, and use listen_tls".into());
+    }
+    if let Some(sender) = config.audit_sender() {
+        match sender.transport {
+            AuditTransport::Udp => {
+                refuse("[atna.audit] transport = \"udp\" is neither encrypted nor authenticated: use \"tls\"".into())
+            }
+            AuditTransport::Tls => {
+                if sender.tls_ca_cert.is_none() {
+                    refuse("[atna.audit] has no tls_ca_cert to authenticate the Audit Record Repository".into());
+                }
+                if sender.tls_client_cert.is_none() && fe.tls_cert.is_none() {
+                    refuse("[atna.audit] has no client certificate: set tls_client_cert and tls_client_key, or [frontend] tls_cert".into());
+                }
+            }
+        }
+    }
+    refusals
+}
+
 pub fn validate(config: &Config) -> Result<()> {
     let extra_lists = std::iter::once(("frontend.scp", &config.frontend.scp.extra_sop_classes))
         .chain(config.dimse_client.as_ref().map(|dc| ("dimse_client", &dc.extra_sop_classes)));
@@ -1961,6 +2344,36 @@ pub fn validate(config: &Config) -> Result<()> {
         ));
     }
     validate_pipelines(config)?;
+    if let Some(repo) = config.audit_repository()
+        && repo.max_message < AUDIT_MIN_MESSAGE
+    {
+        return Err(anyhow!(
+            "[atna.repository] max_message = {} is below {AUDIT_MIN_MESSAGE}, the smallest \
+             message size RFC 5425 requires a receiver to accept",
+            repo.max_message
+        ));
+    }
+    if let Some(repo) = config.audit_repository() {
+        validate_audit_receiver(config, repo)?;
+    }
+    if config.atna.enforce {
+        let refusals = atna_refusals(config);
+        if !refusals.is_empty() {
+            return Err(anyhow!(
+                "[atna] enforce = true requires mutually authenticated TLS on every connection \
+                 carrying patient data (IHE ITI-19):\n  - {}",
+                refusals.join("\n  - ")
+            ));
+        }
+    }
+    if let Some(sender) = config.audit_sender() {
+        if sender.host.trim().is_empty() {
+            return Err(anyhow!("[atna.audit] host is required: the Audit Record Repository to send to"));
+        }
+        if sender.tls_client_cert.is_some() != sender.tls_client_key.is_some() {
+            return Err(anyhow!("[atna.audit] tls_client_cert and tls_client_key go together"));
+        }
+    }
     if config.dicomweb.as_ref().is_some_and(|dw| !dw.service_enabled(DicomWebService::SendRs)) {
         return Err(anyhow!(
             "[dicomweb] disabled_services: \"send_rs\" is a frontend service; \
@@ -3244,6 +3657,241 @@ acquire_timeout_secs = 45
             PathBuf::from("./dicom-archive")
         );
         assert_eq!(cfg.log.dir, Some(PathBuf::from("./logs")));
+    }
+
+    #[test]
+    fn audit_repository_defaults_to_a_per_instance_db() {
+        let mut cfg = parse("[atna.repository]\n");
+        resolve_paths(&mut cfg, Path::new("/srv/gateways/archive.toml"));
+        let repo = cfg.audit_repository().expect("enabled by default");
+        assert_eq!(repo.db.as_deref(), Some(Path::new("/srv/gateways/audit/archive.db")));
+        assert_eq!(repo.max_message, 65536);
+        assert_eq!(repo.retain_days, 2190);
+    }
+
+    #[test]
+    fn audit_repository_db_is_anchored_at_the_config() {
+        let mut cfg = parse("[atna.repository]\ndb = \"logs/audit.db\"\n");
+        resolve_paths(&mut cfg, Path::new("/srv/gateways/archive.toml"));
+        assert_eq!(
+            cfg.audit_repository().and_then(|r| r.db.as_deref()),
+            Some(Path::new("/srv/gateways/logs/audit.db"))
+        );
+    }
+
+    #[test]
+    fn audit_repository_off_unless_configured_or_enabled() {
+        assert!(parse("").audit_repository().is_none());
+        assert!(parse("[atna.repository]\nenabled = false\n").audit_repository().is_none());
+    }
+
+    #[test]
+    fn audit_repository_max_message_below_rfc_5425_minimum_fails_validate() {
+        let err = validate(&parse("[atna.repository]\nmax_message = 100\n")).unwrap_err().to_string();
+        assert!(err.contains("max_message"), "{err}");
+    }
+
+    #[test]
+    fn audit_sender_defaults_and_anchoring() {
+        let mut cfg = parse("[atna.audit]\nhost = \"arr\"\ntls_ca_cert = \"pki/arr.pem\"\n");
+        resolve_paths(&mut cfg, Path::new("/srv/gateways/archive.toml"));
+        let sender = cfg.audit_sender().expect("enabled by default");
+        assert_eq!((sender.transport, sender.port()), (AuditTransport::Tls, 6514));
+        assert_eq!(sender.spool_dir.as_deref(), Some(Path::new("/srv/gateways/audit/archive-spool")));
+        assert_eq!(sender.tls_ca_cert.as_deref(), Some(Path::new("/srv/gateways/pki/arr.pem")));
+        assert_eq!(parse("[atna.audit]\nhost = \"arr\"\ntransport = \"udp\"\n").audit_sender().unwrap().port(), 514);
+        assert!(parse("[atna.audit]\nenabled = false\n").audit_sender().is_none());
+    }
+
+    #[test]
+    fn audit_sender_needs_a_host_and_a_whole_client_identity() {
+        let err = validate(&parse("[atna.audit]\n")).unwrap_err().to_string();
+        assert!(err.contains("host"), "{err}");
+        let err = validate(&parse("[atna.audit]\nhost = \"arr\"\ntls_client_cert = \"a.pem\"\n")).unwrap_err().to_string();
+        assert!(err.contains("tls_client_key"), "{err}");
+        let unused = validate(&parse("[atna.audit]\nenabled = false\n")).err().map(|e| e.to_string());
+        assert!(!unused.is_some_and(|e| e.contains("atna")), "an unused section is not checked");
+    }
+
+    // ── Audit receiver (plan 44 part B) ─────────────────────────────────────
+
+    #[test]
+    fn ip_networks_match_their_addresses() {
+        let net: IpNetwork = "10.20.0.0/16".parse().unwrap();
+        assert!(net.contains("10.20.3.4".parse().unwrap()));
+        assert!(!net.contains("10.21.0.1".parse().unwrap()));
+        assert!(net.contains("::ffff:10.20.0.9".parse().unwrap()), "an IPv4-mapped address is its IPv4 address");
+        assert!(!net.contains("fd00::1".parse().unwrap()));
+        let one: IpNetwork = "192.0.2.7".parse().unwrap();
+        assert!(one.contains("192.0.2.7".parse().unwrap()) && !one.contains("192.0.2.8".parse().unwrap()));
+        let v6: IpNetwork = "fd00::/8".parse().unwrap();
+        assert!(v6.contains("fd12::1".parse().unwrap()));
+        let all: IpNetwork = "0.0.0.0/0".parse().unwrap();
+        assert!(all.contains("203.0.113.1".parse().unwrap()));
+        for bad in ["10.0.0.0/33", "host/8", "10.0.0.0/x"] {
+            assert!(bad.parse::<IpNetwork>().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_audit_receiver_is_checked() {
+        let err = |text: &str| validate(&parse(text)).unwrap_err().to_string();
+        assert!(err("[atna.repository]\nlisten_tls = \"6514\"\n").contains("listen_tls"));
+        assert!(err("[atna.repository]\nlisten_udp = \"0.0.0.0:514\"\nallowed_networks = [\"10/8\"]\n").contains("allowed_networks"));
+        let e = err("[atna.repository]\nlisten_tls = \"0.0.0.0:6514\"\n");
+        assert!(e.contains("tls_cert"), "{e}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let (cert, key) = tls_material(dir.path());
+        let tls = format!("[frontend]\ntls_cert = '{}'\ntls_key = '{}'\n", cert.display(), key.display());
+        let e = err(&format!("{tls}[archive]\ndir = 'a'\n[atna.repository]\nlisten_tls = \"0.0.0.0:6514\"\n"));
+        assert!(e.contains("tls_client_ca"), "{e}");
+        let ok = format!("{tls}tls_client_ca = '{}'\n[archive]\ndir = 'a'\n[atna.repository]\nlisten_tls = \"0.0.0.0:6514\"\n", cert.display());
+        validate(&parse(&ok)).expect("a TLS receiver with the frontend's certificate and client CA");
+
+        // Forwarding into its own listener.
+        let e = err(&format!("{ok}[atna.audit]\nhost = \"localhost\"\ntls_ca_cert = 'ca.pem'\n"));
+        assert!(e.contains("forwarded to themselves"), "{e}");
+        validate(&parse(&format!("{ok}[atna.audit]\nhost = \"arr.example.org\"\n"))).expect("another ARR");
+        validate(&parse(&format!("{ok}[atna.audit]\nhost = \"localhost\"\nport = 6515\n"))).expect("another port");
+    }
+
+    #[test]
+    fn strict_mode_refuses_the_udp_receiver() {
+        let cfg = parse("[atna]\nenforce = true\n[atna.repository]\nlisten_udp = \"0.0.0.0:514\"\n");
+        assert!(atna_refusals(&cfg).iter().any(|r| r.contains("listen_udp")));
+    }
+
+    /// Every PHI-carrying connection of this gateway, mutually authenticated.
+    const STRICT: &str = r#"
+[frontend]
+mode = "both"
+tls_cert = "gw.pem"
+tls_key = "gw.key"
+tls_client_ca = "ca.pem"
+tls_client_auth_dimse = "required"
+tls_client_auth_dicomweb = "required"
+[frontend.dicomweb]
+bind_addr = "0.0.0.0:443"
+[backend]
+mode = "archive"
+[archive]
+dir = "archive"
+[[move_destinations]]
+ae_title = "WS1"
+host = "ws1"
+port = 104
+tls_server_name = "ws1"
+tls_client_cert = "gw.pem"
+tls_client_key = "gw.key"
+[atna]
+enforce = true
+[atna.audit]
+host = "arr"
+tls_ca_cert = "arr-ca.pem"
+"#;
+
+    #[test]
+    fn a_fully_mutual_tls_configuration_meets_strict_mode() {
+        assert_eq!(atna_refusals(&parse(STRICT)), Vec::<String>::new());
+    }
+
+    #[test]
+    fn strict_mode_names_every_connection_that_is_not_mutual_tls() {
+        let lax = STRICT
+            .replace("tls_client_auth_dimse = \"required\"", "tls_client_auth_dimse = \"optional\"")
+            .replace("tls_server_name = \"ws1\"\n", "")
+            .replace("tls_ca_cert = \"arr-ca.pem\"", "transport = \"udp\"");
+        let refusals = atna_refusals(&parse(&lax));
+        assert_eq!(refusals.len(), 3, "{refusals:#?}");
+        for key in ["tls_client_auth_dimse", "WS1 has no TLS", "udp"] {
+            assert!(refusals.iter().any(|r| r.contains(key)), "{key} missing from {refusals:#?}");
+        }
+        let err = validate(&parse(&lax)).unwrap_err().to_string();
+        assert!(err.contains("ITI-19") && err.contains("tls_client_auth_dimse"), "{err}");
+    }
+
+    #[test]
+    fn strict_mode_covers_the_backends_admin_and_browser() {
+        let cfg = parse(
+            "[frontend]\nmode = \"dicom_web\"\n[backend]\nmode = \"dicom_web\"\n\
+             [dicomweb]\nbase_url = \"http://pacs/dicomweb\"\n\
+             [admin]\nenabled = true\nbind_addr = \"0.0.0.0:8443\"\n[atna]\nenforce = true\n",
+        );
+        let refusals = atna_refusals(&cfg).join("\n");
+        for key in ["base_url is not https", "[dicomweb] has no client certificate", "[admin] tls_cert", "require_client_cert"] {
+            assert!(refusals.contains(key), "{key} missing from\n{refusals}");
+        }
+        let browser = parse("[archive]\ndir = \"a\"\nbrowser = true\nbrowser_bind_addr = \"0.0.0.0:8090\"\n");
+        assert!(atna_refusals(&browser).iter().any(|r| r.contains("archive browser")));
+    }
+
+    /// The strict-mode examples of the manual (`doc/manual/05_tls.md`, "A
+    /// complete example") pass `validate` under `enforce`: the archive one
+    /// as printed, the gateway one with its backend section in place of the
+    /// archive's and one frontend.
+    #[test]
+    fn the_manuals_strict_mode_examples_pass() {
+        let page = include_str!("../doc/manual/05_tls.md").replace("\r\n", "\n");
+        let section = &page[page.find("### A complete example").expect("the section")..];
+        let blocks: Vec<&str> = section
+            .split("```toml\n")
+            .skip(1)
+            .take(2)
+            .map(|b| &b[..b.find("```").expect("a closed block")])
+            .collect();
+        // The certificates and keys the examples name, under pki/.
+        let dir = tempfile::tempdir().unwrap();
+        let pki = dir.path().join("pki");
+        std::fs::create_dir(&pki).unwrap();
+        for (cert, key) in [("gateway.pem", "gateway.key"), ("admin.pem", "admin.key"), ("site-ca.pem", "site-ca.key"), ("operators-ca.pem", "operators-ca.key")] {
+            let made = tempfile::tempdir().unwrap();
+            let (c, k) = tls_material(made.path());
+            std::fs::copy(c, pki.join(cert)).unwrap();
+            std::fs::copy(k, pki.join(key)).unwrap();
+        }
+        let config_path = dir.path().join("gateway.toml");
+        let load = |text: &str| {
+            let mut cfg = parse(text);
+            resolve_paths(&mut cfg, &config_path);
+            cfg
+        };
+
+        let archive = load(blocks[0]);
+        assert!(archive.atna.enforce);
+        assert_eq!(atna_refusals(&archive), Vec::<String>::new());
+        validate(&archive).expect("the archive example");
+
+        let gateway = blocks[0]
+            .replace("mode                     = \"both\"", "mode                     = \"dicom_web\"")
+            .replace("[backend]\nmode = \"archive\"\n\n[archive]\ndir = \"archive\"\n", blocks[1]);
+        let gateway = load(&gateway);
+        assert_eq!(gateway.backend.mode, BackendMode::DicomWeb);
+        assert_eq!(atna_refusals(&gateway), Vec::<String>::new());
+        validate(&gateway).expect("the gateway example");
+    }
+
+    #[test]
+    fn without_enforce_nothing_new_is_refused() {
+        let lax = STRICT.replace("enforce = true", "enforce = false").replace("tls_ca_cert = \"arr-ca.pem\"", "transport = \"udp\"");
+        let err = validate(&parse(&lax)).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(!err.contains("ITI-19"), "{err}");
+    }
+
+    /// Strict mode needs no TLS version rule because no mode goes below
+    /// TLS 1.2 (BCP 195). A mode that did would have to add one.
+    #[test]
+    fn every_tls_version_mode_meets_the_tls_1_2_floor() {
+        for mode in [FrontendTlsVersionMode::Tls13, FrontendTlsVersionMode::Tls13WithFallback12, FrontendTlsVersionMode::Tls12] {
+            for v in mode.protocol_versions() {
+                assert!(
+                    matches!(v.version, rustls::ProtocolVersion::TLSv1_2 | rustls::ProtocolVersion::TLSv1_3),
+                    "{} allows {:?}",
+                    mode.as_str(),
+                    v.version
+                );
+            }
+        }
     }
 
     #[test]

@@ -1055,3 +1055,46 @@ async fn a_client_certificate_must_name_the_tokens_subject() {
     let unbound = serve_with(auth(false)).await;
     assert_eq!(status(unbound, Some("CT9")).await, 200);
 }
+
+/// A refused request is a Security Alert, at most one a minute per peer and
+/// kind; the next says how many were held back.
+#[tokio::test(flavor = "multi_thread")]
+async fn refused_requests_raise_rate_limited_security_alerts() {
+    use axum::{middleware, routing::get, Router};
+    use crate::audit::{context::AuditContext, Actor, AlertKind, AuditSink, EventKind};
+    use crate::config::{AuthConfig, ClientAuthConfig};
+
+    let key = crate::auth::generate_secret_key();
+    let token = crate::auth::generate_token(&key, "CT1", None).unwrap();
+    let auth = AuthConfig {
+        secret_key: key,
+        clients: vec![ClientAuthConfig { ae_title: "CT1".into(), token_hash: crate::auth::hash_token(&token), ..Default::default() }],
+        bind_identity: true,
+    };
+    let gateway = gateway();
+    let (sink, mut rx) = AuditSink::channel(16);
+    gateway.set_audit(Arc::new(AuditContext::new(sink, Actor::dicom_node("GATEWAY", None, None))));
+    let state = Arc::new(
+        AppState::new(dicomweb_backend("http://127.0.0.1:9", crate::config::BackendEncoding::Binary), gateway, Some(auth), 3600)
+            .with_enforce_auth(true),
+    );
+    let app = Router::new()
+        .route("/x", get(|| async { "ok" }))
+        .layer(middleware::from_fn_with_state(state, super::auth::require_auth));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap() });
+
+    let client = reqwest::Client::new();
+    for _ in 0..3 {
+        assert_eq!(client.get(format!("http://{addr}/x")).bearer_auth("forged").send().await.unwrap().status().as_u16(), 401);
+    }
+    assert_eq!(client.get(format!("http://{addr}/x")).bearer_auth(&token).send().await.unwrap().status().as_u16(), 200);
+
+    let event = rx.try_recv().expect("one alert");
+    let EventKind::SecurityAlert { kind, performer, detail, .. } = event.kind else { panic!("{:?}", event.kind) };
+    assert_eq!(kind, AlertKind::UseOfRestrictedFunction);
+    assert_eq!(performer.and_then(|p| p.address).as_deref(), Some("127.0.0.1"));
+    assert!(detail.contains("GET /x refused"), "{detail}");
+    assert!(rx.try_recv().is_err(), "the repeats within the minute are held back");
+}
