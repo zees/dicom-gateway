@@ -387,6 +387,13 @@ pub fn status(spec: &InstanceSpec, scope: Scope) -> Result<ServiceStatus> {
         }
     };
 
+    // Read from the unit file we wrote rather than from systemd, so a unit
+    // that is present but not loaded still says which config it is for.
+    let config = unit_file
+        .as_ref()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|text| config_from_unit(&text));
+
     Ok(ServiceStatus {
         instance: spec.instance.clone(),
         unit,
@@ -394,7 +401,17 @@ pub fn status(spec: &InstanceSpec, scope: Scope) -> Result<ServiceStatus> {
         state,
         enabled: unit_file_state == "enabled" || unit_file_state == "enabled-runtime",
         detail,
+        config,
     })
+}
+
+/// The `--config` path of a unit's `ExecStart`.
+fn config_from_unit(text: &str) -> Option<PathBuf> {
+    let line = text.lines().find_map(|l| l.trim().strip_prefix("ExecStart="))?;
+    dicom_gateway::instance::config_arg_from_command_line(
+        line,
+        dicom_gateway::instance::CommandLineRules::Systemd,
+    )
 }
 
 #[cfg(test)]
@@ -452,6 +469,13 @@ mod tests {
         assert_eq!(quote_exec_arg("with space"), "\"with space\"");
         assert_eq!(quote_exec_arg("a\"b"), "\"a\\\"b\"");
         assert_eq!(quote_exec_arg("a\\b"), "\"a\\\\b\"");
+    }
+
+    #[test]
+    fn the_config_is_read_back_from_a_rendered_unit() {
+        let mut s = spec(Scope::User, None);
+        s.config = PathBuf::from("/home/op/My Deployments/gateway.toml");
+        assert_eq!(config_from_unit(&render_unit(&s)), Some(s.config.clone()));
     }
 
     #[test]

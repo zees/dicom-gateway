@@ -109,9 +109,9 @@ fn describe(path: &Path, scope: Scope) -> Instance {
     let config = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let name = config::instance_name(&config);
 
-    let (summary, admin, config_error) = match config::load(&config) {
-        Ok(cfg) => (Some(summarize(&cfg)), admin_link(&cfg), None),
-        Err(e) => (None, None, Some(e.to_string())),
+    let (summary, admin, loaded, config_error) = match config::load(&config) {
+        Ok(cfg) => (Some(summarize(&cfg)), admin_link(&cfg), Some(std::sync::Arc::new(cfg)), None),
+        Err(e) => (None, None, None, Some(e.to_string())),
     };
 
     Instance {
@@ -122,6 +122,7 @@ fn describe(path: &Path, scope: Scope) -> Instance {
         live: None,
         summary,
         admin,
+        loaded,
         config_error,
         busy: None,
         message: None,
@@ -161,37 +162,6 @@ fn summarize(cfg: &Config) -> String {
     parts.join(" · ")
 }
 
-/// Ports claimed by an instance, for the cross-instance conflict check.
-pub fn ports(config: &Path) -> Vec<u16> {
-    let Ok(cfg) = config::load(config) else {
-        return Vec::new();
-    };
-
-    let mut ports = Vec::new();
-    if matches!(
-        cfg.frontend.mode,
-        config::FrontendMode::Dimse | config::FrontendMode::Both
-    ) {
-        ports.push(cfg.frontend.scp.port);
-    }
-    if let Some(dw) = &cfg.frontend.dicomweb
-        && cfg.frontend.mode != config::FrontendMode::Dimse
-        && let Some(port) = dw.bind_addr.rsplit(':').next().and_then(|p| p.parse().ok())
-    {
-        ports.push(port);
-    }
-    // The admin UI binds a port like anything else, and its default is the same
-    // in every configuration — so two instances that both enable it collide
-    // unless someone moved one. Only an *enabled* UI claims the port; a
-    // disabled one binds nothing and must not be reported as a conflict.
-    if cfg.admin.enabled
-        && let Ok(addr) = cfg.admin.socket_addr()
-    {
-        ports.push(addr.port());
-    }
-    ports
-}
-
 /// The browser UI this instance offers, if any.
 ///
 /// `None` covers both "switched off" and "the bind address does not parse":
@@ -206,21 +176,32 @@ fn admin_link(cfg: &Config) -> Option<AdminLink> {
 /// Instances that would fight over the same TCP port.
 ///
 /// Reported before install rather than discovered afterwards as a mysterious
-/// "address already in use" in one service's log.
+/// "address already in use" in one service's log. Uses the gateway's own list
+/// of what a configuration binds and its own collision rule, so the banner and
+/// the New-instance wizard can never disagree about what clashes.
 pub fn port_conflicts(instances: &[Instance]) -> Vec<(u16, Vec<String>)> {
     use std::collections::BTreeMap;
 
+    let claims: Vec<(&str, config::Listener)> = instances
+        .iter()
+        .filter_map(|i| i.loaded.as_ref().map(|cfg| (i.name.as_str(), cfg)))
+        .flat_map(|(name, cfg)| config::claimed_listeners(cfg).into_iter().map(move |l| (name, l)))
+        .collect();
+
     let mut by_port: BTreeMap<u16, Vec<String>> = BTreeMap::new();
-    for inst in instances {
-        for port in ports(&inst.config) {
-            by_port.entry(port).or_default().push(inst.name.clone());
+    for (i, (name, first)) in claims.iter().enumerate() {
+        for (other, second) in &claims[i + 1..] {
+            if name != other && first.collides_with(second) {
+                let names = by_port.entry(first.port).or_default();
+                for n in [*name, *other] {
+                    if !names.iter().any(|x| x == n) {
+                        names.push(n.to_string());
+                    }
+                }
+            }
         }
     }
-
-    by_port
-        .into_iter()
-        .filter(|(_, names)| names.len() > 1)
-        .collect()
+    by_port.into_iter().collect()
 }
 
 #[cfg(test)]
@@ -358,6 +339,37 @@ mod tests {
             !port_conflicts(&instances).iter().any(|(p, _)| *p == 8443),
             "the admin ports no longer overlap"
         );
+    }
+
+    #[test]
+    fn an_archive_browser_clash_is_reported() {
+        // The tray's own port list used to miss the archive browser, so two
+        // instances with it switched on looked fine until the second failed
+        // to start.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let body = |scp: u16| {
+            format!(
+                "[frontend]\nmode = \"dimse\"\n\n[frontend.scp]\nport = {scp}\n\n\
+                 [backend]\nmode = \"archive\"\n\n[archive]\ndir = \"./data-{scp}\"\nbrowser = true\n"
+            )
+        };
+        write(dir.path(), "a.toml", &body(11112));
+        write(dir.path(), "b.toml", &body(11113));
+
+        let (instances, _) = scan(dir.path(), Scope::User);
+        let conflicts = port_conflicts(&instances);
+        assert_eq!(conflicts.len(), 1, "only the browser port clashes: {conflicts:?}");
+        assert_eq!(conflicts[0].0, 8090);
+    }
+
+    #[test]
+    fn different_named_hosts_on_one_port_do_not_clash() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write(dir.path(), "a.toml", &gateway("[admin]\nenabled = true\nbind_addr = \"127.0.0.1:8443\"\n").replace("[frontend]\nmode = \"dimse\"", "[frontend]\nmode = \"dimse\"\n[frontend.scp]\nport = 11112"));
+        write(dir.path(), "b.toml", &gateway("[admin]\nenabled = true\nbind_addr = \"127.0.0.2:8443\"\n").replace("[frontend]\nmode = \"dimse\"", "[frontend]\nmode = \"dimse\"\n[frontend.scp]\nport = 11113"));
+
+        let (instances, _) = scan(dir.path(), Scope::User);
+        assert!(port_conflicts(&instances).is_empty());
     }
 
     #[test]

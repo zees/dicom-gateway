@@ -23,6 +23,26 @@ The same `cargo build --release` also builds the tray application, at `target/re
 
 ---
 
+## Creating the first instance with the tray
+
+The quickest way to a running instance is the tray's New-instance dialog. Put `dicom-gateway` and `dicom-gateway-tray` in a folder of their own and start the tray there (or pass the folder: `dicom-gateway-tray --new <folder>`). In an empty folder the window offers **Create the first instance…**. Otherwise use **New instance…** in the window header or in the tray menu.
+
+The dialog asks only for what has no usable default:
+
+| Role | Asks for |
+|---|---|
+| **Archive** | archive folder (**Browse…** or type a path; relative paths are relative to the folder) |
+| **DIMSE -> DICOMweb gateway** | the DICOMweb server's base URL |
+| **DICOMweb -> DIMSE gateway** | the PACS AE title, host and port |
+
+Every role also asks for a name (it becomes `<name>.toml` and the service name), an AE title and the ports. All fields come prefilled. The ports are the first free ones from 11112, 8080 and 8443, skipping ports other configurations in the folder claim and ports in use on this machine. Problems that would stop the instance from starting are shown in red under their field and block **Create**. Examples are a port another instance uses, an archive folder that overlaps another instance's, and a service of the same name installed for a file in another folder. Warnings, such as a port held by another program, are shown in orange and do not block.
+
+**Create & start** writes the file, installs and starts the service (one UAC or polkit prompt for system scope), waits until the web UI answers and opens it in the browser. **Create only** writes the file and stops there. The file switches on the web UI on `127.0.0.1` only, so it needs no certificate and no account. The optional **Web UI account** adds a login. Without one, anyone logged in to the machine can open the UI. Everything else is configured in the web UI. See [Operations](06_operations.md#new-instance-from-the-tray) for what happens when a step fails.
+
+On a server without a desktop, write the file by hand instead: see [Minimal configuration example](#minimal-configuration-example).
+
+---
+
 ## Running interactively
 
 ```bash

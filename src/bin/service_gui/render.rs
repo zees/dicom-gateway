@@ -39,6 +39,7 @@ enum Intent {
     SetScope(String, Scope),
     Prune(String),
     Refresh,
+    NewInstance,
     DismissHideNotice,
     ToggleAutostart(String, bool),
     SetTrayAutostart(bool),
@@ -54,6 +55,15 @@ pub fn window(app: &mut TrayApp, ui: &mut egui::Ui) {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("⟳ Refresh").clicked() {
                     intents.push(Intent::Refresh);
+                }
+                if ui
+                    .button("New instance…")
+                    .on_hover_text(
+                        "Create a configuration from a few answers, start it and                          open its web UI",
+                    )
+                    .clicked()
+                {
+                    intents.push(Intent::NewInstance);
                 }
 
                 if autostart::SUPPORTED {
@@ -93,7 +103,25 @@ pub fn window(app: &mut TrayApp, ui: &mut egui::Ui) {
             ui.add_space(4.0);
         }
 
-        if let Some(err) = app.scan_error() {
+        // An empty folder is where the New-instance wizard matters most, so
+        // it gets the space instead of a one-line "nothing here".
+        if app.instances().is_empty() && app.folder().is_dir() {
+            ui.add_space(24.0);
+            ui.vertical_centered(|ui| {
+                ui.heading("No gateway instances here yet");
+                ui.add_space(6.0);
+                ui.label(
+                    "Answer a few questions (role, name, ports, where to store data)                      and the tray writes the configuration, starts it as a service                      and opens its web UI, where everything else is configured.",
+                );
+                ui.add_space(12.0);
+                if ui
+                    .add(egui::Button::new(egui::RichText::new("Create the first instance…").heading()))
+                    .clicked()
+                {
+                    intents.push(Intent::NewInstance);
+                }
+            });
+        } else if let Some(err) = app.scan_error() {
             ui.colored_label(egui::Color32::from_rgb(200, 120, 60), err);
         }
 
@@ -125,6 +153,7 @@ pub fn window(app: &mut TrayApp, ui: &mut egui::Ui) {
     for intent in intents {
         match intent {
             Intent::Refresh => app.on_refresh(),
+            Intent::NewInstance => app.on_new_instance(),
             Intent::DismissHideNotice => app.dismiss_hide_notice(),
             Intent::ToggleAutostart(name, enable) => app.on_action(
                 &name,
@@ -558,15 +587,20 @@ mod tests {
         '📄', '🖵', '🗑', // buttons
     ];
 
-    /// Every non-ASCII character in a string literal in this file.
+    /// Every non-ASCII character in a string literal in the files that draw.
     ///
-    /// Stops at the test module: the assertions below necessarily mention the
+    /// Stops at each test module: the assertions below necessarily mention the
     /// characters they forbid, and scanning them would make the test fail on
     /// its own evidence.
     fn glyphs_in_source() -> Vec<char> {
-        let full = include_str!("render.rs");
-        let source = full.split("#[cfg(test)]").next().unwrap_or(full);
         let mut found = Vec::new();
+        for full in [include_str!("render.rs"), include_str!("wizard.rs")] {
+            glyphs_in(full.split("#[cfg(test)]").next().unwrap_or(full), &mut found);
+        }
+        found
+    }
+
+    fn glyphs_in(source: &str, found: &mut Vec<char>) {
         let mut in_string = false;
         let mut escaped = false;
 
@@ -579,7 +613,6 @@ mod tests {
                 _ => {}
             }
         }
-        found
     }
 
     #[test]

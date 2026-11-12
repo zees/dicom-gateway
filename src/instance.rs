@@ -254,11 +254,132 @@ pub struct ServiceStatus {
     /// Detail for `Failed`, or any diagnostic worth surfacing.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// The configuration file the installed service runs, read back from the
+    /// unit's `ExecStart` or the SCM's image path. `None` when not installed or
+    /// not readable.
+    ///
+    /// The service name is derived from the file stem alone, so two folders
+    /// each holding an `archive.toml` map to one service. This is how the tray
+    /// tells "installed for this file" from "installed for another one".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<PathBuf>,
+}
+
+/// Which quoting rules a service command line follows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandLineRules {
+    /// systemd `ExecStart`: double quotes, backslash escapes anything.
+    Systemd,
+    /// Windows `CommandLineToArgvW`: double quotes; backslashes are literal
+    /// except in front of a quote.
+    Windows,
+}
+
+/// The value of `--config` in a service command line.
+pub fn config_arg_from_command_line(line: &str, rules: CommandLineRules) -> Option<PathBuf> {
+    let args = split_command_line(line, rules);
+    args.windows(2)
+        .find(|pair| pair[0] == "--config" || pair[0] == "-c")
+        .map(|pair| PathBuf::from(&pair[1]))
+}
+
+fn split_command_line(line: &str, rules: CommandLineRules) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut in_arg = false;
+    let mut quoted = false;
+    let mut chars = line.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                in_arg = true;
+                match rules {
+                    CommandLineRules::Systemd => {
+                        if let Some(next) = chars.next() {
+                            current.push(next);
+                        }
+                    }
+                    CommandLineRules::Windows => {
+                        // 2n backslashes + quote -> n backslashes, quote toggles;
+                        // 2n+1 backslashes + quote -> n backslashes + literal quote;
+                        // backslashes not followed by a quote are literal.
+                        let mut count = 1;
+                        while chars.peek() == Some(&'\\') {
+                            chars.next();
+                            count += 1;
+                        }
+                        if chars.peek() == Some(&'"') {
+                            current.extend(std::iter::repeat_n('\\', count / 2));
+                            if count % 2 == 1 {
+                                chars.next();
+                                current.push('"');
+                            }
+                        } else {
+                            current.extend(std::iter::repeat_n('\\', count));
+                        }
+                    }
+                }
+            }
+            '"' => {
+                in_arg = true;
+                quoted = !quoted;
+            }
+            c if c.is_whitespace() && !quoted => {
+                if in_arg {
+                    args.push(std::mem::take(&mut current));
+                    in_arg = false;
+                }
+            }
+            c => {
+                in_arg = true;
+                current.push(c);
+            }
+        }
+    }
+    if in_arg {
+        args.push(current);
+    }
+    args
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn config_is_read_back_from_a_systemd_exec_start() {
+        let line = "/opt/gw/dicom-gateway --config \"/home/op/My Deployments/archive.toml\" --no-tui run";
+        assert_eq!(
+            config_arg_from_command_line(line, CommandLineRules::Systemd),
+            Some(PathBuf::from("/home/op/My Deployments/archive.toml"))
+        );
+        let plain = "/opt/gw/dicom-gateway --config /srv/gw/archive.toml --no-tui run";
+        assert_eq!(
+            config_arg_from_command_line(plain, CommandLineRules::Systemd),
+            Some(PathBuf::from("/srv/gw/archive.toml"))
+        );
+    }
+
+    #[test]
+    fn config_is_read_back_from_a_windows_image_path() {
+        let line = r#""C:\Program Files\GW\dicom-gateway.exe" --config "C:\Deploy Here\archive.toml""#;
+        assert_eq!(
+            config_arg_from_command_line(line, CommandLineRules::Windows),
+            Some(PathBuf::from(r"C:\Deploy Here\archive.toml"))
+        );
+        let plain = r"C:\gw\dicom-gateway.exe --config C:\gw\archive.toml";
+        assert_eq!(
+            config_arg_from_command_line(plain, CommandLineRules::Windows),
+            Some(PathBuf::from(r"C:\gw\archive.toml"))
+        );
+    }
+
+    #[test]
+    fn a_command_line_without_config_yields_none() {
+        assert_eq!(config_arg_from_command_line("dicom-gateway run", CommandLineRules::Systemd), None);
+        assert_eq!(config_arg_from_command_line("", CommandLineRules::Windows), None);
+    }
 
     #[test]
     fn log_dir_defaults_next_to_the_config() {

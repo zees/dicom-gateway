@@ -1,6 +1,7 @@
 # Plan 47 — Tray: "New instance" wizard
 
-> *Status: **planned 2026-11-12**, not built. Builds optional extra 6 ("New
+> *Status: **built 2026-11-12**, uncommitted. See "Implementation notes" at
+> the end for deviations and what was and was not verified. Builds optional extra 6 ("New
 > config" button) of [plan 11](plan-11-service-tray-gui.md#optional-extras-not-required-for-the-first-cut)
 > and closes the gap noted in [plan 29](plan-29-remove-config-gui.md#what-the-desktop-editor-does-that-the-web-ui-does-not):
 > first-time setup falls back to a text editor.*
@@ -384,3 +385,89 @@ the host needs nothing new except the menu entry below.
   `new_instance` functions for headless servers.
 - A *Duplicate…* row action: the wizard prefilled from an existing instance,
   with ports and archive folder re-proposed.
+
+---
+
+## Implementation notes
+
+Built as planned, with these deviations:
+
+1. **The port probe tries three addresses, not one.** The first version
+   bound `0.0.0.0:<port>` and counted a failure as "in use". On Windows that
+   bind succeeds next to another process's `127.0.0.1:<port>`. In the
+   end-to-end run on the development machine, the wizard proposed 8443 while
+   an installed service held it on loopback. The new instance's admin UI then
+   failed to bind, and the `/health` probe got its `200` from the *other*
+   service, so the tray would have opened the wrong web UI. `port_in_use` now
+   takes the listener's host and tries that host, the wildcard and loopback.
+   Any one in use counts. A test holds a port on loopback only.
+2. **The archive folder default is `./<name>-data`**, not `./<name>-archive`,
+   because the default name of the Archive role is `archive` and
+   `archive-archive` reads badly.
+3. **No free-space warning.** The standard library has no disk-space call,
+   and a platform call for one warning was not worth it. The
+   "another volume" warning is built: on Windows it compares drive prefixes,
+   and on Unix it compares `st_dev` of the nearest existing ancestor.
+4. **No separate "backend points at itself" field check.** None of the three
+   roles puts a DICOMweb frontend in front of a DICOMweb backend, so the case
+   cannot arise. `check_not_self` still runs as part of the final `validate`.
+5. **"No account" is a note in the dialog, not a warning finding.** With an
+   optional, collapsed section, a warning on every default form would only
+   be noise. The note sits next to the fields.
+6. **No `config::archive_dir` helper.** Reading `cfg.archive.dir` inline was
+   simpler.
+7. **The folder picker cannot tell "no portal" from "cancelled".** `rfd`
+   returns `None` for both, so there is no "no folder picker available"
+   message. The button's hover text says typing a path works too.
+8. **Linux: the tray menu's *New instance…* while a window is open does
+   nothing new.** The host has no channel to an open window child. The
+   window offers the same button in its header. With no window open, the
+   host spawns one with `--new`.
+9. **The conflict banner changed slightly** because it now uses
+   `config::claimed_listeners`. An admin UI whose `[admin]` section would be
+   refused no longer claims its port, since it never binds one. Two named
+   hosts on one port no longer clash.
+10. **An HTTPS web UI cannot be asked for `/health`** without a TLS client,
+    so for one the probe settles for an accepted connection. The wizard
+    itself only ever writes plain HTTP on loopback.
+11. **Ports below 1024 are refused on Unix only.** A Windows service runs as
+    LocalSystem and can bind them.
+
+### Verified on Windows
+
+- `cargo clippy --all-targets` is clean. The 17 tests in
+  `config_edit::new_instance` pass, as do the new tests in `discovery`,
+  `instance` (command-line read-back, Windows and systemd quoting),
+  `service_ctl::unix` (config read back from a rendered unit) and `wizard`
+  (`/health` probe against a canned server).
+- **End to end without the dialog.** A file written by `new_instance::create`
+  into an empty scratch folder started under the real gateway. Its own
+  `/health` returned `200 ok`, the UI page and a QIDO on the proposed
+  DICOMweb port returned 200, `archive-data/archive.db` was created, and the
+  log carried only the expected "no accounts" warning. This is the second
+  run, after fix 1. The first run is what found the bug.
+- **SCM read-back.** `service status --json` for the stem `archive` on the
+  development machine reported the installed `DicomGateway$archive` with its
+  `config` path, which contains spaces. The wizard turns that into the error
+  "already installed for …".
+- **The tray starts with `--new`** on an empty folder and stays up, writing
+  nothing but its lock file.
+
+### Not verified
+
+- **Nobody has looked at the dialog.** Layout, the live findings, Browse…,
+  the scope selector and the empty-folder panel have been compiled but not
+  seen on screen.
+- **Create & start from the dialog**, including the UAC prompt, the wait for
+  `/health` and the browser opening, has not been run through end to end.
+- **Linux**, entirely: the `--new` path through the host, the polkit flow,
+  the xdg-portal folder picker and the `ldd` check (verification step 8).
+
+### Unrelated test failures
+
+Four existing tests fail on Windows on `pki\gw` vs `pki/gw` path separators,
+with or without this change: three in `config_edit::onboard` and
+`cert::tests::a_frontend_certificate_can_be_issued_from_the_gateway_ca`.
+`dimse::scu::move_listener::tests::a_sub_operation_is_served_without_a_poll_interval`
+and `admin::patients_routes::tests::a_merge_runs_and_can_be_undone` each
+failed once and passed on rerun.

@@ -32,6 +32,9 @@ pub struct Instance {
     pub summary: Option<String>,
     /// The instance's browser UI, when its configuration asks for one.
     pub admin: Option<AdminLink>,
+    /// The configuration as loaded, for the checks that compare instances:
+    /// port conflicts, and the New-instance wizard. `None` when it failed.
+    pub loaded: Option<std::sync::Arc<dicom_gateway::config::Config>>,
     /// Set when the config does not parse — the row stays visible, greyed, so
     /// a typo is obvious instead of the instance silently disappearing.
     pub config_error: Option<String>,
@@ -156,6 +159,7 @@ mod tests {
                 state,
                 enabled: false,
                 detail: None,
+                config: None,
             }),
             live: reachable.then(|| Live {
                 pid: 42,
@@ -163,6 +167,7 @@ mod tests {
             }),
             summary: None,
             admin: None,
+            loaded: None,
             config_error: None,
             busy: None,
             message: None,

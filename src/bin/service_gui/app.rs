@@ -30,10 +30,17 @@ use super::{
     service::{self, Verb},
     terminal,
     tray::{TrayCommand, TrayHandle, TrayInstance, TrayModel},
+    wizard::{self, WizardDialog},
 };
 
 /// How long an action result stays on the row before fading out.
 const MESSAGE_TTL: Duration = Duration::from_secs(20);
+
+/// How long a newly created instance gets to bring its web UI up before the
+/// tray stops waiting to open it.
+const OPEN_DEADLINE: Duration = Duration::from_secs(30);
+/// Pause between two `/health` probes of a UI that is not up yet.
+const PROBE_INTERVAL: Duration = Duration::from_secs(1);
 
 pub struct TrayApp {
     folder: PathBuf,
@@ -65,6 +72,12 @@ pub struct TrayApp {
 
     viewer: Option<LogViewer>,
     cert_dialog: Option<CertDialog>,
+    wizard: Option<WizardDialog>,
+    /// The wizard's file being written on a worker thread.
+    creating: Option<Creating>,
+    /// Newly created instances whose web UI opens once it answers.
+    pending_open: Vec<PendingOpen>,
+    ctx: egui::Context,
     visible: bool,
     quitting: bool,
 }
@@ -77,6 +90,21 @@ pub struct LogViewer {
     pub filter: String,
     pub last_reload: Instant,
     pub error: Option<String>,
+}
+
+/// A Create the wizard handed over, while its file is written.
+struct Creating {
+    rx: Receiver<Result<PathBuf, String>>,
+    scope: Scope,
+    then_start: bool,
+}
+
+/// An instance the wizard created and started, waiting for its web UI.
+struct PendingOpen {
+    name: String,
+    deadline: Instant,
+    last_probe: Option<Instant>,
+    probe: Option<Receiver<bool>>,
 }
 
 pub struct ActionResult {
@@ -96,6 +124,7 @@ impl TrayApp {
         tray_rx: Receiver<TrayCommand>,
         tray: Option<TrayHandle>,
         start_visible: bool,
+        open_wizard: bool,
     ) -> Self {
         let (instances, scan_error) = discovery::scan(&folder, default_scope);
         let conflicts = discovery::port_conflicts(&instances);
@@ -115,7 +144,7 @@ impl TrayApp {
 
         let (actions_tx, actions) = std::sync::mpsc::channel();
 
-        let app = Self {
+        let mut app = Self {
             autostart: autostart::is_enabled(&folder),
             autostart_error: None,
             folder,
@@ -134,10 +163,17 @@ impl TrayApp {
             explained_hide: false,
             viewer: None,
             cert_dialog: None,
+            wizard: None,
+            creating: None,
+            pending_open: Vec::new(),
+            ctx,
             visible: start_visible,
             quitting: false,
         };
         app.publish_targets();
+        if open_wizard {
+            app.open_wizard();
+        }
         app
     }
 
@@ -212,6 +248,11 @@ impl TrayApp {
                 continue;
             };
             inst.busy = None;
+            // An install that did not happen has no web UI to wait for. The
+            // file stays: it is a valid configuration, now a normal row.
+            if result.verb == Verb::Install && !result.ok {
+                self.pending_open.retain(|p| p.name != result.instance);
+            }
             inst.message = Some(if result.cancelled {
                 Message::err(result.output)
             } else if result.ok {
@@ -280,6 +321,10 @@ impl TrayApp {
                 TrayCommand::OpenLog(name) => self.open_log(&name),
                 TrayCommand::Observe(name) => self.observe(&name),
                 TrayCommand::OpenWebUi(name) => self.open_web_ui(&name),
+                TrayCommand::NewInstance => {
+                    self.show_window(ctx);
+                    self.open_wizard();
+                }
                 TrayCommand::Quit => {
                     self.quitting = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -459,6 +504,9 @@ impl eframe::App for TrayApp {
 
         super::render::window(self, ui);
         self.show_cert_dialog(&ctx);
+        self.show_wizard(&ctx);
+        self.drain_creating();
+        self.drive_pending_open();
 
         // A transient state (starting/stopping) needs a follow-up frame to
         // settle; otherwise repaint on the poll thread's schedule.
@@ -466,6 +514,8 @@ impl eframe::App for TrayApp {
             .instances
             .iter()
             .any(|i| i.state().is_transient() || i.busy.is_some())
+            || self.creating.is_some()
+            || !self.pending_open.is_empty()
         {
             ctx.request_repaint_after(Duration::from_millis(500));
         } else if self.visible {
@@ -546,6 +596,141 @@ impl TrayApp {
             cert::Outcome::Close => {}
             cert::Outcome::Done(Ok(text)) => self.note(&name, Message::ok(text)),
             cert::Outcome::Done(Err(e)) => self.note(&name, Message::err(e)),
+        }
+    }
+
+    pub fn on_new_instance(&mut self) {
+        self.open_wizard();
+    }
+
+    /// Open the New-instance dialog, unless one is open already.
+    fn open_wizard(&mut self) {
+        if self.wizard.is_some() {
+            return;
+        }
+        // Fresh from disk: the wizard checks against what is there now.
+        self.rescan();
+        let hood = wizard::neighbourhood(&self.folder, &self.instances);
+        self.wizard = Some(wizard::open(hood, self.default_scope, self.ctx.clone()));
+    }
+
+    fn show_wizard(&mut self, ctx: &egui::Context) {
+        let Some(dialog) = self.wizard.as_mut() else { return };
+        match wizard::show(ctx, dialog) {
+            None => {}
+            Some(wizard::Outcome::Close) => self.wizard = None,
+            Some(wizard::Outcome::Create { form, scope, then_start }) => {
+                dialog.set_busy(true);
+                let hood = dialog.neighbourhood();
+                let service = dialog.service_check();
+                let (tx, rx) = std::sync::mpsc::channel();
+                let repaint = ctx.clone();
+                // Hashing a password and creating folders: not on the UI thread.
+                std::thread::spawn(move || {
+                    let result = dicom_gateway::config_edit::new_instance::create(&form, &hood, &service)
+                        .map_err(|e| format!("{e:#}"));
+                    let _ = tx.send(result);
+                    repaint.request_repaint();
+                });
+                self.creating = Some(Creating { rx, scope, then_start });
+            }
+        }
+    }
+
+    /// Pick up the written file: a new row, then install and wait for the UI.
+    fn drain_creating(&mut self) {
+        let Some(creating) = &self.creating else { return };
+        let Ok(result) = creating.rx.try_recv() else { return };
+        let Some(Creating { scope, then_start, .. }) = self.creating.take() else { return };
+
+        let path = match result {
+            Ok(path) => path,
+            Err(e) => {
+                if let Some(dialog) = self.wizard.as_mut() {
+                    dialog.fail(e);
+                }
+                return;
+            }
+        };
+        self.wizard = None;
+        self.rescan();
+
+        let name = dicom_gateway::config::instance_name(&path);
+        self.set_scope(&name, scope);
+        if !then_start {
+            self.note(&name, Message::ok(format!("Created {}.", path.display())));
+            return;
+        }
+        self.act(&name, Verb::Install);
+        self.pending_open.push(PendingOpen {
+            name,
+            deadline: Instant::now() + OPEN_DEADLINE,
+            last_probe: None,
+            probe: None,
+        });
+    }
+
+    /// Open each new instance's web UI the moment it answers, or give up.
+    fn drive_pending_open(&mut self) {
+        let mut opened = Vec::new();
+        let mut expired = Vec::new();
+
+        for pending in &mut self.pending_open {
+            let Some(inst) = self.instances.iter().find(|i| i.name == pending.name) else {
+                expired.push(pending.name.clone());
+                continue;
+            };
+
+            if let Some(rx) = &pending.probe {
+                match rx.try_recv() {
+                    Ok(true) => {
+                        opened.push(pending.name.clone());
+                        continue;
+                    }
+                    Ok(false) | Err(std::sync::mpsc::TryRecvError::Disconnected) => pending.probe = None,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => continue,
+                }
+            }
+
+            // A start that already failed will not come good by waiting.
+            if Instant::now() >= pending.deadline || inst.state() == RunState::Failed {
+                expired.push(pending.name.clone());
+                continue;
+            }
+
+            let due = pending.last_probe.is_none_or(|t| t.elapsed() >= PROBE_INTERVAL);
+            if !(inst.is_running() || inst.is_reachable()) || !due {
+                continue;
+            }
+            let Some(url) = inst.admin.as_ref().map(|a| a.url.clone()) else {
+                expired.push(pending.name.clone());
+                continue;
+            };
+            let (tx, rx) = std::sync::mpsc::channel();
+            let repaint = self.ctx.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(wizard::web_ui_answers(&url));
+                repaint.request_repaint();
+            });
+            pending.probe = Some(rx);
+            pending.last_probe = Some(Instant::now());
+        }
+
+        for name in opened {
+            self.pending_open.retain(|p| p.name != name);
+            self.open_web_ui(&name);
+        }
+        for name in expired {
+            self.pending_open.retain(|p| p.name != name);
+            let running = self.instances.iter().any(|i| i.name == name && i.is_running());
+            self.note(
+                &name,
+                Message::err(if running {
+                    "Started, but the web UI did not answer within 30 seconds. Open the log to see why."
+                } else {
+                    "The service did not start. Open the log to see why."
+                }),
+            );
         }
     }
 

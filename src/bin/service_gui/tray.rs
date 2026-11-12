@@ -37,6 +37,8 @@ pub enum TrayCommand {
     OpenLog(String),
     Observe(String),
     OpenWebUi(String),
+    /// Open the New-instance dialog (plan 47).
+    NewInstance,
     Quit,
 }
 
@@ -154,6 +156,14 @@ mod imp {
                     label: "Show window".into(),
                     activate: Box::new(|t: &mut Self| {
                         let _ = t.tx.send(TrayCommand::ShowWindow);
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+                StandardItem {
+                    label: "New instance…".into(),
+                    activate: Box::new(|t: &mut Self| {
+                        let _ = t.tx.send(TrayCommand::NewInstance);
                     }),
                     ..Default::default()
                 }
@@ -359,6 +369,9 @@ mod imp {
         let show = TIMenuItem::new("Show window", true, None);
         routes.insert(show.id().0.clone(), TrayCommand::ShowWindow);
         let _ = menu.append(&show);
+        let new = TIMenuItem::new("New instance…", true, None);
+        routes.insert(new.id().0.clone(), TrayCommand::NewInstance);
+        let _ = menu.append(&new);
         let _ = menu.append(&PredefinedMenuItem::separator());
 
         for inst in &model.instances {

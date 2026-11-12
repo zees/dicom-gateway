@@ -140,7 +140,11 @@ impl Host {
     ///
     /// A second window would poll and act independently, which is confusing
     /// rather than useful.
-    fn show_window(&mut self) {
+    ///
+    /// `new_instance` opens the window with the New-instance dialog up. A
+    /// window that is already open has no channel to be told so; it offers the
+    /// same dialog from its own header.
+    fn show_window(&mut self, new_instance: bool) {
         if let Some(child) = &mut self.window {
             match child.try_wait() {
                 Ok(None) => return, // still running
@@ -160,6 +164,9 @@ impl Host {
         cmd.arg("--window").arg(&self.folder);
         if self.scope == Scope::System {
             cmd.arg("--system");
+        }
+        if new_instance {
+            cmd.arg("--new");
         }
         die_with_parent(&mut cmd);
 
@@ -234,14 +241,15 @@ impl Host {
     }
 
     /// Run until the tray's Quit is chosen.
-    pub fn run(mut self, commands: Receiver<TrayCommand>, start_visible: bool) {
-        if start_visible {
-            self.show_window();
+    pub fn run(mut self, commands: Receiver<TrayCommand>, start_visible: bool, new_instance: bool) {
+        if start_visible || new_instance {
+            self.show_window(new_instance);
         }
 
         loop {
             match commands.recv_timeout(TICK) {
-                Ok(TrayCommand::ShowWindow) => self.show_window(),
+                Ok(TrayCommand::ShowWindow) => self.show_window(false),
+                Ok(TrayCommand::NewInstance) => self.show_window(true),
                 Ok(TrayCommand::Start(name)) => self.act(&name, Verb::Start),
                 Ok(TrayCommand::Stop(name)) => self.act(&name, Verb::Stop),
                 Ok(TrayCommand::OpenLog(name)) => self.open_log(&name),
@@ -300,11 +308,12 @@ pub fn run(
     tray: TrayHandle,
     commands: Receiver<TrayCommand>,
     start_visible: bool,
+    new_instance: bool,
 ) {
     let (tx, updates) = std::sync::mpsc::channel();
     // Nothing to repaint here: this process has no window of its own.  The
     // window child, when there is one, does its own active polling — so this
     // host is only ever the idle poller unless it starts with a window up.
     let poller = Poller::spawn(tx, || {}, start_visible);
-    Host::new(folder, scope, tray, updates, poller).run(commands, start_visible);
+    Host::new(folder, scope, tray, updates, poller).run(commands, start_visible, new_instance);
 }

@@ -58,7 +58,7 @@ The page updates about once a second over server-sent events, and reconnects on 
 
 Two limits are worth knowing before relying on it:
 
-- **A stopped instance serves no page.** The UI lives inside the gateway process, so first-time setup and repairing an instance that will not start happen in the tray: **Edit** opens the `.toml` in a text editor, and **Certificate** creates the admin UI's own certificate (see [Certificates from the tray](#certificates-from-the-tray)). The log files say why an instance did not start.
+- **A stopped instance serves no page.** The UI lives inside the gateway process, so first-time setup and repairing an instance that will not start happen in the tray: **New instance…** writes a first configuration with the UI switched on (see [New instance from the tray](#new-instance-from-the-tray)), **Edit** opens the `.toml` in a text editor, and **Certificate** creates the admin UI's own certificate (see [Certificates from the tray](#certificates-from-the-tray)). The log files say why an instance did not start.
 - **Leaving loopback has requirements.** A non-loopback `bind_addr` needs `admin.tls_cert`/`admin.tls_key` and at least one `[[admin.users]]` account, or the listener refuses to start; see `[admin]` in the configuration reference. On a closed test network, `allow_network_without_login = true` waives the account and `allow_network_without_tls = true` waives TLS.
 
 ### Behind a reverse proxy
@@ -85,13 +85,30 @@ The default `bind_addr` is the same in every configuration file, so two instance
 ERROR Admin UI could not start — the gateway keeps running. Each instance needs its own [admin] bind_addr. addr=127.0.0.1:8443 error=Address already in use (os error 98)
 ```
 
-The tray reports this before it happens. Its port check covers the DIMSE, DICOMWeb and admin ports of every instance in the folder, and a clash appears as a warning above the list:
+The tray reports this before it happens. Its port check covers every port an instance in the folder binds (DIMSE, DICOMWeb, admin UI, archive browser and the C-MOVE listener) and treats a wildcard address as covering every address on its port. A clash appears as a warning above the list:
 
 ```
 ⚠ Port 8443 is claimed by gateway and archive — only one can bind it.
 ```
 
 An instance can only ever check its own ports, which is why this check lives in the tray. To fix a clash, click the instance's **Edit** button, which opens its `.toml` in the desktop's default text editor, and give `[admin] bind_addr` a port of its own. The tray rereads the file on **Refresh**, and the **Web UI** button's tooltip names any condition the gateway would refuse the `[admin]` section for.
+
+### New instance from the tray
+
+**New instance…** (window header, tray menu, or the button an empty folder shows) creates a configuration from a role, a name, ports and an archive folder or backend; [Getting started](01_getting_started.md#creating-the-first-instance-with-the-tray) lists the fields. The dialog checks against the same rules as the port warning above, but before the file exists. It uses the gateway's own list of what a configuration binds, including the archive browser and the C-MOVE listener, and the gateway's own collision rule. The dialog also checks:
+
+- **The name.** The service name is derived from the file name alone, so `archive.toml` in two folders maps to one service, `DicomGateway$archive`. The dialog asks the service manager and refuses a name whose service is installed for a file elsewhere, naming that file.
+- **The archive folder.** It must not be another instance's archive, lie inside one or contain one. An existing folder must be empty or already hold an archive (`archive.db`); the latter is a warning, since the new instance then serves what is in it.
+- **The whole file.** Before **Create** is enabled, the file goes through the same check the gateway runs at startup.
+
+**Create & start** then runs these steps. A failure stops the chain without undoing what was done:
+
+| Step | If it fails |
+|---|---|
+| Write `<name>.toml` (never over an existing file) and create the archive folder | Nothing is left behind; the dialog stays open with the error |
+| Install and start the service | The file stays and shows as a normal *not installed* row with the error, or "cancelled" when the elevation prompt was dismissed |
+| Wait up to 30 seconds for the web UI's `/health` | The row says so; the instance's log says why (a port taken by another program, for example) |
+| Open the web UI in the browser | — |
 
 ### Certificates from the tray
 
