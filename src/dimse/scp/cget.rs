@@ -23,7 +23,7 @@ use tracing::{debug, error, info};
 use crate::audit::context::TransferAudit;
 use crate::backend::{Backend, BackendTrait, InstanceData, InstanceId, RetrieveOptions};
 use crate::dimse::{
-    build_cget_rsp_command, build_cstore_rq_command, DimseCommand,
+    build_cget_rsp_command, build_cget_rsp_command_with, build_cstore_rq_command, DimseCommand,
     STATUS_FAILURE_CANNOT_UNDERSTAND, STATUS_PENDING, STATUS_SUCCESS,
     STATUS_WARNING_SUBOP_INCOMPLETE, VERIFICATION_SOP_CLASS,
 };
@@ -34,9 +34,9 @@ use crate::tui::state::{TransferEntry, TransferProtocol};
 use super::mapping::{cget_uids, query_level, split_uid_list};
 use dicom_object::InMemDicomObject;
 use super::pdu::{
-    audit_ids, decode_dataset, extract_transfer_uids, transcode_dataset,
+    audit_ids, decode_dataset, encode_dataset, extract_transfer_uids, transcode_dataset,
     find_presentation_context, receive_cstore_rsp,
-    send_command,
+    send_command, send_data,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -83,6 +83,11 @@ where
     let mut failed: u16 = 0;
     let mut warnings: u16 = 0;
     let mut next_msg_id: u16 = cmd.message_id.wrapping_add(1);
+    // For the final response: the instances that failed, where known, and
+    // why the first failure happened, so the requester can say more than
+    // "Unable to process".
+    let mut failed_uids: Vec<String> = Vec::new();
+    let mut reason: Option<String> = None;
 
     for id in &ids {
         let mut rx = meter.backend(backend.retrieve(id, token, &options)).await
@@ -93,6 +98,7 @@ where
                 Ok(i) => i,
                 Err(e) => {
                     error!(error = %e, "C-GET retrieve error");
+                    reason.get_or_insert_with(|| format!("Retrieve failed: {e}"));
                     failed = failed.saturating_add(crate::error::GatewayError::failed_instances(&e));
                     continue;
                 }
@@ -116,9 +122,23 @@ where
             };
             if find_presentation_context(assoc, &sop_class_uid).is_none() {
                 record(false);
-                error!(sop_class = %sop_class_uid, sop_instance = %sop_instance_uid,
-                       "No presentation context for SOP class {}; the requester did not propose it", sop_class_uid);
-                gateway.sop_classes.record_not_offered(dest_aet, &sop_class_uid);
+                // Proposed and refused at negotiation is the gateway's doing,
+                // already recorded as refused; never proposed is the requester's.
+                match refused_context(assoc, &sop_class_uid) {
+                    Some(why) => {
+                        error!(sop_class = %sop_class_uid, sop_instance = %sop_instance_uid, reason = ?why,
+                               "No presentation context for SOP class {}; the requester proposed it, \
+                                but the gateway refused the context", sop_class_uid);
+                        reason.get_or_insert_with(|| format!("Context refused by gateway: {sop_class_uid}"));
+                    }
+                    None => {
+                        error!(sop_class = %sop_class_uid, sop_instance = %sop_instance_uid,
+                               "No presentation context for SOP class {}; the requester did not propose it", sop_class_uid);
+                        gateway.sop_classes.record_not_offered(dest_aet, &sop_class_uid);
+                        reason.get_or_insert_with(|| format!("Not proposed by requester: {sop_class_uid}"));
+                    }
+                }
+                failed_uids.push(sop_instance_uid);
                 failed = failed.saturating_add(1);
                 let rsp = build_cget_rsp_command(
                     &cmd.affected_sop_class, cmd.message_id, STATUS_PENDING,
@@ -152,6 +172,10 @@ where
                 Ok(status) => {
                     update_counters(status, &mut completed, &mut failed, &mut warnings);
                     record(status == 0x0000 || status & 0xF000 == 0xB000);
+                    if status != 0x0000 && status & 0xF000 != 0xB000 {
+                        reason.get_or_insert_with(|| format!("Requester answered C-STORE with 0x{status:04X}"));
+                        failed_uids.push(sop_instance_uid.clone());
+                    }
                     if status == 0x0000 || status & 0xF000 == 0xB000 {
                         meter.instance(&sop_class_uid, &sop_instance_uid);
                         meter.bytes(size);
@@ -173,6 +197,8 @@ where
                 Err(e) => {
                     error!(error = %e, "C-STORE sub-op failed");
                     record(false);
+                    reason.get_or_insert_with(|| format!("C-STORE sub-operation failed: {e}"));
+                    failed_uids.push(sop_instance_uid);
                     failed += 1;
                 }
             }
@@ -194,15 +220,43 @@ where
     };
 
     info!(msg_id = cmd.message_id, completed, failed, warnings, "Sending C-GET-RSP final");
-    let rsp = build_cget_rsp_command(
+    // PS3.4 C.4.3.1.4: a failure carries an Error Comment; any response with
+    // failed sub-operations, an identifier with the Failed SOP Instance UID
+    // List. A retrieve error that named no instance adds none to it.
+    let comment = (final_status == STATUS_FAILURE_CANNOT_UNDERSTAND).then_some(reason).flatten();
+    let identifier = if failed_uids.is_empty() {
+        None
+    } else {
+        Some(tokio::task::block_in_place(|| failed_instance_identifier(&failed_uids, ts_uid))?)
+    };
+    let rsp = build_cget_rsp_command_with(
         &cmd.affected_sop_class, cmd.message_id, final_status,
-        0, completed, failed, warnings,
+        [0, completed, failed, warnings], identifier.is_some(), comment.as_deref(),
     );
     if let Some(audit) = &audit {
         audit.complete();
     }
-    tokio::task::block_in_place(|| meter.delivery(|| send_command(assoc, ctx_id, rsp)))?;
+    tokio::task::block_in_place(|| meter.delivery(|| -> Result<()> {
+        send_command(assoc, ctx_id, rsp)?;
+        match identifier {
+            Some(identifier) => send_data(assoc, ctx_id, identifier),
+            None => Ok(()),
+        }
+    }))?;
     Ok(final_status)
+}
+
+/// The final response's identifier: Failed SOP Instance UID List (0008,0058),
+/// in the transfer syntax of the C-GET's own context.
+fn failed_instance_identifier(uids: &[String], ts_uid: &str) -> Result<Vec<u8>> {
+    use dicom_core::{DataElement, PrimitiveValue, Tag, VR};
+    let mut obj = InMemDicomObject::new_empty();
+    obj.put(DataElement::new(
+        Tag(0x0008, 0x0058),
+        VR::UI,
+        PrimitiveValue::Strs(uids.iter().cloned().collect()),
+    ));
+    encode_dataset(&obj, ts_uid)
 }
 
 /// The retrieve scope one C-GET identifier names at `level`.
@@ -226,6 +280,19 @@ fn cget_scope(identifier: &InMemDicomObject, level: &str) -> Result<InstanceId> 
             InstanceId::Study { study_uid }
         }
     })
+}
+
+/// Why the gateway refused the requester's context for `sop_class_uid`, or
+/// `None` if the requester never proposed one.
+fn refused_context<S>(assoc: &ServerAssociation<S>, sop_class_uid: &str) -> Option<PresentationContextResultReason>
+where
+    S: Read + Write + CloseSocket,
+{
+    assoc
+        .presentation_contexts()
+        .iter()
+        .find(|pc| pc.abstract_syntax.trim_end_matches('\0').trim() == sop_class_uid)
+        .map(|pc| pc.reason.clone())
 }
 
 /// Storage classes the requester accepted contexts for: everything accepted

@@ -1991,10 +1991,13 @@ fn check_pem(path: &Path, kind: Pem, key: &str) -> Result<()> {
 }
 
 /// One socket an instance will open, as a complaint would name it.
-struct Listener {
-    what: &'static str,
-    host: String,
-    port: u16,
+/// One socket a configuration opens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listener {
+    /// The key that sets it, for messages: `"[frontend.scp]"`.
+    pub what: &'static str,
+    pub host: String,
+    pub port: u16,
 }
 
 impl Listener {
@@ -2005,7 +2008,7 @@ impl Listener {
     /// one. Hostnames are compared as text — resolving them would make saving
     /// a configuration depend on DNS, and a name that resolves here need not
     /// be the name that resolves on the gateway.
-    fn collides_with(&self, other: &Listener) -> bool {
+    pub fn collides_with(&self, other: &Listener) -> bool {
         // Port 0 is "give me any free one", which never collides. The C-MOVE
         // listener's tests rely on it.
         self.port != 0
@@ -2025,7 +2028,11 @@ fn is_wildcard_host(host: &str) -> bool {
 /// Only the ones whose failure to bind is fatal, plus the admin UI: it starts
 /// before the frontends and so takes the port from under them, which turns a
 /// mistyped admin port into an instance that does not come up at all.
-fn listeners(config: &Config) -> Vec<Listener> {
+///
+/// Public because the tray compares these across every configuration in a
+/// folder: [`validate`] can only see one file, and two files claiming one port
+/// is the same failure seen from outside.
+pub fn claimed_listeners(config: &Config) -> Vec<Listener> {
     let mut listeners = Vec::new();
 
     if config.frontend.mode != FrontendMode::DicomWeb {
@@ -2463,7 +2470,7 @@ pub fn validate(config: &Config) -> Result<()> {
     // Two listeners on one port. The second to bind gets EADDRINUSE, and which
     // one that is depends on start order — so the symptom is one of the
     // gateway's ports missing, not an obviously wrong number in the file.
-    let listeners = listeners(config);
+    let listeners = claimed_listeners(config);
     for (i, first) in listeners.iter().enumerate() {
         if let Some(second) = listeners[i + 1..].iter().find(|l| first.collides_with(l)) {
             return Err(anyhow!(

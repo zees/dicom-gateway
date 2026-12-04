@@ -7,7 +7,7 @@ The crate builds a library (`src/lib.rs`) and two binaries:
 | Binary | Source | Role |
 |---|---|---|
 | `dicom-gateway` | `src/main.rs` | The gateway itself. Subcommands: `run` (interactive with TUI), `service` (install / start / stop / … a per-config OS service), `attach` (TUI or `--json` against a running instance), `admin passwd` (hash an admin UI password), `pipeline-test` (run a pipeline's script over files offline), plus the Windows SCM entry points |
-| `dicom-gateway-tray` | `src/bin/service_gui/` | Tray application. It discovers every `.toml` in a deployment folder, shows per-instance state via the observe endpoint, checks for port clashes, and starts, stops, installs or elevates by shelling out to `dicom-gateway service …`. **Edit** opens a config in the desktop's text editor; **Certificate** writes self-signed pairs for the frontend or admin listener (`src/pki.rs`) and saves the paths through `config_edit` |
+| `dicom-gateway-tray` | `src/bin/service_gui/` | Tray application. It discovers every `.toml` in a deployment folder, shows per-instance state via the observe endpoint, checks for port clashes, and starts, stops, installs or elevates by shelling out to `dicom-gateway service …`. **Edit** opens a config in the desktop's text editor; **Certificate** writes self-signed pairs for the frontend or admin listener (`src/pki.rs`) and saves the paths through `config_edit`; **New instance…** (`wizard.rs`) collects a role, a name and ports, checks them through `config_edit::new_instance`, writes the file, installs it and opens its web UI |
 
 The tray links the library (`config`, `config_edit`, `snapshot`, `observe_client`, `service_ctl`, `pki`), not the service internals.
 
@@ -196,7 +196,7 @@ graph LR
 
 ### Configuration (`src/config.rs`, `src/config_edit/`)
 
-`Config` is the typed model, and `validate` refuses impossible combinations at startup (see [§3](03_context_and_scope.md#supported-frontend--backend-combinations)). `config_edit` holds everything an editor needs on *unparsed* text (drafts, normalisation, warnings, `toml_edit` round-trip), shared by the admin UI form and the tray's certificate dialog so they save the same way. `config_edit::onboard` is the Clients page's transaction: it changes a draft and returns the client bundle and the PKI files to write, without HTTP, so it is tested on its own. `src/pki.rs` is the gateway CA (issuing, CSR signing, CRL, PKCS#12).
+`Config` is the typed model, and `validate` refuses impossible combinations at startup (see [§3](03_context_and_scope.md#supported-frontend--backend-combinations)). `config_edit` holds everything an editor needs on *unparsed* text (drafts, normalisation, warnings, `toml_edit` round-trip), shared by the admin UI form and the tray's certificate dialog so they save the same way. `config_edit::new_instance` is the tray's New-instance dialog without the dialog: proposals, checks against the other configurations in the folder (through `config::claimed_listeners`, the same list `validate` checks within one file) and the creation of a new file. `config_edit::onboard` is the Clients page's transaction: it changes a draft and returns the client bundle and the PKI files to write, without HTTP, so it is tested on its own. `src/pki.rs` is the gateway CA (issuing, CSR signing, CRL, PKCS#12).
 
 ### Service control (`src/service_ctl/`, `src/service.rs`)
 

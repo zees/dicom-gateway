@@ -479,6 +479,7 @@ pub fn status(instance: &str, scope: Scope) -> Result<ServiceStatus> {
         state: RunState::NotInstalled,
         enabled: false,
         detail: None,
+        config: None,
     };
 
     let manager = manager(ServiceManagerAccess::CONNECT)?;
@@ -518,10 +519,18 @@ pub fn status(instance: &str, scope: Scope) -> Result<ServiceStatus> {
         }
     };
 
-    let enabled = service
-        .query_config()
-        .map(|c| c.start_type == ServiceStartType::AutoStart)
-        .unwrap_or(false);
+    let scm_config = service.query_config().ok();
+    let enabled = scm_config
+        .as_ref()
+        .is_some_and(|c| c.start_type == ServiceStartType::AutoStart);
+    // Read back, the executable path is the whole registered command line,
+    // launch arguments included.
+    let config = scm_config.and_then(|c| {
+        dicom_gateway::instance::config_arg_from_command_line(
+            &c.executable_path.to_string_lossy(),
+            dicom_gateway::instance::CommandLineRules::Windows,
+        )
+    });
 
     Ok(ServiceStatus {
         instance: instance.to_string(),
@@ -530,6 +539,7 @@ pub fn status(instance: &str, scope: Scope) -> Result<ServiceStatus> {
         state,
         enabled,
         detail,
+        config,
     })
 }
 

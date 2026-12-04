@@ -117,8 +117,10 @@ pub const STORAGE_SOP_CLASSES: &[&str] = &[
     "1.2.840.10008.5.1.4.1.1.6.1",     // Ultrasound Image Storage
     "1.2.840.10008.5.1.4.1.1.7",       // Secondary Capture Image Storage
     "1.2.840.10008.5.1.4.1.1.66",      // RawDataStorage
+    "1.2.840.10008.5.1.4.1.1.7.1",     // Multi-frame Single Bit SC Image Storage
     "1.2.840.10008.5.1.4.1.1.7.2",     // Multi-frame Grayscale Byte SC Image Storage
-    "1.2.840.10008.5.1.4.1.1.7.3",     // Multi-frame True Color SC Image Storage
+    "1.2.840.10008.5.1.4.1.1.7.3",     // Multi-frame Grayscale Word SC Image Storage
+    "1.2.840.10008.5.1.4.1.1.7.4",     // Multi-frame True Color SC Image Storage
     "1.2.840.10008.5.1.4.1.1.11.1",    // Grayscale Softcopy Presentation State Storage
     "1.2.840.10008.5.1.4.1.1.12.1",    // X-Ray Angiographic Image Storage
     "1.2.840.10008.5.1.4.1.1.12.1.1",  // Enhanced XA Image Storage
@@ -167,9 +169,7 @@ pub const STORAGE_SOP_CLASSES: &[&str] = &[
     "1.2.840.10008.5.1.4.1.1.481.25",  // RTPatientPositionAcquisitionInstructionStorage
     "1.2.840.10008.5.1.4.34.7",        // RTBeamsDeliveryInstructionStorage
     "1.2.840.10008.5.1.4.34.10",       // RTBrachyApplicationSetupDeliveryInstructionsStorage
-    "1.2.840.10008.5.1.4.1.1.11.1",    //Grayscale Softcopy Presentation State Storage
-
-    ];
+];
 
 /// RT storage SOP classes — all share a tendency toward large attribute values
 /// (DVH Data, pixel data grids) that exceed the Explicit VR 16-bit length limit.
@@ -377,12 +377,33 @@ pub fn build_cget_rsp_command(
     failed: u16,
     warning: u16,
 ) -> Vec<u8> {
+    build_cget_rsp_command_with(sop_class, msg_id, status, [remaining, completed, failed, warning], false, None)
+}
+
+/// [`build_cget_rsp_command`] with what a final response may add: an Error
+/// Comment `(0000,0902)` saying why the C-GET failed (LO: cut to 64
+/// characters), and `has_identifier` announcing the identifier with the Failed
+/// SOP Instance UID List that follows. `counts` are remaining, completed,
+/// failed and warning sub-operations.
+pub fn build_cget_rsp_command_with(
+    sop_class: &str,
+    msg_id: u16,
+    status: u16,
+    counts: [u16; 4],
+    has_identifier: bool,
+    comment: Option<&str>,
+) -> Vec<u8> {
+    let [remaining, completed, failed, warning] = counts;
+    let dataset_type = if has_identifier { DATASET_PRESENT } else { DATASET_NONE };
     let mut tail: Vec<u8> = Vec::new();
     tail.extend(encode_ui_elem(0x0000, 0x0002, sop_class));     // AffectedSOPClassUID
     tail.extend(encode_us_elem(0x0000, 0x0100, C_GET_RSP));     // CommandField
     tail.extend(encode_us_elem(0x0000, 0x0120, msg_id));        // MessageIDBeingRespondedTo
-    tail.extend(encode_us_elem(0x0000, 0x0800, DATASET_NONE));  // CommandDataSetType
+    tail.extend(encode_us_elem(0x0000, 0x0800, dataset_type));  // CommandDataSetType
     tail.extend(encode_us_elem(0x0000, 0x0900, status));        // Status
+    if let Some(comment) = comment {
+        tail.extend(encode_lo_elem(0x0000, 0x0902, comment));   // ErrorComment
+    }
     tail.extend(encode_us_elem(0x0000, 0x1020, remaining));     // NumberOfRemainingSuboperations
     tail.extend(encode_us_elem(0x0000, 0x1021, completed));     // NumberOfCompletedSuboperations
     tail.extend(encode_us_elem(0x0000, 0x1022, failed));        // NumberOfFailedSuboperations
@@ -391,6 +412,37 @@ pub fn build_cget_rsp_command(
     let mut buf = encode_ul_elem(0x0000, 0x0000, tail.len() as u32);
     buf.extend(tail);
     buf
+}
+
+#[cfg(test)]
+mod cget_rsp_tests {
+    use super::*;
+
+    /// Every multi-frame Secondary Capture class is negotiable — a missing
+    /// one was refused at association time and its instances could not be
+    /// retrieved — and no class is listed twice, which would propose it twice.
+    #[test]
+    fn the_storage_classes_hold_every_multi_frame_sc_class_once() {
+        for n in 1..=4 {
+            let uid = format!("1.2.840.10008.5.1.4.1.1.7.{n}");
+            assert!(STORAGE_SOP_CLASSES.contains(&uid.as_str()), "{uid} missing");
+        }
+        let mut seen = std::collections::HashSet::new();
+        for uid in STORAGE_SOP_CLASSES {
+            assert!(seen.insert(uid), "{uid} listed twice");
+        }
+    }
+
+    #[test]
+    fn a_final_c_get_rsp_carries_its_comment_and_announces_its_identifier() {
+        let plain = DimseCommand::parse(&build_cget_rsp_command("1.2", 7, 0xC000, 0, 0, 1, 0)).unwrap();
+        assert_eq!(plain.dataset_type, DATASET_NONE);
+
+        let bytes = build_cget_rsp_command_with("1.2", 7, 0xC000, [0, 0, 1, 0], true, Some("why"));
+        let cmd = DimseCommand::parse(&bytes).unwrap();
+        assert_eq!((cmd.status, cmd.message_id_resp, cmd.dataset_type), (0xC000, 7, DATASET_PRESENT));
+        assert!(bytes.windows(4).any(|w| w == b"why "), "Error Comment, padded to even length");
+    }
 }
 
 /// Build a C-MOVE-RSP command set.

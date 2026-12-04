@@ -127,6 +127,10 @@ tokio-rustls = { version = "0.26", default-features = false }
 eframe = { version = "0.36", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
 # Opens log files / folders in the desktop's default handler.
 opener = "0.8"
+# Folder picker in the tray's New-instance wizard (plan 47). The default
+# features use the XDG desktop portal on Linux, not GTK, so the tray still
+# needs no GTK libraries; Windows uses the native dialog.
+rfd = "0.18"
 http-body = "1"
 rhai = { version = "1.26", features = ["sync"] }
 # Parses DICOM audit messages (PS3.15 A.5) for the audit repository; same

@@ -40,6 +40,7 @@ mod render;
 mod service;
 mod terminal;
 mod tray;
+mod wizard;
 
 use std::path::PathBuf;
 
@@ -61,6 +62,8 @@ fn main() -> eframe::Result<()> {
 
     // Start with the window up rather than only in the tray.
     let start_visible = args.iter().any(|a| a == "--show");
+    // Open the New-instance dialog at once; implies a visible window.
+    let new_instance = args.iter().any(|a| a == "--new");
     let default_scope = service::default_scope(args.iter().any(|a| a == "--system"));
 
     let folder = args
@@ -72,7 +75,7 @@ fn main() -> eframe::Result<()> {
 
     // The window child runs under the host's lock, so it must not take one.
     if window_child {
-        return run_window(folder, default_scope);
+        return run_window(folder, default_scope, new_instance);
     }
 
     // A second launch in the same folder should raise the first window rather
@@ -113,18 +116,18 @@ fn main() -> eframe::Result<()> {
         // The host owns the window's lifetime, `--show` included — spawning it
         // here instead would leave the host unaware of a child it did not
         // start, and a later tray click would open a second one.
-        host::run(folder, default_scope, tray, tray_rx, start_visible);
+        host::run(folder, default_scope, tray, tray_rx, start_visible, new_instance);
         return Ok(());
     }
 
     #[cfg(target_os = "linux")]
-    return run_window(folder, default_scope);
+    return run_window(folder, default_scope, new_instance);
 
     // Windows and macOS can genuinely hide and re-show a window, so the tray
     // and the window share one process there.
     #[cfg(not(target_os = "linux"))]
     {
-        let start_visible = start_visible || tray.is_none();
+        let start_visible = start_visible || new_instance || tray.is_none();
 
         let options = eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
@@ -145,6 +148,7 @@ fn main() -> eframe::Result<()> {
                     tray_rx,
                     tray,
                     start_visible,
+                    new_instance,
                 )))
             }),
         )
@@ -152,7 +156,7 @@ fn main() -> eframe::Result<()> {
 }
 
 /// Show the window with no tray attached: closing it exits this process.
-fn run_window(folder: PathBuf, scope: Scope) -> eframe::Result<()> {
+fn run_window(folder: PathBuf, scope: Scope, new_instance: bool) -> eframe::Result<()> {
     // Never receives; the window child takes its orders from the user, and the
     // host controls its lifetime by starting and killing the process.
     let (_tx, rx) = std::sync::mpsc::channel();
@@ -175,6 +179,7 @@ fn run_window(folder: PathBuf, scope: Scope) -> eframe::Result<()> {
                 rx,
                 None,
                 true,
+                new_instance,
             )))
         }),
     )
@@ -193,6 +198,7 @@ ARGS:
 OPTIONS:
     --show            Open the window immediately instead of starting in the tray
     --system          Default new rows to system scope instead of user scope
+    --new             Open the window with the New-instance dialog
     -h, --help        Print this help
 
 ENVIRONMENT:

@@ -12,14 +12,17 @@
  */
 //! Find the `*.toml` files in a deployment folder and describe each one.
 
-use std::path::{Path, PathBuf};
+use std::{
+    net::{IpAddr, SocketAddr},
+    path::{Path, PathBuf},
+};
 
 use dicom_gateway::{
     config::{self, Config},
     instance::Scope,
 };
 
-use super::model::{AdminLink, Instance};
+use super::model::{AdminLink, Endpoint, Instance};
 
 /// Scan `folder` for configuration files.
 ///
@@ -109,9 +112,15 @@ fn describe(path: &Path, scope: Scope) -> Instance {
     let config = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let name = config::instance_name(&config);
 
-    let (summary, admin, config_error) = match config::load(&config) {
-        Ok(cfg) => (Some(summarize(&cfg)), admin_link(&cfg), None),
-        Err(e) => (None, None, Some(e.to_string())),
+    let (summary, endpoints, admin, loaded, config_error) = match config::load(&config) {
+        Ok(cfg) => (
+            Some(summarize(&cfg)),
+            endpoints(&cfg),
+            admin_link(&cfg),
+            Some(std::sync::Arc::new(cfg)),
+            None,
+        ),
+        Err(e) => (None, Vec::new(), None, None, Some(e.to_string())),
     };
 
     Instance {
@@ -121,75 +130,128 @@ fn describe(path: &Path, scope: Scope) -> Instance {
         status: None,
         live: None,
         summary,
+        endpoints,
         admin,
+        loaded,
         config_error,
         busy: None,
         message: None,
     }
 }
 
-/// One-line orientation for a row: which ports this instance occupies.
+/// One-line orientation for a row: where this instance sends what it receives.
 ///
-/// Worth showing even though the service manager does not care — two configs in
-/// one folder claiming the same port is a mistake that is otherwise only
-/// visible as a start failure.
+/// The listeners themselves are in [`endpoints`], one per line.
 fn summarize(cfg: &Config) -> String {
-    let mut parts = Vec::new();
-
-    match cfg.frontend.mode {
-        config::FrontendMode::Dimse | config::FrontendMode::Both => {
-            parts.push(format!(
-                "DIMSE {} :{}",
-                cfg.frontend.scp.ae_title, cfg.frontend.scp.port
-            ));
-        }
-        config::FrontendMode::DicomWeb => {}
-    }
-
-    if let Some(dw) = &cfg.frontend.dicomweb
-        && cfg.frontend.mode != config::FrontendMode::Dimse
-    {
-        parts.push(format!("Web {}{}", dw.bind_addr, dw.path));
-    }
-
-    parts.push(match cfg.backend.mode {
-        config::BackendMode::Archive => "archive".to_string(),
+    match cfg.backend.mode {
+        config::BackendMode::Archive => "→ local archive".to_string(),
         config::BackendMode::Dimse => "→ DIMSE".to_string(),
         config::BackendMode::DicomWeb => "→ DICOMweb".to_string(),
-    });
-
-    parts.join(" · ")
+    }
 }
 
-/// Ports claimed by an instance, for the cross-instance conflict check.
-pub fn ports(config: &Path) -> Vec<u16> {
-    let Ok(cfg) = config::load(config) else {
-        return Vec::new();
-    };
+/// The host part a client on this machine uses to reach a listener.
+///
+/// A wildcard bind is an address to *listen* on, not one to connect to, and a
+/// loopback one is reachable as `localhost` — which is also what certificates
+/// made by the tray name. Any other address is the only one the listener
+/// answers on, so it is kept.
+fn client_host(ip: IpAddr) -> String {
+    match ip {
+        ip if ip.is_loopback() || ip.is_unspecified() => "localhost".to_string(),
+        // A literal IPv6 host in a URL has to be bracketed.
+        IpAddr::V6(ip) => format!("[{ip}]"),
+        IpAddr::V4(ip) => ip.to_string(),
+    }
+}
 
-    let mut ports = Vec::new();
-    if matches!(
-        cfg.frontend.mode,
-        config::FrontendMode::Dimse | config::FrontendMode::Both
-    ) {
-        ports.push(cfg.frontend.scp.port);
+/// `scheme://host:port` for a parsed listen address.
+fn origin(scheme: &str, addr: SocketAddr) -> String {
+    format!("{scheme}://{}:{}", client_host(addr.ip()), addr.port())
+}
+
+/// The DICOMweb mount path as the server registers it: one leading slash, no
+/// trailing one, `/dicomweb` when blank.
+fn mount_path(path: &str) -> String {
+    let trimmed = path.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return "/dicomweb".to_string();
     }
-    if let Some(dw) = &cfg.frontend.dicomweb
-        && cfg.frontend.mode != config::FrontendMode::Dimse
-        && let Some(port) = dw.bind_addr.rsplit(':').next().and_then(|p| p.parse().ok())
+    if trimmed.starts_with('/') {
+        trimmed.to_string()
+    } else {
+        format!("/{trimmed}")
+    }
+}
+
+/// Every listener a client or browser on this machine can reach, spelled the
+/// way another application wants it typed: `AET@host:port` for DIMSE, a URL
+/// for everything served over HTTP.
+fn endpoints(cfg: &Config) -> Vec<Endpoint> {
+    let mut out = Vec::new();
+    let fe = &cfg.frontend;
+
+    if fe.mode != config::FrontendMode::DicomWeb {
+        let scp = &fe.scp;
+        let host = match scp.host.trim().parse::<IpAddr>() {
+            Ok(ip) => client_host(ip),
+            Err(_) if scp.host.trim().is_empty() => "localhost".to_string(),
+            // A host name: it is what the listener was told to bind, so it is
+            // also what a client connects to.
+            Err(_) => scp.host.trim().to_string(),
+        };
+        out.push(Endpoint {
+            label: "DIMSE",
+            address: format!("{}@{host}:{}", scp.ae_title.trim(), scp.port),
+            browsable: false,
+            note: fe.dimse_tls_enabled().then(|| "DICOM TLS".to_string()),
+            refused: false,
+        });
+    }
+
+    if fe.mode != config::FrontendMode::Dimse
+        && let Some(dw) = &fe.dicomweb
+        && let Ok(addr) = dw.socket_addr()
     {
-        ports.push(port);
+        let tls = fe.dicomweb_tls_enabled();
+        out.push(Endpoint {
+            label: "DICOMweb",
+            address: format!(
+                "{}{}",
+                origin(if tls { "https" } else { "http" }, addr),
+                mount_path(&dw.path)
+            ),
+            browsable: false,
+            note: None,
+            refused: false,
+        });
     }
-    // The admin UI binds a port like anything else, and its default is the same
-    // in every configuration — so two instances that both enable it collide
-    // unless someone moved one. Only an *enabled* UI claims the port; a
-    // disabled one binds nothing and must not be reported as a conflict.
+
     if cfg.admin.enabled
         && let Ok(addr) = cfg.admin.socket_addr()
     {
-        ports.push(addr.port());
+        let refusal = cfg.admin.listen_refusal();
+        out.push(Endpoint {
+            label: "Web UI",
+            address: format!("{}/", origin(cfg.admin.scheme(), addr)),
+            browsable: true,
+            refused: refusal.is_some(),
+            note: refusal,
+        });
     }
-    ports
+
+    if let Some(addr) = cfg.archive_browser().and_then(|a| a.browser_socket_addr().ok()) {
+        // The archive browser has no TLS listener of its own.
+        out.push(Endpoint {
+            label: "Archive",
+            address: format!("{}/", origin("http", addr)),
+            browsable: true,
+            note: None,
+            refused: false,
+        });
+    }
+
+    out
 }
 
 /// The browser UI this instance offers, if any.
@@ -197,8 +259,12 @@ pub fn ports(config: &Path) -> Vec<u16> {
 /// `None` covers both "switched off" and "the bind address does not parse":
 /// neither yields something a browser could usefully be pointed at.
 fn admin_link(cfg: &Config) -> Option<AdminLink> {
+    if !cfg.admin.enabled {
+        return None;
+    }
+    let addr = cfg.admin.socket_addr().ok()?;
     Some(AdminLink {
-        url: cfg.admin.browse_url()?,
+        url: format!("{}/", origin(cfg.admin.scheme(), addr)),
         refusal: cfg.admin.listen_refusal(),
     })
 }
@@ -206,21 +272,32 @@ fn admin_link(cfg: &Config) -> Option<AdminLink> {
 /// Instances that would fight over the same TCP port.
 ///
 /// Reported before install rather than discovered afterwards as a mysterious
-/// "address already in use" in one service's log.
+/// "address already in use" in one service's log. Uses the gateway's own list
+/// of what a configuration binds and its own collision rule, so the banner and
+/// the New-instance wizard can never disagree about what clashes.
 pub fn port_conflicts(instances: &[Instance]) -> Vec<(u16, Vec<String>)> {
     use std::collections::BTreeMap;
 
+    let claims: Vec<(&str, config::Listener)> = instances
+        .iter()
+        .filter_map(|i| i.loaded.as_ref().map(|cfg| (i.name.as_str(), cfg)))
+        .flat_map(|(name, cfg)| config::claimed_listeners(cfg).into_iter().map(move |l| (name, l)))
+        .collect();
+
     let mut by_port: BTreeMap<u16, Vec<String>> = BTreeMap::new();
-    for inst in instances {
-        for port in ports(&inst.config) {
-            by_port.entry(port).or_default().push(inst.name.clone());
+    for (i, (name, first)) in claims.iter().enumerate() {
+        for (other, second) in &claims[i + 1..] {
+            if name != other && first.collides_with(second) {
+                let names = by_port.entry(first.port).or_default();
+                for n in [*name, *other] {
+                    if !names.iter().any(|x| x == n) {
+                        names.push(n.to_string());
+                    }
+                }
+            }
         }
     }
-
-    by_port
-        .into_iter()
-        .filter(|(_, names)| names.len() > 1)
-        .collect()
+    by_port.into_iter().collect()
 }
 
 #[cfg(test)]
@@ -361,6 +438,37 @@ mod tests {
     }
 
     #[test]
+    fn an_archive_browser_clash_is_reported() {
+        // The tray's own port list used to miss the archive browser, so two
+        // instances with it switched on looked fine until the second failed
+        // to start.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let body = |scp: u16| {
+            format!(
+                "[frontend]\nmode = \"dimse\"\n\n[frontend.scp]\nport = {scp}\n\n\
+                 [backend]\nmode = \"archive\"\n\n[archive]\ndir = \"./data-{scp}\"\nbrowser = true\n"
+            )
+        };
+        write(dir.path(), "a.toml", &body(11112));
+        write(dir.path(), "b.toml", &body(11113));
+
+        let (instances, _) = scan(dir.path(), Scope::User);
+        let conflicts = port_conflicts(&instances);
+        assert_eq!(conflicts.len(), 1, "only the browser port clashes: {conflicts:?}");
+        assert_eq!(conflicts[0].0, 8090);
+    }
+
+    #[test]
+    fn different_named_hosts_on_one_port_do_not_clash() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write(dir.path(), "a.toml", &gateway("[admin]\nenabled = true\nbind_addr = \"127.0.0.1:8443\"\n").replace("[frontend]\nmode = \"dimse\"", "[frontend]\nmode = \"dimse\"\n[frontend.scp]\nport = 11112"));
+        write(dir.path(), "b.toml", &gateway("[admin]\nenabled = true\nbind_addr = \"127.0.0.2:8443\"\n").replace("[frontend]\nmode = \"dimse\"", "[frontend]\nmode = \"dimse\"\n[frontend.scp]\nport = 11113"));
+
+        let (instances, _) = scan(dir.path(), Scope::User);
+        assert!(port_conflicts(&instances).is_empty());
+    }
+
+    #[test]
     fn an_instance_offers_its_ui_link_only_when_it_is_enabled() {
         let dir = tempfile::tempdir().expect("tempdir");
         write(
@@ -375,7 +483,7 @@ mod tests {
         let off = instances.iter().find(|i| i.name == "off").expect("off");
 
         let link = on.admin.as_ref().expect("an enabled UI offers a link");
-        assert_eq!(link.url, "http://127.0.0.1:8443/");
+        assert_eq!(link.url, "http://localhost:8443/");
         assert!(link.refusal.is_none(), "loopback needs no TLS");
         assert!(off.admin.is_none());
     }
@@ -396,8 +504,52 @@ mod tests {
 
         let (instances, _) = scan(dir.path(), Scope::User);
         let link = instances[0].admin.as_ref().expect("link");
-        assert_eq!(link.url, "http://127.0.0.1:8443/");
+        assert_eq!(link.url, "http://localhost:8443/");
         assert!(link.refusal.is_some(), "a wildcard bind reaches the network");
+    }
+
+    fn addresses(body: &str) -> Vec<(&'static str, String)> {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write(dir.path(), "gateway.toml", body);
+        let (instances, _) = scan(dir.path(), Scope::User);
+        assert!(instances[0].config_error.is_none(), "{:?}", instances[0].config_error);
+        instances[0]
+            .endpoints
+            .iter()
+            .map(|e| (e.label, e.address.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn endpoints_are_spelled_the_way_a_client_types_them() {
+        let got = addresses(
+            "[frontend]\nmode = \"both\"\n\n\
+             [frontend.scp]\nae_title = \"GW\"\nport = 11112\n\n\
+             [frontend.dicomweb]\nbind_addr = \"0.0.0.0:8080\"\npath = \"dicom-web/\"\n\n\
+             [backend]\nmode = \"archive\"\n\n\
+             [archive]\ndir = \"./data\"\nbrowser = true\n\n\
+             [admin]\nenabled = true\n",
+        );
+        assert_eq!(
+            got,
+            vec![
+                ("DIMSE", "GW@localhost:11112".to_string()),
+                ("DICOMweb", "http://localhost:8080/dicom-web".to_string()),
+                ("Web UI", "http://localhost:8443/".to_string()),
+                ("Archive", "http://localhost:8090/".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_specific_bind_address_is_kept_and_a_dimse_only_instance_has_no_web() {
+        let got = addresses(
+            "[frontend]\nmode = \"dimse\"\n\n\
+             [frontend.scp]\nae_title = \"PACS\"\nhost = \"10.0.0.5\"\nport = 104\n\n\
+             [frontend.dicomweb]\nbind_addr = \"0.0.0.0:8080\"\n\n\
+             [backend]\nmode = \"archive\"\n\n[archive]\ndir = \"./data\"\n",
+        );
+        assert_eq!(got, vec![("DIMSE", "PACS@10.0.0.5:104".to_string())]);
     }
 
     #[test]

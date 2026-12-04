@@ -516,9 +516,9 @@ where
                     Ok(status) => status,
                     Err(e) => {
                         error!(error = %e, "C-GET processing error");
-                        let rsp = build_cget_rsp_command(
+                        let rsp = crate::dimse::build_cget_rsp_command_with(
                             &cmd.affected_sop_class, cmd.message_id,
-                            STATUS_FAILURE_CANNOT_UNDERSTAND, 0, 0, 0, 0,
+                            STATUS_FAILURE_CANNOT_UNDERSTAND, [0; 4], false, Some(&e.to_string()),
                         );
                         let _ = tokio::task::block_in_place(|| meter.delivery(|| send_command(&mut assoc, ctx_id, rsp)));
                         STATUS_FAILURE_CANNOT_UNDERSTAND
@@ -2113,7 +2113,7 @@ mod tests {
 
         // Not listed: the requester's storage context is refused, so the one
         // sub-operation fails and the C-GET as a whole does — counted, and
-        // shown as not offered by the requester.
+        // shown as refused by the gateway.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let scu = std::thread::spawn(move || cget_private_study(port));
@@ -2338,6 +2338,98 @@ mod tests {
             (not_offered[0].peer_aet.as_str(), not_offered[0].sop_class_uid.as_str(), not_offered[0].instances),
             ("ARCHIVE2", CT_STORAGE, 2),
         );
+    }
+
+    /// The final C-GET-RSP says why it failed — Error Comment — and which
+    /// instances did — Failed SOP Instance UID List in its identifier — so a
+    /// requester missing a storage context can tell, not just see 0xC000.
+    ///
+    /// Proposed and refused is told apart from never proposed: the first is
+    /// the gateway's doing, the second the requester's.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_c_get_says_why_and_lists_the_failed_instances() {
+        // Only MR proposed: the CT instances' class was never offered.
+        let (comment, failed) = failed_cget(MR_STORAGE, CT_STORAGE).await;
+        assert_eq!(comment, format!("Not proposed by requester: {CT_STORAGE}"));
+        assert_eq!(failed, ["1.2.3.4.100", "1.2.3.4.101"]);
+
+        // The private class proposed, but not on the gateway's list.
+        let (comment, _) = failed_cget(PRIVATE_STORAGE, PRIVATE_STORAGE).await;
+        assert_eq!(comment, format!("Context refused by gateway: {PRIVATE_STORAGE}"));
+    }
+
+    /// C-GET two instances of `stored` class, proposing storage for `proposed`
+    /// only; the final response's Error Comment and Failed SOP Instance UIDs.
+    async fn failed_cget(proposed: &'static str, stored: &str) -> (String, Vec<String>) {
+        use dicom_core::Tag;
+        use crate::dimse::scp::pdu::decode_dataset;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let scu = std::thread::spawn(move || {
+            let mut assoc = ClientAssociationOptions::new()
+                .calling_ae_title("VIEWER")
+                .called_ae_title("GATEWAY")
+                .with_presentation_context(STUDY_ROOT_GET, vec![IMPLICIT_VR_LE])
+                .with_presentation_context(proposed, vec![IMPLICIT_VR_LE])
+                .establish(format!("127.0.0.1:{port}"))
+                .unwrap();
+            let pc_id = pc_for(&assoc, STUDY_ROOT_GET);
+            assoc.send(&Pdu::PData { data: vec![
+                PDataValue {
+                    presentation_context_id: pc_id,
+                    value_type: PDataValueType::Command,
+                    is_last: true,
+                    data: command_set(0x0010, STUDY_ROOT_GET, 1, true),
+                },
+                PDataValue {
+                    presentation_context_id: pc_id,
+                    value_type: PDataValueType::Data,
+                    is_last: true,
+                    data: cget_study_identifier(),
+                },
+            ]}).unwrap();
+
+            let mut pdvs: Vec<PDataValue> = Vec::new();
+            let mut next = |assoc: &mut dicom_ul::ClientAssociation<std::net::TcpStream>| loop {
+                if !pdvs.is_empty() {
+                    break pdvs.remove(0);
+                }
+                let Ok(Pdu::PData { data }) = assoc.receive() else { panic!("expected P-DATA") };
+                pdvs.extend(data);
+            };
+            let final_cmd = loop {
+                let pdv = next(&mut assoc);
+                assert_eq!(pdv.value_type, PDataValueType::Command);
+                if DimseCommand::parse(&pdv.data).unwrap().status != 0xFF00 {
+                    break pdv.data;
+                }
+            };
+            let identifier = next(&mut assoc);
+            assert_eq!(identifier.value_type, PDataValueType::Data);
+            let _ = assoc.release();
+            (final_cmd, identifier.data)
+        });
+
+        let instance = InstanceData {
+            sop_class_uid: stored.to_string(),
+            sop_instance_uid: "1.2.3.4.100".to_string(),
+            transfer_syntax: IMPLICIT_VR_LE.to_string(),
+            payload: Default::default(),
+        };
+        let (backend, _) = test_backend(true, vec![], false, vec![instance.clone(), InstanceData {
+            sop_instance_uid: "1.2.3.4.101".to_string(), ..instance
+        }]);
+        serve_one(listener, &test_config(), &backend).await;
+        let (final_cmd, identifier) = scu.join().unwrap();
+
+        let cmd = DimseCommand::parse(&final_cmd).unwrap();
+        assert_eq!((cmd.status, cmd.dataset_type != 0x0101), (0xC000, true));
+        let comment = decode_dataset(&final_cmd, IMPLICIT_VR_LE).unwrap()
+            .element(Tag(0x0000, 0x0902)).unwrap().to_str().unwrap().trim().to_string();
+        let failed = decode_dataset(&identifier, IMPLICIT_VR_LE).unwrap()
+            .element(Tag(0x0008, 0x0058)).unwrap().to_multi_str().unwrap().to_vec();
+        (comment, failed)
     }
 
     // ── Plan 21: recovery against the gateway's own archive SCP ─────────────────

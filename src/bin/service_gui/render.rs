@@ -34,11 +34,14 @@ enum Intent {
     OpenLogFolder(String),
     Observe(String),
     OpenWebUi(String),
+    /// Open a listener's address in the browser; the name is where an error goes.
+    OpenUrl(String, String),
     EditConfig(String),
     Certificate(String, CertTarget),
     SetScope(String, Scope),
     Prune(String),
     Refresh,
+    NewInstance,
     DismissHideNotice,
     ToggleAutostart(String, bool),
     SetTrayAutostart(bool),
@@ -54,6 +57,15 @@ pub fn window(app: &mut TrayApp, ui: &mut egui::Ui) {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("⟳ Refresh").clicked() {
                     intents.push(Intent::Refresh);
+                }
+                if ui
+                    .button("New instance…")
+                    .on_hover_text(
+                        "Create a configuration from a few answers, start it and                          open its web UI",
+                    )
+                    .clicked()
+                {
+                    intents.push(Intent::NewInstance);
                 }
 
                 if autostart::SUPPORTED {
@@ -93,7 +105,25 @@ pub fn window(app: &mut TrayApp, ui: &mut egui::Ui) {
             ui.add_space(4.0);
         }
 
-        if let Some(err) = app.scan_error() {
+        // An empty folder is where the New-instance wizard matters most, so
+        // it gets the space instead of a one-line "nothing here".
+        if app.instances().is_empty() && app.folder().is_dir() {
+            ui.add_space(24.0);
+            ui.vertical_centered(|ui| {
+                ui.heading("No gateway instances here yet");
+                ui.add_space(6.0);
+                ui.label(
+                    "Answer a few questions (role, name, ports, where to store data)                      and the tray writes the configuration, starts it as a service                      and opens its web UI, where everything else is configured.",
+                );
+                ui.add_space(12.0);
+                if ui
+                    .add(egui::Button::new(egui::RichText::new("Create the first instance…").heading()))
+                    .clicked()
+                {
+                    intents.push(Intent::NewInstance);
+                }
+            });
+        } else if let Some(err) = app.scan_error() {
             ui.colored_label(egui::Color32::from_rgb(200, 120, 60), err);
         }
 
@@ -125,6 +155,7 @@ pub fn window(app: &mut TrayApp, ui: &mut egui::Ui) {
     for intent in intents {
         match intent {
             Intent::Refresh => app.on_refresh(),
+            Intent::NewInstance => app.on_new_instance(),
             Intent::DismissHideNotice => app.dismiss_hide_notice(),
             Intent::ToggleAutostart(name, enable) => app.on_action(
                 &name,
@@ -135,6 +166,11 @@ pub fn window(app: &mut TrayApp, ui: &mut egui::Ui) {
             Intent::OpenLog(name) => app.on_open_log(&name),
             Intent::Observe(name) => app.on_observe(&name),
             Intent::OpenWebUi(name) => app.on_open_web_ui(&name),
+            Intent::OpenUrl(name, url) => {
+                if let Err(e) = opener::open_browser(&url) {
+                    app.note(&name, Message::err(format!("cannot open {url}: {e}")));
+                }
+            }
             Intent::OpenLogFolder(name) => {
                 if let Some(inst) = app.instances().iter().find(|i| i.name == name) {
                     let dir = logs::dir_for(&inst.config);
@@ -179,6 +215,60 @@ fn status_dot(ui: &mut egui::Ui, color: egui::Color32) {
         .circle_filled(rect.center(), diameter / 2.0, color);
 }
 
+/// One listener: its kind, its address (selectable, and a link when a browser
+/// can open it) and a button that puts the address on the clipboard.
+fn endpoint_line(
+    ui: &mut egui::Ui,
+    instance: &str,
+    endpoint: &super::model::Endpoint,
+    intents: &mut Vec<Intent>,
+) {
+    const WARN: egui::Color32 = egui::Color32::from_rgb(200, 120, 60);
+
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new(format!("{:<8}", endpoint.label))
+                .weak()
+                .monospace(),
+        );
+
+        let text = egui::RichText::new(&endpoint.address).monospace();
+        let text = if endpoint.refused { text.color(WARN) } else { text };
+        let address = if endpoint.browsable {
+            let link = ui.add(egui::Link::new(text));
+            if link.clicked() {
+                intents.push(Intent::OpenUrl(instance.to_string(), endpoint.address.clone()));
+            }
+            link.on_hover_text(format!("Open {} in the browser", endpoint.address))
+        } else {
+            ui.add(egui::Label::new(text).selectable(true))
+        };
+        if let (Some(note), true) = (&endpoint.note, endpoint.refused) {
+            let _ = address.on_hover_text(note);
+        }
+
+        if ui
+            .small_button("Copy")
+            .on_hover_text(format!("Copy {} to the clipboard", endpoint.address))
+            .clicked()
+        {
+            ui.ctx().copy_text(endpoint.address.clone());
+        }
+
+        // A refusal is a paragraph; inline it would push the row off-screen.
+        match (&endpoint.note, endpoint.refused) {
+            (Some(reason), true) => {
+                ui.label(egui::RichText::new("will not start").small().color(WARN))
+                    .on_hover_text(reason);
+            }
+            (Some(note), false) => {
+                ui.label(egui::RichText::new(note).small().weak());
+            }
+            (None, _) => {}
+        }
+    });
+}
+
 fn instance_row(ui: &mut egui::Ui, inst: &super::model::Instance, intents: &mut Vec<Intent>) {
     let broken = inst.config_error.is_some();
 
@@ -192,6 +282,28 @@ fn instance_row(ui: &mut egui::Ui, inst: &super::model::Instance, intents: &mut 
         let name = egui::RichText::new(&inst.name).strong();
         let name = if broken { name.weak() } else { name };
         ui.label(name);
+
+        // What it is doing, right beside what it is.
+        ui.label(
+            egui::RichText::new(match inst.busy {
+                Some(verb) => format!("{verb}…"),
+                None => inst.state_label(),
+            })
+            .color(state_color(inst.effective_state())),
+        );
+
+        if inst.is_unmanaged() {
+            ui.label(egui::RichText::new("· install to manage it").weak())
+                .on_hover_text(
+                    "This instance was started outside the service manager, so \
+                     Start and Stop do not apply to it.",
+                );
+        }
+
+        if let Some(err) = &inst.config_error {
+            ui.colored_label(egui::Color32::from_rgb(200, 70, 70), "· config error")
+                .on_hover_text(err);
+        }
     });
 
     // Actions, left-aligned under the name so they stay put as the window
@@ -313,6 +425,23 @@ fn instance_row(ui: &mut egui::Ui, inst: &super::model::Instance, intents: &mut 
         {
             intents.push(Intent::OpenLog(inst.name.clone()));
         }
+        if ui
+            .button("Logs folder")
+            .on_hover_text("Open the folder holding this instance's log files")
+            .clicked()
+        {
+            intents.push(Intent::OpenLogFolder(inst.name.clone()));
+        }
+        if ui
+            .button("Prune >30d")
+            .on_hover_text(
+                "Delete log files older than 30 days. A running gateway prunes by \
+                 itself; use this for stopped instances or when `retain_days = 0`",
+            )
+            .clicked()
+        {
+            intents.push(Intent::Prune(inst.name.clone()));
+        }
 
         if ui
             .button("Edit")
@@ -348,31 +477,46 @@ fn instance_row(ui: &mut egui::Ui, inst: &super::model::Instance, intents: &mut 
         .on_disabled_hover_text("Fix the configuration first (Edit)");
     });
 
+    // Details, collapsible so a folder of many instances stays scannable.
+    if !broken {
+        ui.horizontal(|ui| {
+            ui.add_space(20.0);
+            ui.vertical(|ui| {
+                egui::CollapsingHeader::new("Addresses")
+                    .id_salt(format!("addresses-{}", inst.name))
+                    .default_open(true)
+                    .show(ui, |ui| instance_details(ui, inst, intents));
+            });
+        });
+    }
+
+    if let Some(msg) = &inst.message {
+        ui.horizontal(|ui| {
+            ui.add_space(20.0);
+            let color = if msg.error {
+                egui::Color32::from_rgb(200, 70, 70)
+            } else {
+                egui::Color32::from_rgb(60, 170, 90)
+            };
+            ui.colored_label(color, &msg.text);
+        });
+    }
+}
+
+/// The body of an instance's collapsible section: where it forwards to, the
+/// addresses clients reach it at, and autostart.
+fn instance_details(ui: &mut egui::Ui, inst: &super::model::Instance, intents: &mut Vec<Intent>) {
+    // The answer to "which instance is on which port" — the one question the
+    // embedded UI cannot answer, because it only ever sees itself. Spelled the
+    // way another application wants it pasted, one listener per line.
+    for endpoint in &inst.endpoints {
+        endpoint_line(ui, &inst.name, endpoint, intents);
+    }
+
     // What this instance is. Live counters are left to the web UI.
     ui.horizontal(|ui| {
-        ui.add_space(20.0);
-
-        if let Some(err) = &inst.config_error {
-            ui.colored_label(egui::Color32::from_rgb(200, 70, 70), "config error")
-                .on_hover_text(err);
-        } else if let Some(summary) = &inst.summary {
+        if let Some(summary) = &inst.summary {
             ui.label(egui::RichText::new(summary).weak().monospace());
-        }
-
-        // The answer to "which instance is on which port" — the one question
-        // the embedded UI cannot answer, because it only ever sees itself.
-        if let Some(link) = &inst.admin {
-            ui.label(egui::RichText::new("·").weak());
-            let text = egui::RichText::new(&link.url).monospace();
-            match &link.refusal {
-                Some(reason) => {
-                    ui.colored_label(egui::Color32::from_rgb(200, 120, 60), text)
-                        .on_hover_text(reason);
-                }
-                None => {
-                    ui.label(text.weak());
-                }
-            }
         }
 
         if let Some(live) = &inst.live {
@@ -383,27 +527,6 @@ fn instance_row(ui: &mut egui::Ui, inst: &super::model::Instance, intents: &mut 
                     .monospace(),
             )
             .on_hover_text(format!("version {}", live.version));
-        }
-    });
-
-    // What it is doing.
-    ui.horizontal(|ui| {
-        ui.add_space(20.0);
-
-        ui.label(
-            egui::RichText::new(match inst.busy {
-                Some(verb) => format!("{verb}…"),
-                None => inst.state_label(),
-            })
-            .color(state_color(inst.effective_state())),
-        );
-
-        if inst.is_unmanaged() {
-            ui.label(egui::RichText::new("· install to manage it").weak())
-                .on_hover_text(
-                    "This instance was started outside the service manager, so \
-                     Start and Stop do not apply to it.",
-                );
         }
 
         if inst.is_installed() {
@@ -421,36 +544,6 @@ fn instance_row(ui: &mut egui::Ui, inst: &super::model::Instance, intents: &mut 
             {
                 intents.push(Intent::ToggleAutostart(inst.name.clone(), enabled));
             }
-        }
-    });
-
-    if let Some(msg) = &inst.message {
-        ui.horizontal(|ui| {
-            ui.add_space(20.0);
-            let color = if msg.error {
-                egui::Color32::from_rgb(200, 70, 70)
-            } else {
-                egui::Color32::from_rgb(60, 170, 90)
-            };
-            ui.colored_label(color, &msg.text);
-        });
-    }
-
-    // Log housekeeping is a per-instance concern; keep it out of the main row.
-    ui.horizontal(|ui| {
-        ui.add_space(20.0);
-        if ui.small_button("logs folder").clicked() {
-            intents.push(Intent::OpenLogFolder(inst.name.clone()));
-        }
-        if ui
-            .small_button("prune >30d")
-            .on_hover_text(
-                "A running gateway prunes by itself; use this for stopped instances \
-                 or when `retain_days = 0`",
-            )
-            .clicked()
-        {
-            intents.push(Intent::Prune(inst.name.clone()));
         }
     });
 }
@@ -558,15 +651,20 @@ mod tests {
         '📄', '🖵', '🗑', // buttons
     ];
 
-    /// Every non-ASCII character in a string literal in this file.
+    /// Every non-ASCII character in a string literal in the files that draw.
     ///
-    /// Stops at the test module: the assertions below necessarily mention the
+    /// Stops at each test module: the assertions below necessarily mention the
     /// characters they forbid, and scanning them would make the test fail on
     /// its own evidence.
     fn glyphs_in_source() -> Vec<char> {
-        let full = include_str!("render.rs");
-        let source = full.split("#[cfg(test)]").next().unwrap_or(full);
         let mut found = Vec::new();
+        for full in [include_str!("render.rs"), include_str!("wizard.rs")] {
+            glyphs_in(full.split("#[cfg(test)]").next().unwrap_or(full), &mut found);
+        }
+        found
+    }
+
+    fn glyphs_in(source: &str, found: &mut Vec<char>) {
         let mut in_string = false;
         let mut escaped = false;
 
@@ -579,7 +677,6 @@ mod tests {
                 _ => {}
             }
         }
-        found
     }
 
     #[test]
