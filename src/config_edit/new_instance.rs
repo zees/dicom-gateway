@@ -592,8 +592,17 @@ fn check_archive_dir(form: &NewInstance, n: &Neighbourhood, f: &mut Findings) {
                     Field::ArchiveDir,
                     "This folder already holds an archive; the new instance will serve what is in it.",
                 );
+            } else if holds_dicom_files(&dir) {
+                f.warn(
+                    Field::ArchiveDir,
+                    "This folder holds DICOM files but no archive yet. Its .dcm files are indexed at first start \
+                     and are managed by this archive from then on: deleting or changing a patient there changes them.",
+                );
             } else {
-                f.err(Field::ArchiveDir, "This folder is not empty and holds no archive. Choose an empty or new folder.");
+                f.err(
+                    Field::ArchiveDir,
+                    "This folder is not empty and holds neither an archive nor .dcm files. Choose an empty or new folder.",
+                );
                 return;
             }
         }
@@ -605,6 +614,35 @@ fn check_archive_dir(form: &NewInstance, n: &Neighbourhood, f: &mut Findings) {
             "The archive is on another drive than the configuration. That works, but back up both.",
         );
     }
+}
+
+/// How many directory entries `holds_dicom_files` looks at before giving up:
+/// the check runs on every edit of the wizard form, so a huge tree without a
+/// `.dcm` near the top must not stall it.
+const DICOM_PROBE_LIMIT: usize = 10_000;
+
+/// Whether `dir` holds a file the archive's startup reconcile would index: a
+/// `*.dcm` file anywhere below it (the same, case-sensitive rule as
+/// `walk_dcm_files` in `archive/reconcile.rs`). Stops at the first one found.
+fn holds_dicom_files(dir: &Path) -> bool {
+    let mut stack = vec![dir.to_path_buf()];
+    let mut seen = 0;
+    while let Some(d) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&d) else { continue };
+        for entry in entries.flatten() {
+            seen += 1;
+            if seen > DICOM_PROBE_LIMIT {
+                return false;
+            }
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("dcm") {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn check_backend_url(form: &NewInstance, f: &mut Findings) {
@@ -1113,9 +1151,30 @@ mod tests {
         form.archive_dir = "./full".into();
         assert!(check(&form, &n, &ServiceCheck::Free).error(Field::ArchiveDir).unwrap().contains("not empty"));
 
+        // Upper-case `.DCM` is not what the reconcile indexes, so still refused.
+        std::fs::write(full.join("IMG1.DCM"), "x").unwrap();
+        assert!(check(&form, &n, &ServiceCheck::Free).error(Field::ArchiveDir).is_some());
+
         std::fs::write(full.join("archive.db"), "").unwrap();
         let f = ok(&form, &n);
         assert_eq!(f.warnings_for(Field::ArchiveDir).count(), 1);
+    }
+
+    #[test]
+    fn a_folder_of_dicom_files_is_accepted_with_a_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let n = hood(dir.path(), &[], &[]);
+        let mut form = proposal(Role::Archive, &n);
+
+        let nested = dir.path().join("prefilled").join("patient1").join("study1");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(dir.path().join("prefilled").join("readme.txt"), "x").unwrap();
+        std::fs::write(nested.join("1.2.3.dcm"), "x").unwrap();
+        form.archive_dir = "./prefilled".into();
+
+        let f = ok(&form, &n);
+        let warnings: Vec<_> = f.warnings_for(Field::ArchiveDir).collect();
+        assert!(warnings.iter().any(|w| w.contains("indexed at first start")), "{warnings:?}");
     }
 
     #[test]
