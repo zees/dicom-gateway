@@ -61,6 +61,23 @@ Two limits are worth knowing before relying on it:
 - **A stopped instance serves no page.** The UI lives inside the gateway process, so first-time setup and repairing an instance that will not start happen in the tray: **New instance…** writes a first configuration with the UI switched on (see [New instance from the tray](#new-instance-from-the-tray)), **Edit** opens the `.toml` in a text editor, and **Certificate** creates the admin UI's own certificate (see [Certificates from the tray](#certificates-from-the-tray)). The log files say why an instance did not start.
 - **Leaving loopback has requirements.** A non-loopback `bind_addr` needs `admin.tls_cert`/`admin.tls_key` and at least one `[[admin.users]]` account, or the listener refuses to start; see `[admin]` in the configuration reference. On a closed test network, `allow_network_without_login = true` waives the account and `allow_network_without_tls = true` waives TLS.
 
+### Archive browser
+
+With the archive backend, `[archive] browser_bind_addr` (default `127.0.0.1:8090`) serves the archive browser: search by patient name or ID, and a tree of patients, studies, series and instances. It has no login and no TLS — keep it on loopback.
+
+Click a row to see its queries and attributes. Enter or a double-click expands it, or shows an instance's content. **Send** pushes the entry to a typed target, `AET@host:port` by C-STORE or an `http(s)://` DICOMweb root by STOW-RS. **Create URL** gives the WADO-RS URL of a study, series or instance. With `[archive] allow_delete`, **Delete…** removes it from the archive.
+
+To send or delete several entries at once, tick them:
+
+- Click a row's checkbox, press **Space** on the focused row, or Ctrl-click the row. Shift-click ticks every visible row between the last ticked one and this one. **Ctrl+A** ticks every visible row at the focused row's level.
+- **Ticked entries stay ticked across searches**, so studies of several patients can be gathered from several searches and sent in one go. A reload clears them.
+- Ticking a patient or study covers what is under it: its rows show as ticked and can't be ticked on their own. Each study is sent or deleted once, however it was ticked.
+- While anything is ticked, Send and Delete act on the ticked entries; the bar above the tree says what they are, **Show** lists them (each removable) and **Clear** unticks them all. With nothing ticked they act on the focused row. Create URL always uses the focused row.
+- A send keeps the ticked entries, so the same set can go to a second target.
+- Delete lists what goes in a confirmation dialog, with totals. A ticked patient is every study stored under its patient ID, not only those the search found. If an entry fails to delete, the rest are still deleted; the failed one stays ticked and the status line says why. Each deleted study writes its own audit record.
+
+At most 1000 entries go in one send or delete.
+
 ### Behind a reverse proxy
 
 The admin UI and the archive browser refer to their own pages, scripts and API by relative URLs, so a reverse proxy may serve them under a path prefix it strips — `https://ops.example.org/archive/` forwarded to `http://127.0.0.1:8443/` — without rewriting anything. Redirects are relative too, and the session cookie is scoped to the prefix it was set under, so several instances behind one host keep separate sessions.

@@ -139,4 +139,5 @@ SEND-RS destination SSRF. Before binding the browser to a network address:
 
 - STOW-RS targets that need a bearer token or client certificate.
 - DIMSE targets that need TLS.
-- Multi-select (send several unrelated studies at once).
+- ~~Multi-select (send several unrelated studies at once).~~ Done in
+  [plan 46](plan-46-archive-browser-multi-select.md).

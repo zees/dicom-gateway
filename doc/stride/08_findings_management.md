@@ -124,6 +124,7 @@ The archive browser is a test feature and is documented as such (arc42 ADR-14):
 - **No login and no TLS.** The code says so, and logs it at startup.
 - **Loopback by default** (`127.0.0.1:8090`). While bound to loopback it answers only requests addressed to a loopback name, which stops a DNS-rebinding page from reading the archive.
 - **Delete** follows `[archive] allow_delete` and goes through the same backend path as the DICOMweb DELETE, so the change log records it.
+- **Multi-select** (plan 46) lets one send or delete cover up to 1000 entries across several patients, which raises the reach of a single mistaken action. Mitigations: `allow_delete`, a confirmation dialog that lists the entries and their totals, and one audit record per study. The exposure assessment below does not change.
 - **Send** takes a free-text target: `AET@host:port` for C-STORE or an `http(s)://` root for STOW-RS. The retrieve → deliver pipeline is the same one C-MOVE and SEND-RS use. There is no destination allow-list and no SSRF check.
 - Its traffic is deliberately not recorded in the performance view, so it does not appear alongside the DICOM traffic an operator watches.
 
