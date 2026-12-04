@@ -28,8 +28,11 @@ pub struct Instance {
     pub status: Option<ServiceStatus>,
     /// Live counters from the observe endpoint, when the instance is running.
     pub live: Option<Live>,
-    /// Ports parsed out of the config, for orientation in the row.
+    /// What the instance forwards to, for orientation in the row.
     pub summary: Option<String>,
+    /// Addresses a client or browser uses to reach this instance, in the form
+    /// it would type them — ready to copy into another application.
+    pub endpoints: Vec<Endpoint>,
     /// The instance's browser UI, when its configuration asks for one.
     pub admin: Option<AdminLink>,
     /// The configuration as loaded, for the checks that compare instances:
@@ -56,6 +59,22 @@ pub struct AdminLink {
     /// which is precisely where an operator wondering "why is there no web UI"
     /// does not think to look.
     pub refusal: Option<String>,
+}
+
+/// One listener of an instance, spelled as a client connects to it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Endpoint {
+    /// What it is: "DIMSE", "DICOMweb", "Web UI", "Archive".
+    pub label: &'static str,
+    /// `AET@host:port` for DIMSE, a URL for everything else.
+    pub address: String,
+    /// A browser page, so the address is offered as a link as well.
+    pub browsable: bool,
+    /// Something the operator should know about it, e.g. that it uses TLS or
+    /// why the listener will refuse to start.
+    pub note: Option<String>,
+    /// The note is a refusal: the listener will not come up.
+    pub refused: bool,
 }
 
 #[derive(Clone)]
@@ -166,6 +185,7 @@ mod tests {
                 version: "0.9.0".into(),
             }),
             summary: None,
+            endpoints: Vec::new(),
             admin: None,
             loaded: None,
             config_error: None,
