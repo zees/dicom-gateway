@@ -117,8 +117,10 @@ pub const STORAGE_SOP_CLASSES: &[&str] = &[
     "1.2.840.10008.5.1.4.1.1.6.1",     // Ultrasound Image Storage
     "1.2.840.10008.5.1.4.1.1.7",       // Secondary Capture Image Storage
     "1.2.840.10008.5.1.4.1.1.66",      // RawDataStorage
+    "1.2.840.10008.5.1.4.1.1.7.1",     // Multi-frame Single Bit SC Image Storage
     "1.2.840.10008.5.1.4.1.1.7.2",     // Multi-frame Grayscale Byte SC Image Storage
-    "1.2.840.10008.5.1.4.1.1.7.3",     // Multi-frame True Color SC Image Storage
+    "1.2.840.10008.5.1.4.1.1.7.3",     // Multi-frame Grayscale Word SC Image Storage
+    "1.2.840.10008.5.1.4.1.1.7.4",     // Multi-frame True Color SC Image Storage
     "1.2.840.10008.5.1.4.1.1.11.1",    // Grayscale Softcopy Presentation State Storage
     "1.2.840.10008.5.1.4.1.1.12.1",    // X-Ray Angiographic Image Storage
     "1.2.840.10008.5.1.4.1.1.12.1.1",  // Enhanced XA Image Storage
@@ -167,9 +169,7 @@ pub const STORAGE_SOP_CLASSES: &[&str] = &[
     "1.2.840.10008.5.1.4.1.1.481.25",  // RTPatientPositionAcquisitionInstructionStorage
     "1.2.840.10008.5.1.4.34.7",        // RTBeamsDeliveryInstructionStorage
     "1.2.840.10008.5.1.4.34.10",       // RTBrachyApplicationSetupDeliveryInstructionsStorage
-    "1.2.840.10008.5.1.4.1.1.11.1",    //Grayscale Softcopy Presentation State Storage
-
-    ];
+];
 
 /// RT storage SOP classes — all share a tendency toward large attribute values
 /// (DVH Data, pixel data grids) that exceed the Explicit VR 16-bit length limit.
@@ -417,6 +417,21 @@ pub fn build_cget_rsp_command_with(
 #[cfg(test)]
 mod cget_rsp_tests {
     use super::*;
+
+    /// Every multi-frame Secondary Capture class is negotiable — a missing
+    /// one was refused at association time and its instances could not be
+    /// retrieved — and no class is listed twice, which would propose it twice.
+    #[test]
+    fn the_storage_classes_hold_every_multi_frame_sc_class_once() {
+        for n in 1..=4 {
+            let uid = format!("1.2.840.10008.5.1.4.1.1.7.{n}");
+            assert!(STORAGE_SOP_CLASSES.contains(&uid.as_str()), "{uid} missing");
+        }
+        let mut seen = std::collections::HashSet::new();
+        for uid in STORAGE_SOP_CLASSES {
+            assert!(seen.insert(uid), "{uid} listed twice");
+        }
+    }
 
     #[test]
     fn a_final_c_get_rsp_carries_its_comment_and_announces_its_identifier() {

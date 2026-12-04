@@ -122,10 +122,22 @@ where
             };
             if find_presentation_context(assoc, &sop_class_uid).is_none() {
                 record(false);
-                error!(sop_class = %sop_class_uid, sop_instance = %sop_instance_uid,
-                       "No presentation context for SOP class {}; the requester did not propose it", sop_class_uid);
-                gateway.sop_classes.record_not_offered(dest_aet, &sop_class_uid);
-                reason.get_or_insert_with(|| format!("Not proposed by requester: {sop_class_uid}"));
+                // Proposed and refused at negotiation is the gateway's doing,
+                // already recorded as refused; never proposed is the requester's.
+                match refused_context(assoc, &sop_class_uid) {
+                    Some(why) => {
+                        error!(sop_class = %sop_class_uid, sop_instance = %sop_instance_uid, reason = ?why,
+                               "No presentation context for SOP class {}; the requester proposed it, \
+                                but the gateway refused the context", sop_class_uid);
+                        reason.get_or_insert_with(|| format!("Context refused by gateway: {sop_class_uid}"));
+                    }
+                    None => {
+                        error!(sop_class = %sop_class_uid, sop_instance = %sop_instance_uid,
+                               "No presentation context for SOP class {}; the requester did not propose it", sop_class_uid);
+                        gateway.sop_classes.record_not_offered(dest_aet, &sop_class_uid);
+                        reason.get_or_insert_with(|| format!("Not proposed by requester: {sop_class_uid}"));
+                    }
+                }
                 failed_uids.push(sop_instance_uid);
                 failed = failed.saturating_add(1);
                 let rsp = build_cget_rsp_command(
@@ -268,6 +280,19 @@ fn cget_scope(identifier: &InMemDicomObject, level: &str) -> Result<InstanceId> 
             InstanceId::Study { study_uid }
         }
     })
+}
+
+/// Why the gateway refused the requester's context for `sop_class_uid`, or
+/// `None` if the requester never proposed one.
+fn refused_context<S>(assoc: &ServerAssociation<S>, sop_class_uid: &str) -> Option<PresentationContextResultReason>
+where
+    S: Read + Write + CloseSocket,
+{
+    assoc
+        .presentation_contexts()
+        .iter()
+        .find(|pc| pc.abstract_syntax.trim_end_matches('\0').trim() == sop_class_uid)
+        .map(|pc| pc.reason.clone())
 }
 
 /// Storage classes the requester accepted contexts for: everything accepted
