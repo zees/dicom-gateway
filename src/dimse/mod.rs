@@ -377,12 +377,33 @@ pub fn build_cget_rsp_command(
     failed: u16,
     warning: u16,
 ) -> Vec<u8> {
+    build_cget_rsp_command_with(sop_class, msg_id, status, [remaining, completed, failed, warning], false, None)
+}
+
+/// [`build_cget_rsp_command`] with what a final response may add: an Error
+/// Comment `(0000,0902)` saying why the C-GET failed (LO: cut to 64
+/// characters), and `has_identifier` announcing the identifier with the Failed
+/// SOP Instance UID List that follows. `counts` are remaining, completed,
+/// failed and warning sub-operations.
+pub fn build_cget_rsp_command_with(
+    sop_class: &str,
+    msg_id: u16,
+    status: u16,
+    counts: [u16; 4],
+    has_identifier: bool,
+    comment: Option<&str>,
+) -> Vec<u8> {
+    let [remaining, completed, failed, warning] = counts;
+    let dataset_type = if has_identifier { DATASET_PRESENT } else { DATASET_NONE };
     let mut tail: Vec<u8> = Vec::new();
     tail.extend(encode_ui_elem(0x0000, 0x0002, sop_class));     // AffectedSOPClassUID
     tail.extend(encode_us_elem(0x0000, 0x0100, C_GET_RSP));     // CommandField
     tail.extend(encode_us_elem(0x0000, 0x0120, msg_id));        // MessageIDBeingRespondedTo
-    tail.extend(encode_us_elem(0x0000, 0x0800, DATASET_NONE));  // CommandDataSetType
+    tail.extend(encode_us_elem(0x0000, 0x0800, dataset_type));  // CommandDataSetType
     tail.extend(encode_us_elem(0x0000, 0x0900, status));        // Status
+    if let Some(comment) = comment {
+        tail.extend(encode_lo_elem(0x0000, 0x0902, comment));   // ErrorComment
+    }
     tail.extend(encode_us_elem(0x0000, 0x1020, remaining));     // NumberOfRemainingSuboperations
     tail.extend(encode_us_elem(0x0000, 0x1021, completed));     // NumberOfCompletedSuboperations
     tail.extend(encode_us_elem(0x0000, 0x1022, failed));        // NumberOfFailedSuboperations
@@ -391,6 +412,22 @@ pub fn build_cget_rsp_command(
     let mut buf = encode_ul_elem(0x0000, 0x0000, tail.len() as u32);
     buf.extend(tail);
     buf
+}
+
+#[cfg(test)]
+mod cget_rsp_tests {
+    use super::*;
+
+    #[test]
+    fn a_final_c_get_rsp_carries_its_comment_and_announces_its_identifier() {
+        let plain = DimseCommand::parse(&build_cget_rsp_command("1.2", 7, 0xC000, 0, 0, 1, 0)).unwrap();
+        assert_eq!(plain.dataset_type, DATASET_NONE);
+
+        let bytes = build_cget_rsp_command_with("1.2", 7, 0xC000, [0, 0, 1, 0], true, Some("why"));
+        let cmd = DimseCommand::parse(&bytes).unwrap();
+        assert_eq!((cmd.status, cmd.message_id_resp, cmd.dataset_type), (0xC000, 7, DATASET_PRESENT));
+        assert!(bytes.windows(4).any(|w| w == b"why "), "Error Comment, padded to even length");
+    }
 }
 
 /// Build a C-MOVE-RSP command set.

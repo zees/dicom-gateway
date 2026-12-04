@@ -769,6 +769,11 @@ fn render_with_hash(form: &NewInstance, hash: Option<&str>) -> Result<String> {
         }
     }
 
+    out.push_str(
+        "[log]\n# Write the log to files in `logs` next to this file, so it\n\
+         # survives a restart and can be read when something went wrong.\nfile = true\n\n",
+    );
+
     out.push_str(&format!(
         "[admin]\n# The web UI, on this machine only. Serving it on the network needs\n\
          # TLS and an account; see the manual's TLS chapter.\nenabled = true\n\
@@ -1223,6 +1228,8 @@ mod tests {
         assert!(cfg.admin.enabled);
         assert_eq!(cfg.admin.browse_url().as_deref(), Some("http://127.0.0.1:8443/"));
         assert_eq!(cfg.archive.unwrap().dir, normalize(&dir.path().join("archive-data")));
+        // Without a log file a service leaves nothing to read after the fact.
+        assert!(cfg.log.file);
     }
 
     #[test]
