@@ -1,6 +1,7 @@
 # Plan 46 — Archive browser: multi-select
 
-> *Status: **planned 2026-11-06**, not built. Closes the open item
+> *Status: **implemented 2026-12-04** (issue #83). Step 1 is unit-tested;
+> the page is not yet checked by hand (see Verification). Closes the open item
 > "Multi-select (send several unrelated studies at once)" of
 > [plan 26](plan-26-archive-browser.md#open). Server changes are small
 > (step 1); the work is in the page (steps 2–6).*

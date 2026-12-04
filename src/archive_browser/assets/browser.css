@@ -215,6 +215,15 @@ button.small { padding: 1px 8px; font-size: 12px; }
 }
 .toggle.leaf { cursor: default; }
 
+/* Ticked entries (plan 46): a bar on the left, so focus and tick both show. */
+.tick { flex: none; align-self: center; margin: 0; cursor: pointer; accent-color: var(--accent); }
+.tick:disabled { cursor: default; }
+.ticked > .row { box-shadow: inset 3px 0 0 var(--accent); }
+.ticked:not([aria-selected="true"]) > .row { background: color-mix(in srgb, var(--accent-bg) 50%, transparent); }
+.covered > .row .tick { opacity: 0.6; }
+
+.tree-help { color: var(--muted); font-size: 12px; margin: 8px 16px 0; }
+
 .cell { overflow: hidden; text-overflow: ellipsis; }
 .cell.main { font-weight: 500; }
 .cell.mono { font-family: var(--mono); font-size: 12px; }
@@ -332,6 +341,9 @@ button.small { padding: 1px 8px; font-size: 12px; }
 .send-form input[aria-invalid="true"] { border-color: var(--error); }
 button:disabled { opacity: 0.5; cursor: default; border-color: var(--border); }
 
+.basket-controls { display: inline-flex; gap: 4px; }
+.basket-limit { margin: 6px 0 0; color: var(--warn); font-size: 12px; }
+
 .sends { list-style: none; margin: 6px 0 0; padding: 0; font-size: 12px; }
 .sends:empty { display: none; }
 .sends li { padding: 2px 0; color: var(--muted); overflow-wrap: anywhere; }
@@ -445,3 +457,39 @@ button.danger:hover:not(:disabled) { border-color: var(--error); }
 .url-note { margin: 10px 0 0; color: var(--muted); font-size: 12px; }
 .url-note:empty { display: none; }
 .url-actions { display: flex; justify-content: flex-end; margin-top: 14px; }
+
+/* ── Basket and delete dialogs ───────────────────────────────────────────── */
+
+.list-dialog {
+  width: min(640px, calc(100vw - 32px));
+  padding: 16px;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+.list-dialog::backdrop { background: rgb(0 0 0 / 0.4); }
+.list-dialog h2 { margin: 0 0 4px; font-size: 15px; font-weight: 600; }
+.list-summary { margin: 0 0 10px; color: var(--muted); font-size: 13px; }
+.entry-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 50vh;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-size: 13px;
+}
+.entry-list:empty { display: none; }
+.entry-list li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 10px;
+  border-bottom: 1px solid var(--bg);
+}
+.entry-list li:last-child { border-bottom: 0; }
+.entry-label { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.confirm-note { margin: 10px 0 0; color: var(--error); font-size: 12px; }
+.dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }

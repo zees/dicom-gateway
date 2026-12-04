@@ -209,7 +209,7 @@
   /** Search generation: a response for an older search is dropped. */
   let generation = 0;
   let searchRequests = [];
-  let selected = null;
+  let focused = null;
   const nodeOf = new WeakMap();
 
   function expandable(node) {
@@ -258,11 +258,234 @@
     if (k) node.children.sort((a, b) => k(a) - k(b));
   }
 
+  // ── Basket ────────────────────────────────────────────────────────────────
+  //
+  // The ticked entries (plan 46), apart from the focused one. Keyed by scope,
+  // so a node of a later search matches an entry ticked in an earlier one, and
+  // a new search keeps them: "unrelated studies" usually means several
+  // patients, and so several searches. Page memory only — it holds patient
+  // data — so a reload empties it.
+
+  /** Most scopes one send or delete may name; the server checks it again. */
+  const MAX_ITEMS = 1000;
+  /** key → { key, kind, node, patientKey, label } */
+  const basket = new Map();
+  /** The row a Shift-click ticks a range from. */
+  let anchor = null;
+
+  const basketControls = document.getElementById('basket-controls');
+  const basketLimit = document.getElementById('basket-limit');
+  const basketDialog = document.getElementById('basket-dialog');
+  const basketSummary = document.getElementById('basket-summary');
+  const basketList = document.getElementById('basket-list');
+
+  function patientOf(node) {
+    let n = node;
+    while (n.parent) n = n.parent;
+    return n;
+  }
+
+  /** The scope a node stands for, the same whichever search listed it. */
+  function scopeKey(node) {
+    const d = node.data;
+    switch (node.kind) {
+      case 'patient': {
+        const id = first(d, TAG.PatientID);
+        return id ? `patient:${id}` : `patient-name:${first(d, TAG.PatientName)}`;
+      }
+      case 'study': return first(d, TAG.StudyInstanceUID);
+      case 'series': return `${scopeKey(node.parent)}/${first(d, TAG.SeriesInstanceUID)}`;
+      default: return `${scopeKey(node.parent)}/${first(d, TAG.SOPInstanceUID)}`;
+    }
+  }
+
+  function isTicked(node) {
+    return basket.has(scopeKey(node));
+  }
+
+  /** Whether a ticked ancestor already covers this node. */
+  function covered(node) {
+    for (let n = node.parent; n; n = n.parent) if (basket.has(scopeKey(n))) return true;
+    return false;
+  }
+
+  /** Whether a basket entry lies below the scope `key` of a `kind` node. */
+  function below(entry, key, kind) {
+    if (entry.key === key) return false;
+    return kind === 'patient' ? entry.patientKey === key : entry.key.startsWith(`${key}/`);
+  }
+
+  /**
+   * Tick or untick one node. An ancestor covers its descendants: ticking it
+   * drops the ticked ones below it, and a covered node cannot be ticked.
+   */
+  function tick(node, on) {
+    if (node.state === 'stale' || covered(node)) return;
+    const key = scopeKey(node);
+    if (!on) {
+      basket.delete(key);
+      return;
+    }
+    for (const entry of [...basket.values()]) if (below(entry, key, node.kind)) basket.delete(entry.key);
+    const patient = patientOf(node);
+    basket.set(key, {
+      key,
+      kind: node.kind,
+      node,
+      patientKey: scopeKey(patient),
+      label: node === patient
+        ? `${describe(node)}, ID ${first(node.data, TAG.PatientID) || 'none'}`
+        : `${describe(node)} · ${personName(first(patient.data, TAG.PatientName))}`,
+    });
+    anchor = node;
+  }
+
+  /** Tick every visible row from the anchor to `node`. */
+  function tickRange(node) {
+    const items = visibleItems();
+    const from = anchor && anchor.li ? items.indexOf(anchor.li) : -1;
+    const to = items.indexOf(node.li);
+    if (from < 0 || to < 0) {
+      tick(node, true);
+      return;
+    }
+    const keep = anchor;
+    for (const li of items.slice(Math.min(from, to), Math.max(from, to) + 1)) tick(nodeOf.get(li), true);
+    anchor = keep;
+  }
+
+  /** Drop a scope and everything ticked below it — it is gone. */
+  function untickGone(node) {
+    const key = scopeKey(node);
+    for (const entry of [...basket.values()]) {
+      if (entry.key === key || below(entry, key, node.kind)) basket.delete(entry.key);
+    }
+  }
+
+  function basketChanged() {
+    for (const li of tree.querySelectorAll('[role="treeitem"]')) updateCheck(nodeOf.get(li));
+    updateSendBar();
+    if (basketDialog.open) renderBasketList();
+  }
+
+  function updateCheck(node) {
+    const box = node.li && node.li.querySelector(':scope > .row > .tick');
+    if (!box) return;
+    const cover = covered(node);
+    const on = cover || isTicked(node);
+    box.checked = on;
+    box.disabled = cover || node.state === 'stale';
+    node.li.setAttribute('aria-checked', String(on));
+    node.li.classList.toggle('ticked', on && !cover);
+    node.li.classList.toggle('covered', cover);
+  }
+
+  /** A scope as one string: `study`, `study/series` or `study/series/sop`. */
+  function itemKey(item) {
+    return [item.study, item.series, item.instance].filter(Boolean).join('/');
+  }
+
+  /**
+   * Name each scope once and drop those another covers — a study covers its
+   * series and instances, a series its instances — so a send does not deliver
+   * twice, nor a delete report its second naming as gone. Takes and gives
+   * `{ item, entries }`: the entries a kept scope stands for.
+   */
+  function dedupe(pairs) {
+    const depth = (p) => itemKey(p.item).split('/').length;
+    const kept = new Map();
+    for (const { item, entry } of [...pairs].sort((a, b) => depth(a) - depth(b))) {
+      const parts = itemKey(item).split('/');
+      let owner = null;
+      for (let n = 1; n <= parts.length && !owner; n += 1) owner = kept.get(parts.slice(0, n).join('/'));
+      if (owner) owner.entries.add(entry);
+      else kept.set(itemKey(item), { item, entries: new Set([entry]) });
+    }
+    return [...kept.values()];
+  }
+
+  /** The basket's scopes; a patient is the studies shown under it. */
+  function basketItems() {
+    return dedupe([...basket.values()].flatMap((entry) =>
+      sendItems(entry.node).map((item) => ({ item, entry }))));
+  }
+
+  function countKinds(entries) {
+    const n = { patient: 0, study: 0, series: 0, instance: 0 };
+    for (const entry of entries) n[entry.kind] += 1;
+    return [
+      n.patient && plural(n.patient, 'patient'),
+      n.study && plural(n.study, 'study', 'studies'),
+      n.series && plural(n.series, 'series', 'series'),
+      n.instance && plural(n.instance, 'instance'),
+    ].filter(Boolean).join(', ');
+  }
+
+  function countItems(pairs) {
+    const n = { study: 0, series: 0, instance: 0 };
+    for (const { item } of pairs) n[item.instance ? 'instance' : item.series ? 'series' : 'study'] += 1;
+    return [
+      n.study && plural(n.study, 'study', 'studies'),
+      n.series && plural(n.series, 'series', 'series'),
+      n.instance && plural(n.instance, 'instance'),
+    ].filter(Boolean).join(', ');
+  }
+
+  /** "3 studies, 1 series (2 patients)". */
+  function describeBasket() {
+    const entries = [...basket.values()];
+    const what = countKinds(entries);
+    const patients = new Set(entries.map((e) => e.patientKey)).size;
+    return patients > 1 && entries.some((e) => e.kind !== 'patient')
+      ? `${what} (${plural(patients, 'patient')})`
+      : what;
+  }
+
+  function renderBasketList() {
+    basketSummary.textContent = basket.size
+      ? `${describeBasket()} — ${countItems(basketItems())} to send.`
+      : 'Nothing is ticked.';
+    basketList.replaceChildren(...[...basket.values()].map((entry) => {
+      const remove = el('button', {
+        type: 'button', class: 'small', text: 'Remove', 'aria-label': `Remove ${entry.label}`,
+      });
+      remove.addEventListener('click', () => {
+        basket.delete(entry.key);
+        basketChanged();
+        (basketList.querySelector('button') || document.getElementById('basket-close')).focus();
+      });
+      return el('li', {}, el('span', { class: 'entry-label', text: entry.label }), remove);
+    }));
+  }
+
+  function clearBasket() {
+    basket.clear();
+    anchor = null;
+    basketChanged();
+  }
+
+  document.getElementById('basket-show').addEventListener('click', () => {
+    renderBasketList();
+    basketDialog.showModal();
+  });
+  document.getElementById('basket-clear').addEventListener('click', clearBasket);
+  document.getElementById('basket-dialog-clear').addEventListener('click', () => {
+    clearBasket();
+    basketDialog.close();
+  });
+  document.getElementById('basket-close').addEventListener('click', () => basketDialog.close());
+  basketDialog.addEventListener('click', (e) => {
+    if (e.target === basketDialog) basketDialog.close();
+  });
+  basketDialog.addEventListener('close', () => {
+    if (focused && focused.li) focused.li.focus();
+  });
+
   // ── Search ────────────────────────────────────────────────────────────────
 
   async function runSearch(term) {
     const gen = ++generation;
-    selected = null;
+    focused = null;
     tree.replaceChildren();
     treeEmpty.hidden = true;
     renderDetail();
@@ -485,24 +708,50 @@
 
   function renderNode(node) {
     const toggle = el('span', { class: 'toggle', 'aria-hidden': 'true' });
-    const row = el('div', { class: 'row' }, toggle, cells(node));
+    // Pointer only: on a keyboard Space ticks, and the item carries aria-checked.
+    const check = el('input', {
+      type: 'checkbox', class: 'tick', tabindex: '-1', 'aria-hidden': 'true',
+      title: 'Tick to send or delete together with other entries',
+    });
+    const row = el('div', { class: 'row' }, check, toggle, cells(node));
     row.style.setProperty('--depth', node.depth);
 
     const li = el('li', { role: 'treeitem', tabindex: '-1', 'aria-level': String(node.depth + 1) }, row);
     node.li = li;
     nodeOf.set(li, node);
 
+    // The checkbox never takes the focus: it stays on the item, where Space
+    // ticks — a focused checkbox would toggle a second time.
+    check.addEventListener('mousedown', (e) => e.preventDefault());
+    // Shift-click ticks a range; it should not select the rows' text too.
+    row.addEventListener('mousedown', (e) => {
+      if (e.shiftKey) e.preventDefault();
+    });
+    check.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (e.shiftKey) tickRange(node);
+      else tick(node, check.checked);
+      basketChanged();
+    });
     row.addEventListener('click', (e) => {
+      if (e.ctrlKey || e.metaKey || e.shiftKey) {
+        if (e.shiftKey) tickRange(node);
+        else tick(node, !isTicked(node));
+        basketChanged();
+        focusNode(node);
+        return;
+      }
       focusNode(node);
       if (e.target === toggle) toggleNode(node);
     });
     row.addEventListener('dblclick', (e) => {
-      if (e.target === toggle) return;
+      if (e.target === toggle || e.target === check || e.ctrlKey || e.metaKey || e.shiftKey) return;
       if (node.kind === 'instance') showDump(node);
       else toggleNode(node);
     });
 
     updateNode(node);
+    updateCheck(node);
     return li;
   }
 
@@ -624,7 +873,7 @@
     node.expanded = true;
     updateNode(node);
     loadSizes(children);
-    if (selected && isWithin(selected, node)) renderDetail();
+    if (focused && isWithin(focused, node)) renderDetail();
   }
 
   /**
@@ -637,6 +886,8 @@
     node.expanded = false;
     node.children = null;
     updateNode(node);
+    untickGone(node);
+    basketChanged();
     const again = el('button', { type: 'button', class: 'small', text: 'Search again' });
     again.addEventListener('click', () => submit());
     setStatus(
@@ -646,8 +897,7 @@
       }),
       again,
     );
-    if (selected === node) renderDetail();
-    if (selected) updateSendBar();
+    if (focused === node) renderDetail();
   }
 
   function isWithin(node, ancestor) {
@@ -658,11 +908,11 @@
   // ── Selection and keyboard ────────────────────────────────────────────────
 
   function focusNode(node, focus = true) {
-    if (selected && selected.li) {
-      selected.li.setAttribute('tabindex', '-1');
-      selected.li.removeAttribute('aria-selected');
+    if (focused && focused.li) {
+      focused.li.setAttribute('tabindex', '-1');
+      focused.li.removeAttribute('aria-selected');
     }
-    selected = node;
+    focused = node;
     node.li.setAttribute('tabindex', '0');
     node.li.setAttribute('aria-selected', 'true');
     if (focus) node.li.focus();
@@ -675,7 +925,7 @@
   }
 
   tree.addEventListener('keydown', (e) => {
-    const node = selected;
+    const node = focused;
     if (!node) return;
     const items = visibleItems();
     const index = items.indexOf(node.li);
@@ -695,9 +945,22 @@
         else if (node.parent) focusNode(node.parent);
         break;
       case 'Enter':
-      case ' ':
         if (node.kind === 'instance') showDump(node);
         else toggleNode(node);
+        break;
+      case ' ':
+        tick(node, !isTicked(node));
+        basketChanged();
+        break;
+      case 'a':
+      case 'A':
+        // Every visible row of the focused row's level.
+        if (!(e.ctrlKey || e.metaKey)) return;
+        for (const li of items) {
+          const n = nodeOf.get(li);
+          if (n.kind === node.kind) tick(n, true);
+        }
+        basketChanged();
         break;
       default:
         return;
@@ -715,14 +978,14 @@
   ];
 
   function renderDetail() {
-    if (!selected) {
+    if (!focused) {
       detail.replaceChildren(el('p', { class: 'empty',
         text: 'Select an entry to see the queries and attributes of every level.' }));
       return;
     }
 
     const path = [];
-    for (let n = selected; n; n = n.parent) path.unshift(n);
+    for (let n = focused; n; n = n.parent) path.unshift(n);
 
     const sections = LEVELS.map(([kind, title]) => {
       const node = path.find((n) => n.kind === kind);
@@ -745,12 +1008,12 @@
     });
 
     const actions = [];
-    if (selected.kind !== 'instance' && selected.kind !== 'patient' && selected.state === 'loaded') {
-      const reload = el('button', { type: 'button', text: `Query ${selected.kind === 'study' ? 'series' : 'instances'} again` });
+    if (focused.kind !== 'instance' && focused.kind !== 'patient' && focused.state === 'loaded') {
+      const reload = el('button', { type: 'button', text: `Query ${focused.kind === 'study' ? 'series' : 'instances'} again` });
       reload.addEventListener('click', () => {
-        selected.children = null;
-        selected.expanded = false;
-        load(selected);
+        focused.children = null;
+        focused.expanded = false;
+        load(focused);
       });
       actions.push(reload);
     }
@@ -811,7 +1074,7 @@
 
   document.getElementById('dump-close').addEventListener('click', () => dumpDialog.close());
   dumpDialog.addEventListener('close', () => {
-    if (selected && selected.li) selected.li.focus();
+    if (focused && focused.li) focused.li.focus();
   });
   // A click on the backdrop lands on the dialog itself.
   dumpDialog.addEventListener('click', (e) => {
@@ -958,13 +1221,28 @@
   }
 
   function updateSendBar() {
-    const items = sendItems(selected);
-    if (!selected) {
+    basketControls.hidden = basket.size === 0;
+    if (basket.size) {
+      const items = basketItems();
+      sendWhat.replaceChildren('Send ', el('b', { text: describeBasket() }), ' to');
+      const tooMany = items.length > MAX_ITEMS;
+      basketLimit.hidden = !tooMany;
+      basketLimit.textContent = tooMany
+        ? `${items.length} entries are ticked; at most ${MAX_ITEMS} go at once — narrow the selection.`
+        : '';
+      sendButton.disabled = items.length === 0 || tooMany;
+      deleteButton.disabled = items.length === 0 || tooMany;
+      updateUrlButton();
+      return;
+    }
+    basketLimit.hidden = true;
+    const items = sendItems(focused);
+    if (!focused) {
       sendWhat.textContent = 'Select a patient, study, series or instance to send.';
     } else if (items.length === 0) {
-      sendWhat.textContent = `The selected ${selected.kind} is no longer in the archive.`;
+      sendWhat.textContent = `The selected ${focused.kind} is no longer in the archive.`;
     } else {
-      sendWhat.replaceChildren('Send ', el('b', { text: describe(selected) }), ' to');
+      sendWhat.replaceChildren('Send ', el('b', { text: describe(focused) }), ' to');
     }
     sendButton.disabled = items.length === 0;
     deleteButton.disabled = items.length === 0;
@@ -976,17 +1254,19 @@
   sendForm.addEventListener('submit', async (e) => {
     e.preventDefault();
     const target = sendTarget.value.trim();
-    const items = sendItems(selected);
-    if (!items.length) return;
+    // The basket when anything is ticked, otherwise the focused entry.
+    const many = basket.size > 0;
+    const items = many ? basketItems().map((p) => p.item) : sendItems(focused);
+    if (!items.length || items.length > MAX_ITEMS) return;
+    const what = many ? describeBasket() : describe(focused);
     if (!TARGET_PATTERN.test(target)) {
       sendTarget.setAttribute('aria-invalid', 'true');
       sendTarget.focus();
-      addSendLine(target || '(no target)', describe(selected),
+      addSendLine(target || '(no target)', what,
         'Enter AET@host:port for C-STORE or http(s)://host:port/path for STOW-RS.', 'failure');
       return;
     }
 
-    const what = describe(selected);
     const line = addSendLine(target, what, 'starting…', '');
     let answer;
     try {
@@ -1083,26 +1363,63 @@
       .map((obj) => ({ study: first(obj, TAG.StudyInstanceUID) }));
   }
 
-  deleteButton.addEventListener('click', async () => {
-    const node = selected;
-    if (!node || !allowDelete) return;
+  const confirmDialog = document.getElementById('confirm-dialog');
+  const confirmSummary = document.getElementById('confirm-summary');
+  const confirmList = document.getElementById('confirm-list');
 
-    let items;
+  /** Ask before deleting, listing what goes; resolves to the answer. */
+  function confirmDelete(summary, labels) {
+    confirmSummary.textContent = summary;
+    confirmList.replaceChildren(...labels.map((text) => el('li', { text })));
+    confirmDialog.returnValue = '';
+    confirmDialog.showModal();
+    return new Promise((resolve) => {
+      confirmDialog.addEventListener('close', () => {
+        const yes = confirmDialog.returnValue === 'delete';
+        if (!yes && focused && focused.li) focused.li.focus();
+        resolve(yes);
+      }, { once: true });
+    });
+  }
+
+  deleteButton.addEventListener('click', async () => {
+    if (!allowDelete) return;
+    // The basket when anything is ticked, otherwise the focused entry.
+    const entries = basket.size
+      ? [...basket.values()]
+      : focused ? [{ key: scopeKey(focused), kind: focused.kind, node: focused, label: describe(focused) }] : [];
+    if (!entries.length) return;
+
+    let lists;
+    let pairs;
     try {
-      items = node.kind === 'patient' ? await patientStudies(node) : sendItems(node);
+      lists = await Promise.all(entries.map((entry) =>
+        (entry.kind === 'patient' ? patientStudies(entry.node) : sendItems(entry.node))));
+      pairs = dedupe(entries.flatMap((entry, i) => lists[i].map((item) => ({ item, entry }))));
     } catch (e) {
       setStatus(el('span', { class: 'error', text: `Delete not started: ${e.message}` }));
       return;
     }
-    if (!items.length) return;
-
-    const what = node.kind === 'patient'
-      ? `patient ${personName(first(node.data, TAG.PatientName))}`
-        + ` (ID ${first(node.data, TAG.PatientID) || 'none'}) — ${plural(items.length, 'study', 'studies')}`
-      : describe(node);
-    if (!window.confirm(`Delete ${what} from the archive?\n\nThe files are removed. This cannot be undone.`)) {
+    if (!pairs.length) return;
+    if (pairs.length > MAX_ITEMS) {
+      setStatus(el('span', { class: 'error',
+        text: `Delete not started: ${pairs.length} entries, at most ${MAX_ITEMS} at once — narrow the selection.` }));
       return;
     }
+
+    const labels = entries.map((entry, i) => (entry.kind === 'patient'
+      ? `patient ${personName(first(entry.node.data, TAG.PatientName))}`
+        + ` (ID ${first(entry.node.data, TAG.PatientID) || 'none'}) — ${plural(lists[i].length, 'study', 'studies')}`
+      : entry.label));
+    // Sizes only where every entry's is known, and a patient's covers all it deletes.
+    const sizes = entries.map((entry, i) => (entry.kind === 'patient'
+      && lists[i].length !== entry.node.children.length ? undefined : sizeOf(entry.node)));
+    const size = sizes.every((n) => n !== undefined) ? ` · ${bytes(sizes.reduce((a, b) => a + b, 0))}` : '';
+    const what = entries.length === 1 ? labels[0] : countKinds(entries);
+    const summary = entries.length === 1
+      ? `${countItems(pairs)}${size}`
+      : `${what} — ${countItems(pairs)} in all${size}`;
+    if (!await confirmDelete(summary, labels)) return;
 
     deleteButton.disabled = true;
     setStatus(el('span', { class: 'spinner' }), ` Deleting ${what}…`);
@@ -1111,46 +1428,85 @@
       const res = await fetch('api/delete', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-        body: JSON.stringify({ items }),
+        body: JSON.stringify({ items: pairs.map((p) => p.item) }),
       });
       answer = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(answer.error || `${res.status} ${res.statusText}`);
+      // A 500 where every entry failed still carries the per-entry results.
+      if (!res.ok && !Array.isArray(answer.results)) throw new Error(answer.error || `${res.status} ${res.statusText}`);
     } catch (e) {
       setStatus(el('span', { class: 'error', text: `Delete failed: ${e.message}` }));
       updateSendBar();
       return;
     }
 
-    removeNode(node);
+    // An entry is gone unless one of the scopes it stands for failed.
+    const kept = new Set();
+    for (const result of answer.results) {
+      if (result.outcome === 'failed') for (const entry of pairs[result.index].entries) kept.add(entry);
+    }
+    for (const entry of entries) {
+      if (kept.has(entry)) continue;
+      basket.delete(entry.key);
+      const node = findNode(entry.key);
+      if (node) removeNode(node, false);
+    }
+    refocus();
+    basketChanged();
+
     const gone = answer.not_found.length
       ? ` ${plural(answer.not_found.length, 'entry', 'entries')} had already been removed.`
       : '';
-    setStatus(`Deleted ${what}: ${plural(answer.deleted, 'instance')} removed.${gone}`);
+    const failed = answer.failed.length
+      ? el('span', { class: 'error', text: ` Failed: ${answer.failed.map((f) => `${f.scope} (${f.error})`).join('; ')}`
+          + (basket.size ? ' — still ticked.' : '.') })
+      : '';
+    setStatus(`Deleted ${what}: ${plural(answer.deleted, 'instance')} removed.${gone}`, failed);
   });
+
+  /** The node of the current tree that stands for a scope, if shown. */
+  function findNode(key) {
+    for (const li of tree.querySelectorAll('[role="treeitem"]')) {
+      const node = nodeOf.get(li);
+      if (scopeKey(node) === key) return node;
+    }
+    return null;
+  }
+
+  /** After removals: focus what is left nearest the focused node. */
+  function refocus() {
+    let n = focused;
+    while (n && !(n.li && n.li.isConnected)) n = n.parent;
+    if (n) {
+      focusNode(n);
+      return;
+    }
+    const top = tree.querySelector(':scope > [role="treeitem"]');
+    if (top) {
+      focusNode(nodeOf.get(top));
+    } else {
+      clearSelection();
+      treeEmpty.hidden = false;
+      treeEmpty.textContent = 'Nothing left from this search.';
+    }
+  }
 
   /**
    * Take a deleted node out of the tree. A parent left without children goes
    * too — the archive holds no empty study or series — unless the server has
    * more children of it than were loaded. Counts on the way up are dropped
-   * rather than shown wrong.
+   * rather than shown wrong. A batch passes `refocus = false` and moves the
+   * focus once at the end.
    */
-  function removeNode(node) {
+  function removeNode(node, refocusAfter = true) {
     const parent = node.parent;
     node.li.remove();
     if (!parent) {
-      clearSelection();
-      const top = tree.querySelector(':scope > [role="treeitem"]');
-      if (top) {
-        focusNode(nodeOf.get(top));
-      } else {
-        treeEmpty.hidden = false;
-        treeEmpty.textContent = 'Nothing left from this search.';
-      }
+      if (refocusAfter) refocus();
       return;
     }
     parent.children = parent.children.filter((c) => c !== node);
     if (parent.children.length === 0 && !parent.more) {
-      removeNode(parent);
+      removeNode(parent, refocusAfter);
       return;
     }
     for (let n = parent; n; n = n.parent) {
@@ -1162,17 +1518,17 @@
       refreshRow(n);
       if (n.kind !== 'patient') loadSizes([n]);
     }
-    focusNode(parent);
+    if (refocusAfter) focusNode(parent);
   }
 
   function refreshRow(node) {
     const row = node.li.querySelector(':scope > .row');
-    const toggle = row.firstChild;
-    row.replaceChildren(toggle, ...cells(node).filter(Boolean));
+    const keep = [...row.querySelectorAll(':scope > .tick, :scope > .toggle')];
+    row.replaceChildren(...keep, ...cells(node).filter(Boolean));
   }
 
   function clearSelection() {
-    selected = null;
+    focused = null;
     renderDetail();
     updateSendBar();
   }
@@ -1201,7 +1557,7 @@
   }
 
   function updateUrlButton() {
-    urlButton.disabled = !wado || !selected || selected.kind === 'patient' || sendItems(selected).length === 0;
+    urlButton.disabled = !wado || !focused || focused.kind === 'patient' || sendItems(focused).length === 0;
   }
 
   function wadoUrl(node) {
@@ -1216,8 +1572,8 @@
 
   urlButton.addEventListener('click', () => {
     if (urlButton.disabled) return;
-    urlText.value = wadoUrl(selected);
-    urlWhat.textContent = describe(selected);
+    urlText.value = wadoUrl(focused);
+    urlWhat.textContent = describe(focused);
     urlNote.textContent = wado.auth
       ? 'The DICOMweb frontend requires a bearer token (Authorization: Bearer …) for this URL.'
       : '';
@@ -1242,7 +1598,7 @@
     if (e.target === urlDialog) urlDialog.close();
   });
   urlDialog.addEventListener('close', () => {
-    if (selected && selected.li) selected.li.focus();
+    if (focused && focused.li) focused.li.focus();
   });
 
   // ── Wiring ────────────────────────────────────────────────────────────────

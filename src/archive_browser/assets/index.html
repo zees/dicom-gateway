@@ -44,6 +44,10 @@
 <section class="sendbar" aria-label="Send">
   <form id="send-form" class="send-form">
     <span class="send-what" id="send-what">Select a patient, study, series or instance to send.</span>
+    <span class="basket-controls" id="basket-controls" hidden>
+      <button type="button" class="small" id="basket-show">Show</button>
+      <button type="button" class="small" id="basket-clear">Clear</button>
+    </span>
     <label for="send-target" class="visually-hidden">Target</label>
     <input id="send-target" type="text" list="send-targets" autocomplete="off" spellcheck="false"
            placeholder="AET@host:port or http://host:port/path"
@@ -53,15 +57,19 @@
     <button type="button" id="url-button" disabled
             title="The WADO-RS URL of the selected study, series or instance">Create URL</button>
     <button type="button" id="delete-button" class="danger" disabled hidden
-            title="Remove the selected entry from the archive">Delete…</button>
+            title="Remove the selected entries from the archive">Delete…</button>
   </form>
+  <p class="basket-limit" id="basket-limit" hidden></p>
   <ul class="sends" id="sends" aria-live="polite"></ul>
 </section>
 
 <main class="layout" id="layout">
   <section class="pane tree-pane" aria-label="Results">
-    <ul class="tree" id="tree" role="tree" aria-label="Patients, studies, series and instances"></ul>
+    <ul class="tree" id="tree" role="tree" aria-multiselectable="true"
+        aria-describedby="tree-help" aria-label="Patients, studies, series and instances"></ul>
     <p class="empty" id="tree-empty">No search yet.</p>
+    <p class="tree-help" id="tree-help">Tick entries to send or delete several at once — Space ticks,
+      Enter opens, Ctrl+A ticks the level, Shift-click a range. Ticked entries stay ticked across searches.</p>
   </section>
 
   <aside class="pane detail-pane" id="detail" aria-label="Query details" hidden>
@@ -103,6 +111,29 @@
   <div class="url-actions">
     <button type="button" id="url-close">Close</button>
   </div>
+</dialog>
+
+<dialog class="list-dialog" id="basket-dialog" aria-labelledby="basket-title">
+  <h2 id="basket-title">Selected entries</h2>
+  <p class="list-summary" id="basket-summary"></p>
+  <ul class="entry-list" id="basket-list"></ul>
+  <div class="dialog-actions">
+    <button type="button" id="basket-dialog-clear">Clear all</button>
+    <button type="button" id="basket-close">Close</button>
+  </div>
+</dialog>
+
+<dialog class="list-dialog" id="confirm-dialog" aria-labelledby="confirm-title">
+  <form method="dialog">
+    <h2 id="confirm-title">Delete from the archive?</h2>
+    <p class="list-summary" id="confirm-summary"></p>
+    <ul class="entry-list" id="confirm-list"></ul>
+    <p class="confirm-note">The files are removed. This cannot be undone.</p>
+    <div class="dialog-actions">
+      <button type="submit" value="cancel" autofocus>Cancel</button>
+      <button type="submit" value="delete" class="danger">Delete</button>
+    </div>
+  </form>
 </dialog>
 
 <script src="assets/browser.js"></script>
