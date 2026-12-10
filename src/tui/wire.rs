@@ -508,8 +508,15 @@ mod tests {
         assert_eq!(closed[0].peer_aet, "PACS");
         assert!(matches!(closed[0].op, ScpOpDto::CFind));
 
-        state.closed_scp_assocs.lock().unwrap()[0].closed =
-            Instant::now() - CLOSED_ASSOC_RETENTION - Duration::from_secs(1);
+        // On Windows an Instant counts from boot: a CI runner up for less than
+        // the retention cannot go back that far, and `-` would panic.
+        let Some(expired) =
+            Instant::now().checked_sub(CLOSED_ASSOC_RETENTION + Duration::from_secs(1))
+        else {
+            eprintln!("skipping the expiry check: the machine booted too recently");
+            return;
+        };
+        state.closed_scp_assocs.lock().unwrap()[0].closed = expired;
         assert!(closed_scp_assocs(&state).is_empty());
         assert!(capture(&state, 0, 0).closed_scp_assocs.is_empty());
     }
