@@ -202,53 +202,53 @@ pub fn parse_xml(text: &str) -> Parsed {
             Event::Start(ref e) | Event::Empty(ref e) => {
                 let empty = matches!(event, Event::Empty(_));
                 match e.local_name().as_ref() {
-                    b"AuditMessage" => saw_root = true,
-                    b"EventIdentification" => {
-                        out.action = attr(e, b"EventActionCode");
-                        out.event_time = attr(e, b"EventDateTime").and_then(|t| parse_time(&t));
-                        out.outcome = attr(e, b"EventOutcomeIndicator").and_then(|o| o.trim().parse().ok());
+                    "AuditMessage" => saw_root = true,
+                    "EventIdentification" => {
+                        out.action = attr(e, "EventActionCode");
+                        out.event_time = attr(e, "EventDateTime").and_then(|t| parse_time(&t));
+                        out.outcome = attr(e, "EventOutcomeIndicator").and_then(|o| o.trim().parse().ok());
                         in_event_ident = !empty;
                     }
-                    b"EventID" if in_event_ident => out.event_id = code(e),
-                    b"EventTypeCode" if in_event_ident => out.event_types.extend(code(e)),
-                    b"ActiveParticipant" => {
+                    "EventID" if in_event_ident => out.event_id = code(e),
+                    "EventTypeCode" if in_event_ident => out.event_types.extend(code(e)),
+                    "ActiveParticipant" => {
                         out.participants.push(Participant {
-                            user_id: attr(e, b"UserID"),
-                            alt_user_id: attr(e, b"AlternativeUserID"),
-                            user_name: attr(e, b"UserName"),
-                            is_requestor: attr(e, b"UserIsRequestor").map(|v| v.trim() == "true"),
+                            user_id: attr(e, "UserID"),
+                            alt_user_id: attr(e, "AlternativeUserID"),
+                            user_name: attr(e, "UserName"),
+                            is_requestor: attr(e, "UserIsRequestor").map(|v| v.trim() == "true"),
                             role: None,
-                            net_access_point: attr(e, b"NetworkAccessPointID"),
+                            net_access_point: attr(e, "NetworkAccessPointID"),
                         });
                         in_participant = !empty;
                     }
-                    b"RoleIDCode" if in_participant => {
+                    "RoleIDCode" if in_participant => {
                         if let Some(p) = out.participants.last_mut()
                             && p.role.is_none()
                         {
                             p.role = code(e);
                         }
                     }
-                    b"AuditSourceIdentification" => {
-                        out.source_id = attr(e, b"AuditSourceID");
-                        out.site_id = attr(e, b"AuditEnterpriseSiteID");
+                    "AuditSourceIdentification" => {
+                        out.source_id = attr(e, "AuditSourceID");
+                        out.site_id = attr(e, "AuditEnterpriseSiteID");
                     }
-                    b"ParticipantObjectIdentification" => {
+                    "ParticipantObjectIdentification" => {
                         out.objects.push(Object {
-                            type_code: attr(e, b"ParticipantObjectTypeCode").and_then(|v| v.trim().parse().ok()),
-                            role: attr(e, b"ParticipantObjectTypeCodeRole").and_then(|v| v.trim().parse().ok()),
+                            type_code: attr(e, "ParticipantObjectTypeCode").and_then(|v| v.trim().parse().ok()),
+                            role: attr(e, "ParticipantObjectTypeCodeRole").and_then(|v| v.trim().parse().ok()),
                             id_type: None,
-                            id: attr(e, b"ParticipantObjectID"),
+                            id: attr(e, "ParticipantObjectID"),
                             name: None,
                         });
                         in_object = !empty;
                     }
-                    b"ParticipantObjectIDTypeCode" if in_object => {
+                    "ParticipantObjectIDTypeCode" if in_object => {
                         if let Some(o) = out.objects.last_mut() {
                             o.id_type = code(e);
                         }
                     }
-                    b"ParticipantObjectName" if in_object && !empty => {
+                    "ParticipantObjectName" if in_object && !empty => {
                         text_target = TextTarget::ObjectName;
                         name_buf.clear();
                     }
@@ -256,28 +256,25 @@ pub fn parse_xml(text: &str) -> Parsed {
                 }
             }
             Event::Text(t) => {
-                if let TextTarget::ObjectName = text_target
-                    && let Ok(s) = t.decode()
-                {
-                    name_buf.push_str(&s);
+                if let TextTarget::ObjectName = text_target {
+                    name_buf.push_str(&t.xml10_content());
                 }
             }
             Event::GeneralRef(r) => {
                 if let TextTarget::ObjectName = text_target {
                     if let Ok(Some(c)) = r.resolve_char_ref() {
                         name_buf.push(c);
-                    } else if let Ok(name) = r.decode()
-                        && let Some(s) = quick_xml::escape::resolve_predefined_entity(&name)
+                    } else if let Some(s) = quick_xml::escape::resolve_predefined_entity(&r.xml10_content())
                     {
                         name_buf.push_str(s);
                     }
                 }
             }
             Event::End(e) => match e.local_name().as_ref() {
-                b"EventIdentification" => in_event_ident = false,
-                b"ActiveParticipant" => in_participant = false,
-                b"ParticipantObjectIdentification" => in_object = false,
-                b"ParticipantObjectName" => {
+                "EventIdentification" => in_event_ident = false,
+                "ActiveParticipant" => in_participant = false,
+                "ParticipantObjectIdentification" => in_object = false,
+                "ParticipantObjectName" => {
                     if let TextTarget::ObjectName = text_target
                         && let Some(o) = out.objects.last_mut()
                     {
@@ -298,15 +295,15 @@ pub fn parse_xml(text: &str) -> Parsed {
     out
 }
 
-fn attr(e: &BytesStart, name: &[u8]) -> Option<String> {
+fn attr(e: &BytesStart, name: &str) -> Option<String> {
     let a = e.try_get_attribute(name).ok().flatten()?;
     a.normalized_value(XmlVersion::Implicit1_0).ok().map(|v| v.into_owned())
 }
 
 /// `code^system` from `csd-code` (DICOM) or `code` (RFC 3881).
 fn code(e: &BytesStart) -> Option<String> {
-    let c = attr(e, b"csd-code").or_else(|| attr(e, b"code"))?;
-    let system = attr(e, b"codeSystemName").unwrap_or_default();
+    let c = attr(e, "csd-code").or_else(|| attr(e, "code"))?;
+    let system = attr(e, "codeSystemName").unwrap_or_default();
     Some(format!("{c}^{system}"))
 }
 
