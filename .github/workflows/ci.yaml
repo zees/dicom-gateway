@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - '.forgejo/workflows/**'
+      - 'architecture/**'
+      - 'doc/**'
+      - 'README.md'
+      - '.gitignore'
+      - 'build_all.sh'
+      - 'LICENSE'
+  # Pull requests, dependabot's included, are checked before they are merged.
+  pull_request:
+    paths-ignore:
+      - '.forgejo/workflows/**'
+      - 'architecture/**'
+      - 'doc/**'
+      - 'README.md'
+      - '.gitignore'
+      - 'build_all.sh'
+      - 'LICENSE'
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install system libraries
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends \
+            libgl-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxkbcommon-dev \
+            pkg-config
+
+      # rustup installs the toolchain pinned in rust-toolchain.toml.
+      - name: Install clippy
+        run: rustup component add clippy
+
+      - name: Cache cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings

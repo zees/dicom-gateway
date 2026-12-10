@@ -1205,7 +1205,7 @@ accept_any_aet = false
             let mut file = archive.by_index(i).unwrap();
             let mut bytes = Vec::new();
             file.read_to_end(&mut bytes).unwrap();
-            out.insert(file.name().to_string(), bytes);
+            out.insert(file.name().unwrap().to_string(), bytes);
         }
         out
     }
