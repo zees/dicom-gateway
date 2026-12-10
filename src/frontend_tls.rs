@@ -273,7 +273,7 @@ mod tests {
     use crate::config::{FrontendClientAuthMode, FrontendConfig};
     use rcgen::{
         BasicConstraints, CertificateParams, CertifiedIssuer, DnType, ExtendedKeyUsagePurpose,
-        IsCa, KeyPair, KeyUsagePurpose,
+        IsCa, KeyPair, KeyUsagePurpose, PKCS_ECDSA_P256_SHA256,
     };
     use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
     use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -284,8 +284,14 @@ mod tests {
 
     // ── Test PKI ──────────────────────────────────────────────────────────────
 
+    /// Named, not rcgen's default: that changed from P-256 to P-384 in 0.14.11,
+    /// which `NoServerVerify` does not offer.
+    fn make_key() -> KeyPair {
+        KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap()
+    }
+
     fn make_ca(cn: &str) -> CertifiedIssuer<'static, KeyPair> {
-        let key = KeyPair::generate().unwrap();
+        let key = make_key();
         let mut params = CertificateParams::new(vec![]).unwrap();
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
@@ -295,7 +301,7 @@ mod tests {
 
     /// (cert PEM, key PEM) for a clientAuth end-entity signed by `ca`.
     fn make_client_cert(ca: &CertifiedIssuer<'_, KeyPair>, cn: &str) -> (String, String) {
-        let key = KeyPair::generate().unwrap();
+        let key = make_key();
         let mut params = CertificateParams::new(vec![]).unwrap();
         params.distinguished_name.push(DnType::CommonName, cn);
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
@@ -304,7 +310,7 @@ mod tests {
     }
 
     fn make_server_cert() -> (String, String) {
-        let key = KeyPair::generate().unwrap();
+        let key = make_key();
         let params = CertificateParams::new(vec!["localhost".to_string()]).unwrap();
         let cert = params.self_signed(&key).unwrap();
         (cert.pem(), key.serialize_pem())
