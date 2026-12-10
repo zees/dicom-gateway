@@ -135,7 +135,7 @@ http-body = "1"
 rhai = { version = "1.26", features = ["sync"] }
 # Parses DICOM audit messages (PS3.15 A.5) for the audit repository; same
 # version the dependency tree already carries.
-quick-xml = "0.41"
+quick-xml = "0.42"
 
 [dev-dependencies]
 tempfile = "3"
