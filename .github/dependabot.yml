@@ -1,0 +1,39 @@
+version: 2
+
+updates:
+  # The actions the workflows in .github/workflows use.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    # A release is proposed only once it is a week old, so a broken one has
+    # time to be fixed or pulled. Security updates are never delayed.
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: chore(deps)
+    groups:
+      actions:
+        patterns:
+          - '*'
+
+  # The crates in Cargo.toml. Minor and patch updates come as one PR a week;
+  # a major update, which may need code changes, comes as a PR of its own.
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    # How old a release must be before it is proposed: the bigger the change,
+    # the longer the wait. Security updates are never delayed.
+    cooldown:
+      semver-major-days: 14
+      semver-minor-days: 7
+      semver-patch-days: 3
+    commit-message:
+      prefix: chore(deps)
+    open-pull-requests-limit: 5
+    groups:
+      cargo-minor-and-patch:
+        update-types:
+          - minor
+          - patch

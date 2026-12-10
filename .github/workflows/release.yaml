@@ -1,0 +1,79 @@
+name: Release
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - '.forgejo/workflows/**'
+      - 'architecture/**'
+      - 'doc/**'
+      - 'README.md'
+      - '.gitignore'
+      - 'build_all.sh'
+      - 'LICENSE'
+  release:
+    types:
+      - published
+
+permissions:
+  contents: read
+
+jobs:
+  build-release:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            binary: dicom-gateway
+            asset: dicom-gateway-linux-amd64
+          - os: windows-latest
+            binary: dicom-gateway.exe
+            asset: dicom-gateway-windows-amd64.exe
+    runs-on: ${{ matrix.os }}
+    # Attaching the binary to the release needs write access.
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends \
+            libgl-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxkbcommon-dev \
+            pkg-config
+
+      # rustup installs the toolchain pinned in rust-toolchain.toml.
+      - name: Cache cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release
+
+      - name: Build release
+        run: cargo build --release
+
+      - name: Name the binary
+        shell: bash
+        run: cp "target/release/${{ matrix.binary }}" "${{ matrix.asset }}"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v7
+        with:
+          # The binary itself, not zipped; the artifact takes the file's name.
+          path: ${{ matrix.asset }}
+          archive: false
+
+      - name: Attach binary to release
+        if: github.event_name == 'release'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "${{ github.event.release.tag_name }}" "${{ matrix.asset }}" --clobber

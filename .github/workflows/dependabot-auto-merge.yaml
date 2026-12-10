@@ -1,0 +1,37 @@
+name: Dependabot auto-merge
+
+# Patch updates from Dependabot are merged on their own once CI passes;
+# minor and major updates wait for a person.
+#
+# This needs two repository settings, without which it must not be relied on:
+# - Settings → General → "Allow auto-merge" switched on.
+# - A branch rule (Settings → Rules → Rulesets) on main that requires the
+#   status check "build-and-test". Without a required check, GitHub has
+#   nothing to wait for and the PR could be merged before CI has run.
+
+on: pull_request
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  auto-merge:
+    runs-on: ubuntu-latest
+    if: github.event.pull_request.user.login == 'dependabot[bot]' && github.repository == 'zees/dicom-gateway'
+
+    steps:
+      - name: Read the update's metadata
+        id: metadata
+        uses: dependabot/fetch-metadata@v3
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      # For a grouped PR the update type is that of its biggest update,
+      # so a group is merged only if every update in it is a patch.
+      - name: Merge once CI passes
+        if: steps.metadata.outputs.update-type == 'version-update:semver-patch'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: gh pr merge --auto --merge "$PR_URL"
