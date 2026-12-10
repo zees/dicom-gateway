@@ -117,7 +117,7 @@ time = "0.3"
 # Client onboarding bundle (plan 31): a PKCS#12 of the issued key and
 # certificate, and the ZIP it all ships in. Stored, not compressed — the
 # bundle is a few kilobytes, and no compression feature means no codec.
-p12-keystore = { version = "0.3", default-features = false }
+p12-keystore = { version = "0.4", default-features = false }
 zip = { version = "9", default-features = false }
 # Names the TLS stream of an accepted DICOMWeb connection, whose client
 # certificate the identity binding reads (already built by axum-server).
