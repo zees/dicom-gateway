@@ -6,7 +6,7 @@ on:
     branches:
       - main
     paths-ignore:
-      - '.forgejo/workflows/**'
+      - '.github/**'
       - 'architecture/**'
       - 'doc/**'
       - 'README.md'
