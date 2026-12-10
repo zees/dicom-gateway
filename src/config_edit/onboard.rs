@@ -538,12 +538,18 @@ impl FrontendTrust {
 }
 
 /// `path` as the configuration should record it: relative to the
-/// configuration's folder when it lies inside it.
+/// configuration's folder when it lies inside it. A relative path is joined
+/// with `/` on every platform, so a configuration reads the same everywhere.
 pub fn relative(config_path: &Path, path: &Path) -> String {
     let base = crate::config::base_dir(config_path);
-    path.strip_prefix(&base)
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|_| path.display().to_string())
+    match path.strip_prefix(&base) {
+        Ok(rel) => rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/"),
+        Err(_) => path.display().to_string(),
+    }
 }
 
 /// A path from the configuration, anchored at its folder as the gateway reads it.

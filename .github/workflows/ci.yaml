@@ -56,3 +56,25 @@ jobs:
 
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
+
+  # Some code is only built on Windows (the tray GUI, through tray-icon),
+  # so the Linux job alone does not see it. A job of its own, not a matrix,
+  # so the check above keeps the name "build-and-test" that rules require.
+  windows:
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v7
+
+      # rustup installs the toolchain pinned in rust-toolchain.toml.
+      - name: Install clippy
+        run: rustup component add clippy
+
+      - name: Cache cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
