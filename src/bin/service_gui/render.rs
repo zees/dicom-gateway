@@ -51,7 +51,7 @@ pub fn window(app: &mut TrayApp, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
     let mut intents: Vec<Intent> = Vec::new();
 
-    egui::Panel::top(egui::Id::new("tray-header")).show(ui, |ui| {
+    egui::Panel::top("tray-header").show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.heading("DICOM Gateway instances");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
