@@ -445,11 +445,11 @@ mod imp {
         // messages, so they can ask for a frame directly.
         {
             let dispatch = Arc::clone(&dispatch);
-            MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+            MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
                 if let Some(cmd) = dispatch.route(event.id.as_ref()) {
                     dispatch.send(cmd);
                 }
-            }));
+            })));
         }
 
         // Left-clicking the icon opens the window, as `activate()` does on
