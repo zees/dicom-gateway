@@ -27,13 +27,17 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-            binary: dicom-gateway
-            asset: dicom-gateway-linux-amd64
+            exe: ''
+            package: dicom-gateway-linux-amd64
+            asset: dicom-gateway-linux-amd64.tar.gz
+            install_script: install-service.sh
           - os: windows-latest
-            binary: dicom-gateway.exe
-            asset: dicom-gateway-windows-amd64.exe
+            exe: .exe
+            package: dicom-gateway-windows-amd64
+            asset: dicom-gateway-windows-amd64.zip
+            install_script: install-service.ps1
     runs-on: ${{ matrix.os }}
-    # Attaching the binary to the release needs write access.
+    # Attaching the archive to the release needs write access.
     permissions:
       contents: write
 
@@ -60,18 +64,38 @@ jobs:
       - name: Build release
         run: cargo build --release
 
-      - name: Name the binary
+      # One folder holding the gateway, the tray application and the service
+      # install script, laid out as a deployment folder (see INSTALL.md).
+      - name: Stage the package
         shell: bash
-        run: cp "target/release/${{ matrix.binary }}" "${{ matrix.asset }}"
+        run: |
+          mkdir "${{ matrix.package }}"
+          cp "target/release/dicom-gateway${{ matrix.exe }}" \
+             "target/release/dicom-gateway-tray${{ matrix.exe }}" \
+             "${{ matrix.install_script }}" \
+             INSTALL.md README.md LICENSE \
+             "${{ matrix.package }}/"
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            cp uninstall-services.ps1 "${{ matrix.package }}/"
+          fi
+
+      - name: Create tar.gz
+        if: runner.os == 'Linux'
+        run: tar -czf "${{ matrix.asset }}" "${{ matrix.package }}"
+
+      - name: Create zip
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Compress-Archive -Path "${{ matrix.package }}" -DestinationPath "${{ matrix.asset }}"
 
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v7
         with:
-          # The binary itself, not zipped; the artifact takes the file's name.
+          # The archive itself, not zipped again; the artifact takes the file's name.
           path: ${{ matrix.asset }}
           archive: false
 
-      - name: Attach binary to release
+      - name: Attach archive to release
         if: github.event_name == 'release'
         shell: bash
         env:
