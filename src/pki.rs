@@ -57,8 +57,8 @@ pub struct CertDetails {
 /// handshake afterwards.
 pub fn self_signed(details: &CertDetails) -> Result<(String, String), String> {
     let params = server_params(details)?;
-    let signing_key =
-        rcgen::KeyPair::generate().map_err(|e| format!("could not generate private key: {e}"))?;
+    // Named, not rcgen's default: that changed from P-256 to P-384 in 0.14.11.
+    let signing_key = KeyType::EcdsaP256.generate()?;
     let cert = params
         .self_signed(&signing_key)
         .map_err(|e| format!("could not build certificate: {e}"))?;
@@ -944,7 +944,7 @@ mod tests {
     #[test]
     fn a_csr_keeps_its_key_but_not_its_subject_or_extensions() {
         let ca = GatewayCa::create("Test").unwrap();
-        let key = rcgen::KeyPair::generate().unwrap();
+        let key = KeyType::EcdsaP256.generate().unwrap();
         let mut asked = rcgen::CertificateParams::new(vec!["evil.example.org".to_string()]).unwrap();
         asked.distinguished_name.push(rcgen::DnType::CommonName, "ADMIN");
         asked.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
