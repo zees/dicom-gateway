@@ -1498,6 +1498,7 @@ dependencies = [
  "dicom-transfer-syntax-registry",
  "dicom-ul",
  "eframe",
+ "egui",
  "form_urlencoded",
  "futures-util",
  "hex",
