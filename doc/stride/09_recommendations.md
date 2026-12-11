@@ -129,7 +129,7 @@ Every `[auth.clients]` token can read, store, delete (with `allow_delete`) and S
 
 ### 13. Explicitly set archive, log and config file modes during install — [§6](06_findings_archive.md), [§7](07_findings_platform.md)
 
-Have `service install` (and the `install-service.*` scripts) set the ownership and mode of the archive directory, `logs/` and `config.toml` to the service account, or create them with explicit modes as the retrieve cache already does. Removes the umask dependency on `I1`, `I3`.
+Have `service install` set the ownership and mode of the archive directory, `logs/` and `config.toml` to the service account, or create them with explicit modes as the retrieve cache already does. Removes the umask dependency on `I1`, `I3`.
 
 ### 14. Negative-case error-response tests — [§4](04_findings_dicomweb.md)
 

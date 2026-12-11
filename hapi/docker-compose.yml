@@ -2,7 +2,7 @@
 # ([fhir] mode = "remote"): a HAPI FHIR R4 server backed by Postgres.
 #
 # NOT production ready: plaintext credentials, no TLS, open CORS, anonymous
-# access. See hap/README.md for usage.
+# access. See hapi/README.md for usage.
 #
 #   docker compose up -d          # from this directory
 #   curl http://localhost:8080/fhir/metadata

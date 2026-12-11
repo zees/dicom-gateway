@@ -112,8 +112,6 @@ journalctl --user -u dicom-gateway-gateway -f
 sudo dicom-gateway --config gateway.toml service install --scope system
 ```
 
-`install-service.sh` wraps the above and verifies the service came up.
-
 ### Windows
 
 From an elevated prompt:
@@ -124,11 +122,7 @@ dicom-gateway.exe --config C:\DicomGateway\gateway.toml service status  --scope 
 dicom-gateway.exe --config C:\DicomGateway\gateway.toml service uninstall --scope system
 ```
 
-`install-service.ps1` wraps the above. Services also appear in `services.msc`
-as `DICOM Gateway (<stem>)`.
-
-The bare `install` / `uninstall` / `start` / `stop` subcommands still work as
-deprecated aliases for the system-scope verbs.
+Services also appear in `services.msc` as `DICOM Gateway (<stem>)`.
 
 ### macOS
 

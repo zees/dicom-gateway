@@ -10,7 +10,7 @@ Not production ready — plaintext credentials, no TLS, anonymous access.
 ## Run
 
 ```bash
-cd hap
+cd hapi
 docker compose up -d
 curl http://localhost:8080/fhir/metadata   # ready when this returns JSON
 ```
