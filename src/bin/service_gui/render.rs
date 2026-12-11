@@ -477,14 +477,15 @@ fn instance_row(ui: &mut egui::Ui, inst: &super::model::Instance, intents: &mut 
         .on_disabled_hover_text("Fix the configuration first (Edit)");
     });
 
-    // Details, collapsible so a folder of many instances stays scannable.
+    // Details, collapsible so a folder of many instances stays scannable;
+    // closed at start, so the window opens on the instance list alone.
     if !broken {
         ui.horizontal(|ui| {
             ui.add_space(20.0);
             ui.vertical(|ui| {
                 egui::CollapsingHeader::new("Addresses")
                     .id_salt(format!("addresses-{}", inst.name))
-                    .default_open(true)
+                    .default_open(false)
                     .show(ui, |ui| instance_details(ui, inst, intents));
             });
         });
