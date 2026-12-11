@@ -22,6 +22,9 @@ pub mod log_file;
 pub mod observe_client;
 pub mod pki;
 pub mod probe;
+/// Read-only Service Control Manager queries, shared with the tray.
+#[cfg(windows)]
+pub mod scm;
 /// Wire types for the observe endpoint.
 pub mod snapshot;
 /// Outbound TLS helpers (pinning verifier, reqwest builder).

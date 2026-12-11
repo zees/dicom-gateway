@@ -30,9 +30,8 @@ use super::elevate;
 ///
 /// The tray is a GUI-subsystem binary, so it owns no console for a console-mode
 /// child to inherit and Windows allocates a fresh one — a window that pops up
-/// and vanishes for the lifetime of every call.  The status poll runs one such
-/// call per instance every couple of seconds, so without this the desktop
-/// flickers continuously.
+/// and vanishes for the lifetime of every call — and an action can run several
+/// in a row.
 ///
 /// Only for the calls whose output the tray reads itself.  `Observe` is
 /// launched to be *seen*, and must keep its window.
@@ -204,6 +203,29 @@ pub fn run_direct(binary: &Path, args: &[String]) -> Result<Outcome, String> {
 }
 
 /// Query installation and run state.  Never elevates, so it is safe to poll.
+///
+/// On Windows this asks the SCM directly instead of spawning the gateway: a
+/// process launch there costs a third of a second of kernel time once
+/// on-access scanners and cloud-sync filters have inspected the image, and the
+/// poll makes one per instance per round.
+#[cfg(windows)]
+pub fn status(scope: Scope, config: &Path) -> Result<ServiceStatus, String> {
+    use dicom_gateway::{config::instance_name, instance::sanitize_instance};
+
+    // Same refusal the gateway's `service status` gives, so the row reads the
+    // same whichever way it was asked.
+    if scope == Scope::User {
+        return Err(
+            "Windows has no user-scope services — use --scope system (requires Administrator)"
+                .to_string(),
+        );
+    }
+    let instance = sanitize_instance(&instance_name(config));
+    dicom_gateway::scm::status(&instance, scope).map_err(|e| e.to_string())
+}
+
+/// Query installation and run state.  Never elevates, so it is safe to poll.
+#[cfg(not(windows))]
 pub fn status(scope: Scope, config: &Path) -> Result<ServiceStatus, String> {
     let binary = gateway_binary();
     let mut cmd = Command::new(&binary);

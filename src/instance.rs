@@ -184,6 +184,40 @@ pub fn observe_socket(config_path: &Path) -> PathBuf {
     }
 }
 
+/// Restrict an instance name to characters that are safe in a systemd unit
+/// name, an SCM service name and a file name.
+///
+/// Anything else collapses to `-`, and an empty or all-invalid stem falls back
+/// to `dicom-gateway` rather than producing a nameless service.
+pub fn sanitize_instance(raw: &str) -> String {
+    let mut out: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+
+    // Leading dots and dashes make for unit names systemd will not accept and
+    // file names that hide themselves.
+    while out.starts_with('.') || out.starts_with('-') {
+        out.remove(0);
+    }
+    out.truncate(180);
+    while out.ends_with('.') || out.ends_with('-') {
+        out.pop();
+    }
+
+    if out.is_empty() {
+        "dicom-gateway".to_string()
+    } else {
+        out
+    }
+}
+
 // ── Service scope and state ───────────────────────────────────────────────────
 //
 // Shared verbatim with the tray application, which reads them out of

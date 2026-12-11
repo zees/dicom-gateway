@@ -181,13 +181,16 @@ impl Host {
         }
     }
 
-    /// Reap the window child once the user closes it, and resume active polling.
+    /// Reap the window child once the user closes it.
+    ///
+    /// The poller stays idle: with the window gone, only the tray icon shows
+    /// the state, and that is what the idle cadence is for.
     fn reap_window(&mut self) {
         if let Some(child) = &mut self.window
             && matches!(child.try_wait(), Ok(Some(_)) | Err(_))
         {
             self.window = None;
-            self.poller.set_active(true);
+            self.poller.set_active(false);
         }
     }
 
