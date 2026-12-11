@@ -3191,6 +3191,11 @@ async function resetPerf() {
 
 const SOP_POLL_MS = 5000;
 
+const SOP_REFUSAL_REASONS = {
+  abstract_syntax_not_supported: 'SOP class not accepted',
+  transfer_syntaxes_not_supported: 'transfer syntax not accepted',
+};
+
 const sopClasses = { timer: null, loading: false };
 
 function setSopClassesPolling(on) {
@@ -3295,12 +3300,17 @@ function renderSopClasses(report) {
 
   if (frontend) {
     document.getElementById('sop-refused-count').textContent = report.refused.length;
-    fillRows(document.getElementById('sop-refused'), 6, report.refused, 'none refused since start', (r) => {
+    fillRows(document.getElementById('sop-refused'), 7, report.refused, 'none refused since start', (r) => {
       const tr = el('tr');
       tr.appendChild(el('td', null, orDash(r.peer_aet)));
       tr.appendChild(el('td', null, r.peer_addr));
       tr.appendChild(uidCell(r.sop_class_uid));
       tr.appendChild(sopNameCell(r.name));
+      const reason = el('td', null, SOP_REFUSAL_REASONS[r.reason] || r.reason);
+      reason.title = r.reason === 'transfer_syntaxes_not_supported'
+        ? 'transfer syntax not accepted; see [frontend.scp] compressed_transfer_syntaxes'
+        : 'copy the UID into [frontend.scp] extra_sop_classes';
+      tr.appendChild(reason);
       tr.appendChild(numCell(r.times));
       tr.appendChild(el('td', null, fmtDateTime(r.last_seen_unix_ms)));
       return tr;

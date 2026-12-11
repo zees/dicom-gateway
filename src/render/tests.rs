@@ -203,6 +203,35 @@ fn frame_three_of_five_is_frame_three() {
     assert!(matches!(render(&meta, &RenderRequest { frame: 6, ..Default::default() }, LIMIT), Err(RenderError::NotFound(_))));
 }
 
+/// Plan 49: a binary SEG frame in RLE — one segment, bit-packed — renders
+/// instead of failing as a bad RLE frame.
+#[test]
+fn a_one_bit_rle_segmentation_frame_renders() {
+    let dir = tempfile::tempdir().unwrap();
+    // 3 × 5 = 15 pixels; frame 2 starts mid-byte in native packing.
+    let (rows, cols) = (3u16, 5u16);
+    let pixels = (rows * cols) as usize;
+    let mask = |f: usize, i: usize| (i + f).is_multiple_of(3);
+    let mut native = vec![0u8; (2 * pixels).div_ceil(8)];
+    for f in 0..2 {
+        for i in 0..pixels {
+            if mask(f, i) {
+                native[(f * pixels + i) / 8] |= 1 << ((f * pixels + i) % 8);
+            }
+        }
+    }
+    let geometry = rle::Geometry { pixels, samples: 1, bits_allocated: 1 };
+    let fragments = rle::encode_frames(&native, 2, geometry).unwrap();
+    let mut obj = image("5.3", rows, cols, 2, 1, "MONOCHROME2", false);
+    obj.put(encapsulated(fragments, vec![]));
+    let meta = meta_of(dir.path(), &obj, RLE);
+    for frame in 1..=2u32 {
+        let px = luma(&png(&meta, RenderRequest { frame, ..Default::default() }));
+        let want: Vec<u8> = (0..pixels).map(|i| if mask(frame as usize - 1, i) { 255 } else { 0 }).collect();
+        assert_eq!(px, want, "frame {frame}");
+    }
+}
+
 #[test]
 fn per_frame_functional_groups_follow_the_frame() {
     let dir = tempfile::tempdir().unwrap();

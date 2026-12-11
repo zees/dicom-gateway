@@ -26,6 +26,7 @@ use dicom_ul::{
 };
 use tracing::{debug, warn};
 
+use crate::codec::rle;
 use crate::dimse::{
     DimseCommand, C_ECHO_RQ, C_FIND_RQ, C_GET_RQ, C_MOVE_RQ, C_STORE_RQ, EXPLICIT_VR_LE,
     IMPLICIT_VR_LE, RT_SOP_CLASSES,
@@ -325,24 +326,107 @@ const PIXEL_DATA: Tag = Tag(0x7FE0, 0x0010);
 /// association accepted for it. The bytes pass through untouched when the
 /// two are the same.
 ///
-/// Only the encoding changes, never the pixel data: pixel data compressed
-/// under `from`, or that would have to be under `to`, is refused rather than
-/// its fragments written under a syntax that does not allow them. A dataset
+/// Pixel data changes only between RLE Lossless and a native syntax, decoded
+/// or encoded by [`rle`] (plan 49). Any other pixel data compressed under
+/// `from`, or that would have to be under `to`, is refused rather than its
+/// fragments written under a syntax that does not allow them. A dataset
 /// without pixel data transcodes between any two syntaxes.
 pub(crate) fn transcode_dataset(bytes: Bytes, from: &str, to: &str) -> Result<Bytes> {
+    let (from, to) = (from.trim_end_matches('\0'), to.trim_end_matches('\0'));
     if from == to {
         return Ok(bytes);
     }
-    let obj = decode_dataset(&bytes, from).context("transcode failed")?;
+    let mut obj = decode_dataset(&bytes, from).context("transcode failed")?;
     let encapsulated = |ts: &str| {
         TransferSyntaxRegistry.get(ts).is_some_and(|ts| ts.is_encapsulated_pixel_data())
     };
-    if (encapsulated(from) || encapsulated(to)) && obj.element_opt(PIXEL_DATA).ok().flatten().is_some() {
-        return Err(anyhow!(
-            "transcode failed: pixel data would need to be decompressed or compressed ({from} to {to})"
-        ));
+    if obj.element_opt(PIXEL_DATA).ok().flatten().is_some() {
+        match (encapsulated(from), encapsulated(to)) {
+            (false, false) => {}
+            (true, false) if from == rle::RLE_LOSSLESS => {
+                rle_to_native(&mut obj).with_context(|| format!("transcode failed: RLE to {to}"))?
+            }
+            (false, true) if to == rle::RLE_LOSSLESS => {
+                native_to_rle(&mut obj).with_context(|| format!("transcode failed: {from} to RLE"))?
+            }
+            _ => {
+                return Err(anyhow!(
+                    "transcode failed: pixel data would need to be decompressed or compressed ({from} to {to})"
+                ))
+            }
+        }
     }
     Ok(encode_dataset(&obj, to).context("transcode failed")?.into())
+}
+
+const SAMPLES_PER_PIXEL: Tag = Tag(0x0028, 0x0002);
+const PLANAR_CONFIGURATION: Tag = Tag(0x0028, 0x0006);
+const NUMBER_OF_FRAMES: Tag = Tag(0x0028, 0x0008);
+const ROWS: Tag = Tag(0x0028, 0x0010);
+const COLUMNS: Tag = Tag(0x0028, 0x0011);
+const BITS_ALLOCATED: Tag = Tag(0x0028, 0x0100);
+
+/// The frame shape and frame count the image pixel attributes declare.
+fn pixel_geometry(obj: &InMemDicomObject) -> Result<(rle::Geometry, usize)> {
+    let int = |tag: Tag| obj.element_opt(tag).ok().flatten().and_then(|e| e.to_int::<u32>().ok());
+    let need = |tag: Tag, name: &str| int(tag).ok_or_else(|| anyhow!("{name} is missing"));
+    let rows = need(ROWS, "Rows")? as usize;
+    let columns = need(COLUMNS, "Columns")? as usize;
+    let bits_allocated = need(BITS_ALLOCATED, "Bits Allocated")?;
+    let samples = int(SAMPLES_PER_PIXEL).unwrap_or(1) as usize;
+    let frames = int(NUMBER_OF_FRAMES).unwrap_or(1).max(1) as usize;
+    let bits_allocated = u16::try_from(bits_allocated).map_err(|_| anyhow!("Bits Allocated {bits_allocated}"))?;
+    Ok((rle::Geometry { pixels: rows * columns, samples, bits_allocated }, frames))
+}
+
+/// Replace RLE fragments — one per frame (PS3.5 A.4.2) — with native pixel
+/// data. Photometric Interpretation and Lossy Image Compression stay: RLE
+/// is lossless and decodes to the stored colour space.
+fn rle_to_native(obj: &mut InMemDicomObject) -> Result<()> {
+    let (geometry, frames) = pixel_geometry(obj)?;
+    let element = obj.element(PIXEL_DATA).map_err(|e| anyhow!("{e}"))?;
+    let fragments = element.value().fragments().ok_or_else(|| anyhow!("pixel data is not encapsulated"))?;
+    if fragments.len() != frames {
+        return Err(anyhow!("{} fragment(s) for {frames} frame(s); RLE has one per frame", fragments.len()));
+    }
+    let native = rle::decode_frames(fragments.iter().map(Vec::as_slice), geometry, rle::max_decoded_bytes())?;
+    let vr = if geometry.bits_allocated > 8 { VR::OW } else { VR::OB };
+    obj.put(DataElement::new(PIXEL_DATA, vr, PrimitiveValue::from(native)));
+    if geometry.samples > 1 {
+        obj.put(DataElement::new(PLANAR_CONFIGURATION, VR::US, PrimitiveValue::from(0u16)));
+    }
+    Ok(())
+}
+
+/// Replace native pixel data with RLE fragments, one per frame, and a
+/// filled Basic Offset Table.
+fn native_to_rle(obj: &mut InMemDicomObject) -> Result<()> {
+    use dicom_core::value::{PixelFragmentSequence, Value};
+
+    let (geometry, frames) = pixel_geometry(obj)?;
+    let planar = obj
+        .element_opt(PLANAR_CONFIGURATION).ok().flatten()
+        .and_then(|e| e.to_int::<u16>().ok())
+        .unwrap_or(0);
+    if geometry.samples > 1 && planar != 0 {
+        return Err(anyhow!("Planar Configuration {planar} is not encoded"));
+    }
+    let native = obj.element(PIXEL_DATA).map_err(|e| anyhow!("{e}"))?
+        .to_bytes().map_err(|e| anyhow!("cannot read pixel data: {e}"))?;
+    let fragments = rle::encode_frames(&native, frames, geometry)?;
+    let mut offsets = Vec::with_capacity(fragments.len());
+    let mut at = 0u32;
+    for fragment in &fragments {
+        offsets.push(at);
+        // Each item: an 8-byte header, then the fragment.
+        at += 8 + fragment.len() as u32;
+    }
+    obj.put(DataElement::new(
+        PIXEL_DATA,
+        VR::OB,
+        Value::PixelSequence(PixelFragmentSequence::new(offsets, fragments)),
+    ));
+    Ok(())
 }
 
 pub(crate) fn encode_dataset(obj: &InMemDicomObject, ts_uid: &str) -> Result<Vec<u8>> {
@@ -671,6 +755,106 @@ mod tests {
         let implicit = transcode_dataset(bytes.into(), JPEG_BASELINE, IMPLICIT_VR_LE).unwrap();
         let obj = decode_dataset(&implicit, IMPLICIT_VR_LE).unwrap();
         assert_eq!(obj.element(STUDY_UID).unwrap().to_str().unwrap(), "1.2.3");
+    }
+
+    // ── Plan 49: RLE Lossless ⇄ native ──────────────────────────────────────
+
+    const RLE: &str = "1.2.840.10008.1.2.5";
+
+    /// An image with `frames` frames of `native` pixel data, encoded under
+    /// `ts`: native as is, RLE through the gateway's own encoder.
+    fn image_dataset(rows: u16, columns: u16, samples: u16, bits: u16, frames: u32, native: &[u8], ts: &str) -> Vec<u8> {
+        let mut obj = InMemDicomObject::new_empty();
+        obj.put(uid_elem(STUDY_UID, "1.2.3"));
+        for (tag, value) in [
+            (ROWS, rows), (COLUMNS, columns), (SAMPLES_PER_PIXEL, samples),
+            (BITS_ALLOCATED, bits), (Tag(0x0028, 0x0101), bits), (Tag(0x0028, 0x0102), bits - 1),
+        ] {
+            obj.put(DataElement::new(tag, VR::US, PrimitiveValue::from(value)));
+        }
+        if samples == 3 {
+            obj.put(DataElement::new(PLANAR_CONFIGURATION, VR::US, PrimitiveValue::from(0u16)));
+        }
+        obj.put(DataElement::new(NUMBER_OF_FRAMES, VR::IS, PrimitiveValue::from(frames.to_string())));
+        let vr = if bits > 8 { VR::OW } else { VR::OB };
+        let mut padded = native.to_vec();
+        if padded.len() % 2 == 1 {
+            padded.push(0);
+        }
+        obj.put(DataElement::new(PIXEL_DATA, vr, PrimitiveValue::from(padded)));
+        let native_bytes = encode_dataset(&obj, EXPLICIT_VR_LE).unwrap();
+        if ts == RLE {
+            transcode_dataset(native_bytes.into(), EXPLICIT_VR_LE, RLE).unwrap().to_vec()
+        } else {
+            native_bytes
+        }
+    }
+
+    fn pixel_bytes(bytes: &[u8], ts: &str) -> Vec<u8> {
+        decode_dataset(bytes, ts).unwrap().element(PIXEL_DATA).unwrap().to_bytes().unwrap().into_owned()
+    }
+
+    #[test]
+    fn rle_transcodes_to_native_bit_exact() {
+        // (rows, columns, samples, bits, frames)
+        for (rows, columns, samples, bits, frames) in [
+            (3u16, 5u16, 1u16, 1u16, 1u32), // 15 px: not a multiple of 8
+            (4, 4, 1, 1, 1),
+            (3, 5, 1, 1, 3), // frames 2 and 3 start mid-byte
+            (8, 8, 1, 8, 2),
+            (5, 7, 1, 16, 2),
+            (4, 3, 3, 8, 2),
+        ] {
+            let pixels = rows as usize * columns as usize;
+            let bit_len = frames as usize * pixels * samples as usize * bits as usize;
+            let mut native: Vec<u8> = (0..bit_len.div_ceil(8)).map(|i| (i * 37 % 251) as u8).collect();
+            if !bit_len.is_multiple_of(8) {
+                *native.last_mut().unwrap() &= (1u8 << (bit_len % 8)) - 1;
+            }
+            let rle = image_dataset(rows, columns, samples, bits, frames, &native, RLE);
+            let rle_obj = decode_dataset(&rle, RLE).unwrap();
+            let fragments = rle_obj.element(PIXEL_DATA).unwrap().value().fragments().unwrap().len();
+            assert_eq!(fragments, frames as usize, "one fragment per frame");
+
+            for to in [EXPLICIT_VR_LE, IMPLICIT_VR_LE] {
+                let out = transcode_dataset(rle.clone().into(), RLE, to).unwrap();
+                let mut got = pixel_bytes(&out, to);
+                if native.len() % 2 == 1 {
+                    assert_eq!(got.pop(), Some(0), "padded to an even length");
+                }
+                assert_eq!(got, native, "{rows}×{columns} {samples}×{bits} bits, {frames} frame(s), to {to}");
+                let obj = decode_dataset(&out, to).unwrap();
+                assert_eq!(obj.element(STUDY_UID).unwrap().to_str().unwrap(), "1.2.3");
+            }
+        }
+    }
+
+    #[test]
+    fn rle_with_a_fragment_count_unlike_its_frames_is_refused() {
+        let native = vec![1u8; 16];
+        let mut rle = decode_dataset(&image_dataset(4, 4, 1, 8, 1, &native, RLE), RLE).unwrap();
+        rle.put(DataElement::new(NUMBER_OF_FRAMES, VR::IS, PrimitiveValue::from("2")));
+        let bytes = encode_dataset(&rle, RLE).unwrap();
+        let err = transcode_dataset(bytes.into(), RLE, EXPLICIT_VR_LE).unwrap_err();
+        assert!(format!("{err:#}").contains("one per frame"), "{err:#}");
+    }
+
+    #[test]
+    fn rle_is_not_decoded_past_the_limit() {
+        let native = vec![1u8; 64 * 64];
+        let rle = image_dataset(64, 64, 1, 8, 1, &native, RLE);
+        crate::codec::rle::set_max_decoded_bytes(1024);
+        let result = transcode_dataset(rle.clone().into(), RLE, EXPLICIT_VR_LE);
+        crate::codec::rle::set_max_decoded_bytes(256 << 20);
+        let err = result.unwrap_err();
+        assert!(format!("{err:#}").contains("max_decoded_bytes"), "{err:#}");
+    }
+
+    #[test]
+    fn rle_to_another_compressed_syntax_is_still_refused() {
+        let rle = image_dataset(4, 4, 1, 8, 1, &[3u8; 16], RLE);
+        let err = transcode_dataset(rle.into(), RLE, JPEG_BASELINE).unwrap_err();
+        assert!(err.to_string().contains("decompressed or compressed"), "{err}");
     }
 
     #[test]

@@ -22,6 +22,11 @@ max_associations = 200
 # gateway does not implement are then refused per request (status 0122H, or an
 # A-ABORT for DIMSE-N) instead of at negotiation.
 #accept_unknown_sop_classes = false
+# Compressed transfer syntaxes accepted on top of Explicit and Implicit VR LE.
+# Default: RLE Lossless, the only one allowed so far. The peer's order decides
+# which syntax a context gets. Stored RLE is decoded for destinations and C-GET
+# requesters that take only native syntaxes. [] accepts native syntaxes only.
+#compressed_transfer_syntaxes = []
 # Parallel C-STORE associations a C-MOVE opens to its destination. Extra ones
 # open only while instances queue up. A move destination may override it with
 # max_associations.

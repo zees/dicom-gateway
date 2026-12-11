@@ -803,6 +803,12 @@ pub struct ScpConfig {
     /// of at negotiation. Default: false.
     #[serde(default)]
     pub accept_unknown_sop_classes: bool,
+    /// Compressed transfer syntaxes accepted on top of Explicit and Implicit
+    /// VR Little Endian (plan 49). Only RLE Lossless (`1.2.840.10008.1.2.5`)
+    /// is allowed for now. The requestor's order decides which syntax a
+    /// context gets. Default: every allowed one; `[]` accepts native only.
+    #[serde(default = "default_compressed_transfer_syntaxes")]
+    pub compressed_transfer_syntaxes: Vec<String>,
     /// Parallel C-STORE associations a C-MOVE opens to its destination.
     /// Extra associations open only while instances queue up, so a small move
     /// still uses one. `[[move_destinations]] max_associations` overrides it
@@ -849,6 +855,7 @@ impl Default for ScpConfig {
             idle_timeout_secs: default_scp_idle_timeout_secs(),
             extra_sop_classes: Vec::new(),
             accept_unknown_sop_classes: false,
+            compressed_transfer_syntaxes: default_compressed_transfer_syntaxes(),
             cmove_associations: default_cmove_associations(),
             disabled_services: Vec::new(),
             pipelines: Vec::new(),
@@ -2331,12 +2338,35 @@ pub fn atna_refusals(config: &Config) -> Vec<String> {
     refusals
 }
 
+/// What `[frontend.scp] compressed_transfer_syntaxes` may list: the syntaxes
+/// the gateway can decode to native for a destination that needs it, and
+/// encode for a C-GET requester that asks for them (plan 49). Also the
+/// default: each syntax added here is accepted unless an instance says not.
+pub const ALLOWED_COMPRESSED_TRANSFER_SYNTAXES: &[&str] = &["1.2.840.10008.1.2.5"];
+
+pub fn default_compressed_transfer_syntaxes() -> Vec<String> {
+    ALLOWED_COMPRESSED_TRANSFER_SYNTAXES.iter().map(|s| s.to_string()).collect()
+}
+
 pub fn validate(config: &Config) -> Result<()> {
     let extra_lists = std::iter::once(("frontend.scp", &config.frontend.scp.extra_sop_classes))
         .chain(config.dimse_client.as_ref().map(|dc| ("dimse_client", &dc.extra_sop_classes)));
     for (section, uids) in extra_lists {
         if let Some(bad) = uids.iter().find(|uid| !is_valid_uid(uid.trim())) {
             return Err(anyhow!("[{section}] extra_sop_classes: {bad:?} is not a valid UID"));
+        }
+    }
+    for uid in &config.frontend.scp.compressed_transfer_syntaxes {
+        let uid = uid.trim();
+        if !is_valid_uid(uid) {
+            return Err(anyhow!("[frontend.scp] compressed_transfer_syntaxes: {uid:?} is not a valid UID"));
+        }
+        if !ALLOWED_COMPRESSED_TRANSFER_SYNTAXES.contains(&uid) {
+            return Err(anyhow!(
+                "[frontend.scp] compressed_transfer_syntaxes: {uid:?} is not supported; only RLE Lossless \
+                 (1.2.840.10008.1.2.5) is. Other compressed syntaxes need decoding and encoding the gateway \
+                 does not have yet (plan 24)"
+            ));
         }
     }
 
@@ -3513,6 +3543,35 @@ accept_unknown_sop_classes = true
         assert!(is_valid_uid("1.2.826.0.1.3680043.2.1234.5.1"));
         for bad in ["", "1..2", ".1.2", "1.2.", "1.2.x", "1.2 3", "1".repeat(65).as_str()] {
             assert!(!is_valid_uid(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn compressed_transfer_syntaxes_default_to_rle_and_accept_only_rle() {
+        let cfg = parse("");
+        assert_eq!(cfg.frontend.scp.compressed_transfer_syntaxes, ["1.2.840.10008.1.2.5"]);
+        assert_eq!(ScpConfig::default().compressed_transfer_syntaxes, ["1.2.840.10008.1.2.5"]);
+        let cfg = parse("[frontend.scp]\ncompressed_transfer_syntaxes = []\n");
+        assert!(cfg.frontend.scp.compressed_transfer_syntaxes.is_empty(), "[] turns them off");
+
+        let with = |uid: &str| {
+            parse(&format!(
+                "[frontend.scp]\ncompressed_transfer_syntaxes = [\"{uid}\"]\n[archive]\ndir = \"a\"\n"
+            ))
+        };
+        let cfg = with("1.2.840.10008.1.2.5");
+        assert_eq!(cfg.frontend.scp.compressed_transfer_syntaxes, ["1.2.840.10008.1.2.5"]);
+        validate(&cfg).unwrap();
+
+        // JPEG Lossless SV1, JPEG Baseline (lossy), malformed.
+        for (uid, expect) in [
+            ("1.2.840.10008.1.2.4.70", "not supported"),
+            ("1.2.840.10008.1.2.4.50", "not supported"),
+            ("1.2..840", "not a valid UID"),
+        ] {
+            let cfg = with(uid);
+            let err = validate(&cfg).unwrap_err().to_string();
+            assert!(err.contains(expect) && err.contains("compressed_transfer_syntaxes"), "{uid}: {err}");
         }
     }
 

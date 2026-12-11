@@ -33,11 +33,16 @@ The gateway acts as Storage SCU in two situations:
 
 An instance whose SOP Class has no accepted presentation context on that association is sent on a supplementary association that proposes only its SOP Class. No outbound association proposes more than 128 presentation contexts; SOP Classes beyond that are not proposed and a warning naming them is logged.
 
-**Transfer Syntaxes Proposed:** the instance's own transfer syntax, then Explicit VR Little Endian (1.2.840.10008.1.2.1). Instances are held in Implicit VR Little Endian (1.2.840.10008.1.2) or Explicit VR Little Endian.
+**Transfer Syntaxes Proposed:** the instance's own transfer syntax, then Explicit VR Little Endian (1.2.840.10008.1.2.1). Instances are held in the transfer syntax they were received in: Implicit VR Little Endian (1.2.840.10008.1.2), Explicit VR Little Endian, or a compressed syntax received by STOW-RS or by C-STORE (those in `[frontend.scp] compressed_transfer_syntaxes`, by default RLE Lossless).
 
 #### 5.2.5.1.1 Transcoding of Transfer Syntaxes
 
-The gateway supports transcoding between Implicit VR Little Endian and Explicit VR Little Endian only. If the stored transfer syntax matches the negotiated transfer syntax, the dataset is forwarded without decoding. If they differ and both are uncompressed VR variants, the dataset is decoded and re-encoded. Compressed transfer syntaxes are not transcoded; if no compatible presentation context is negotiated for a compressed instance, the sub-operation for that instance fails.
+If the stored transfer syntax matches the negotiated transfer syntax, the dataset is forwarded without decoding. Otherwise the gateway transcodes between:
+
+- Implicit VR Little Endian and Explicit VR Little Endian, by decoding and re-encoding the dataset;
+- RLE Lossless (1.2.840.10008.1.2.5) and either of them: the pixel data is decoded or encoded by the gateway's own RLE codec (PS3.5 Annex G), for Bits Allocated 1, 8, 16 and 32 with one sample, and 8 and 16 with three. One fragment per frame; for Bits Allocated 1 each frame is bit-packed on its own, and frames are joined at the bit level in native pixel data. Decoded pixel data is bounded by `[render] max_decoded_bytes`. Photometric Interpretation and Lossy Image Compression are left unchanged; decoded colour data has Planar Configuration 0.
+
+Other compressed transfer syntaxes are not transcoded; if no compatible presentation context is negotiated for such an instance, the sub-operation for that instance fails.
 
 ### 5.2.5.2 SCP of the Storage SOP Classes
 

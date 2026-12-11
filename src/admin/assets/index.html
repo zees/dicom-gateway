@@ -393,17 +393,20 @@
 
     <div id="sop-frontend">
       <h3 class="perf-heading">Refused at negotiation <span class="count" id="sop-refused-count">0</span></h3>
-      <p class="perf-note">Abstract syntaxes peers proposed that the DIMSE frontend does not accept.
-        To accept a storage class, copy its UID into <code>[frontend.scp] extra_sop_classes</code>.</p>
+      <p class="perf-note">Presentation contexts peers proposed that the DIMSE frontend refused.
+        <em>SOP class not accepted</em>: to accept a storage class, copy its UID into
+        <code>[frontend.scp] extra_sop_classes</code>.
+        <em>Transfer syntax not accepted</em>: the class is accepted, but none of the transfer
+        syntaxes proposed for it; see <code>[frontend.scp] compressed_transfer_syntaxes</code>.</p>
       <div class="table-scroll">
       <table class="grid perf-table sop-table" id="sop-refused">
         <thead>
           <tr>
-            <th>Peer AE</th><th>Address</th><th>SOP class UID</th><th>Name</th>
+            <th>Peer AE</th><th>Address</th><th>SOP class UID</th><th>Name</th><th>Reason</th>
             <th class="num">Times</th><th>Last seen</th>
           </tr>
         </thead>
-        <tbody><tr class="empty"><td colspan="6">none refused since start</td></tr></tbody>
+        <tbody><tr class="empty"><td colspan="7">none refused since start</td></tr></tbody>
       </table>
       </div>
 

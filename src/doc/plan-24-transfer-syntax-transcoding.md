@@ -188,6 +188,11 @@ still builds (`build_all.sh`).
 
 ### B2. `transcode_dataset`
 
+*Amended by plan 49:* RLE Lossless is already decoded and encoded in
+`transcode_dataset` by the gateway's own `codec::rle` (1-bit frames
+included, which dicom-pixeldata 0.10 does not handle). Keep that branch; the
+steps below apply to every other compressed syntax.
+
 The refusal branch in `transcode_dataset` becomes:
 
 - `from` encapsulated, `to` native, pixel data present → decode. The dataset

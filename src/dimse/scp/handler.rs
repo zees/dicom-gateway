@@ -45,6 +45,7 @@ use crate::{
         TransferProtocol,
     },
 };
+use crate::codec::rle::RLE_LOSSLESS;
 use crate::dimse::{
     build_cfind_rsp_command, build_cfind_rsp_command_with_comment, build_cget_rsp_command,
     build_cmove_rsp_command,
@@ -137,9 +138,12 @@ pub async fn handle_connection(
         .ae_access_control(access_ctrl)
         .ae_title(config.frontend.scp.ae_title.as_str())
         .with_negotiation(GatewayRoleNegotiation)
-        .with_transfer_syntax(EXPLICIT_VR_LE)
-        .with_transfer_syntax(IMPLICIT_VR_LE)
         .max_pdu_length(config.frontend.scp.max_pdu_length);
+    // dicom-ul picks, per context, the first syntax in the requestor's order
+    // that is on this list; the list's own order does not matter.
+    for ts in accepted_transfer_syntaxes(&config.frontend.scp) {
+        opts = opts.with_transfer_syntax(ts);
+    }
 
     for sop in accepted_abstract_syntaxes(&config.frontend.scp) {
         opts = opts.with_abstract_syntax(sop);
@@ -341,30 +345,7 @@ where
         "PDU length negotiation"
     );
 
-    for pc in assoc.presentation_contexts() {
-        use dicom_ul::pdu::PresentationContextResultReason;
-        if pc.reason == PresentationContextResultReason::Acceptance {
-            if config.frontend.scp.accept_unknown_sop_classes
-                && !is_listed_abstract_syntax(&pc.abstract_syntax, &config.frontend.scp)
-            {
-                // What promiscuous acceptance let through — the UIDs an
-                // operator would pin into `extra_sop_classes`.
-                info!(peer = %peer, ctx_id = pc.id, abstract_syntax = %pc.abstract_syntax,
-                      "Accepted unlisted abstract syntax {}", pc.abstract_syntax);
-            } else {
-                debug!(ctx_id = pc.id, abstract_syntax = %pc.abstract_syntax,
-                       transfer_syntax = %pc.transfer_syntax, "Presentation context accepted");
-            }
-        } else {
-            if pc.reason == PresentationContextResultReason::AbstractSyntaxNotSupported {
-                guard.gateway_state().sop_classes.record_refused(
-                    assoc.peer_ae_title().trim(), &peer_ip, &pc.abstract_syntax,
-                );
-            }
-            debug!(ctx_id = pc.id, abstract_syntax = %pc.abstract_syntax,
-                   reason = ?pc.reason, "Presentation context rejected");
-        }
-    }
+    log_negotiation(&assoc, &peer, &peer_ip, config, &guard);
 
     // ── AET / IP filtering (archive mode only) ────────────────────────────────
     if let Backend::LocalArchive(_) = backend
@@ -752,6 +733,100 @@ where
         audit.mark_complete();
     }
     Ok(())
+}
+
+/// Log what negotiation accepted and refused, and record each refusal for the
+/// SOP Classes tab.
+///
+/// The log cannot name the transfer syntaxes the peer proposed for a refused
+/// context: dicom-ul's negotiated contexts keep only the result, and a
+/// refused one carries the placeholder `1.2.840.10008.1.2`. Naming them would
+/// need a dicom-ul change.
+fn log_negotiation<S>(
+    assoc: &ServerAssociation<S>,
+    peer: &str,
+    peer_ip: &str,
+    config: &Config,
+    guard: &ScpAssocGuard,
+) where
+    S: Read + Write + CloseSocket,
+{
+    use crate::tui::sop_classes::RefusalReason;
+    use dicom_ul::pdu::PresentationContextResultReason as Reason;
+
+    let scp = &config.frontend.scp;
+    let calling_ae = assoc.peer_ae_title().trim();
+    let contexts = assoc.presentation_contexts();
+    let mut any_accepted = false;
+    let mut syntax_refused = false;
+    for pc in contexts {
+        if pc.reason == Reason::Acceptance {
+            any_accepted = true;
+            if scp.accept_unknown_sop_classes && !is_listed_abstract_syntax(&pc.abstract_syntax, scp) {
+                // What promiscuous acceptance let through — the UIDs an
+                // operator would pin into `extra_sop_classes`.
+                info!(peer = %peer, ctx_id = pc.id, abstract_syntax = %pc.abstract_syntax,
+                      "Accepted unlisted abstract syntax {}", pc.abstract_syntax);
+            } else {
+                debug!(ctx_id = pc.id, abstract_syntax = %pc.abstract_syntax,
+                       transfer_syntax = %pc.transfer_syntax, "Presentation context accepted");
+            }
+            continue;
+        }
+        let reason = match pc.reason {
+            Reason::AbstractSyntaxNotSupported => Some(RefusalReason::AbstractSyntaxNotSupported),
+            Reason::TransferSyntaxesNotSupported => {
+                syntax_refused = true;
+                Some(RefusalReason::TransferSyntaxesNotSupported)
+            }
+            _ => None,
+        };
+        if let Some(reason) = reason {
+            guard.gateway_state().sop_classes.record_refused(calling_ae, peer_ip, &pc.abstract_syntax, reason);
+        }
+        let reason_label = match pc.reason {
+            Reason::AbstractSyntaxNotSupported => "abstract_syntax_not_supported",
+            Reason::TransferSyntaxesNotSupported => "transfer_syntaxes_not_supported",
+            Reason::UserRejection => "user_rejection",
+            Reason::NoReason => "no_reason",
+            Reason::Acceptance => unreachable!(),
+        };
+        info!(peer = %peer, calling_ae, ctx_id = pc.id, abstract_syntax = %pc.abstract_syntax,
+              reason = reason_label, "Presentation context rejected");
+    }
+
+    if !any_accepted {
+        let accepts = syntax_refused.then(|| {
+            accepted_transfer_syntaxes(scp).iter().map(|ts| transfer_syntax_name(ts)).collect::<Vec<_>>().join(", ")
+        });
+        match accepts {
+            Some(accepts) => warn!(
+                peer = %peer, calling_ae, proposed = contexts.len(),
+                "No presentation context accepted; the SCP accepts {accepts} \
+                 (see [frontend.scp] compressed_transfer_syntaxes)"
+            ),
+            None => warn!(peer = %peer, calling_ae, proposed = contexts.len(),
+                          "No presentation context accepted"),
+        }
+    }
+}
+
+/// A transfer syntax's name for the log, or its UID when it has none here.
+fn transfer_syntax_name(uid: &str) -> String {
+    match uid {
+        EXPLICIT_VR_LE => "Explicit VR LE".to_string(),
+        IMPLICIT_VR_LE => "Implicit VR LE".to_string(),
+        RLE_LOSSLESS => "RLE Lossless".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// The transfer syntaxes the SCP accepts: the native two, then the
+/// configured compressed ones.
+fn accepted_transfer_syntaxes(scp: &ScpConfig) -> Vec<&str> {
+    let mut uids = vec![EXPLICIT_VR_LE, IMPLICIT_VR_LE];
+    uids.extend(scp.compressed_transfer_syntaxes.iter().map(|s| s.trim()));
+    uids
 }
 
 /// The abstract syntaxes the SCP accepts: those of its enabled services.
@@ -2241,6 +2316,249 @@ mod tests {
         let (backend, _) = test_backend(true, vec![], false, vec![]);
         serve_one(listener, &config_accepting(&[PRIVATE_STORAGE], false), &backend).await;
         assert!(scu.join().unwrap(), "the Storage SCP role must be confirmed for a private class");
+    }
+
+    // ── Plan 49: rejected contexts visible; RLE Lossless opt-in ─────────────────
+
+    const SEG_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.66.4";
+    const RLE: &str = "1.2.840.10008.1.2.5";
+    const EXPLICIT: &str = "1.2.840.10008.1.2.1";
+
+    /// The default: RLE accepted.
+    fn config_with_rle() -> Config {
+        test_config()
+    }
+
+    /// `compressed_transfer_syntaxes = []`: native syntaxes only.
+    fn config_native_only() -> Config {
+        let mut cfg = test_config();
+        cfg.frontend.scp.compressed_transfer_syntaxes.clear();
+        cfg
+    }
+
+    /// Propose `contexts` next to Verification and report, per proposed
+    /// class, the result and the accepted transfer syntax. Also returns the
+    /// gateway, for what it recorded.
+    async fn negotiate(
+        cfg: Config,
+        contexts: Vec<(&'static str, Vec<&'static str>)>,
+    ) -> (Vec<(String, dicom_ul::pdu::PresentationContextResultReason, String)>, Arc<GatewayState>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let scu = std::thread::spawn(move || {
+            let mut opts = ClientAssociationOptions::new()
+                .calling_ae_title("TEST-SCU")
+                .called_ae_title("GATEWAY")
+                .with_presentation_context(VERIFICATION_SOP_CLASS, vec![IMPLICIT_VR_LE]);
+            for (class, syntaxes) in contexts {
+                opts = opts.with_presentation_context(class, syntaxes);
+            }
+            let assoc = opts.establish(format!("127.0.0.1:{port}")).unwrap();
+            let result = assoc.presentation_contexts().iter()
+                .filter(|pc| pc.abstract_syntax != VERIFICATION_SOP_CLASS)
+                .map(|pc| (pc.abstract_syntax.clone(), pc.reason.clone(), pc.transfer_syntax.trim_end_matches('\0').to_string()))
+                .collect();
+            let _ = assoc.release();
+            result
+        });
+        let stream = tokio::task::spawn_blocking(move || listener.accept().unwrap().0).await.unwrap();
+        let (backend, _) = test_backend(true, vec![], false, vec![]);
+        let gateway = test_gateway();
+        let guard = gateway.register_scp_assoc("127.0.0.1:0".to_string());
+        handle_connection(stream, &cfg, &backend, None, &PipelineRegistry::default(), guard, Admission::default())
+            .await.unwrap();
+        (scu.join().unwrap(), gateway)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_rle_only_proposal_is_refused_when_turned_off_and_recorded_with_its_reason() {
+        use crate::tui::sop_classes::RefusalReason;
+        use dicom_ul::pdu::PresentationContextResultReason as Reason;
+
+        let (result, gateway) = negotiate(
+            config_native_only(),
+            vec![(SEG_STORAGE, vec![RLE]), (PRIVATE_STORAGE, vec![IMPLICIT_VR_LE])],
+        ).await;
+        // The requester's view holds no accepted context for either.
+        assert!(!result.iter().any(|(_, reason, _)| *reason == Reason::Acceptance), "{result:?}");
+
+        let refused = gateway.sop_classes.refused();
+        let recorded = |class: &str| refused.iter().find(|r| r.sop_class_uid == class).map(|r| r.reason);
+        assert_eq!(recorded(SEG_STORAGE), Some(RefusalReason::TransferSyntaxesNotSupported));
+        assert_eq!(recorded(PRIVATE_STORAGE), Some(RefusalReason::AbstractSyntaxNotSupported));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rle_is_accepted_by_default_in_the_requestors_order() {
+        use dicom_ul::pdu::PresentationContextResultReason as Reason;
+
+        let (result, gateway) = negotiate(
+            config_with_rle(),
+            vec![(SEG_STORAGE, vec![RLE]), (CT_STORAGE, vec![RLE, EXPLICIT]), (MR_STORAGE, vec![EXPLICIT, RLE])],
+        ).await;
+        let accepted = |class: &str| {
+            let (_, reason, ts) = result.iter().find(|(c, ..)| c == class).unwrap();
+            assert_eq!(*reason, Reason::Acceptance, "{class}");
+            ts.clone()
+        };
+        assert_eq!(accepted(SEG_STORAGE), RLE);
+        assert_eq!(accepted(CT_STORAGE), RLE, "the requestor's first choice");
+        assert_eq!(accepted(MR_STORAGE), EXPLICIT, "the requestor's first choice");
+        assert!(gateway.sop_classes.refused().is_empty());
+    }
+
+    #[test]
+    fn the_accepted_transfer_syntaxes_add_the_configured_ones() {
+        assert_eq!(super::accepted_transfer_syntaxes(&test_config().frontend.scp), [EXPLICIT, IMPLICIT_VR_LE, RLE]);
+        assert_eq!(super::accepted_transfer_syntaxes(&config_native_only().frontend.scp), [EXPLICIT, IMPLICIT_VR_LE]);
+    }
+
+    /// A 3 × 5 binary SEG with three frames — frames 2 and 3 start mid-byte
+    /// in native packing — as native bit-packed pixel data and as an RLE
+    /// dataset.
+    fn binary_seg() -> (Vec<u8>, Vec<u8>) {
+        use dicom_core::{DataElement, PrimitiveValue, Tag, VR};
+        use crate::dimse::scp::pdu::{encode_dataset, transcode_dataset};
+
+        let (rows, columns, frames) = (3u16, 5u16, 3usize);
+        let bits = frames * (rows * columns) as usize;
+        let mut native = vec![0u8; bits.div_ceil(8)];
+        for i in (0..bits).filter(|i| i % 3 == 0 || i % 7 == 1) {
+            native[i / 8] |= 1 << (i % 8);
+        }
+        let mut obj = InMemDicomObject::new_empty();
+        for (tag, value) in [
+            (Tag(0x0008, 0x0016), SEG_STORAGE),
+            (Tag(0x0008, 0x0018), "1.2.3.4.49"),
+            (Tag(0x0020, 0x000D), "1.2.3"),
+            (Tag(0x0020, 0x000E), "1.2.3.4"),
+        ] {
+            obj.put(DataElement::new(tag, VR::UI, PrimitiveValue::from(value)));
+        }
+        for (tag, value) in [
+            (Tag(0x0028, 0x0002), 1u16), (Tag(0x0028, 0x0010), rows), (Tag(0x0028, 0x0011), columns),
+            (Tag(0x0028, 0x0100), 1), (Tag(0x0028, 0x0101), 1), (Tag(0x0028, 0x0102), 0),
+        ] {
+            obj.put(DataElement::new(tag, VR::US, PrimitiveValue::from(value)));
+        }
+        obj.put(DataElement::new(Tag(0x0028, 0x0004), VR::CS, PrimitiveValue::from("MONOCHROME2")));
+        obj.put(DataElement::new(Tag(0x0028, 0x0008), VR::IS, PrimitiveValue::from(frames.to_string())));
+        let mut padded = native.clone();
+        if padded.len() % 2 == 1 {
+            padded.push(0);
+        }
+        obj.put(DataElement::new(Tag(0x7FE0, 0x0010), VR::OB, PrimitiveValue::from(padded)));
+        let explicit = encode_dataset(&obj, EXPLICIT).unwrap();
+        let rle = transcode_dataset(explicit.into(), EXPLICIT, RLE).unwrap().to_vec();
+        (native, rle)
+    }
+
+    /// C-GET study 1.2.3 proposing SEG with `syntaxes`; the instances received.
+    fn cget_seg(port: u16, syntaxes: Vec<&'static str>) -> Vec<(String, Vec<u8>)> {
+        let mut assoc = ClientAssociationOptions::new()
+            .calling_ae_title("TEST-SCU")
+            .called_ae_title("GATEWAY")
+            .with_presentation_context(STUDY_ROOT_GET, vec![IMPLICIT_VR_LE])
+            .with_presentation_context(SEG_STORAGE, syntaxes)
+            .with_role_selection(SEG_STORAGE, false, true)
+            .establish(format!("127.0.0.1:{port}"))
+            .unwrap();
+        let pc_id = find_study_root_get_pc(&assoc).unwrap();
+        let mut received = Vec::new();
+        let outcome = execute_cget_with(&mut assoc, pc_id, 1, cget_study_identifier(), &mut |result| {
+            received.push((result.transfer_syntax_uid.trim_end_matches('\0').to_string(), result.dataset_bytes));
+            true
+        }).unwrap();
+        assert_eq!((outcome.status, outcome.failed), (0x0000, 0), "{outcome:?}");
+        let _ = assoc.release();
+        received
+    }
+
+    /// The reported issue end to end: an RLE-only C-STORE of a binary SEG is
+    /// stored as received, then retrieved as RLE unchanged, or decoded
+    /// bit-exact for a requester that takes only native syntaxes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_rle_binary_seg_is_stored_and_retrieved_rle_or_native() {
+        use crate::dimse::scp::pdu::decode_dataset;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_path_buf();
+        let store = tokio::task::spawn_blocking(move || crate::archive::ArchiveStore::open(path))
+            .await.unwrap().unwrap();
+        let backend = Backend::LocalArchive(Arc::new(store));
+        let cfg = config_with_rle();
+        let (native, rle) = binary_seg();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let sent = rle.clone();
+        let scu = std::thread::spawn(move || {
+            let mut assoc = ClientAssociationOptions::new()
+                .calling_ae_title("TEST-SCU")
+                .called_ae_title("GATEWAY")
+                .with_presentation_context(SEG_STORAGE, vec![RLE])
+                .establish(format!("127.0.0.1:{port}"))
+                .unwrap();
+            let pc_id = find_pc_for_abstract_syntax(&assoc, SEG_STORAGE).expect("RLE context accepted");
+            execute_cstore(&mut assoc, pc_id, SEG_STORAGE, "1.2.3.4.49", sent.into(), 1, None).unwrap();
+            assoc.release().unwrap();
+        });
+        serve_one(listener, &cfg, &backend).await;
+        scu.join().unwrap();
+
+        // RLE requested: the stored bytes, untouched.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let scu = std::thread::spawn(move || cget_seg(port, vec![RLE, EXPLICIT]));
+        serve_one(listener, &cfg, &backend).await;
+        let received = scu.join().unwrap();
+        assert_eq!(received.len(), 1);
+        assert_eq!(received[0].0, RLE);
+        assert_eq!(received[0].1, rle, "stored and served as received");
+
+        // Native only: decoded, the three frames joined at the bit level.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let scu = std::thread::spawn(move || cget_seg(port, vec![IMPLICIT_VR_LE]));
+        serve_one(listener, &cfg, &backend).await;
+        let received = scu.join().unwrap();
+        assert_eq!(received[0].0, IMPLICIT_VR_LE);
+        let obj = decode_dataset(&received[0].1, IMPLICIT_VR_LE).unwrap();
+        let mut pixels = obj.element(dicom_core::Tag(0x7FE0, 0x0010)).unwrap().to_bytes().unwrap().into_owned();
+        if native.len() % 2 == 1 {
+            assert_eq!(pixels.pop(), Some(0));
+        }
+        assert_eq!(pixels, native);
+    }
+
+    /// Phase 4: a requester preferring RLE gets a natively stored instance
+    /// RLE-encoded rather than a failed sub-operation.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_native_instance_is_rle_encoded_for_a_requester_preferring_rle() {
+        use crate::dimse::scp::pdu::{decode_dataset, transcode_dataset};
+
+        let (native, rle) = binary_seg();
+        let explicit = transcode_dataset(rle.into(), RLE, EXPLICIT).unwrap();
+        let (backend, _) = test_backend(true, vec![], false, vec![InstanceData {
+            sop_class_uid: SEG_STORAGE.to_string(),
+            sop_instance_uid: "1.2.3.4.49".to_string(),
+            transfer_syntax: EXPLICIT.to_string(),
+            payload: explicit.into(),
+        }]);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let scu = std::thread::spawn(move || cget_seg(port, vec![RLE, EXPLICIT]));
+        serve_one(listener, &config_with_rle(), &backend).await;
+        let received = scu.join().unwrap();
+        assert_eq!(received[0].0, RLE);
+        let back = transcode_dataset(received[0].1.clone().into(), RLE, EXPLICIT).unwrap();
+        let obj = decode_dataset(&back, EXPLICIT).unwrap();
+        let mut pixels = obj.element(dicom_core::Tag(0x7FE0, 0x0010)).unwrap().to_bytes().unwrap().into_owned();
+        if native.len() % 2 == 1 {
+            pixels.pop();
+        }
+        assert_eq!(pixels, native);
     }
 
     // ── Plan 21: what a C-GET requester can receive ─────────────────────────────

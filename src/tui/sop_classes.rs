@@ -24,13 +24,26 @@ use serde::Serialize;
 /// Peer/class pairs kept per list.
 const MAX_ENTRIES: usize = 256;
 
-/// A storage class a peer proposed that the acceptor refused at negotiation —
-/// the list to copy into `[frontend.scp] extra_sop_classes`.
+/// Why the acceptor refused a presentation context.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RefusalReason {
+    /// Result 3: the class is not accepted — `extra_sop_classes` fixes it.
+    AbstractSyntaxNotSupported,
+    /// Result 4: the class is, but none of the proposed transfer syntaxes —
+    /// `compressed_transfer_syntaxes` may fix it.
+    TransferSyntaxesNotSupported,
+}
+
+/// A class a peer proposed that the acceptor refused at negotiation, and why.
+/// Refused for its abstract syntax, it is the list to copy into
+/// `[frontend.scp] extra_sop_classes`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct RefusedContext {
     pub peer_aet: String,
     pub peer_addr: String,
     pub sop_class_uid: String,
+    pub reason: RefusalReason,
     pub times: u64,
     pub last_seen_unix_ms: u64,
 }
@@ -53,11 +66,12 @@ pub struct SopClassCounters {
 }
 
 impl SopClassCounters {
-    pub fn record_refused(&self, peer_aet: &str, peer_addr: &str, sop_class_uid: &str) {
+    pub fn record_refused(&self, peer_aet: &str, peer_addr: &str, sop_class_uid: &str, reason: RefusalReason) {
         let now = unix_ms();
         let mut list = self.refused.lock().unwrap_or_else(|e| e.into_inner());
         let entry = match list.iter().position(|e| {
             e.peer_aet == peer_aet && e.peer_addr == peer_addr && e.sop_class_uid == sop_class_uid
+                && e.reason == reason
         }) {
             Some(i) => {
                 let mut entry = list.remove(i);
@@ -69,6 +83,7 @@ impl SopClassCounters {
                 peer_aet: peer_aet.to_string(),
                 peer_addr: peer_addr.to_string(),
                 sop_class_uid: sop_class_uid.to_string(),
+                reason,
                 times: 1,
                 last_seen_unix_ms: now,
             },
@@ -125,12 +140,23 @@ mod tests {
     #[test]
     fn a_repeated_refusal_counts_against_one_row() {
         let counters = SopClassCounters::default();
-        counters.record_refused("MODALITY", "10.0.0.5", "1.2.3");
-        counters.record_refused("OTHER", "10.0.0.6", "1.2.3");
-        counters.record_refused("MODALITY", "10.0.0.5", "1.2.3");
+        let abs = RefusalReason::AbstractSyntaxNotSupported;
+        counters.record_refused("MODALITY", "10.0.0.5", "1.2.3", abs);
+        counters.record_refused("OTHER", "10.0.0.6", "1.2.3", abs);
+        counters.record_refused("MODALITY", "10.0.0.5", "1.2.3", abs);
         let refused = counters.refused();
         assert_eq!(refused.len(), 2);
         assert_eq!((refused[0].peer_aet.as_str(), refused[0].times), ("MODALITY", 2));
+    }
+
+    #[test]
+    fn a_different_reason_gets_its_own_row() {
+        let counters = SopClassCounters::default();
+        counters.record_refused("MODALITY", "10.0.0.5", "1.2.3", RefusalReason::AbstractSyntaxNotSupported);
+        counters.record_refused("MODALITY", "10.0.0.5", "1.2.3", RefusalReason::TransferSyntaxesNotSupported);
+        let refused = counters.refused();
+        assert_eq!(refused.len(), 2);
+        assert_eq!(refused[0].reason, RefusalReason::TransferSyntaxesNotSupported);
     }
 
     #[test]

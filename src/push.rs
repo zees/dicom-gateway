@@ -1853,6 +1853,67 @@ mod tests {
         assert_eq!(*received.lock().unwrap(), 1);
     }
 
+    /// Plan 49: an RLE-stored binary SEG reaches a destination that accepts
+    /// only Implicit VR LE, decoded, instead of failing its sub-operation.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_implicit_only_destination_gets_an_rle_seg_decoded() {
+        const SEG_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.66.4";
+        const RLE: &str = "1.2.840.10008.1.2.5";
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let received = Arc::new(Mutex::new(0usize));
+        let count = Arc::clone(&received);
+        let dest = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut assoc = ServerAssociationOptions::new()
+                .ae_title("DEST-SCP")
+                .accept_any()
+                .with_abstract_syntax(SEG_STORAGE)
+                .with_transfer_syntax(IMPLICIT_VR_LE)
+                .establish(stream)
+                .unwrap();
+            answer_cstores(&mut assoc, &count, Duration::ZERO);
+        });
+
+        let mut obj = InMemDicomObject::new_empty();
+        obj.put(DataElement::new(Tag(0x0008, 0x0016), VR::UI, PrimitiveValue::from(SEG_STORAGE)));
+        obj.put(DataElement::new(SOP_UID_TAG, VR::UI, PrimitiveValue::from("1.2.3.4.101")));
+        for (tag, value) in [
+            (Tag(0x0028, 0x0002), 1u16), (Tag(0x0028, 0x0010), 3), (Tag(0x0028, 0x0011), 5),
+            (Tag(0x0028, 0x0100), 1), (Tag(0x0028, 0x0101), 1), (Tag(0x0028, 0x0102), 0),
+        ] {
+            obj.put(DataElement::new(tag, VR::US, PrimitiveValue::from(value)));
+        }
+        obj.put(DataElement::new(Tag(0x0028, 0x0008), VR::IS, PrimitiveValue::from("2")));
+        obj.put(DataElement::new(Tag(0x7FE0, 0x0010), VR::OB, PrimitiveValue::from(vec![0xA5u8, 0x5A, 0x3C, 0x0F])));
+        let explicit = encode_dataset(&obj, EXPLICIT_VR_LE).unwrap();
+        let rle = crate::dimse::scp::pdu::transcode_dataset(explicit.into(), EXPLICIT_VR_LE, RLE).unwrap();
+        let instance = InstanceData {
+            sop_class_uid: SEG_STORAGE.to_string(),
+            sop_instance_uid: "1.2.3.4.101".to_string(),
+            transfer_syntax: RLE.to_string(),
+            payload: Payload::Memory(rle),
+        };
+        let (tx, rx) = mpsc::channel::<anyhow::Result<InstanceData>>(1);
+        tx.send(Ok(instance)).await.unwrap();
+        drop(tx);
+
+        let delivery = PushDelivery::DimseCStore {
+            cfg: dest_cfg(port),
+            gateway: test_gateway(),
+            move_originator: None,
+            dest_aet: "DEST-SCP".to_string(),
+            dest_addr: format!("127.0.0.1:{port}"),
+            associations: 1,
+        };
+        let result = push(&stream_backend(Some(rx)), delivery, |_| {}).await;
+
+        assert_eq!((result.completed, result.failed), (1, 0));
+        dest.join().unwrap();
+        assert_eq!(*received.lock().unwrap(), 1);
+    }
+
     // ── SOP-class listing ────────────────────────────────────────────────────
 
     /// The SOP-class listing runs while the first instance downloads, not

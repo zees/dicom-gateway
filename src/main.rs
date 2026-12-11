@@ -15,6 +15,7 @@ mod app_state;
 mod archive_browser;
 mod audit;
 mod auth;
+mod codec;
 mod config;
 mod error;
 mod dimse;
@@ -431,6 +432,8 @@ async fn serve_frontends(
     gateway: Arc<GatewayState>,
 ) -> Result<()> {
     log_disabled_services(&config);
+    // Transcoding decodes RLE under the same bound as rendering (plan 49).
+    codec::rle::set_max_decoded_bytes(config.render.max_decoded_bytes);
     let result = match config.frontend.mode {
         FrontendMode::Dimse => {
             let backend = Arc::new(build_scp_backend(&config, &instance_dir, &gateway)?);

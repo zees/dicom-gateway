@@ -326,7 +326,10 @@ pub(super) mod tests {
         let learned = Arc::new(LearnedClasses::in_memory("PACS@host:104", 38));
         learned.learn(PRIVATE, 2);
         gateway.set_learned_sop_classes(learned);
-        gateway.sop_classes.record_refused("MODALITY", "10.0.0.5", PRIVATE);
+        gateway.sop_classes.record_refused(
+            "MODALITY", "10.0.0.5", PRIVATE,
+            crate::tui::sop_classes::RefusalReason::AbstractSyntaxNotSupported,
+        );
         gateway.sop_classes.record_not_offered("ARCHIVE2", CT);
         let addr = serve(gateway, Vec::new()).await;
 
@@ -338,6 +341,7 @@ pub(super) mod tests {
         assert_eq!(report["learned"][0]["instances"], 2);
         assert_eq!(report["refused"][0]["peer_aet"], "MODALITY");
         assert_eq!(report["refused"][0]["sop_class_uid"], PRIVATE);
+        assert_eq!(report["refused"][0]["reason"], "abstract_syntax_not_supported");
         assert_eq!(report["not_offered"][0]["peer_aet"], "ARCHIVE2");
         assert_eq!(report["not_offered"][0]["name"], "CT Image Storage");
     }

@@ -46,7 +46,9 @@ The SCP processes one DIMSE command at a time per association. Multiple concurre
 | Patient Root Q/R – Get | 1.2.840.10008.5.1.4.1.2.1.3 | Implicit VR LE, Explicit VR LE |
 | Study Root Q/R – Move | 1.2.840.10008.5.1.4.1.2.2.2 | Implicit VR LE, Explicit VR LE |
 | Patient Root Q/R – Move | 1.2.840.10008.5.1.4.1.2.1.2 | Implicit VR LE, Explicit VR LE |
-| Storage SOP Classes (see 9) | various | Implicit VR LE, Explicit VR LE |
+| Storage SOP Classes (see 9) | various | Implicit VR LE, Explicit VR LE, RLE Lossless (configurable) |
+
+Every context accepts the same transfer syntaxes. Besides the two native ones, `[frontend.scp] compressed_transfer_syntaxes` lists the compressed ones accepted; by default RLE Lossless (1.2.840.10008.1.2.5), the only one allowed so far. Set to `[]`, only the native syntaxes are accepted. Of the syntaxes proposed for a context, the first in the requestor's order that the SCP accepts is chosen. A context none of whose transfer syntaxes is accepted is rejected with result 4 (transfer-syntaxes-not-supported).
 
 #### 7.2.1.3 Association Initiation
 

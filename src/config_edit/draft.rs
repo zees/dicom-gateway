@@ -55,6 +55,8 @@ pub struct ScpEdit {
     /// One UID per line (commas and spaces also separate); empty = key absent.
     pub extra_sop_classes: String,
     pub accept_unknown_sop_classes: bool,
+    /// One UID per line, as for `extra_sop_classes`; empty = key absent.
+    pub compressed_transfer_syntaxes: String,
     /// Parallel C-STORE associations per C-MOVE (`cmove_associations`).
     pub cmove_associations: String,
     pub services: ServiceSwitches,
@@ -531,6 +533,21 @@ fn set_uid_list(table: &mut Table, key: &str, text: &str) {
     }
 }
 
+/// The default list is written as no key, so the file follows the default as
+/// syntaxes are added to it; an empty list as `[]`, which turns them all off.
+fn set_compressed_transfer_syntaxes(table: &mut Table, text: &str) {
+    const KEY: &str = "compressed_transfer_syntaxes";
+    let uids: Vec<&str> = text
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|s| !s.is_empty())
+        .collect();
+    if uids == crate::config::ALLOWED_COMPRESSED_TRANSFER_SYNTAXES {
+        table.remove(KEY);
+    } else {
+        set_value(table, KEY, Array::from_iter(uids));
+    }
+}
+
 fn set_value(table: &mut Table, key: &str, v: impl Into<toml_edit::Value>) {
     let decor = table
         .get(key)
@@ -606,6 +623,11 @@ impl ConfigDraft {
             performance: PerformanceEdit {
                 exclude: config::PerformanceConfig::default().exclude,
             },
+            // Empty would be written as `[]`, turning the default off.
+            scp: ScpEdit {
+                compressed_transfer_syntaxes: config::default_compressed_transfer_syntaxes().join("\n"),
+                ..Default::default()
+            },
             ..Default::default()
         }
     }
@@ -645,6 +667,7 @@ impl ConfigDraft {
         self.scp.idle_timeout_secs = cfg.frontend.scp.idle_timeout_secs.to_string();
         self.scp.extra_sop_classes = cfg.frontend.scp.extra_sop_classes.join("\n");
         self.scp.accept_unknown_sop_classes = cfg.frontend.scp.accept_unknown_sop_classes;
+        self.scp.compressed_transfer_syntaxes = cfg.frontend.scp.compressed_transfer_syntaxes.join("\n");
         self.scp.cmove_associations = cfg.frontend.scp.cmove_associations.to_string();
         self.scp.services = ServiceSwitches::of(&cfg.frontend.scp.disabled_services, DimseService::id);
         self.pipelines = cfg.frontend.scp.pipelines.iter().map(|p| PipelineEdit {
@@ -996,6 +1019,7 @@ impl ConfigDraft {
                 } else {
                     st.remove("accept_unknown_sop_classes");
                 }
+                set_compressed_transfer_syntaxes(st, &self.scp.compressed_transfer_syntaxes);
                 if let Ok(n) = self.scp.cmove_associations.trim().parse::<i64>() {
                     set_value(st, "cmove_associations", n);
                 }
@@ -2134,6 +2158,23 @@ note = "keep me"
         let out = written(&mut draft, &out);
         assert!(!out.contains("extra_sop_classes"), "{out}");
         assert!(!out.contains("accept_unknown_sop_classes"), "{out}");
+    }
+
+    #[test]
+    fn compressed_transfer_syntaxes_are_omitted_at_the_default_and_written_empty_when_off() {
+        let mut draft = draft_of(SAMPLE);
+        assert_eq!(draft.scp.compressed_transfer_syntaxes, "1.2.840.10008.1.2.5", "RLE by default");
+        let out = written(&mut draft, SAMPLE);
+        assert!(!out.contains("compressed_transfer_syntaxes"), "{out}");
+
+        draft.scp.compressed_transfer_syntaxes = String::new();
+        let out = written(&mut draft, &out);
+        assert!(out.contains("compressed_transfer_syntaxes = []"), "{out}");
+        assert_eq!(draft_of(&out).scp.compressed_transfer_syntaxes, "", "off survives a reload");
+
+        draft.scp.compressed_transfer_syntaxes = "1.2.840.10008.1.2.5".to_string();
+        let out = written(&mut draft, &out);
+        assert!(!out.contains("compressed_transfer_syntaxes"), "{out}");
     }
 
     #[test]

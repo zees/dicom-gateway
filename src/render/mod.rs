@@ -23,7 +23,6 @@
 
 mod convert;
 mod params;
-mod rle;
 #[cfg(test)]
 mod tests;
 
@@ -40,6 +39,7 @@ use image::DynamicImage;
 use serde::Serialize;
 use tokio::sync::Semaphore;
 
+use crate::codec::rle;
 use crate::config::RenderConfig;
 use crate::dicomweb::json::{TagPath, DOUBLE_FLOAT_PIXEL_DATA, FLOAT_PIXEL_DATA, PIXEL_DATA};
 use crate::dicomweb::part10_read::{BulkLocation, InstanceMeta};
@@ -54,6 +54,8 @@ const PLANAR_CONFIGURATION: Tag = Tag(0x0028, 0x0006);
 const ROWS: Tag = Tag(0x0028, 0x0010);
 const COLUMNS: Tag = Tag(0x0028, 0x0011);
 const BITS_ALLOCATED: Tag = Tag(0x0028, 0x0100);
+const BITS_STORED: Tag = Tag(0x0028, 0x0101);
+const HIGH_BIT: Tag = Tag(0x0028, 0x0102);
 const WINDOW_CENTER: Tag = Tag(0x0028, 0x1050);
 const WINDOW_WIDTH: Tag = Tag(0x0028, 0x1051);
 const WINDOW_EXPLANATION: Tag = Tag(0x0028, 0x1055);
@@ -437,10 +439,18 @@ pub fn render(meta: &InstanceMeta, req: &RenderRequest, max_decoded_bytes: u64) 
 
     let mut pixels = frame_bytes(meta, req.frame, geometry.encapsulated)?;
     if meta.transfer_syntax.trim_end_matches('\0') == rle::RLE_LOSSLESS {
-        let pixel_count = (geometry.rows * geometry.columns) as usize;
-        let bytes_per_sample = (geometry.bits_allocated / 8) as usize;
-        pixels = rle::decode(&pixels, pixel_count, geometry.samples as usize, bytes_per_sample)?;
+        let frame = rle::Geometry {
+            pixels: (geometry.rows * geometry.columns) as usize,
+            samples: geometry.samples as usize,
+            bits_allocated: geometry.bits_allocated as u16,
+        };
+        pixels = rle::decode(&pixels, frame).map_err(|e| RenderError::Failed(format!("bad RLE frame: {e}")))?;
         geometry.encapsulated = false;
+    }
+    if geometry.bits_allocated == 1 && !geometry.encapsulated {
+        // dicom-pixeldata cannot convert 1-bit frames: one 0/1 byte a pixel.
+        pixels = unpack_bits(&pixels, (geometry.rows * geometry.columns) as usize);
+        geometry.bits_allocated = 8;
     }
     let obj = single_frame_object(meta, req.frame, pixels, &geometry)?;
     let decoded = obj.decode_pixel_data_frame(0).map_err(|e| {
@@ -454,6 +464,12 @@ pub fn render(meta: &InstanceMeta, req: &RenderRequest, max_decoded_bytes: u64) 
         image = image.resize(w, h, image::imageops::FilterType::Triangle);
     }
     encode(&image, req.format)
+}
+
+/// `count` bit-packed pixels (first pixel in the least significant bit), one
+/// byte each.
+fn unpack_bits(packed: &[u8], count: usize) -> Vec<u8> {
+    (0..count).map(|i| packed.get(i / 8).map_or(0, |b| b >> (i % 8) & 1)).collect()
 }
 
 /// The stored bytes of one frame, its fragments joined.
@@ -523,6 +539,12 @@ fn single_frame_object(
                 "the frame is {} bytes, short of the {expected} its attributes call for",
                 pixels.len()
             )));
+        }
+        if geometry.bits_allocated == 8 && int(&obj, BITS_ALLOCATED) == Some(1) {
+            // Unpacked from 1 bit by `render`.
+            for (tag, value) in [(BITS_ALLOCATED, 8u16), (BITS_STORED, 8), (HIGH_BIT, 7)] {
+                obj.put(DataElement::new(tag, VR::US, PrimitiveValue::from(value)));
+            }
         }
         let vr = if geometry.bits_allocated > 8 { VR::OW } else { VR::OB };
         obj.put(DataElement::new(PIXEL_DATA, vr, PrimitiveValue::from(pixels)));

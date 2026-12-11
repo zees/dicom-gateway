@@ -463,6 +463,10 @@ pub fn sections(d: &ConfigDraft) -> Vec<Section> {
                 boolean("scp.accept_unknown_sop_classes", "Accept unknown SOP classes",
                     d.scp.accept_unknown_sop_classes,
                     "accept every proposed abstract syntax; unsupported services are refused per request"),
+                list("scp.compressed_transfer_syntaxes", "Compressed transfer syntaxes",
+                    &d.scp.compressed_transfer_syntaxes,
+                    "accepted besides Explicit and Implicit VR LE; only RLE Lossless (1.2.840.10008.1.2.5) \
+                     for now, and accepted by default; empty accepts native syntaxes only"),
                 number("scp.cmove_associations", "C-MOVE associations", &d.scp.cmove_associations,
                     "parallel C-STORE associations per C-MOVE; a destination may override it"),
             ],
@@ -857,6 +861,7 @@ pub fn apply(d: &mut ConfigDraft, form: &HashMap<String, String>) {
     text_field!("scp.idle_timeout_secs" => scp.idle_timeout_secs);
     text_field!("scp.extra_sop_classes" => scp.extra_sop_classes);
     d.scp.accept_unknown_sop_classes = b("scp.accept_unknown_sop_classes");
+    text_field!("scp.compressed_transfer_syntaxes" => scp.compressed_transfer_syntaxes);
     text_field!("scp.cmove_associations" => scp.cmove_associations);
 
     text_field!("frontend.bind_addr" => frontend.bind_addr);

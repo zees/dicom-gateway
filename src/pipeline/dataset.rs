@@ -389,6 +389,43 @@ mod tests {
         assert_eq!(out.payload.bytes().unwrap(), original.payload.bytes().unwrap());
     }
 
+    /// Plan 49: a script that edits an RLE instance re-encodes it in RLE with
+    /// its pixel fragments as received.
+    #[test]
+    fn an_rle_instance_keeps_its_fragments_through_a_script() {
+        use dicom_core::value::PixelFragmentSequence;
+        const RLE: &str = "1.2.840.10008.1.2.5";
+        const PIXEL_DATA: Tag = Tag(0x7FE0, 0x0010);
+
+        let fragments = vec![vec![1u8, 2, 3, 4], vec![5u8, 6, 7, 8, 9, 10]];
+        let mut obj = InMemDicomObject::new_empty();
+        obj.put(DataElement::new(tags::SOP_CLASS_UID, VR::UI, PrimitiveValue::from("1.2.840.10008.5.1.4.1.1.66.4")));
+        obj.put(DataElement::new(tags::SOP_INSTANCE_UID, VR::UI, PrimitiveValue::from("1.2.3.5")));
+        obj.put(DataElement::new(
+            PIXEL_DATA,
+            VR::OB,
+            Value::PixelSequence(PixelFragmentSequence::new(vec![0, 12], fragments.clone())),
+        ));
+        let instance = InstanceData {
+            sop_class_uid: "1.2.840.10008.5.1.4.1.1.66.4".into(),
+            sop_instance_uid: "1.2.3.5".into(),
+            transfer_syntax: RLE.into(),
+            payload: crate::dimse::scp::pdu::encode_dataset(&obj, RLE).unwrap().into(),
+        };
+
+        let engine = engine();
+        let mut scope = rhai::Scope::new();
+        scope.push("ds", Dataset::from_instance(&instance));
+        engine.run_with_scope(&mut scope, r#"ds.set("SeriesDescription", "SEG [GW]");"#).unwrap();
+        let mut ds = scope.get_value::<Dataset>("ds").unwrap();
+        let out = encode(&mut ds).unwrap();
+
+        assert_eq!(out.transfer_syntax, RLE);
+        let back = decode_instance(&out).unwrap();
+        assert_eq!(string_of(&back, tags::SERIES_DESCRIPTION).as_deref(), Some("SEG [GW]"));
+        assert_eq!(back.get(PIXEL_DATA).unwrap().value().fragments().unwrap(), fragments.as_slice());
+    }
+
     #[test]
     fn values_are_read_and_written_with_the_right_vr() {
         let mut ds = run(r#"
