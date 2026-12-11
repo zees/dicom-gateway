@@ -6,22 +6,18 @@ on:
     branches:
       - main
     paths-ignore:
-      - '.forgejo/workflows/**'
       - 'architecture/**'
       - 'doc/**'
       - 'README.md'
       - '.gitignore'
-      - 'build_all.sh'
       - 'LICENSE'
   # Pull requests, dependabot's included, are checked before they are merged.
   pull_request:
     paths-ignore:
-      - '.forgejo/workflows/**'
       - 'architecture/**'
       - 'doc/**'
       - 'README.md'
       - '.gitignore'
-      - 'build_all.sh'
       - 'LICENSE'
 
 permissions:

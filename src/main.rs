@@ -111,19 +111,6 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-
-    /// Deprecated alias for `service install --scope system`
-    #[command(hide = true)]
-    Install,
-    /// Deprecated alias for `service uninstall --scope system`
-    #[command(hide = true)]
-    Uninstall,
-    /// Deprecated alias for `service start --scope system`
-    #[command(hide = true)]
-    Start,
-    /// Deprecated alias for `service stop --scope system`
-    #[command(hide = true)]
-    Stop,
 }
 
 // ── Entry point ───────────────────────────────────────────────────────────────
@@ -155,28 +142,9 @@ fn main() -> Result<()> {
 
     // Service management runs before the config is loaded: `service status` must
     // work for an instance whose config no longer parses, and none of the verbs
-    // want a log file of their own.  The bare aliases are deprecated spellings
-    // kept so the shipped install-service.ps1 keeps working.
-    let service_cmd = match &cli.command {
-        Some(Command::Service { command }) => Some(command.clone()),
-        Some(Command::Install) => Some(service_ctl::ServiceCommand::Install {
-            scope: service_ctl::ScopeArg::System,
-            user: None,
-            manual: false,
-        }),
-        Some(Command::Uninstall) => Some(service_ctl::ServiceCommand::Uninstall {
-            scope: service_ctl::ScopeArg::System,
-        }),
-        Some(Command::Start) => {
-            Some(service_ctl::ServiceCommand::Start { scope: service_ctl::ScopeArg::System })
-        }
-        Some(Command::Stop) => {
-            Some(service_ctl::ServiceCommand::Stop { scope: service_ctl::ScopeArg::System })
-        }
-        _ => None,
-    };
-    if let Some(cmd) = service_cmd {
-        return service_ctl::dispatch(&cmd, &config_path);
+    // want a log file of their own.
+    if let Some(Command::Service { command }) = &cli.command {
+        return service_ctl::dispatch(command, &config_path);
     }
 
     if let Some(Command::Admin { command }) = &cli.command {
@@ -337,11 +305,7 @@ fn main() -> Result<()> {
         // All handled before the config is loaded.
         Command::Admin { .. }
         | Command::PipelineTest { .. }
-        | Command::Service { .. }
-        | Command::Install
-        | Command::Uninstall
-        | Command::Start
-        | Command::Stop => unreachable!("dispatched above"),
+        | Command::Service { .. } => unreachable!("dispatched above"),
 
         Command::Attach { socket, json } => {
             let endpoint = socket.unwrap_or_else(|| observe::default_socket(&config, &config_path));

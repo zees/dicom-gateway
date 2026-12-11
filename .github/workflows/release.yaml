@@ -11,7 +11,6 @@ on:
       - 'doc/**'
       - 'README.md'
       - '.gitignore'
-      - 'build_all.sh'
       - 'LICENSE'
   release:
     types:
@@ -30,12 +29,10 @@ jobs:
             exe: ''
             package: dicom-gateway-linux-amd64
             asset: dicom-gateway-linux-amd64.tar.gz
-            install_script: install-service.sh
           - os: windows-latest
             exe: .exe
             package: dicom-gateway-windows-amd64
             asset: dicom-gateway-windows-amd64.zip
-            install_script: install-service.ps1
     runs-on: ${{ matrix.os }}
     # Attaching the archive to the release needs write access.
     permissions:
@@ -64,20 +61,16 @@ jobs:
       - name: Build release
         run: cargo build --release
 
-      # One folder holding the gateway, the tray application and the service
-      # install script, laid out as a deployment folder (see INSTALL.md).
+      # One folder holding the gateway and the tray application, laid out as a
+      # deployment folder (see INSTALL.md).
       - name: Stage the package
         shell: bash
         run: |
           mkdir "${{ matrix.package }}"
           cp "target/release/dicom-gateway${{ matrix.exe }}" \
              "target/release/dicom-gateway-tray${{ matrix.exe }}" \
-             "${{ matrix.install_script }}" \
              INSTALL.md README.md LICENSE \
              "${{ matrix.package }}/"
-          if [ "${{ runner.os }}" = "Windows" ]; then
-            cp uninstall-services.ps1 "${{ matrix.package }}/"
-          fi
 
       - name: Create tar.gz
         if: runner.os == 'Linux'
