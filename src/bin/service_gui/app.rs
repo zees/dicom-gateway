@@ -79,6 +79,9 @@ pub struct TrayApp {
     pending_open: Vec<PendingOpen>,
     ctx: egui::Context,
     visible: bool,
+    /// Visible and not minimised: what the poller was last told, so the
+    /// cadence changes only on a transition.
+    on_screen: bool,
     quitting: bool,
 }
 
@@ -168,6 +171,7 @@ impl TrayApp {
             pending_open: Vec::new(),
             ctx,
             visible: start_visible,
+            on_screen: start_visible,
             quitting: false,
         };
         app.publish_targets();
@@ -335,7 +339,6 @@ impl TrayApp {
 
     fn show_window(&mut self, ctx: &egui::Context) {
         self.visible = true;
-        self.poller.set_active(true);
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         ctx.request_repaint();
@@ -343,7 +346,6 @@ impl TrayApp {
 
     fn hide_window(&mut self, ctx: &egui::Context) {
         self.visible = false;
-        self.poller.set_active(false);
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
     }
 
@@ -507,6 +509,7 @@ impl eframe::App for TrayApp {
         self.show_wizard(&ctx);
         self.drain_creating();
         self.drive_pending_open();
+        self.update_cadence(&ctx);
 
         // A transient state (starting/stopping) needs a follow-up frame to
         // settle; otherwise repaint on the poll thread's schedule.
@@ -518,8 +521,30 @@ impl eframe::App for TrayApp {
             || !self.pending_open.is_empty()
         {
             ctx.request_repaint_after(Duration::from_millis(500));
-        } else if self.visible {
+        } else if self.on_screen {
             ctx.request_repaint_after(Duration::from_secs(2));
+        }
+    }
+}
+
+impl TrayApp {
+    /// Poll actively only while the counters are actually on screen.
+    ///
+    /// A minimised window is still `visible` — only closing it hides it to the
+    /// tray — so keying the cadence on `visible` alone left a minimised window
+    /// polling every two seconds indefinitely.  eframe keeps running `ui` for a
+    /// minimised window, so this sees the restore and switches back.
+    fn update_cadence(&mut self, ctx: &egui::Context) {
+        let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        let on_screen = self.visible && !minimized;
+        if on_screen == self.on_screen {
+            return;
+        }
+        self.on_screen = on_screen;
+        self.poller.set_active(on_screen);
+        if on_screen {
+            // Coming back into view: show current state, not the idle round's.
+            self.poller.poke();
         }
     }
 }

@@ -43,8 +43,6 @@ use windows_service::{
     service_manager::{ServiceManager, ServiceManagerAccess},
 };
 
-use crate::service_ctl::{RunState, Scope, ServiceStatus};
-
 const SERVICE_DESCRIPTION: &str =
     "DICOM gateway — configurable DIMSE/DICOMWeb frontend and backend";
 
@@ -53,16 +51,8 @@ const SERVICE_DESCRIPTION: &str =
 /// tell the two apart; the SCM restarts on either through [`configure_recovery`].
 const RESTART_EXIT_CODE: u32 = 3;
 
-/// SCM service name for an instance.
-///
-/// `$` separates the product from the instance the way SQL Server names its
-/// named instances; it is legal in a service name and cannot appear in a
-/// sanitised config stem, so the split back out is unambiguous.
-pub fn service_name(instance: &str) -> String {
-    let mut name = format!("DicomGateway${instance}");
-    name.truncate(255);
-    name
-}
+/// Shared with the tray, which queries the SCM by the same name.
+pub use dicom_gateway::scm::service_name;
 
 fn display_name(instance: &str) -> String {
     format!("DICOM Gateway ({instance})")
@@ -469,79 +459,6 @@ pub fn wait_for_stopped(instance: &str, timeout: Duration) -> Result<()> {
     }
 }
 
-pub fn status(instance: &str, scope: Scope) -> Result<ServiceStatus> {
-    let name = service_name(instance);
-
-    let not_installed = ServiceStatus {
-        instance: instance.to_string(),
-        unit: name.clone(),
-        scope,
-        state: RunState::NotInstalled,
-        enabled: false,
-        detail: None,
-        config: None,
-    };
-
-    let manager = manager(ServiceManagerAccess::CONNECT)?;
-    let service = match manager.open_service(
-        &name,
-        ServiceAccess::QUERY_STATUS | ServiceAccess::QUERY_CONFIG,
-    ) {
-        Ok(s) => s,
-        // The only "error" that is really a state: the service does not exist.
-        Err(windows_service::Error::Winapi(e))
-            if e.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST) =>
-        {
-            return Ok(not_installed)
-        }
-        Err(e) => return Err(anyhow!("Cannot open service '{}': {}", name, e)),
-    };
-
-    let scm = service
-        .query_status()
-        .map_err(|e| anyhow!("Cannot query service '{}': {}", name, e))?;
-
-    let mut detail = None;
-    let state = match scm.current_state {
-        ServiceState::Running => RunState::Running,
-        ServiceState::StartPending => RunState::StartPending,
-        ServiceState::StopPending => RunState::StopPending,
-        ServiceState::Stopped => match scm.exit_code {
-            ServiceExitCode::Win32(0) => RunState::Stopped,
-            code => {
-                detail = Some(format!("last exit: {code:?}"));
-                RunState::Failed
-            }
-        },
-        other => {
-            detail = Some(format!("SCM reports {other:?}"));
-            RunState::Stopped
-        }
-    };
-
-    let scm_config = service.query_config().ok();
-    let enabled = scm_config
-        .as_ref()
-        .is_some_and(|c| c.start_type == ServiceStartType::AutoStart);
-    // Read back, the executable path is the whole registered command line,
-    // launch arguments included.
-    let config = scm_config.and_then(|c| {
-        dicom_gateway::instance::config_arg_from_command_line(
-            &c.executable_path.to_string_lossy(),
-            dicom_gateway::instance::CommandLineRules::Windows,
-        )
-    });
-
-    Ok(ServiceStatus {
-        instance: instance.to_string(),
-        unit: name,
-        scope,
-        state,
-        enabled,
-        detail,
-        config,
-    })
-}
-
-const ERROR_SERVICE_DOES_NOT_EXIST: i32 = 1060;
+/// Lives in the library, which the tray polls in-process.
+pub use dicom_gateway::scm::status;
 const ERROR_SERVICE_EXISTS: i32 = 1073;
