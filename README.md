@@ -5,9 +5,9 @@
 A DICOM gateway written in Rust, bridging DIMSE and DICOMWeb transports, including TLS handling.
 Designed to run as a Windows Service or a Linux systemd service.
 
-[![CI](https://git.christofschadt.de/IHE-RO-Tooling/dicom-gateway/badges/workflows/ci.yaml/badge.svg)](https://git.christofschadt.de/IHE-RO-Tooling/dicom-gateway/actions?workflow=ci.yaml)
+[![CI](https://github.com/zees/dicom-gateway/actions/workflows/ci.yaml/badge.svg)](https://github.com/zees/dicom-gateway/actions/workflows/ci.yaml)
 
-[![Release Build](https://git.christofschadt.de/IHE-RO-Tooling/dicom-gateway/badges/workflows/release.yaml/badge.svg)](https://git.christofschadt.de/IHE-RO-Tooling/dicom-gateway/actions?workflow=release.yaml)
+[![Release](https://github.com/zees/dicom-gateway/actions/workflows/release.yaml/badge.svg)](https://github.com/zees/dicom-gateway/actions/workflows/release.yaml)
 
 ![DICOM Gateway TUI](doc/manual/images/gateway_tui.png)
 
@@ -17,7 +17,7 @@ Designed to run as a Windows Service or a Linux systemd service.
 
 Having a legacy DICOM DIMSE application that needs a secure DICOM DIMSE backend?
 
-Create a DIMSE-DIMSE gateway with a DIMSE TLS backend and communicate securely with another DIMSE TLS endpoind.
+Create a DIMSE-DIMSE gateway with a DIMSE TLS backend and communicate securely with another DIMSE TLS endpoint.
 
 ### Communicating with a DICOMWeb server
 
@@ -25,11 +25,15 @@ Having a legacy DICOM DIMSE appliccation that needs to communicate with a DICOMW
 
 Create a DIMSE-DICOMWeb gateway that connects your legacy application to a DICOMWeb server. Optionally, including TLS (but maybe better to use a reverse proxy).
 
-### Communicating with DICOMWeb server using json only
+### Communicating with DICOMWeb server using JSON only
 
-Having a DICOMWeb application that only supports application/dicom-multipart and not json for the exchange of the DICOM messages using WADO-RS?
+Having a DICOMWeb application that only supports application/dicom-multipart and not JSON for the exchange of the DICOM messages using WADO-RS?
 
 Create a DICOMWeb-DICOMWeb backend that re-encodes your DICOM messages.
+
+## Disclaimer
+
+This is NOT a medical device. DICOM Gateway is intended solely for testing, integration, development and educational purposes. It is not a medical device as defined by Regulation (EU) 2017/745 (MDR) or any other jurisdiction's medical device regulations, and it has not been CE-marked, cleared or approved by any regulatory authority. It must not be used for diagnosis, treatment, monitoring or any other clinical purpose, nor to store, transfer or process patient data in clinical routine. Anyone who uses it in a clinical setting does so at their own risk and is solely responsible for regulatory compliance.
 
 ## Features
 
