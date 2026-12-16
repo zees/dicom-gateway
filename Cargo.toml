@@ -84,7 +84,7 @@ base64 = "0.23"
 
 # Authentication
 # v10 requires an explicit crypto backend; reuse aws-lc-rs (already pulled in by rustls).
-jsonwebtoken = { version = "11", features = ["aws_lc_rs"] }
+jsonwebtoken = { version = "12", features = ["aws_lc_rs"] }
 # Admin UI passwords. SHA-256 above hashes bearer tokens, which are already
 # high-entropy; a password needs a memory-hard KDF with a per-hash salt.
 argon2 = "0.6"
