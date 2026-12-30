@@ -98,6 +98,8 @@ RestartSec=5
 User=dicom-gateway
 Group=dicom-gateway
 KillSignal=SIGINT
+# The gateway limits its own stop; see "What a stop or restart waits for" in Operations.
+TimeoutStopSec=infinity
 
 [Install]
 WantedBy=multi-user.target

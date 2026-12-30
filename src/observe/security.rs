@@ -297,9 +297,14 @@ unsafe fn sid_to_string(sid: PSID) -> Result<String> {
 mod tests {
     use super::*;
 
-    /// The account these tests can name and resolve on any machine.
-    fn current_user() -> Option<String> {
-        std::env::var("USERNAME").ok().filter(|u| !u.is_empty())
+    /// The account running these tests, as `DOMAIN\name`. Not `USERNAME`: for a
+    /// service running as LocalSystem (our CI runner) that is the machine's own
+    /// account, which has no SID to resolve.
+    fn current_user() -> String {
+        let whoami = Path::new(&std::env::var_os("SystemRoot").expect("SystemRoot")).join(r"System32\whoami.exe");
+        let out = std::process::Command::new(whoami).output().expect("whoami runs");
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
     }
 
     #[test]
@@ -340,9 +345,7 @@ mod tests {
 
     #[test]
     fn an_account_name_resolves_to_its_sid() {
-        let Some(user) = current_user() else { return };
-
-        let sid = resolve_sid(&user).expect("the current user must resolve");
+        let sid = resolve_sid(&current_user()).expect("the current user must resolve");
         assert!(sid.starts_with("S-1-"), "{sid}");
     }
 
@@ -374,8 +377,7 @@ mod tests {
         use std::fs::OpenOptions;
         use std::os::windows::fs::OpenOptionsExt;
 
-        let Some(user) = current_user() else { return };
-        let sid = resolve_sid(&user).expect("the current user must resolve");
+        let sid = resolve_sid(&current_user()).expect("the current user must resolve");
 
         let name = format!(r"\\.\pipe\dicom-gateway-test-{}", std::process::id());
         let sd = PipeSecurity::from_sddl(&format!("D:P{}", observer_ace(&sid)))

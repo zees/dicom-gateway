@@ -94,6 +94,7 @@ pub async fn get_config(
     // page is the one place that has to say it is unstartable — first in the
     // list, because nothing else on it matters until that is fixed.
     let mut page_warnings = Vec::new();
+    page_warnings.extend(super::live_routes::waiting_for(&state));
     if let Err(e) = crate::config::load(path) {
         page_warnings.push(format!("The saved configuration will not start: {e:#}"));
     }

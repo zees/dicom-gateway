@@ -341,6 +341,7 @@ pub(super) fn build_router(state: AdminState) -> Router {
         .route("/assets/clients.js", get(clients_js))
         .route("/health", get(health))
         .route("/api/hello", get(super::live_routes::api_hello))
+        .route("/api/shutdown", get(super::live_routes::api_shutdown))
         .route("/api/snapshot", get(super::live_routes::api_snapshot))
         .route("/api/events", get(super::live_routes::api_events))
         .route("/api/sop-class", get(api_sop_class))

@@ -175,6 +175,9 @@ windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",
+    # CancelIoEx, which ends a read blocked on an association's socket at the
+    # shutdown wait limit.
+    "Win32_System_IO",
     # Per-action UAC elevation in the tray (ShellExecuteEx with the "runas"
     # verb).  SHELLEXECUTEINFOW carries an HKEY field, so both the struct and
     # the function sit behind the Registry feature rather than Shell alone.

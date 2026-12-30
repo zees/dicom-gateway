@@ -51,6 +51,9 @@ pub(super) fn frontend_dimse(d: &ConfigDraft) -> Section {
             number("scp.max_assoc_per_peer", "Max per peer", &d.scp.max_assoc_per_peer,
                 "blank shares the pool between peers; 0 disables the cap"),
             number("scp.idle_timeout_secs", "Idle timeout", &d.scp.idle_timeout_secs, "seconds"),
+            boolean("scp.shutdown_wait_limit", "Limit the shutdown wait", d.scp.shutdown_wait_limit,
+                "on a stop or restart, close associations still open after the limit; off waits as long as they last"),
+            number("scp.shutdown_wait_limit_secs", "Shutdown wait limit", &d.scp.shutdown_wait_limit_secs, "seconds"),
             list("scp.extra_sop_classes", "Extra SOP classes", &d.scp.extra_sop_classes,
                 "one UID per line — private storage classes to accept besides the built-in set"),
             boolean("scp.accept_unknown_sop_classes", "Accept unknown SOP classes",
@@ -77,6 +80,8 @@ pub(super) fn apply_frontend_dimse(d: &mut ConfigDraft, f: &Submitted) {
     f.text("scp.max_assoc", &mut d.scp.max_assoc);
     f.text("scp.max_assoc_per_peer", &mut d.scp.max_assoc_per_peer);
     f.text("scp.idle_timeout_secs", &mut d.scp.idle_timeout_secs);
+    d.scp.shutdown_wait_limit = f.checked("scp.shutdown_wait_limit");
+    f.text("scp.shutdown_wait_limit_secs", &mut d.scp.shutdown_wait_limit_secs);
     f.text("scp.extra_sop_classes", &mut d.scp.extra_sop_classes);
     d.scp.accept_unknown_sop_classes = f.checked("scp.accept_unknown_sop_classes");
     f.text("scp.cmove_associations", &mut d.scp.cmove_associations);

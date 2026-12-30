@@ -107,6 +107,11 @@ pub fn render_unit(spec: &UnitSpec) -> String {
     // The gateway treats SIGINT as its graceful shutdown signal and flushes the
     // archive WAL on the way out.
     out.push_str("KillSignal=SIGINT\n");
+    // The gateway waits for open associations and ends the wait itself, at
+    // `shutdown_wait_limit_secs`. systemd's default of 90 s would kill it first,
+    // without the final database checkpoint and the audit stop event. Not a number
+    // from the configuration: that can change after this file is written.
+    out.push_str("TimeoutStopSec=infinity\n");
 
     if spec.scope == Scope::System
         && let Some(user) = &spec.user
@@ -441,6 +446,7 @@ mod tests {
         assert!(unit.contains("WantedBy=default.target"));
         assert!(!unit.contains("User="));
         assert!(unit.contains("KillSignal=SIGINT"));
+        assert!(unit.contains("\nTimeoutStopSec=infinity\n"), "systemd leaves the wait to the gateway: {unit}");
     }
 
     #[test]

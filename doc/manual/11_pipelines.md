@@ -111,7 +111,7 @@ The time `on_receive` and `on_stored` take shows as **Script** in the [Performan
 | `ctx.mark(name, value, secs)` | Remember the text `value` in the set `name` for `secs` |
 | `ctx.is_marked(name, value)` | Whether `value` is in the set and not expired |
 
-`collect` and `mark` are held in memory: a restart loses them.
+`collect` and `mark` are held in memory: a restart loses them, including keys still waiting for their quiet period. A restart does wait for `on_association_closed` hooks and for emitted instances still to be stored (see [Automatic restarts](06_operations.md#automatic-restarts)).
 
 ---
 

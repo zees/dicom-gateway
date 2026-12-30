@@ -162,10 +162,15 @@ sequenceDiagram
     OP->>OP: validate draft (config_edit)
     OP->>F: write .bak, write temp, rename
     W->>F: mtime changed (poll 2 s)
-    W->>GW: stop listeners, graceful shutdown, archive checkpoint
+    W->>GW: stop
+    GW->>GW: close the DIMSE listener, wait for associations, pipeline work and accepted sends
+    Note over OP,GW: DICOMweb and the admin UI still serve; the page says what is waited for
+    GW->>GW: close DICOMweb, then the admin UI; archive checkpoint
     GW->>GW: Unix: exec() itself / Windows: spawn new process and exit
     OP->>GW: admin page polls liveness until a new process answers → sign in again
 ```
+
+The order and its limit are [ADR-29](09_architecture_decisions.md#adr-29-one-bounded-wait-at-a-stop-with-the-web-side-up).
 
 On Windows, a service started by the SCM does not come back this way (see [§11](11_risks_and_technical_debt.md), plan 27).
 

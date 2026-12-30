@@ -157,7 +157,7 @@ const PDV_ITEM_OVERHEAD: usize = 6;
 /// the acceptor's maximum PDU length — only a very large identifier, such as
 /// a long UID list — the identifier follows in PDUs of its own, fragmented
 /// to fit.
-pub(super) fn send_request<S: Read + Write + CloseSocket>(
+pub(crate) fn send_request<S: Read + Write + CloseSocket>(
     assoc: &mut ClientAssociation<S>,
     pc_id: u8,
     command: Vec<u8>,

@@ -160,7 +160,7 @@ Notes:
 
 ### Rotating the token at runtime
 
-Some token issuers expire their tokens on a short schedule. Editing `auth_token` in `config.toml` restarts the instance, which drops every open association, transfer and admin session. Instead, an external rotator (a cron job, a sidecar, the issuer's own hook) can replace the token through the admin listener, without a restart:
+Some token issuers expire their tokens on a short schedule. Editing `auth_token` in `config.toml` restarts the instance, which refuses new associations until the open ones have finished and ends every admin session. Instead, an external rotator (a cron job, a sidecar, the issuer's own hook) can replace the token through the admin listener, without a restart:
 
 ```toml
 [admin]

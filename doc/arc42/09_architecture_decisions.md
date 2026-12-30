@@ -142,7 +142,7 @@ The detailed reasoning for most decisions lives in the plan documents (`src/doc/
 
 Renewed certificates take the same path (plan 49). A second watcher hashes the TLS files read once at startup every 10 s (`src/cert_watch.rs`). Unlike the config file, nobody waits for the result of a renewal, a certificate and its key are replaced one after the other, and some components fall back quietly on unusable material (the admin UI does not start, FHIR push loses its pinned CA). So the watcher restarts only when two reads agree and every TLS configuration that worked at startup builds from the new files with the startup builders; otherwise it warns once per set of contents and keeps running. CRLs are not watched, since CAs reissue them on a schedule; the DIMSE client and C-MOVE destination certificates are read per association and need no restart.
 
-**Consequences:** One code path for "apply config", with no partial states. Sessions and in-flight operations end on a save and on a certificate renewal. A renewing service needs no rights over the gateway's service, only over the files. An operator's own CRL still needs a manual restart.
+**Consequences:** One code path for "apply config", with no partial states. Sessions end on a save and on a certificate renewal; what is in progress gets time to finish ([ADR-29](#adr-29-one-bounded-wait-at-a-stop-with-the-web-side-up)). A renewing service needs no rights over the gateway's service, only over the files. An operator's own CRL still needs a manual restart.
 
 ---
 
@@ -431,3 +431,23 @@ Renewed certificates take the same path (plan 49). A second watcher hashes the T
 - The exporter uses a blocking HTTP client, which must be created and dropped outside the Tokio runtime. Both entry points (`main.rs`, `service.rs`) therefore start it before the runtime and stop it after.
 - Operation ids, outcomes, metric names and span attributes are an interface: renaming one breaks dashboards.
 - The audit trail stays on its own path (ADR-26), which does not lose messages while the receiver is away.
+
+## ADR-29: One bounded wait at a stop, with the web side up
+
+**Context:** Every configuration save and every certificate renewal restarts the instance (ADR-10), and a restart that cuts associations loses work: a C-STORE batch breaks off, and what a pipeline's close hook emits is gone although its sender saw a clean release. A modality can keep an association open for as long as an examination takes. A silent peer keeps one until the idle timeout. So a stop has to wait, the wait can be long, and it needs an end, or one busy peer blocks a certificate renewal for good.
+
+**Decision:**
+- **The SCP stops accepting and waits** for its open associations, then for the pipeline work they started. A stop and a restart wait alike.
+- **DICOMweb, the admin UI, the archive browser and the observe endpoint serve until that wait is over.** They need nothing the waiting SCP has given up. Closing them at the start, as was done first, took viewers and the page an operator watches the restart on offline for up to 15 minutes because of one idle DIMSE peer.
+- **Work a client was told is accepted is waited for too**: SEND-RS deliveries and archive browser sends, answered with 202, and patient changes. Only what is running when the SCP has finished, so clients that keep starting sends cannot hold the stop.
+- **Then DICOMweb closes, then the pages, then the archive is checkpointed** (`src/shutdown.rs`). An SCP that fails takes the same way out.
+- **One deadline for all of it**, `shutdown_wait_limit_secs`, 900 s by default. At the deadline the associations still open are closed. HTTP requests and sends get at least 30 s after the SCP has finished. 15 minutes lets a large study over a slow link, or a run of acquisitions on one association, finish. With the web side up, the price of a long wait is only that new associations are refused. Most modalities and PACS retry by themselves, but DICOM does not require it. A site that prefers a quick restart sets less; `shutdown_wait_limit = false` waits without a limit.
+- **The gateway limits itself; the service manager does not.** The generated systemd unit sets `TimeoutStopSec=infinity`. A number derived from the configuration at installation would be wrong after the next save, and would then kill the gateway before the checkpoint.
+- **A second signal stops at once**, and a stop wins over a restart that is waiting.
+
+**Consequences:**
+- With `mode = "both"`, an open association during a restart takes DIMSE offline until it ends: a silent one up to the idle timeout, a busy one up to the limit. DICOMweb and the admin UI are gone only for the moment the process needs to start again, or longer while a DICOMweb request or send started during the wait finishes.
+- During the wait the instance still runs with the old configuration and certificates. It reads the files again when it starts, so changes made meanwhile are not missed.
+- The admin UI can say what the gateway is waiting for (`/api/shutdown`), instead of suggesting that a restart has failed.
+- Instances sent by STOW-RS during the wait are stored as usual. FHIR notifications still queued at the end are lost, as at any stop.
+- A host shutdown can take as long as the wait. systemd units installed by an earlier version keep the 90 s default until they are installed again.

@@ -40,6 +40,8 @@ mod unix;
 #[cfg(unix)]
 use unix as platform;
 
+#[cfg(any(windows, test))]
+pub(crate) mod stop;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]

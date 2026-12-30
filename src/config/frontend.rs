@@ -14,7 +14,7 @@
 //! the C-MOVE destinations.
 
 use super::{
-    default_max_associations, default_max_pdu, DicomWebService, DimseService, FrontendEncoding,
+    default_max_associations, default_max_pdu, default_true, DicomWebService, DimseService, FrontendEncoding,
 };
 use anyhow::{anyhow, Result};
 use serde::Deserialize;
@@ -303,12 +303,24 @@ pub struct ScpConfig {
     #[serde(default)]
     pub max_associations_per_peer: Option<usize>,
     /// Tear down an association after this many seconds without any inbound
-    /// data. Guards the association slot against peers that connect and go
+    /// data, or with a write to the peer making no progress (it stopped reading). Guards the association slot against peers that connect and go
     /// silent — the slot is held for the association's whole lifetime, so an
     /// idle association is an indefinitely leaked slot. `0` disables the
     /// timeout. Default: 300.
     #[serde(default = "default_scp_idle_timeout_secs")]
     pub idle_timeout_secs: u64,
+    /// On a stop or restart the SCP stops accepting and waits for open
+    /// associations to end. `true`: once `shutdown_wait_limit_secs`
+    /// have passed, close the ones still open and carry on, so a restart for a
+    /// renewed certificate always happens. `false`: wait as long as they last.
+    /// Default: true.
+    #[serde(default = "default_true")]
+    pub shutdown_wait_limit: bool,
+    /// The limit for `shutdown_wait_limit`, in seconds. `0` closes open
+    /// associations at once. Default: 900 (15 minutes); at most
+    /// [`MAX_SHUTDOWN_WAIT_LIMIT_SECS`].
+    #[serde(default = "default_scp_shutdown_wait_limit_secs")]
+    pub shutdown_wait_limit_secs: u64,
     /// Abstract syntaxes accepted on top of the built-in set — typically
     /// private (vendor) storage SOP Class UIDs.
     #[serde(default)]
@@ -362,6 +374,8 @@ impl Default for ScpConfig {
             max_associations: default_max_associations(),
             max_associations_per_peer: None,
             idle_timeout_secs: default_scp_idle_timeout_secs(),
+            shutdown_wait_limit: true,
+            shutdown_wait_limit_secs: default_scp_shutdown_wait_limit_secs(),
             extra_sop_classes: Vec::new(),
             accept_unknown_sop_classes: false,
             cmove_associations: default_cmove_associations(),
@@ -389,6 +403,13 @@ impl ScpConfig {
     pub fn idle_timeout(&self) -> Option<std::time::Duration> {
         (self.idle_timeout_secs > 0)
             .then(|| std::time::Duration::from_secs(self.idle_timeout_secs))
+    }
+
+    /// How long a stop or restart waits for open associations before closing
+    /// them, or `None` to wait as long as they last.
+    pub fn shutdown_wait_limit(&self) -> Option<std::time::Duration> {
+        self.shutdown_wait_limit
+            .then(|| std::time::Duration::from_secs(self.shutdown_wait_limit_secs))
     }
 }
 
@@ -437,5 +458,9 @@ fn default_host() -> String { "0.0.0.0".to_string() }
 fn default_port() -> u16 { 11112 }
 fn default_cmove_associations() -> usize { 5 }
 fn default_scp_idle_timeout_secs() -> u64 { 300 }
+fn default_scp_shutdown_wait_limit_secs() -> u64 { 900 }
+/// The longest `shutdown_wait_limit_secs`: a day. Whoever wants to wait longer
+/// wants no limit, which has its own setting.
+pub const MAX_SHUTDOWN_WAIT_LIMIT_SECS: u64 = 24 * 60 * 60;
 fn default_bind_addr() -> String { "0.0.0.0:8080".to_string() }
 fn default_dicomweb_path() -> String { "/dicomweb".to_string() }

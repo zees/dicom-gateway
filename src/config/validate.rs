@@ -16,7 +16,7 @@
 use super::audit::validate_audit_receiver;
 use super::{
     atna_refusals, claimed_listeners, BackendMode, Config, DicomWebFrontendConfig, DicomWebService,
-    DimseService, FhirMode, FrontendMode, RetrieveMethod, AUDIT_MIN_MESSAGE,
+    DimseService, FhirMode, FrontendMode, RetrieveMethod, AUDIT_MIN_MESSAGE, MAX_SHUTDOWN_WAIT_LIMIT_SECS,
 };
 use anyhow::{anyhow, Result};
 use std::path::Path;
@@ -170,6 +170,7 @@ fn validate_pipelines(config: &Config) -> Result<()> {
 pub fn validate(config: &Config) -> Result<()> {
     check_extra_sop_classes(config)?;
     check_scp_services(config)?;
+    check_shutdown_wait(config)?;
     validate_pipelines(config)?;
     validate_atna(config)?;
     check_backend_services(config)?;
@@ -205,6 +206,19 @@ fn check_scp_services(config: &Config) -> Result<()> {
         return Err(anyhow!(
             "[frontend.scp] disabled_services disables every DIMSE service; \
              set frontend.mode to \"dicom_web\" instead"
+        ));
+    }
+    Ok(())
+}
+
+/// The shutdown wait limit is one that can be meant.
+fn check_shutdown_wait(config: &Config) -> Result<()> {
+    let secs = config.frontend.scp.shutdown_wait_limit_secs;
+    if secs > MAX_SHUTDOWN_WAIT_LIMIT_SECS {
+        return Err(anyhow!(
+            "[frontend.scp] shutdown_wait_limit_secs = {secs} is more than a day \
+             ({MAX_SHUTDOWN_WAIT_LIMIT_SECS}): to wait as long as associations last, \
+             set shutdown_wait_limit = false instead"
         ));
     }
     Ok(())

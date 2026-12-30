@@ -16,6 +16,15 @@ port = 11112
 # Maximum PDU size in bytes (0 = use default)
 max_pdu_length = 4194304
 max_associations = 200
+# On a stop or restart (a config save, a renewed certificate) the SCP stops
+# accepting and lets open associations finish, while DICOMweb and the admin UI
+# keep serving. With the limit on, any still
+# open after shutdown_wait_limit_secs are closed and the restart goes ahead;
+# off, it waits as long as they last (a peer that never goes idle can then
+# hold a restart indefinitely). 0 seconds closes them at once; the most is
+# 86400, a day.
+shutdown_wait_limit = true
+shutdown_wait_limit_secs = 900
 # Private/vendor storage SOP Class UIDs to accept on top of the built-in set.
 #extra_sop_classes = ["1.2.826.0.1.3680043.2.1234.5.1"]
 # Accept any abstract syntax a peer proposes, listed or not. Services the

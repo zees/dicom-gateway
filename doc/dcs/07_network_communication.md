@@ -26,7 +26,7 @@ The SCP processes one DIMSE command at a time per association. Multiple concurre
 2. Repeat: receive and dispatch DIMSE command until A-RELEASE-RQ or A-ABORT.
 3. On A-RELEASE-RQ: send A-RELEASE-RP and close.
 4. On internal error: send A-ABORT and close.
-5. On idle timeout (`idle_timeout_secs` elapsed with no inbound data): send A-ABORT and close. The timeout only runs while the SCP is waiting for peer data, so it never interrupts an active transfer.
+5. On idle timeout (`idle_timeout_secs` elapsed with no inbound data, or with a write to the peer making no progress because the peer stopped reading): send A-ABORT and close. The timeout only runs while the SCP is waiting on the peer, so it never interrupts an active transfer.
 
 #### 7.2.1.2 Association Parameters of DICOM-GATEWAY-SCP
 

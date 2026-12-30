@@ -43,6 +43,8 @@ use windows_service::{
     service_manager::{ServiceManager, ServiceManagerAccess},
 };
 
+use crate::service_ctl::stop;
+
 const SERVICE_DESCRIPTION: &str =
     "DICOM gateway — configurable DIMSE/DICOMWeb frontend and backend";
 
@@ -100,12 +102,16 @@ fn run_service(_arguments: Vec<OsString>) -> Result<()> {
     // Set only by the config and certificate watchers. An SCM Stop/Shutdown goes through the
     // control handler instead, so a normal stop still exits 0 and stays down.
     let restart_requested = Arc::new(AtomicBool::new(false));
+    // Set by an SCM Stop/Shutdown; wins over a restart already draining.
+    let stop_requested = Arc::new(AtomicBool::new(false));
+    let stop_requested2 = Arc::clone(&stop_requested);
 
     let status_handle = service_control_handler::register(
         service_name(&instance),
         move |control| match control {
             ServiceControl::Stop | ServiceControl::Shutdown => {
                 info!("Service stop requested by SCM");
+                stop_requested2.store(true, Ordering::SeqCst);
                 stop_tx2.send(true).ok();
                 ServiceControlHandlerResult::NoError
             }
@@ -208,9 +214,11 @@ fn run_service(_arguments: Vec<OsString>) -> Result<()> {
 
     let watched_config = config_path.clone();
     let restart_for_watcher = Arc::clone(&restart_requested);
+    let stop_for_reporter = Arc::clone(&stop_requested);
 
     let rt = tokio::runtime::Runtime::new()?;
     let result = rt.block_on(async move {
+        report_stop_pending(status_handle, stop_rx.clone(), stop_for_reporter);
         crate::spawn_config_watcher(watched_config, Arc::clone(&stop_tx), Arc::clone(&restart_for_watcher));
         crate::cert_watch::spawn(cert_baseline, stop_tx, restart_for_watcher);
         if let Some(endpoint) = observe_endpoint {
@@ -218,18 +226,18 @@ fn run_service(_arguments: Vec<OsString>) -> Result<()> {
                 endpoint,
                 observe_opts,
                 std::sync::Arc::clone(&gateway),
-                stop_rx.clone(),
+                gateway.shutdown.pages_stop(),
             );
         }
         if let Some(opts) = admin_opts {
-            crate::admin::spawn(opts, std::sync::Arc::clone(&gateway), stop_rx.clone());
+            crate::admin::spawn(opts, std::sync::Arc::clone(&gateway), gateway.shutdown.pages_stop());
         }
         if let Some(opts) = archive_browser_opts {
             crate::archive_browser::spawn(
                 opts,
                 &config_path,
                 std::sync::Arc::clone(&gateway),
-                stop_rx.clone(),
+                gateway.shutdown.pages_stop(),
             );
         }
         crate::run_frontend(config, crate::config::base_dir(&config_path), stop_rx, gateway).await
@@ -239,25 +247,34 @@ fn run_service(_arguments: Vec<OsString>) -> Result<()> {
     if let Some(store) = gateway_for_shutdown.archive_store.get() {
         store.checkpoint();
     }
+    // Before reporting Stopped: a handler left running past the shutdown wait
+    // limit would otherwise hold the runtime's Drop, and the stop, forever.
+    // Telemetry exports from its own thread, so it still stops last, below.
+    crate::shut_down_runtime(rt);
 
-    let exit_code = match result {
-        // A clean stop the SCM should undo: the failure actions (with the
-        // non-crash flag) start the service again with the new config.
-        Ok(()) if restart_requested.load(Ordering::SeqCst) => {
+    match result {
+        Ok(()) if crate::restart_wanted(&restart_requested, &stop_requested) => {
             info!("Configuration or certificate files changed — stopping so the SCM restarts the service");
-            ServiceExitCode::ServiceSpecific(RESTART_EXIT_CODE)
         }
-        Ok(()) => ServiceExitCode::Win32(0),
-        Err(ref e) => {
-            error!(error = %e, "Service exited with error");
-            ServiceExitCode::ServiceSpecific(1)
-        }
-    };
+        Ok(()) => {}
+        Err(ref e) => error!(error = %e, "Service exited with error"),
+    }
     // Last, so that the lines above are exported too.
     if let Some(telemetry) = telemetry {
         telemetry.stop(crate::telemetry::STOP_LIMIT);
     }
 
+    // Decided last: the SCM still delivers a stop to a restarting service, and
+    // one that arrives during the steps above must count.
+    let exit_code = match result {
+        // A clean stop the SCM should undo: the failure actions (with the
+        // non-crash flag) start the service again with the new config.
+        Ok(()) if crate::restart_wanted(&restart_requested, &stop_requested) => {
+            ServiceExitCode::ServiceSpecific(RESTART_EXIT_CODE)
+        }
+        Ok(()) => ServiceExitCode::Win32(0),
+        Err(_) => ServiceExitCode::ServiceSpecific(1),
+    };
     status_handle
         .set_service_status(ScmStatus {
             service_type: ServiceType::OWN_PROCESS,
@@ -271,6 +288,41 @@ fn run_service(_arguments: Vec<OsString>) -> Result<()> {
         .map_err(|e| anyhow!("Failed to set service status Stopped: {}", e))?;
 
     result
+}
+
+/// How often a stopping service tells the SCM it is still stopping.
+const STOP_PENDING_EVERY: Duration = Duration::from_secs(10);
+/// The wait hint sent with each report: longer than the interval, so the SCM
+/// never judges the stop hung between two reports.
+const STOP_PENDING_HINT: Duration = Duration::from_secs(30);
+
+/// Once a stop is requested, report STOP_PENDING to the SCM, with a new
+/// checkpoint every [`STOP_PENDING_EVERY`], until the runtime ends. A stop can
+/// wait for open associations and pipeline work for up to
+/// `shutdown_wait_limit_secs`; without this the service shows RUNNING all
+/// that time. `run_service` reports Stopped after `shut_down_runtime`, so a
+/// late report from here cannot follow it.
+///
+/// A restart reports nothing: see [`stop::report_while_stopping`].
+fn report_stop_pending(
+    status_handle: service_control_handler::ServiceStatusHandle,
+    stop_rx: tokio::sync::watch::Receiver<bool>,
+    stop_requested: Arc<AtomicBool>,
+) {
+    tokio::spawn(stop::report_while_stopping(stop_rx, stop_requested, STOP_PENDING_EVERY, move |checkpoint| {
+        let pending = ScmStatus {
+            service_type: ServiceType::OWN_PROCESS,
+            current_state: ServiceState::StopPending,
+            controls_accepted: ServiceControlAccept::empty(),
+            exit_code: ServiceExitCode::Win32(0),
+            checkpoint,
+            wait_hint: STOP_PENDING_HINT,
+            process_id: None,
+        };
+        if let Err(e) = status_handle.set_service_status(pending) {
+            warn!(error = %e, "Cannot report STOP_PENDING to the SCM");
+        }
+    }));
 }
 
 // ── Service dispatcher (try-as-service) ───────────────────────────────────────
@@ -415,12 +467,9 @@ pub fn uninstall(instance: &str) -> Result<()> {
 
     // Deleting a running service leaves it "marked for deletion" until the next
     // reboot, and a reinstall under the same name then fails.
-    if let Ok(status) = service.query_status()
-        && status.current_state != ServiceState::Stopped
-    {
-        let _ = service.stop();
-        wait_for_stopped(instance, Duration::from_secs(10))?;
-    }
+    stop::stop_and_wait(&name, &mut ScmTarget { service: &service, name: &name }).map_err(|e| {
+        anyhow!("{e:#}. The service was NOT removed. Once it has stopped, run the uninstall again.")
+    })?;
 
     service
         .delete()
@@ -452,27 +501,69 @@ pub fn stop(instance: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn wait_for_stopped(instance: &str, timeout: Duration) -> Result<()> {
+/// Stop the service and wait until it has stopped, however long it needs.
+pub fn stop_and_wait(instance: &str) -> Result<()> {
     let manager = manager(ServiceManagerAccess::CONNECT)?;
     let name = service_name(instance);
     let service = manager
-        .open_service(&name, ServiceAccess::QUERY_STATUS)
+        .open_service(&name, ServiceAccess::STOP | ServiceAccess::QUERY_STATUS)
         .map_err(|e| anyhow!("Cannot open service '{}': {}", name, e))?;
+    stop::stop_and_wait(&name, &mut ScmTarget { service: &service, name: &name })
+}
 
-    let deadline = Instant::now() + timeout;
-    loop {
-        match service.query_status() {
-            Ok(s) if s.current_state == ServiceState::Stopped => return Ok(()),
-            Ok(_) => {}
-            Err(e) => return Err(anyhow!("Cannot query service '{}': {}", name, e)),
+struct ScmTarget<'a> {
+    service: &'a Service,
+    name: &'a str,
+}
+
+impl stop::Target for ScmTarget<'_> {
+    fn query(&mut self) -> Result<stop::Observed> {
+        let status = self
+            .service
+            .query_status()
+            .map_err(|e| anyhow!("Cannot query service '{}': {}", self.name, e))?;
+        Ok(stop::Observed {
+            state: match status.current_state {
+                ServiceState::Stopped => stop::State::Stopped,
+                ServiceState::StartPending => stop::State::StartPending,
+                ServiceState::StopPending => stop::State::StopPending,
+                _ => stop::State::Running,
+            },
+            checkpoint: status.checkpoint,
+            wait_hint: status.wait_hint,
+        })
+    }
+
+    fn send_stop(&mut self) -> Result<bool> {
+        match self.service.stop() {
+            Ok(_) => Ok(true),
+            Err(windows_service::Error::Winapi(e)) => match e.raw_os_error() {
+                // Its state changed since the query; the next query shows how.
+                Some(ERROR_SERVICE_CANNOT_ACCEPT_CTRL | ERROR_SERVICE_NOT_ACTIVE) => Ok(false),
+                // Delivered, but the service was slow to answer.
+                Some(ERROR_SERVICE_REQUEST_TIMEOUT) => Ok(true),
+                _ => Err(anyhow!("Failed to stop service '{}': {}", self.name, e)),
+            },
+            Err(e) => Err(anyhow!("Failed to stop service '{}': {}", self.name, e)),
         }
-        if Instant::now() >= deadline {
-            return Err(anyhow!("Service '{}' did not stop within {:?}", name, timeout));
-        }
+    }
+
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn pause(&mut self) {
         std::thread::sleep(Duration::from_millis(250));
+    }
+
+    fn say(&mut self, line: &str) {
+        println!("{line}");
     }
 }
 
 /// Lives in the library, which the tray polls in-process.
 pub use dicom_gateway::scm::status;
+const ERROR_SERVICE_REQUEST_TIMEOUT: i32 = 1053;
+const ERROR_SERVICE_CANNOT_ACCEPT_CTRL: i32 = 1061;
+const ERROR_SERVICE_NOT_ACTIVE: i32 = 1062;
 const ERROR_SERVICE_EXISTS: i32 = 1073;

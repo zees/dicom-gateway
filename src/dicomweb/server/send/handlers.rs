@@ -158,6 +158,8 @@ async fn handle_post_send(
     state.gateway.perf.trace(&meter, OpKind::SendRs, Some(headers));
     let state_clone = Arc::clone(&state);
     let tx_uid_clone = tx_uid.clone();
+    // The client is told 202, so a stop waits for the delivery.
+    let job = state.gateway.shutdown.jobs.begin(format!("SEND-RS {tx_uid}"));
     tokio::spawn(async move {
         info!(tx_uid = %tx_uid_clone, destination = %destination_url, "SEND-RS: starting transaction");
         let backend = Arc::clone(&state_clone.backend);
@@ -201,6 +203,7 @@ async fn handle_post_send(
         // Persist terminal result.
         state_clone.update_send(&tx_uid_clone, result).await;
         info!(tx_uid = %tx_uid_clone, "SEND-RS: transaction complete");
+        drop(job);
     });
 
     // 7. Return 202 Accepted with initial pending payload.

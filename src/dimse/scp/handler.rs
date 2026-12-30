@@ -142,6 +142,15 @@ pub async fn handle_connection(
     // visible here. Q/R models and DIMSE commands the gateway does not
     // implement are refused in the receive loop instead.
     opts = opts.promiscuous(config.frontend.scp.accept_unknown_sop_classes);
+    // dicom-ul's establish() sets the socket's read and write timeouts to
+    // these options, replacing what run.rs set on the socket. Without them an
+    // established association whose peer goes silent, or stops reading, is
+    // never reclaimed, and a shutdown waiting on it waits for the limit.
+    // A write times out only after no progress at all for this
+    // long, so a slow transfer that is moving is not cut.
+    if let Some(idle) = config.frontend.scp.idle_timeout() {
+        opts = opts.read_timeout(idle).write_timeout(idle);
+    }
 
     let audit = guard.gateway_state().audit().cloned();
     if let Some(tls) = tls_config {
@@ -411,7 +420,7 @@ pub fn reject_connection(mut socket: TcpStream, mut assoc_meter: AssocMeter) {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 #[cfg(test)]
 mod presented_identity_tests;

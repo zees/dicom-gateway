@@ -382,7 +382,12 @@ pub(super) async fn post_send(
         entries = scopes.len(),
         "Archive browser: send started"
     );
-    tokio::spawn(run(state, backend, id, target, scopes));
+    // The browser is told 202, so a stop waits for the send.
+    let job = state.gateway.shutdown.jobs.begin(format!("archive browser send {id}"));
+    tokio::spawn(async move {
+        run(state, backend, id, target, scopes).await;
+        drop(job);
+    });
 
     (StatusCode::ACCEPTED, Json(serde_json::json!({ "id": id }))).into_response()
 }

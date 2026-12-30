@@ -64,6 +64,11 @@ impl ConfigDraft {
         if let Ok(p) = self.scp.idle_timeout_secs.trim().parse::<i64>() {
             set_value(st, "idle_timeout_secs", p);
         }
+        // Both written, on or off, so the saved file shows the choice.
+        set_value(st, "shutdown_wait_limit", self.scp.shutdown_wait_limit);
+        if let Ok(n) = self.scp.shutdown_wait_limit_secs.trim().parse::<i64>() {
+            set_value(st, "shutdown_wait_limit_secs", n);
+        }
         set_uid_list(st, "extra_sop_classes", &self.scp.extra_sop_classes);
         // Omitted when off, so existing configs stay untouched.
         if self.scp.accept_unknown_sop_classes {

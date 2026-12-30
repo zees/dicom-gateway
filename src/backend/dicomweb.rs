@@ -739,8 +739,18 @@ mod tests {
     #[tokio::test]
     async fn a_serial_retrieve_tells_a_slow_server_from_a_slow_download() {
         const BOUNDARY: &str = "slow_body";
+        // How far the meter's clock may differ from the test's around the same wait.
+        const SLACK_US: u64 = 5_000;
+        fn micros(d: Duration) -> u64 {
+            u64::try_from(d.as_micros()).unwrap_or(u64::MAX)
+        }
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        // When the response head was flushed, and how long the body delay really took:
+        // a QoS-clamped host stretches the sleep, and wakes the client late.
+        let head_flushed = Arc::new(Mutex::new(None::<std::time::Instant>));
+        let body_delay_us = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let (flushed, delayed) = (Arc::clone(&head_flushed), Arc::clone(&body_delay_us));
         tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await.unwrap();
             let mut head = Vec::new();
@@ -756,7 +766,10 @@ mod tests {
             );
             sock.write_all(rsp_head.as_bytes()).await.unwrap();
             sock.flush().await.unwrap();
+            let sent_head = std::time::Instant::now();
+            *flushed.lock().unwrap() = Some(sent_head);
             tokio::time::sleep(Duration::from_millis(80)).await;
+            delayed.store(micros(sent_head.elapsed()), std::sync::atomic::Ordering::Relaxed);
             sock.write_all(&http_chunk(&multipart(BOUNDARY, &["1.2.3.1"], true))).await.unwrap();
             sock.write_all(b"0\r\n\r\n").await.unwrap();
         });
@@ -764,16 +777,37 @@ mod tests {
         let config = test_cfg(format!("http://{addr}"), None);
         let wado = WadoClient::new(&config);
         let meter = OpMeter::start();
+        let requested = std::time::Instant::now();
         let mut rx = meter.backend(wado.retrieve_series("S1", "SE1", None)).await.unwrap();
+        // From the head's flush until the client is ready to read the body: the late
+        // wake, then parsing the head and starting the reader. That part of the body
+        // delay is before any download starts, so it cannot be download. On this
+        // single-threaded runtime nothing else runs between the flush and here.
+        let flushed_at = head_flushed.lock().unwrap().expect("the server flushed the head");
+        let before_body = micros(flushed_at.elapsed());
         while let Some(item) = meter.backend(rx.recv()).await {
             item.unwrap();
         }
         let (dw, rows, _) = filed(&meter);
-        assert!(dw.download_us >= 70_000, "slow body is download: {}", dw.download_us);
-        // The 80 ms body delay is download, so the server phase stays smaller than it.
-        // Compared with the measured download, not a fixed 40 ms: a clamped host
-        // stretches the server phase too. Charging the delay to the server inverts this.
-        assert!(dw.server_us < dw.download_us, "server {} vs download {}", dw.server_us, dw.download_us);
+        let body_delay = body_delay_us.load(std::sync::atomic::Ordering::Relaxed);
+        // The rest of the delay is download, less however late a busy host starts the
+        // reader. Charged to the server instead, download would be close to zero, so half
+        // of the rest tells the two apart without a guess at that lateness.
+        assert!(
+            dw.download_us >= body_delay.saturating_sub(before_body) / 2,
+            "slow body is download: {} µs, of a {body_delay} µs body delay with {before_body} µs before reading began",
+            dw.download_us
+        );
+        // The server phase is the request until the head's flush, then the late wake: at
+        // most `before_body` after the flush. Charging the body wait to the server adds
+        // it on top, which shows whenever the wake is shorter than the delay. A wake as
+        // long as the delay leaves this run unable to tell the two apart.
+        let to_flush = micros(flushed_at.saturating_duration_since(requested));
+        assert!(
+            dw.server_us <= to_flush + before_body + SLACK_US,
+            "server {} µs vs {to_flush} µs to the head's flush and {before_body} µs after it",
+            dw.server_us
+        );
         assert_eq!(rows.rows[0].path, "/studies/S1/series/SE1");
         assert_eq!(rows.rows[0].outcome, "ok");
 

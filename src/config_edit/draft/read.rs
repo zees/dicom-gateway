@@ -25,6 +25,8 @@ impl ConfigDraft {
         self.scp.max_assoc_per_peer = cfg.frontend.scp.max_associations_per_peer
             .map(|n| n.to_string()).unwrap_or_default();
         self.scp.idle_timeout_secs = cfg.frontend.scp.idle_timeout_secs.to_string();
+        self.scp.shutdown_wait_limit = cfg.frontend.scp.shutdown_wait_limit;
+        self.scp.shutdown_wait_limit_secs = cfg.frontend.scp.shutdown_wait_limit_secs.to_string();
         self.scp.extra_sop_classes = cfg.frontend.scp.extra_sop_classes.join("\n");
         self.scp.accept_unknown_sop_classes = cfg.frontend.scp.accept_unknown_sop_classes;
         self.scp.cmove_associations = cfg.frontend.scp.cmove_associations.to_string();

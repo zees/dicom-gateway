@@ -40,7 +40,9 @@ The gateway is configured via a TOML file (default: `config.toml`). Run with `--
 | Max PDU length | `frontend.scp.max_pdu_length` | integer | `262144` | Maximum PDU size in bytes |
 | Max associations | `frontend.scp.max_associations` | integer | `10` | Max concurrent inbound associations |
 | Max associations per peer | `frontend.scp.max_associations_per_peer` | integer | elastic | Max concurrent associations from one source IP. Omitted = `max_associations` divided by the number of peers connected, so a lone caller may use the whole pool; a number sets a fixed ceiling; `0` disables the cap |
-| Association idle timeout | `frontend.scp.idle_timeout_secs` | integer | `300` | Close an association after this many seconds without inbound data; `0` disables |
+| Association idle timeout | `frontend.scp.idle_timeout_secs` | integer | `300` | Close an association after this many seconds without inbound data, or with a write to the peer making no progress; `0` disables |
+| Shutdown wait limit on | `frontend.scp.shutdown_wait_limit` | boolean | `true` | On stop or restart, close associations still open after the limit; `false` waits as long as they last. DICOMweb serves until the associations have ended |
+| Shutdown wait limit | `frontend.scp.shutdown_wait_limit_secs` | integer | `900` | Seconds before open associations are closed on stop or restart; `0` closes them at once; at most `86400` |
 | C-MOVE associations | `frontend.scp.cmove_associations` | integer | `5` | Max parallel C-STORE associations a C-MOVE opens to its destination; extra ones open only while instances queue up; `0` behaves as `1` |
 | Pipelines | `frontend.scp.pipelines` | array of tables | none | Extra called AE titles whose instances run through a script that may change them or create new ones for the backend; see 5.2.5.2 and the configuration reference |
 

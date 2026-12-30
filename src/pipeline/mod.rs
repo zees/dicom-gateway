@@ -31,6 +31,7 @@ mod script;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -83,6 +84,67 @@ impl PipelineRegistry {
     pub fn for_called_aet(&self, called_aet: &str) -> Option<Arc<Pipeline>> {
         self.by_aet.get(called_aet.trim()).cloned()
     }
+
+    /// Close hooks still running and emitted batches not yet stored, across
+    /// every pipeline.
+    pub fn pending(&self) -> usize {
+        self.by_aet.values().map(|p| p.pending.count()).sum()
+    }
+
+    /// Wait until no pipeline has a close hook running or an emitted batch
+    /// not yet stored. Shutdown calls it after the last association ends, so
+    /// a restart does not cut work whose sender has already been told the
+    /// association succeeded. `on_settled` keys still waiting for their quiet
+    /// period are not work yet and are not waited for.
+    pub async fn wait_idle(&self) {
+        for p in self.by_aet.values() {
+            p.pending.wait_idle().await;
+        }
+    }
+}
+
+/// A count of a pipeline's work that outlives the association that started
+/// it, with a way to wait for it to reach zero.
+#[derive(Default)]
+struct Pending {
+    count: AtomicUsize,
+    idle: tokio::sync::Notify,
+}
+
+/// One unit of [`Pending`] work; dropping it ends the unit.
+struct PendingGuard(Arc<Pending>);
+
+impl Pending {
+    fn begin(self: &Arc<Self>) -> PendingGuard {
+        self.count.fetch_add(1, Ordering::SeqCst);
+        PendingGuard(Arc::clone(self))
+    }
+
+    fn count(&self) -> usize {
+        self.count.load(Ordering::SeqCst)
+    }
+
+    async fn wait_idle(&self) {
+        loop {
+            // Registered before the count is read, so a guard dropped in
+            // between still wakes this waiter.
+            let woken = self.idle.notified();
+            tokio::pin!(woken);
+            woken.as_mut().enable();
+            if self.count() == 0 {
+                return;
+            }
+            woken.await;
+        }
+    }
+}
+
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        if self.0.count.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.0.idle.notify_waiters();
+        }
+    }
 }
 
 /// Compile every pipeline of `scp`, without running anything: what the
@@ -127,6 +189,8 @@ pub struct Pipeline {
     script: Script,
     shared: Arc<Shared>,
     emitter: Emitter,
+    /// Close hooks running and emitted batches not yet stored.
+    pending: Arc<Pending>,
 }
 
 impl Pipeline {
@@ -143,7 +207,7 @@ impl Pipeline {
                   "Pipeline parameters do not match the script's parameters(); starting anyway");
         }
         let shared = Arc::new(Shared::new(&ae_title, &checked.params, script.hooks.on_settled));
-        Ok(Arc::new(Self { ae_title, script, shared, emitter }))
+        Ok(Arc::new(Self { ae_title, script, shared, emitter, pending: Arc::default() }))
     }
 
     pub fn has_on_receive(&self) -> bool {
@@ -201,7 +265,13 @@ impl Pipeline {
         }
         let this = Arc::clone(self);
         let (calling_aet, token) = (calling_aet.to_string(), token.map(str::to_string));
-        tokio::task::spawn_blocking(move || this.closed_now(assoc_id, &calling_aet, token.as_deref()));
+        // Counted from here, before the association's handler returns, so a
+        // shutdown that sees the association gone also sees this hook.
+        let held = self.pending.begin();
+        tokio::task::spawn_blocking(move || {
+            this.closed_now(assoc_id, &calling_aet, token.as_deref());
+            drop(held);
+        });
     }
 
     fn closed_now(&self, assoc_id: u64, calling_aet: &str, token: Option<&str>) {
@@ -241,7 +311,7 @@ impl Pipeline {
             }
         }
         if !batch.is_empty() {
-            self.emitter.submit(trigger, assoc_id, batch, token);
+            self.emitter.submit(trigger, assoc_id, batch, token, self.pending.begin());
         }
     }
 }
@@ -277,6 +347,8 @@ struct Batch {
     token: Option<String>,
     /// The batch's share of the queue budget, given back once it is stored.
     _held: Option<tokio::sync::OwnedSemaphorePermit>,
+    /// Counts the batch as pipeline work until it is stored (or dropped).
+    _pending: PendingGuard,
 }
 
 /// Where emitted instances go: the backend, in the order they were emitted,
@@ -308,7 +380,7 @@ impl Emitter {
     /// the script holds up the hook instead of filling memory. A batch larger
     /// than the budget waits until nothing else is queued. Blocks; call it
     /// from the hooks' blocking threads only.
-    fn submit(&self, trigger: &str, assoc_id: Option<u64>, instances: Vec<InstanceData>, token: Option<&str>) {
+    fn submit(&self, trigger: &str, assoc_id: Option<u64>, instances: Vec<InstanceData>, token: Option<&str>, pending: PendingGuard) {
         match self {
             Emitter::Backend { tx, budget } => {
                 let len: u64 = instances.iter().map(|i| i.payload.len()).sum();
@@ -319,6 +391,7 @@ impl Emitter {
                     instances,
                     token: token.map(str::to_string),
                     _held: held,
+                    _pending: pending,
                 });
             }
             Emitter::Collect(list) => list.lock().unwrap_or_else(|e| e.into_inner()).extend(instances),
@@ -711,15 +784,66 @@ mod tests {
         let one = ct("1.2.3.4.1", "CHEST");
         let limit = one.payload.len() as usize;
         let emitter = Emitter::to_backend_with_limit("TEST", backend, test_support::gateway(), limit);
+        let pending = Arc::<Pending>::default();
         tokio::task::spawn_blocking(move || {
             for _ in 0..5 {
-                emitter.submit("t", None, vec![one.clone(), one.clone()], None);
+                emitter.submit("t", None, vec![one.clone(), one.clone()], None, pending.begin());
             }
         })
         .await
         .unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         assert_eq!(store_calls.lock().unwrap().len(), 10);
+    }
+
+    /// Shutdown waits for what outlives an association: the
+    /// close hook, and then the batch it emitted until that batch is stored.
+    /// The test holds the emit queue's receiver, so "not yet stored" lasts
+    /// exactly as long as the test keeps the batch.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn wait_idle_covers_the_close_hook_and_the_batch_it_emitted() {
+        let s = setup(r#"
+            fn on_association_closed(ctx) {
+                let ds = new_dataset();
+                ds.set("SOPClassUID", "1.2.840.10008.5.1.4.1.1.7");
+                ds.set("SOPInstanceUID", "1.2.3.90");
+                ds.set("StudyInstanceUID", "1.2.3");
+                ctx.emit(ds);
+            }
+        "#);
+        let (tx, mut rx) = mpsc::unbounded_channel::<Batch>();
+        let emitter = Emitter::Backend { tx, budget: ReadAheadBudget::with_limit(EMIT_QUEUE_BYTES) };
+        let pipeline = Pipeline::new(&config(&s, ""), emitter).unwrap();
+        let registry = Arc::new(PipelineRegistry { by_aet: HashMap::from([("TEST".to_string(), Arc::clone(&pipeline))]) });
+
+        pipeline.association_closed(1, "SENDER", None);
+        assert!(registry.pending() >= 1, "the close hook is counted before association_closed returns");
+        let waiting = Arc::clone(&registry);
+        let waiter = tokio::spawn(async move { waiting.wait_idle().await });
+
+        let batch = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("the close hook emitted")
+            .expect("a batch");
+        assert_eq!(batch.instances[0].sop_instance_uid, "1.2.3.90");
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!waiter.is_finished(), "an emitted batch not yet stored is still pipeline work");
+        assert_eq!(registry.pending(), 1);
+
+        drop(batch);
+        tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
+            .await
+            .expect("idle once the batch is gone")
+            .unwrap();
+        assert_eq!(registry.pending(), 0);
+    }
+
+    #[tokio::test]
+    async fn wait_idle_with_no_pipeline_work_returns_at_once() {
+        let registry = PipelineRegistry::default();
+        tokio::time::timeout(std::time::Duration::from_millis(100), registry.wait_idle())
+            .await
+            .expect("nothing to wait for");
     }
 
     #[test]

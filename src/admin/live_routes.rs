@@ -75,6 +75,18 @@ pub(super) async fn api_snapshot(
     Json(snapshot)
 }
 
+/// What a stop or restart in progress waits for, `null` when there is none. The
+/// page that saved a configuration shows it while this run is still answering.
+pub(super) async fn api_shutdown(State(state): State<AdminState>) -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "waiting_for": waiting_for(&state) }))
+}
+
+/// See [`crate::shutdown::Shutdown::waiting_for`].
+pub(super) fn waiting_for(state: &AdminState) -> Option<String> {
+    let associations = state.gateway.scp_assocs.lock().unwrap_or_else(|e| e.into_inner()).len();
+    state.gateway.shutdown.waiting_for(associations)
+}
+
 /// Cursor state carried across one client's live feed.
 struct Feed {
     state: AdminState,

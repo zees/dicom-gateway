@@ -86,10 +86,15 @@ pub fn stop(spec: &InstanceSpec, scope: Scope) -> Result<()> {
 
 pub fn restart(spec: &InstanceSpec, scope: Scope) -> Result<()> {
     require_system_scope(scope)?;
-    // A stop on an already-stopped service is not an error worth failing on.
-    let _ = crate::service::stop(&spec.instance);
-    crate::service::wait_for_stopped(&spec.instance, std::time::Duration::from_secs(10))?;
-    crate::service::start(&spec.instance)
+    crate::service::stop_and_wait(&spec.instance)
+        .and_then(|()| crate::service::start(&spec.instance))
+        .map_err(|e| {
+            anyhow!(
+                "{e:#}. The service was NOT started again. Once it has stopped, start it with: \
+                 dicom-gateway --config \"{}\" service start --scope system",
+                spec.config.display()
+            )
+        })
 }
 
 pub fn status(spec: &InstanceSpec, scope: Scope) -> Result<ServiceStatus> {

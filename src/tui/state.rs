@@ -279,6 +279,8 @@ pub struct GatewayState {
     pub fallback_token: OnceLock<Arc<FallbackToken>>,
     /// Set once at startup when an audit destination is configured (plan 43).
     pub audit: OnceLock<Arc<crate::audit::context::AuditContext>>,
+    /// The stop or restart in progress, and the background work it waits for.
+    pub shutdown: crate::shutdown::Shutdown,
 }
 
 impl GatewayState {
@@ -304,6 +306,7 @@ impl GatewayState {
             learned_sop_classes: OnceLock::new(),
             fallback_token: OnceLock::new(),
             audit: OnceLock::new(),
+            shutdown: crate::shutdown::Shutdown::default(),
         })
     }
 

@@ -303,6 +303,8 @@ if (logout) {
 const RESTART = {
   /** How often to ask `/health`. */
   every: 400,
+  /** The same while the old instance waits for open associations to finish. */
+  everyWaiting: 2000,
   /** How long to wait for the successor before giving up and saying so. */
   budget: 120000,
 };
@@ -329,6 +331,20 @@ async function runningId() {
   }
 }
 
+/**
+ * What the instance that wrote the file is still waiting for before it stops
+ * (open DICOM associations, mostly), or null when it is not waiting. That can
+ * take as long as `shutdown_wait_limit_secs`, and is no sign of trouble.
+ */
+async function waitingFor() {
+  try {
+    const res = await fetch('api/shutdown', { cache: 'no-store' });
+    return res.ok ? (await res.json()).waiting_for : null;
+  } catch (e) {
+    return null;
+  }
+}
+
 async function waitForRestart(was, tab) {
   const box = document.getElementById('restart-wait');
   const state = document.getElementById('restart-state');
@@ -344,7 +360,7 @@ async function waitForRestart(was, tab) {
   manual.addEventListener('click', reconnect);
 
   let stopped = false;
-  const deadline = Date.now() + RESTART.budget;
+  let deadline = Date.now() + RESTART.budget;
 
   while (Date.now() < deadline) {
     const now = await runningId();
@@ -361,6 +377,15 @@ async function waitForRestart(was, tab) {
       // sign-in page — but by way of `/config`, which remembers the tab.
       reconnect();
       return;
+    } else {
+      const waiting = await waitingFor();
+      if (waiting) {
+        // The budget is for the successor to come up, so it starts over here.
+        state.textContent = `Saved. ${waiting}`;
+        deadline = Date.now() + RESTART.budget;
+        await sleep(RESTART.everyWaiting);
+        continue;
+      }
     }
 
     await sleep(RESTART.every);

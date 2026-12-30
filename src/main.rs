@@ -36,10 +36,12 @@ mod telemetry;
 mod tui;
 mod observe;
 mod service_ctl;
+mod shutdown;
 #[cfg(windows)]
 mod service;
 
 pub use app_state::AppState;
+pub(crate) use shutdown::{restart_wanted, shut_down_runtime};
 
 use anyhow::{anyhow, Result};
 use clap::{Parser, Subcommand};
@@ -209,6 +211,9 @@ fn main() -> Result<()> {
             info!(version = env!("CARGO_PKG_VERSION"), "Starting DICOM Gateway");
 
             let restart_requested = Arc::new(AtomicBool::new(false));
+            // Set by a stop signal. It wins over a restart a watcher asked for,
+            // including one already draining (see `restart_wanted`).
+            let stop_requested = Arc::new(AtomicBool::new(false));
 
             // Before the listeners and the admin UI read their certificates,
             // so a file replaced while they start is seen as a change.
@@ -254,23 +259,34 @@ fn main() -> Result<()> {
                 let restart_requested_for_watcher = Arc::clone(&restart_requested);
 
                 let stop_tx_signal = Arc::clone(&stop_tx);
+                let stop_requested_signal = Arc::clone(&stop_requested);
                 tokio::spawn(async move {
                     #[cfg(unix)]
-                    {
+                    let mut sigterm = {
                         use tokio::signal::unix::{signal, SignalKind};
-                        let mut sigterm = signal(SignalKind::terminate())
-                            .expect("Failed to register SIGTERM handler");
+                        signal(SignalKind::terminate()).expect("Failed to register SIGTERM handler")
+                    };
+                    // Shutdown waits for open DIMSE associations, which can take
+                    // as long as a transfer does. A second signal is the way out.
+                    for signals_seen in 1u32.. {
+                        #[cfg(unix)]
                         tokio::select! {
                             _ = tokio::signal::ctrl_c() => {}
                             _ = sigterm.recv() => {}
                         }
+                        #[cfg(windows)]
+                        tokio::signal::ctrl_c()
+                            .await
+                            .expect("Failed to register Ctrl-C handler");
+                        if signals_seen == 1 {
+                            info!("Shutdown signal received; open associations finish first (signal again to stop now)");
+                            stop_requested_signal.store(true, Ordering::SeqCst);
+                            stop_tx_signal.send(true).ok();
+                        } else {
+                            warn!("Second shutdown signal; stopping without waiting for open associations");
+                            std::process::exit(130);
+                        }
                     }
-                    #[cfg(windows)]
-                    tokio::signal::ctrl_c()
-                        .await
-                        .expect("Failed to register Ctrl-C handler");
-                    info!("Shutdown signal received");
-                    stop_tx_signal.send(true).ok();
                 });
 
                 spawn_config_watcher(
@@ -285,12 +301,12 @@ fn main() -> Result<()> {
                         endpoint,
                         observe_opts,
                         Arc::clone(&gateway),
-                        stop_rx.clone(),
+                        gateway.shutdown.pages_stop(),
                     );
                 }
 
                 if let Some(opts) = admin_opts {
-                    admin::spawn(opts, Arc::clone(&gateway), stop_rx.clone());
+                    admin::spawn(opts, Arc::clone(&gateway), gateway.shutdown.pages_stop());
                 }
 
                 if let Some(opts) = archive_browser_opts {
@@ -298,7 +314,7 @@ fn main() -> Result<()> {
                         opts,
                         &config_path,
                         Arc::clone(&gateway),
-                        stop_rx.clone(),
+                        gateway.shutdown.pages_stop(),
                     );
                 }
 
@@ -316,7 +332,8 @@ fn main() -> Result<()> {
                 store.checkpoint();
             }
 
-            let restart = restart_requested.load(Ordering::SeqCst);
+            // A stop that arrived during a restart's drain wins.
+            let restart = restart_wanted(&restart_requested, &stop_requested);
             if restart {
                 info!("Restarting after graceful shutdown");
             }
@@ -328,6 +345,7 @@ fn main() -> Result<()> {
                 restart_process();
             }
 
+            shut_down_runtime(rt);
             result
         }
 
@@ -424,11 +442,14 @@ async fn serve_frontends(
     gateway: Arc<GatewayState>,
 ) -> Result<()> {
     log_disabled_services(&config);
+    let wait_limit = config.frontend.scp.shutdown_wait_limit();
+    let (stop_web, web_stop_rx) = tokio::sync::watch::channel(false);
     let result = match config.frontend.mode {
         FrontendMode::Dimse => {
             let backend = Arc::new(build_scp_backend(&config, &instance_dir, &gateway)?);
             info!("Frontend: DIMSE SCP");
-            dimse::scp::run(config, backend, stop_rx, Arc::clone(&gateway)).await
+            let scp = dimse::scp::run(config, backend, stop_rx, Arc::clone(&gateway));
+            shutdown::serve(&gateway, wait_limit, scp, std::future::ready(Ok(())), stop_web).await
         }
         FrontendMode::DicomWeb => {
             let fe_cfg = config.frontend.dicomweb.as_ref()
@@ -507,7 +528,8 @@ async fn serve_frontends(
                         fhir::subscription::start_subscription_delivery_task(Arc::clone(&state), sub_rx),
                 }
             }
-            dicomweb::server::run(fe_cfg, &config.frontend, fhir_mount.as_deref(), state, stop_rx).await
+            let web = dicomweb::server::run(fe_cfg, &config.frontend, fhir_mount.as_deref(), state, web_stop_rx);
+            shutdown::serve(&gateway, wait_limit, shutdown::no_scp(stop_rx), web, stop_web).await
         }
         FrontendMode::Both => {
             // Open one ArchiveStore and share it between both frontends.
@@ -568,10 +590,9 @@ async fn serve_frontends(
                 "Frontend: DIMSE SCP + DICOMWeb HTTP"
             );
 
-            tokio::try_join!(
-                dimse::scp::run(config, scp_backend, stop_rx.clone(), Arc::clone(&gateway)),
-                dicomweb::server::run(&fe_cfg, &frontend_cfg, fhir_mount.as_deref(), http_state, stop_rx),
-            ).map(|_| ())
+            let scp = dimse::scp::run(config, scp_backend, stop_rx, Arc::clone(&gateway));
+            let web = dicomweb::server::run(&fe_cfg, &frontend_cfg, fhir_mount.as_deref(), http_state, web_stop_rx);
+            shutdown::serve(&gateway, wait_limit, scp, web, stop_web).await
         }
     };
 

@@ -115,17 +115,38 @@ async function runningId() {
   }
 }
 
-/** Resolve once an instance other than `was` answers, or after two minutes. */
-async function restarted(was, onStopped) {
-  const deadline = Date.now() + 120000;
+/** What the old instance still waits for before it stops, or null; see config.js. */
+async function waitingFor() {
+  try {
+    const res = await fetch('api/shutdown', { cache: 'no-store' });
+    return res.ok ? (await res.json()).waiting_for : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+/**
+ * Resolve once an instance other than `was` answers, or two minutes after the
+ * old one last said it was waiting. `say` shows what is happening meanwhile.
+ */
+async function restarted(was, say) {
+  let deadline = Date.now() + 120000;
   let stopped = false;
   while (Date.now() < deadline) {
     const now = await runningId();
     if (now === null && !stopped) {
       stopped = true;
-      onStopped();
+      say('The instance is starting again…');
     } else if (now !== null && now !== was) {
       return true;
+    } else if (now === was) {
+      const waiting = await waitingFor();
+      if (waiting) {
+        say(`Saved. ${waiting}`);
+        deadline = Date.now() + 120000;
+        await sleep(2000);
+        continue;
+      }
     }
     await sleep(400);
   }
@@ -142,8 +163,8 @@ if (params.has('saved')) {
     box.hidden = false;
     const reconnect = () => window.location.replace('clients');
     manual.addEventListener('click', reconnect);
-    restarted(params.get('saved'), () => {
-      state.textContent = 'The instance is starting again…';
+    restarted(params.get('saved'), (text) => {
+      state.textContent = text;
     }).then((back) => {
       if (back) {
         reconnect();
@@ -160,8 +181,8 @@ if (params.has('saved')) {
 // copy. Only say when the instance is back.
 const issued = document.getElementById('issued-restart');
 if (issued) {
-  restarted(issued.dataset.was, () => {
-    issued.textContent = 'The instance is restarting to apply the change…';
+  restarted(issued.dataset.was, (text) => {
+    issued.textContent = text;
   }).then((back) => {
     issued.textContent = back
       ? 'The instance has restarted with the change. Download the bundle before you leave this page.'

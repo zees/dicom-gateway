@@ -99,7 +99,11 @@ pub fn run_elevated(binary: &Path, args: &[String]) -> Result<Outcome, String> {
         s.encode_wide().chain(std::iter::once(0)).collect()
     }
 
-    let log = std::env::temp_dir().join(format!("dicom-gateway-tray-{}.log", std::process::id()));
+    // One file per call: a restart can wait for many minutes, and an action on
+    // another instance meanwhile must not write to the same file.
+    static CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let log = std::env::temp_dir().join(format!("dicom-gateway-tray-{}-{call}.log", std::process::id()));
     let _ = std::fs::remove_file(&log);
 
     // cmd.exe performs the redirection; the gateway itself writes plain stdout.

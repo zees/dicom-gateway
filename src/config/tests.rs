@@ -827,6 +827,49 @@ max_associations_per_peer = 0
 }
 
 #[test]
+fn scp_shutdown_wait_limit_defaults_to_fifteen_minutes_and_can_be_switched_off() {
+    let scp = parse("[frontend.scp]\n").frontend.scp;
+    assert_eq!(scp.shutdown_wait_limit(), Some(std::time::Duration::from_secs(900)));
+
+    let scp = parse("[frontend.scp]\nshutdown_wait_limit_secs = 60\n").frontend.scp;
+    assert_eq!(scp.shutdown_wait_limit(), Some(std::time::Duration::from_secs(60)));
+
+    let scp = parse("[frontend.scp]\nshutdown_wait_limit = false\nshutdown_wait_limit_secs = 60\n").frontend.scp;
+    assert_eq!(scp.shutdown_wait_limit(), None, "off: wait as long as they last");
+
+    let scp = parse("[frontend.scp]\nshutdown_wait_limit_secs = 0\n").frontend.scp;
+    assert_eq!(scp.shutdown_wait_limit(), Some(std::time::Duration::ZERO), "0 closes at once");
+}
+
+#[test]
+fn a_shutdown_wait_limit_over_a_day_is_refused() {
+    let check = |extra: &str| {
+        validate(&parse(&format!(
+            "[frontend.scp]\n{extra}\n[backend]\nmode = \"archive\"\n[archive]\ndir = \"a\"\n"
+        )))
+    };
+    for secs in [0u64, 900, 86_399, 86_400] {
+        check(&format!("shutdown_wait_limit_secs = {secs}")).unwrap();
+    }
+    for secs in [86_401, i64::MAX as u64] {
+        let err = check(&format!("shutdown_wait_limit_secs = {secs}")).unwrap_err().to_string();
+        assert!(err.contains(&secs.to_string()) && err.contains("shutdown_wait_limit = false"), "{err}");
+    }
+}
+
+/// The shipped example states both keys at their defaults, so the
+/// choice is visible to whoever edits it.
+#[test]
+fn the_example_config_shows_the_shutdown_wait_limit_at_its_default() {
+    let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/config.toml")).unwrap();
+    assert!(text.lines().any(|l| l.trim() == "shutdown_wait_limit = true"), "config.toml must set shutdown_wait_limit");
+    assert!(text.lines().any(|l| l.trim() == "shutdown_wait_limit_secs = 900"), "config.toml must set shutdown_wait_limit_secs");
+    let shipped = parse(&text).frontend.scp;
+    let default = ScpConfig::default();
+    assert_eq!(shipped.shutdown_wait_limit(), default.shutdown_wait_limit());
+}
+
+#[test]
 fn scp_idle_timeout_defaults_on_and_zero_disables_it() {
     let scp = parse("[frontend.scp]
 ").frontend.scp;

@@ -37,7 +37,7 @@ use crate::pipeline::PipelineRegistry;
 
 const CT_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.2";
 
-fn test_backend(
+pub(in crate::dimse::scp) fn test_backend(
     echo_ok: bool,
     find_result: Vec<InMemDicomObject>,
     find_fail: bool,
@@ -61,7 +61,7 @@ fn test_config() -> Config {
     toml::from_str("").expect("empty TOML → default Config")
 }
 
-fn test_gateway() -> Arc<GatewayState> {
+pub(in crate::dimse::scp) fn test_gateway() -> Arc<GatewayState> {
     GatewayState::new(GatewayConfig {
         config_name: "test".to_string(),
         dimse_scp: None,
@@ -81,7 +81,7 @@ fn test_gateway() -> Arc<GatewayState> {
     })
 }
 
-pub(super) fn scu_cfg(port: u16) -> DimseClientConfig {
+pub(in crate::dimse::scp) fn scu_cfg(port: u16) -> DimseClientConfig {
     DimseClientConfig {
         host: "127.0.0.1".to_string(),
         port,
@@ -853,6 +853,68 @@ async fn cget_handler_sends_cstore_sub_operations() {
     let guard = gateway.register_scp_assoc("127.0.0.1:0".to_string());
     handle_connection(stream, &test_config(), &backend, None, &PipelineRegistry::default(), guard, Admission::default()).await.unwrap();
     scu.join().unwrap();
+}
+
+/// A caller that asks for a C-GET and then stops reading is cut off by the
+/// idle timeout, not left holding the association (and a shutdown) for as
+/// long as it stays connected. The instance is larger than any socket
+/// buffer, so the gateway's write blocks once the caller stops reading.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_caller_that_stops_reading_is_cut_off_at_the_idle_timeout() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (finished, wait_finished) = std::sync::mpsc::channel::<()>();
+
+    let scu = std::thread::spawn(move || {
+        let mut assoc = establish_association_cget(&scu_cfg(addr.port()), &StorageContexts::built_in(), None).unwrap();
+        let pc_id = find_study_root_get_pc(&assoc).unwrap();
+        let id = crate::dimse::scu::encode::encode_identifier_dataset(&[
+            (0x0008, 0x0052, crate::dimse::scu::encode::encode_str("STUDY")),
+            (0x0020, 0x000D, crate::dimse::scu::encode::encode_uid("1.2.3")),
+        ]);
+        crate::dimse::scu::cget::send_request(
+            &mut assoc,
+            pc_id,
+            crate::dimse::scu::encode::build_c_get_rq(crate::dimse::STUDY_ROOT_GET, 1),
+            id,
+        )
+        .unwrap();
+        // Ask, then read nothing until the test is over.
+        let _ = wait_finished.recv();
+        drop(assoc);
+    });
+
+    let stream = tokio::task::spawn_blocking(move || listener.accept().unwrap().0).await.unwrap();
+    let instances = vec![InstanceData {
+        sop_class_uid: CT_STORAGE.to_string(),
+        sop_instance_uid: "1.2.3.4.100".to_string(),
+        // The negotiated syntax, so the bytes go out as they are (no transcode).
+        transfer_syntax: crate::dimse::EXPLICIT_VR_LE.to_string(),
+        payload: vec![0u8; 64 << 20].into(),
+    }];
+    let (backend, _) = test_backend(true, vec![], false, instances);
+    let gateway = test_gateway();
+    let guard = gateway.register_scp_assoc("127.0.0.1:0".to_string());
+    let cfg: Config = toml::from_str("[frontend.scp]\nidle_timeout_secs = 1\n").unwrap();
+
+    // On its own task: the handler blocks its thread (block_in_place), so a
+    // timeout polled on the same task could never fire.
+    let started = std::time::Instant::now();
+    let handler = tokio::spawn(async move {
+        handle_connection(stream, &cfg, &backend, None, &PipelineRegistry::default(), guard, Admission::default()).await
+    });
+    // Without the write timeout the handler never returns, so returning at all is
+    // the property. The ceiling only names a regression before nextest's 120 s kill:
+    // building and sending 64 MB in a debug build took 39 s on a clamped runner,
+    // so no tighter constant is safe, and none is needed to catch the fault.
+    let handled = tokio::time::timeout(std::time::Duration::from_secs(100), handler).await;
+    let took = started.elapsed();
+    finished.send(()).unwrap();
+    scu.join().unwrap();
+    handled
+        .unwrap_or_else(|_| panic!("the handler was still blocked after {took:?}: a write with no progress was never cut off"))
+        .unwrap()
+        .ok();
 }
 
 /// A C-GET sends back to its caller: Begin Transferring, then Instances

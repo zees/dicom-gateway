@@ -117,8 +117,13 @@ fn overlapping_deliveries_count_the_wall_time_they_cover() {
 #[test]
 fn a_delivery_still_open_at_the_end_is_counted() {
     let perf = PerfRecorder::new();
+    // The only gateway time here is between the meter's start and the first delivery
+    // opening: two adjacent statements, timed as they really ran. A QoS-clamped host
+    // can pause the thread right there for several ms.
+    let before_start = std::time::Instant::now();
     let meter = OpMeter::start();
     let waiting = meter.open_delivery();
+    let until_open = elapsed_us(before_start);
     let sent = meter.delivery(|| sleep_ms(60));
     perf.record_op(&meter, done(OpKind::CMove, Outcome::Success));
     sleep_ms(30);
@@ -126,7 +131,13 @@ fn a_delivery_still_open_at_the_end_is_counted() {
 
     let op = perf.report(0, 0, 0).ops.remove(0);
     assert!(op.delivery_us >= sent && op.delivery_us <= op.total_us, "{} of {} µs", op.delivery_us, op.total_us);
-    assert!(op.gateway_us <= SLACK_US, "the sending is not the gateway's own time: {} µs", op.gateway_us);
+    // Sending charged to the gateway would bring at least the 60 ms delivery with it.
+    assert!(
+        op.gateway_us <= until_open + SLACK_US && op.gateway_us < sent,
+        "the sending is not the gateway's own time: {} µs (start to first delivery took {until_open} µs, the \
+         sending {sent} µs)",
+        op.gateway_us
+    );
 }
 
 /// Parallel retrieve associations count the wall time their phases cover,

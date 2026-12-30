@@ -55,6 +55,9 @@ pub struct ScpEdit {
     /// Empty string = key absent, i.e. derive a quarter of `max_assoc`; `0` disables the cap.
     pub max_assoc_per_peer: String,
     pub idle_timeout_secs: String,
+    /// `shutdown_wait_limit`: close associations still open after the limit.
+    pub shutdown_wait_limit: bool,
+    pub shutdown_wait_limit_secs: String,
     /// One UID per line (commas and spaces also separate); empty = key absent.
     pub extra_sop_classes: String,
     pub accept_unknown_sop_classes: bool,
@@ -1346,6 +1349,28 @@ note = "keep me"
         let reread = draft_of(&out);
         assert!(!reread.dw_backend.cache.retrieve_cache);
         assert_eq!(reread.dw_backend.cache.retrieve_cache_max_bytes, "1000");
+    }
+
+    /// Saved on or off, both keys are written, so the file states the choice.
+    #[test]
+    fn the_shutdown_wait_limit_is_written_on_and_off_and_read_back() {
+        let mut draft = draft_of(SAMPLE);
+        assert!(draft.scp.shutdown_wait_limit, "defaults on");
+        assert_eq!(draft.scp.shutdown_wait_limit_secs, "900");
+        let out = written(&mut draft, SAMPLE);
+        assert!(out.contains("shutdown_wait_limit = true"), "{out}");
+        assert!(out.contains("shutdown_wait_limit_secs = 900"), "{out}");
+
+        draft.scp.shutdown_wait_limit = false;
+        draft.scp.shutdown_wait_limit_secs = "60".to_string();
+        let out = written(&mut draft, &out);
+        assert!(out.contains("shutdown_wait_limit = false"), "{out}");
+        let parsed: Config = toml::from_str(&out).unwrap();
+        assert_eq!(parsed.frontend.scp.shutdown_wait_limit(), None);
+        assert_eq!(parsed.frontend.scp.shutdown_wait_limit_secs, 60);
+        let reread = draft_of(&out);
+        assert!(!reread.scp.shutdown_wait_limit);
+        assert_eq!(reread.scp.shutdown_wait_limit_secs, "60");
     }
 
     #[test]

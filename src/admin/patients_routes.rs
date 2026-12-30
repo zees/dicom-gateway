@@ -336,7 +336,10 @@ fn spawn_job(state: &AdminState, job: PatientOpJob, user: &str) -> i64 {
     let gateway = Arc::clone(&state.gateway);
     let user = user.to_string();
     info!(op = id, user = %user, "Patient operation started from the admin UI");
+    // A stop waits for it; one cut short can be resumed from the history.
+    let running = gateway.shutdown.jobs.begin(format!("patient operation {id}"));
     tokio::spawn(async move {
+        let _running = running;
         match tokio::task::spawn_blocking(move || job.run()).await {
             Ok(outcome) => {
                 if let (Some(audit), Some(store)) = (gateway.audit().cloned(), gateway.archive_store.get().cloned()) {

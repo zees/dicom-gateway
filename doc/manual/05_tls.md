@@ -250,7 +250,7 @@ The gateway reads the watched files every 10 seconds. Once two reads in a row ag
 
 If the new files do not work, the gateway keeps running with the certificates it has loaded and logs one warning: `Certificate files changed but cannot be used`. Typical causes are a certificate written before its new key, a missing or empty file, and a file that is not PEM. It looks again when the files change, so a certificate whose key follows a moment later restarts the gateway once the key is there. A file rewritten with the same contents, or merely touched, changes nothing.
 
-Like a configuration save, a restart ends admin sessions and interrupts running DIMSE associations and HTTP requests. Senders retry; see [Operations](06_operations.md#automatic-restarts).
+Like a configuration save, a restart waits for open DIMSE associations to finish, with DICOMweb and the admin UI still serving, and then ends admin sessions; see [Operations](06_operations.md#automatic-restarts).
 
 Watched, where the configuration uses them:
 
